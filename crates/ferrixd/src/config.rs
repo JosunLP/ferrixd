@@ -59,6 +59,12 @@ pub struct Config {
     /// DNS blocklist checks at connect time.
     #[serde(default)]
     pub dnsbl: DnsblConfig,
+    /// 1:1 call signalling (`ferrix.chat/calls`).
+    #[serde(default)]
+    pub calls: CallsConfig,
+    /// End-to-end encryption key directory (`ferrix.chat/e2ee`).
+    #[serde(default)]
+    pub e2ee: E2eeConfig,
     /// Multiclient, always-on sessions and channel rejoin per account.
     #[serde(default)]
     pub multiclient: MulticlientConfig,
@@ -340,6 +346,104 @@ fn default_dnsbl_reason() -> String {
 }
 fn default_dnsbl_timeout_ms() -> u64 {
     1500
+}
+
+/// 1:1 call signalling (`[calls]`), see [`crate::calls`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallsConfig {
+    /// Offer the `ferrix.chat/calls` capability.
+    #[serde(default)]
+    pub enabled: bool,
+    /// STUN server URLs handed to clients (`stun:host:port`).
+    #[serde(default)]
+    pub stun_urls: Vec<String>,
+    /// TURN server URLs (`turn:host:port`, `turns:…`).
+    #[serde(default)]
+    pub turn_urls: Vec<String>,
+    /// Environment variable holding the TURN REST shared secret (coturn
+    /// `static-auth-secret`), used to mint short-lived credentials.
+    #[serde(default)]
+    pub turn_secret_env: Option<String>,
+    /// Lifetime of a minted TURN credential.
+    #[serde(default = "default_turn_ttl")]
+    pub turn_ttl_secs: u64,
+    /// Only logged-in users may place calls or get TURN credentials.
+    #[serde(default = "default_true_cfg")]
+    pub require_account: bool,
+    /// Call offers one user may send per minute.
+    #[serde(default = "default_offers_per_minute")]
+    pub offers_per_minute: u32,
+    /// The server ends a call that lasts longer than this.
+    #[serde(default = "default_max_call")]
+    pub max_duration_secs: u64,
+}
+
+impl Default for CallsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            stun_urls: Vec::new(),
+            turn_urls: Vec::new(),
+            turn_secret_env: None,
+            turn_ttl_secs: default_turn_ttl(),
+            require_account: true,
+            offers_per_minute: default_offers_per_minute(),
+            max_duration_secs: default_max_call(),
+        }
+    }
+}
+
+fn default_turn_ttl() -> u64 {
+    3600
+}
+fn default_true_cfg() -> bool {
+    true
+}
+fn default_offers_per_minute() -> u32 {
+    5
+}
+fn default_max_call() -> u64 {
+    4 * 3600
+}
+
+/// End-to-end encryption key directory (`[e2ee]`), see [`crate::e2ee`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct E2eeConfig {
+    /// Offer the experimental `ferrix.chat/e2ee` capability.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Devices one account may publish.
+    #[serde(default = "default_max_devices")]
+    pub max_devices: usize,
+    /// One-time prekeys one device may hold.
+    #[serde(default = "default_max_prekeys")]
+    pub max_prekeys: usize,
+    /// Bundle fetches one user may make per minute.
+    #[serde(default = "default_key_fetches")]
+    pub fetches_per_minute: u32,
+}
+
+impl Default for E2eeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_devices: default_max_devices(),
+            max_prekeys: default_max_prekeys(),
+            fetches_per_minute: default_key_fetches(),
+        }
+    }
+}
+
+fn default_max_devices() -> usize {
+    10
+}
+fn default_max_prekeys() -> usize {
+    100
+}
+fn default_key_fetches() -> u32 {
+    30
 }
 
 /// Several connections per account, bouncer-style (`[multiclient]`).

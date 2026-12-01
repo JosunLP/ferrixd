@@ -272,6 +272,15 @@ pub enum LinkMessage {
         updated_ms: u64,
         fields: String,
     },
+    /// `SKEY <account> <device> <updated_ms> :<record JSON|*>` — an E2EE
+    /// key-directory device was published, consumed or (`*`) removed; last
+    /// writer wins. Added in 1.4.
+    KeySync {
+        account: String,
+        device: String,
+        updated_ms: u64,
+        record: String,
+    },
     /// `SACCTDEL <account> <updated_ms>` — the account was dropped.
     AccountDrop { account: String, updated_ms: u64 },
     /// `SNICKHOLD <nick> <secs> <account|*>` — RFC 2811 nick delay: a user
@@ -596,6 +605,18 @@ impl LinkMessage {
                 .param(&updated_ms.to_string())
                 .trailing(fields)
                 .build(),
+            LinkMessage::KeySync {
+                account,
+                device,
+                updated_ms,
+                record,
+            } => Line::bare()
+                .command("SKEY")
+                .param(account)
+                .param(device)
+                .param(&updated_ms.to_string())
+                .trailing(record)
+                .build(),
             LinkMessage::AccountDrop {
                 account,
                 updated_ms,
@@ -801,6 +822,12 @@ impl LinkMessage {
                 account: s(0)?,
                 updated_ms: s(1)?.parse().ok()?,
                 fields: s(2)?,
+            }),
+            "SKEY" => Some(LinkMessage::KeySync {
+                account: s(0)?,
+                device: s(1)?,
+                updated_ms: s(2)?.parse().ok()?,
+                record: s(3)?,
             }),
             "SACCTDEL" => Some(LinkMessage::AccountDrop {
                 account: s(0)?,
@@ -1196,6 +1223,12 @@ mod tests {
             account: "Alice".to_owned(),
             updated_ms: 7,
             fields: "ph=$argon2id$v=19$m=19456,t=2,p=1$x$y;v=1".to_owned(),
+        });
+        roundtrip(LinkMessage::KeySync {
+            account: "alice".to_owned(),
+            device: "phone".to_owned(),
+            updated_ms: 3,
+            record: "{\"identity_key\":\"x\"}".to_owned(),
         });
         roundtrip(LinkMessage::AccountDrop {
             account: "Alice".to_owned(),

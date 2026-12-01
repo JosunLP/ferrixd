@@ -1002,7 +1002,8 @@ pub fn encode_outbound(
         | LinkMessage::ServiceQuit { .. }
         | LinkMessage::NickHold { .. }
         | LinkMessage::AccountSync { .. }
-        | LinkMessage::AccountDrop { .. } => Vec::new(),
+        | LinkMessage::AccountDrop { .. }
+        | LinkMessage::KeySync { .. } => Vec::new(),
     }
 }
 

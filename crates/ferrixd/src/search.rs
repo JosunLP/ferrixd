@@ -90,6 +90,8 @@ impl SearchIndex {
         }
         // Only messages (PRIVMSG = 0, NOTICE = 1), never membership events.
         sql.push_str(" WHERE h.kind IN (0, 1)");
+        // End-to-end encrypted bodies are ciphertext: never search results.
+        sql.push_str(" AND substr(h.body, 1, 12) != 'ferrix-e2ee:'");
         if let Some(expr) = fts {
             sql.push_str(" AND history_fts MATCH ?");
             args.push(Value::Text(expr));

@@ -360,6 +360,10 @@ pub struct Server {
     pub bots: crate::bot::Bots,
     /// `[multiclient]` policy.
     multiclient: RwLock<crate::config::MulticlientConfig>,
+    /// Call signalling policy and tracked calls (`[calls]`).
+    pub calls: crate::calls::Calls,
+    /// The E2EE key directory (`[e2ee]`).
+    pub keys: crate::e2ee::KeyDirectory,
     /// `[multiclient] rejoin`: folded account → channels it was in.
     account_channels: DashMap<String, Vec<String>>,
     /// Nick holds and account nick reservation (`[nicks]`).
@@ -503,6 +507,8 @@ impl Server {
             dnsbl: crate::dnsbl::Dnsbl::default(),
             bots: crate::bot::Bots::default(),
             multiclient: RwLock::new(crate::config::MulticlientConfig::default()),
+            calls: crate::calls::Calls::default(),
+            keys: crate::e2ee::KeyDirectory::default(),
             account_channels: DashMap::new(),
             nicks: crate::nickhold::NickGuard::default(),
             services: crate::service::ServiceRegistry::default(),
@@ -570,6 +576,8 @@ impl Server {
     pub fn cap_available(&self, cap: crate::cap::Cap) -> bool {
         match cap {
             crate::cap::Cap::Search => self.search.get().is_some(),
+            crate::cap::Cap::Calls => self.calls.config().enabled,
+            crate::cap::Cap::E2ee => self.keys.config().enabled,
             _ => true,
         }
     }
@@ -665,6 +673,8 @@ impl Server {
         if user.torn_down.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.calls.forget_client(user.id);
+        self.keys.forget_client(user.id);
         if self.multiclient.read().rejoin {
             let (account, channels) = {
                 let d = user.data.lock();
@@ -735,6 +745,59 @@ impl Server {
             }
         }
         self.propagate_away(user.id, message);
+    }
+
+    /// Persist and announce a key-directory change (`None` = removed).
+    pub fn sync_device(
+        &self,
+        account: &str,
+        device: &str,
+        record: Option<&crate::e2ee::DeviceRecord>,
+        updated_ms: u64,
+    ) {
+        let json = record.and_then(|r| serde_json::to_string(r).ok());
+        if let Some(store) = self.chanreg.get() {
+            store.save_device(account, device, json.as_deref(), updated_ms);
+        }
+        if !self.links.is_empty() {
+            let msg = crate::s2s::LinkMessage::KeySync {
+                account: account.to_owned(),
+                device: device.to_owned(),
+                updated_ms,
+                record: json.unwrap_or_else(|| "*".to_owned()),
+            };
+            self.propagate_to_links(&msg.to_line());
+        }
+    }
+
+    /// Apply a peer's `SKEY`. Returns whether it changed anything.
+    pub fn apply_remote_device(
+        &self,
+        account: &str,
+        device: &str,
+        updated_ms: u64,
+        record: &str,
+    ) -> bool {
+        let parsed = if record == "*" {
+            None
+        } else {
+            match serde_json::from_str::<crate::e2ee::DeviceRecord>(record) {
+                Ok(r) => Some(r),
+                Err(_) => return false,
+            }
+        };
+        if !self.keys.apply(account, device, parsed, updated_ms) {
+            return false;
+        }
+        if let Some(store) = self.chanreg.get() {
+            store.save_device(
+                account,
+                device,
+                (record != "*").then_some(record),
+                updated_ms,
+            );
+        }
+        true
     }
 
     /// `[multiclient] rejoin`: remember the channels an account was in.
@@ -2336,6 +2399,21 @@ impl Server {
             );
         }
 
+        // 1c. The E2EE key directory.
+        for (account, device, record) in self.keys.snapshot() {
+            if let Ok(json) = serde_json::to_string(&record) {
+                link.send(
+                    LinkMessage::KeySync {
+                        account,
+                        device,
+                        updated_ms: record.updated_ms,
+                        record: json,
+                    }
+                    .to_line(),
+                );
+            }
+        }
+
         // 1b. Network-wide services we know of (ours and those we route),
         //     except the peer's own.
         for svc in self.services.snapshot() {
@@ -2974,6 +3052,8 @@ impl Server {
         self.nicks.set_policy(config.nicks.clone());
         self.dnsbl.set_config(config.dnsbl.clone());
         *self.multiclient.write() = config.multiclient.clone();
+        self.calls.set_config(config.calls.clone());
+        self.keys.set_config(config.e2ee.clone());
         self.registration
             .set_config(config.account_registration.clone());
         *self.link_configs.write() = config.links.clone();
@@ -3077,6 +3157,11 @@ impl Server {
         let prefix = format!("{folded}\0");
         self.read_markers.retain(|k, _| !k.starts_with(&prefix));
         self.history.erase_account_dms(name);
+        for device in self.keys.forget_account(&folded) {
+            if let Some(store) = self.chanreg.get() {
+                store.save_device(&folded, &device, None, now_millis());
+            }
+        }
         self.logout_local_sessions(name);
         tracing::info!(event = "account.dropped", account = %name, "account deleted");
         if propagate && !self.links.is_empty() {
@@ -3740,6 +3825,11 @@ impl Server {
     pub fn attach_chanreg(&self, store: ChanRegStore, records: Vec<RegisteredChannel>) {
         for (account, channels) in store.load_account_channels() {
             self.account_channels.insert(account, channels);
+        }
+        for (account, device, json, updated_ms) in store.load_devices() {
+            if let Ok(record) = serde_json::from_str(&json) {
+                self.keys.apply(&account, &device, Some(record), updated_ms);
+            }
         }
         for record in records {
             self.registered_channels

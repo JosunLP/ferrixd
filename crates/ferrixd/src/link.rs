@@ -377,6 +377,16 @@ where
                     server.forward_to_links(peer_sid, &raw);
                 }
             }
+            LinkMessage::KeySync {
+                account,
+                device,
+                updated_ms,
+                record,
+            } => {
+                if server.apply_remote_device(&account, &device, updated_ms, &record) {
+                    server.forward_to_links(peer_sid, &raw);
+                }
+            }
             LinkMessage::AccountDrop {
                 account,
                 updated_ms,

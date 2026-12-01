@@ -212,6 +212,24 @@ recv_rate = 10
 # always_on_expiry_secs = 604800
 # rejoin = false                  # rejoin the account's channels on login
 
+# --- 1:1 call signalling, ferrix.chat/calls (optional) ---
+# [calls]
+# enabled = true
+# stun_urls = ["stun:turn.example.org:3478"]
+# turn_urls = ["turn:turn.example.org:3478"]
+# turn_secret_env = "FERRIXD_TURN_SECRET"  # coturn static-auth-secret
+# turn_ttl_secs = 3600
+# require_account = true
+# offers_per_minute = 5
+# max_duration_secs = 14400
+
+# --- E2EE key directory, ferrix.chat/e2ee (optional, experimental) ---
+# [e2ee]
+# enabled = true
+# max_devices = 10
+# max_prekeys = 100
+# fetches_per_minute = 30
+
 # --- Local control endpoint for `ferrixd ctl` (optional) ---
 # [control]
 # socket = "/run/ferrixd/ctl.sock"   # mode 0600; Unix only

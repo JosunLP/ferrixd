@@ -3236,7 +3236,7 @@ async fn devices_of_one_account_share_one_user() {
         "{replay}"
     );
     assert!(
-        replay.contains("@bob") || replay.contains(" bob"),
+        replay.contains("@bob") || replay.contains(" bob") || replay.contains(":bob "),
         "{replay}"
     );
     assert_eq!(ctx.server.client_count(), 2, "one user, not two");
@@ -3356,4 +3356,135 @@ async fn kill_ends_every_device_and_always_on() {
         ctx.server.find_client("alicia").is_none(),
         "killed user lingers"
     );
+}
+
+fn calls_context(max_duration_secs: u64) -> ConnContext {
+    let ctx = test_context_with_account("alice", "pw");
+    ctx.server.accounts.set_password("bob", "pw").unwrap();
+    ctx.server.calls.set_config(ferrixd::config::CallsConfig {
+        enabled: true,
+        stun_urls: vec!["stun:stun.test:3478".to_owned()],
+        offers_per_minute: 2,
+        max_duration_secs,
+        ..Default::default()
+    });
+    ctx.server.keys.set_config(ferrixd::config::E2eeConfig {
+        enabled: true,
+        max_devices: 2,
+        max_prekeys: 3,
+        fetches_per_minute: 30,
+    });
+    ctx
+}
+
+async fn tagged_login(c: &mut Conn, account: &str) {
+    c.send("CAP REQ :message-tags standard-replies").await;
+    c.expect("ACK").await;
+    sasl_register(c, account, "pw", account).await;
+}
+
+#[tokio::test]
+async fn call_signalling_is_policed() {
+    let ctx = calls_context(1);
+    let mut a = Conn::spawn(ctx.clone(), 9993);
+    tagged_login(&mut a, "alice").await;
+    let mut b = Conn::spawn(ctx.clone(), 9994);
+    tagged_login(&mut b, "bob").await;
+    let mut anon = Conn::spawn(ctx.clone(), 9995);
+    anon.register_caps("anon", "message-tags standard-replies")
+        .await;
+
+    // The cap is advertised.
+    a.send("CAP LS 302").await;
+    let ls = a.expect("CAP alice LS").await;
+    assert!(
+        ls.contains("ferrix.chat/calls") && ls.contains("ferrix.chat/e2ee"),
+        "{ls}"
+    );
+
+    // ICE configuration.
+    a.send("CALL ICE").await;
+    let ice = a.expect("CALL ICE").await;
+    assert!(ice.contains("stun:stun.test:3478"), "{ice}");
+    anon.send("CALL ICE").await;
+    anon.expect("FAIL CALL ACCOUNT_REQUIRED").await;
+
+    // Channels, missing ids and anonymous callers are refused.
+    a.send("@+ferrix.chat/call=offer;+ferrix.chat/call-id=c1 TAGMSG #room")
+        .await;
+    a.expect("FAIL TAGMSG CALL_NOT_ALLOWED").await;
+    a.send("@+ferrix.chat/call=offer TAGMSG bob").await;
+    a.expect("FAIL TAGMSG INVALID_CALL").await;
+    anon.send("@+ferrix.chat/call=offer;+ferrix.chat/call-id=c0 TAGMSG bob")
+        .await;
+    anon.expect("FAIL TAGMSG ACCOUNT_REQUIRED").await;
+
+    // A valid offer reaches bob; the call is ended by the watchdog.
+    a.send("@+ferrix.chat/call=offer;+ferrix.chat/call-id=c1;+ferrix.chat/sdp=x TAGMSG bob")
+        .await;
+    let offer = b.expect("TAGMSG bob").await;
+    assert!(offer.contains("+ferrix.chat/call-id=c1"), "{offer}");
+    b.send("@+ferrix.chat/call=answer;+ferrix.chat/call-id=c1 TAGMSG alice")
+        .await;
+    a.expect("+ferrix.chat/call=answer").await;
+    let timeout = a.expect("call-reason=timeout").await;
+    assert!(timeout.contains(":irc.test TAGMSG alice"), "{timeout}");
+    b.expect("call-reason=timeout").await;
+    assert_eq!(ctx.server.calls.active_count(), 0);
+
+    // The offer rate limit (2/minute, one already used).
+    a.send("@+ferrix.chat/call=offer;+ferrix.chat/call-id=c2 TAGMSG bob")
+        .await;
+    b.expect("call-id=c2").await;
+    a.send("@+ferrix.chat/call=offer;+ferrix.chat/call-id=c3 TAGMSG bob")
+        .await;
+    a.expect("FAIL TAGMSG RATE_LIMITED").await;
+
+    // Ordinary TAGMSGs are untouched.
+    anon.send("@+typing=active TAGMSG bob").await;
+    b.expect("+typing=active").await;
+}
+
+#[tokio::test]
+async fn key_directory_brokers_prekey_bundles() {
+    let ctx = calls_context(60);
+    let mut a = Conn::spawn(ctx.clone(), 9996);
+    tagged_login(&mut a, "alice").await;
+    let mut b = Conn::spawn(ctx.clone(), 9997);
+    tagged_login(&mut b, "bob").await;
+
+    b.send("KEYS PUBLISH phone :{\"identity_key\":\"x\"}").await;
+    b.expect("FAIL KEYS INVALID_BUNDLE").await;
+    a.send(r#"KEYS PUBLISH phone :{"identity_key":"SWQ=","signed_prekey":"U1BL","signature":"U2ln","prekeys":["pk1"]}"#).await;
+    a.expect("KEYS PUBLISHED phone 1").await;
+    a.send("KEYS PREKEYS phone pk2 pk3").await;
+    a.expect("KEYS PUBLISHED phone 3").await;
+    a.send("KEYS PREKEYS phone pk4").await;
+    a.expect("FAIL KEYS TOO_MANY_PREKEYS").await;
+
+    b.send("KEYS DEVICES ALICE").await;
+    let listed = b.expect("ENDDEVICES").await;
+    assert!(
+        listed.contains("KEYS DEVICE ALICE phone SWQ= 3"),
+        "{listed}"
+    );
+
+    b.send("KEYS FETCH alice phone").await;
+    let bundle = b.expect("KEYS BUNDLE").await;
+    assert!(bundle.contains(r#""prekeys":["pk1"]"#), "{bundle}");
+    b.send("KEYS FETCH alice phone").await;
+    let bundle = b.expect("KEYS BUNDLE").await;
+    assert!(bundle.contains(r#""prekeys":["pk2"]"#), "{bundle}");
+    b.send("KEYS FETCH alice tablet").await;
+    b.expect("FAIL KEYS NO_SUCH_DEVICE").await;
+
+    // Encrypted messages pass through like any message.
+    b.send("PRIVMSG alice :ferrix-e2ee:Y2lwaGVy").await;
+    a.expect("ferrix-e2ee:Y2lwaGVy").await;
+
+    a.send("KEYS REMOVE phone").await;
+    a.expect("KEYS REMOVED phone").await;
+    b.send("KEYS DEVICES alice").await;
+    let listed = b.expect("ENDDEVICES").await;
+    assert!(!listed.contains("KEYS DEVICE "), "{listed}");
 }

@@ -34,6 +34,7 @@ use crate::state::{self, ChannelEntry, ClientEntry, Member, MemberPrefix, Topic,
 use crate::wire::Line;
 
 mod accounts;
+mod calls;
 mod rfc2812;
 mod search;
 
@@ -80,6 +81,8 @@ pub fn metric_label(msg: &Message<'_>) -> &'static str {
         "REGISTER" => "REGISTER",
         "VERIFY" => "VERIFY",
         "SEARCH" => "SEARCH",
+        "CALL" => "CALL",
+        "KEYS" => "KEYS",
         "ACCOUNT" => "ACCOUNT",
         "JOIN" => "JOIN",
         "PART" => "PART",
@@ -215,6 +218,8 @@ pub fn dispatch(session: &mut Session, msg: &Message<'_>) {
         Some("BATCH") => session.cmd_batch(params),
         Some("ACCOUNT") => session.cmd_account(params),
         Some("SEARCH") => session.cmd_search(params),
+        Some("CALL") => session.cmd_call(params),
+        Some("KEYS") => session.cmd_keys(params),
         Some("JOIN") => session.cmd_join(params),
         Some("PART") => session.cmd_part(params),
         // Client-only tags ride along with the message across servers, so they
@@ -512,6 +517,20 @@ static HELP_TOPICS: &[(&str, &[&str])] = &[
         &[
             "SEARCH <in=…;from=…;after=…;before=…;text=…;limit=…>",
             "Search message history (soju.im/search).",
+        ],
+    ),
+    (
+        "CALL",
+        &[
+            "CALL ICE",
+            "Get STUN/TURN servers for calls (ferrix.chat/calls).",
+        ],
+    ),
+    (
+        "KEYS",
+        &[
+            "KEYS PUBLISH|PREKEYS|DEVICES|FETCH|REMOVE ...",
+            "The end-to-end encryption key directory (ferrix.chat/e2ee).",
         ],
     ),
     (
@@ -2457,6 +2476,9 @@ impl Session {
         let Some(tagstr) = client_tag_string(msg) else {
             return; // no client tags to relay — nothing to do
         };
+        if !self.call_policy(msg, target) {
+            return;
+        }
         let (nick, user, host) = self.identity();
         let source_mask = format!("{nick}!{user}@{host}");
         let echo = self.caps().has(Cap::EchoMessage);

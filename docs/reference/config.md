@@ -231,6 +231,34 @@ Several connections per account. `REHASH`-reloadable. See
 | `auto_away_message` | string | `"Disconnected"` | away message while no device is connected |
 | `rejoin` | bool | `false` | rejoin an account's previous channels on login (persisted with `[persistence]`) |
 
+## `[calls]` — optional
+
+1:1 call signalling (`ferrix.chat/calls`). `REHASH`-reloadable. See
+[Calls & E2EE](/guide/calls-e2ee#calls).
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `enabled` | bool | `false` | offer the capability and police call frames |
+| `stun_urls` | string list | `[]` | STUN URLs handed out by `CALL ICE` |
+| `turn_urls` | string list | `[]` | TURN URLs handed out with minted credentials |
+| `turn_secret_env` | string | — | environment variable holding the coturn `static-auth-secret` |
+| `turn_ttl_secs` | int | `3600` | TURN credential lifetime |
+| `require_account` | bool | `true` | only logged-in users may call or get TURN credentials |
+| `offers_per_minute` | int | `5` | call offers per user per minute |
+| `max_duration_secs` | int | `14400` | the server hangs up calls older than this |
+
+## `[e2ee]` — optional
+
+The experimental end-to-end encryption key directory (`ferrix.chat/e2ee`).
+`REHASH`-reloadable. See [Calls & E2EE](/guide/calls-e2ee#end-to-end-encryption-key-directory).
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `enabled` | bool | `false` | offer the capability and the `KEYS` command |
+| `max_devices` | int | `10` | devices per account |
+| `max_prekeys` | int | `100` | one-time prekeys per device |
+| `fetches_per_minute` | int | `30` | bundle fetches per user per minute |
+
 ## `[control]` — optional
 
 The local administration endpoint for [`ferrixd ctl`](/reference/cli#ferrixd-ctl)
@@ -341,7 +369,7 @@ S2S peer definitions. See [Federation](/guide/federation).
 
 | Reloadable at runtime | Restart required |
 | --- | --- |
-| `[[accounts]]`, `[[operators]]`, `[[bans]]`, `[[webirc]]`, `[[services]]`, `[nicks]`, `[dnsbl]`, `[account_registration]`, `server.motd`, `server.password`, `[tls]` certificate/key, `[[links]]` definitions | listener bind addresses, `[limits]`, `[persistence]`, `[metrics]`, `[plugins]`, `sid`, `cloak_key`, `casemapping` |
+| `[[accounts]]`, `[[operators]]`, `[[bans]]`, `[[webirc]]`, `[[services]]`, `[nicks]`, `[dnsbl]`, `[account_registration]`, `[multiclient]`, `[calls]`, `[e2ee]`, `server.motd`, `server.password`, `[tls]` certificate/key, `[[links]]` definitions | listener bind addresses, `[limits]`, `[persistence]`, `[metrics]`, `[plugins]`, `sid`, `cloak_key`, `casemapping` |
 
 `[tls]` certificate/key reload is live for every TLS listener (no dropped
 connections; a bad PEM leaves the previous material armed). `REHASH`

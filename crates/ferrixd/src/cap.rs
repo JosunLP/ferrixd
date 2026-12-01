@@ -49,6 +49,10 @@ pub enum Cap {
     /// `soju.im/search` — server-side message search (`SEARCH`). Offered only
     /// when the server has a search index (persistence with `search = true`).
     Search,
+    /// `ferrix.chat/calls` — 1:1 call signalling (`[calls] enabled`).
+    Calls,
+    /// `ferrix.chat/e2ee` — the E2EE key directory (`[e2ee] enabled`).
+    E2ee,
 }
 
 impl Cap {
@@ -84,6 +88,8 @@ impl Cap {
         Cap::PreAway,
         Cap::ExtendedIsupport,
         Cap::Search,
+        Cap::Calls,
+        Cap::E2ee,
     ];
 
     /// This capability's bit in a [`CapSet`].
@@ -126,6 +132,8 @@ impl Cap {
             Cap::PreAway => "draft/pre-away",
             Cap::ExtendedIsupport => "draft/extended-isupport",
             Cap::Search => "soju.im/search",
+            Cap::Calls => "ferrix.chat/calls",
+            Cap::E2ee => "ferrix.chat/e2ee",
         }
     }
 

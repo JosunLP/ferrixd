@@ -107,6 +107,17 @@ impl ChanRegStore {
                  );",
             )
             .context("initialising the account channel table")?;
+        connection
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS e2ee_devices (
+                    account    TEXT NOT NULL,
+                    device     TEXT NOT NULL,
+                    record     TEXT NOT NULL,
+                    updated_ms INTEGER NOT NULL,
+                    PRIMARY KEY (account, device)
+                 );",
+            )
+            .context("initialising the key directory table")?;
         let loaded = Self::load(&connection).context("loading channel registrations")?;
         Ok((
             ChanRegStore {
@@ -266,6 +277,47 @@ impl ChanRegStore {
         }
     }
 
+    /// Store (or with `None`, delete) one E2EE device record.
+    pub fn save_device(&self, account: &str, device: &str, record: Option<&str>, updated_ms: u64) {
+        let connection = self.connection.lock();
+        let result = match record {
+            Some(json) => connection.execute(
+                "INSERT OR REPLACE INTO e2ee_devices (account, device, record, updated_ms) VALUES (?1, ?2, ?3, ?4)",
+                params![account, device, json, updated_ms as i64],
+            ),
+            None => connection.execute(
+                "DELETE FROM e2ee_devices WHERE account = ?1 AND device = ?2",
+                params![account, device],
+            ),
+        };
+        if let Err(err) = result {
+            warn!(%err, %account, %device, "saving an E2EE device failed");
+        }
+    }
+
+    /// Every stored E2EE device: (account, device, record JSON, updated_ms).
+    #[must_use]
+    pub fn load_devices(&self) -> Vec<(String, String, String, u64)> {
+        let connection = self.connection.lock();
+        let Ok(mut stmt) =
+            connection.prepare("SELECT account, device, record, updated_ms FROM e2ee_devices")
+        else {
+            return Vec::new();
+        };
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get::<_, i64>(3)? as u64,
+            ))
+        });
+        match rows {
+            Ok(rows) => rows.flatten().collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
     /// Every account's remembered channels.
     #[must_use]
     pub fn load_account_channels(&self) -> Vec<(String, Vec<String>)> {
@@ -409,6 +461,27 @@ mod tests {
         assert_eq!(got.key.as_deref(), Some("sekret"));
         assert_eq!(got.limit, Some(42));
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn e2ee_devices_survive_reopen() {
+        let path = std::env::temp_dir()
+            .join(format!("ferrixd-e2ee-{}.db", std::process::id()))
+            .display()
+            .to_string();
+        let _ = std::fs::remove_file(&path);
+        {
+            let (store, _) = ChanRegStore::open(&path).unwrap();
+            store.save_device("alice", "phone", Some("{}"), 7);
+            store.save_device("alice", "laptop", Some("{}"), 8);
+            store.save_device("alice", "laptop", None, 9);
+        }
+        let (store, _) = ChanRegStore::open(&path).unwrap();
+        assert_eq!(
+            store.load_devices(),
+            [("alice".to_owned(), "phone".to_owned(), "{}".to_owned(), 7)]
+        );
         let _ = std::fs::remove_file(&path);
     }
 

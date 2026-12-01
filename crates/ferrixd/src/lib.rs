@@ -7,6 +7,7 @@
 pub mod account;
 pub mod acme;
 pub mod bot;
+pub mod calls;
 pub mod cap;
 pub mod casemap;
 pub mod chanreg;
@@ -19,6 +20,7 @@ pub mod connection;
 pub mod control;
 pub mod deliver;
 pub mod dnsbl;
+pub mod e2ee;
 pub mod history;
 pub mod link;
 pub mod listener;
