@@ -1421,7 +1421,10 @@ fn register_host_api(linker: &mut Linker<HostState>) -> Result<()> {
                 if !state.require_cap(Capability::Kick, "kick") {
                     return 1;
                 }
-                if !valid_target(&channel) || !crate::casemap::is_valid_channel(&channel) || !valid_target(&nick) {
+                if !valid_target(&channel)
+                    || !crate::casemap::is_valid_channel(&channel)
+                    || !valid_target(&nick)
+                {
                     return 1;
                 }
                 let reason = sanitize_text(&reason, MAX_REASON_BYTES, true);
