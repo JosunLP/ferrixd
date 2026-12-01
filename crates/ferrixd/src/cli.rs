@@ -537,6 +537,14 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
                         "unverified accounts expired"
                     );
                 }
+                let ended = housekeeping.expire_always_on();
+                if ended > 0 {
+                    info!(
+                        event = "multiclient.expired",
+                        count = ended,
+                        "always-on sessions expired"
+                    );
+                }
                 housekeeping.nicks.purge_expired();
                 housekeeping.registration.purge();
             }

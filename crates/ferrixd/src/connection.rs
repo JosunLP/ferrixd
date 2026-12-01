@@ -193,6 +193,9 @@ pub async fn serve<S>(
     let mut awaiting_pong = false;
 
     let reason = loop {
+        // The user this connection acts as — itself, or (multiclient) the
+        // user it attached to. Server-forced changes are addressed to it.
+        let user = session.entry.clone();
         tokio::select! {
             // Slot guard: a connection that never registers is closed.
             () = &mut reg_deadline, if !session.registered => {
@@ -206,11 +209,11 @@ pub async fn serve<S>(
 
             // A server-forced nick change (nick reservation), applied here so
             // it runs through this session's ordinary NICK path.
-            () = entry.nudge.notified() => {
-                if entry.take_forced_logout() {
+            () = user.nudge.notified() => {
+                if user.take_forced_logout() {
                     session.apply_forced_logout();
                 }
-                if let Some(forced) = entry.take_forced_nick() {
+                if let Some(forced) = user.take_forced_nick() {
                     session.apply_forced_nick(forced);
                 }
                 if let Some(reason) = session.quit.take() {
@@ -224,7 +227,7 @@ pub async fn serve<S>(
                     break "Ping timeout".to_owned();
                 }
                 if session.registered {
-                    entry.send_line(Line::bare().command("PING").trailing(&ctx.server.info.name));
+                    entry.send_direct(Line::bare().command("PING").trailing(&ctx.server.info.name).build());
                     awaiting_pong = true;
                 }
             }
@@ -245,7 +248,7 @@ pub async fn serve<S>(
                 match Message::parse_with(&line, &ctx.limits) {
                     Ok(message) => {
                         Metrics::incr(&ctx.server.metrics.commands_total);
-                        entry.data.lock().last_active = crate::state::now_unix();
+                        session.entry.data.lock().last_active = crate::state::now_unix();
                         session.begin_label(&message);
                         let label = command::metric_label(&message);
                         let started = Instant::now();
@@ -271,27 +274,35 @@ pub async fn serve<S>(
         _ => {}
     }
 
-    // RFC 2811 nick delay: an involuntary departure holds the nick so nobody
-    // can take it over before its owner reconnects.
-    if reason == "Ping timeout" {
-        let (nick, account, registered) = {
-            let d = entry.data.lock();
-            (d.nick.clone(), d.account.clone(), d.registered)
-        };
-        if registered {
-            ctx.server
-                .hold_departed_nick(&nick, account.as_deref(), true);
+    let user = session.entry.clone();
+    let attached = !Arc::ptr_eq(&user, &entry);
+    if attached {
+        // Another device of a multiclient user left: the user stays unless
+        // this was its last connection.
+        let remaining = user.detach(entry.id);
+        ctx.server.after_connection_left(&user, remaining, &reason);
+    } else if ctx.server.user_outlives_connection(&user) {
+        // The user's own connection left, but other devices (or always-on)
+        // keep it present.
+        let remaining = user.mark_primary_closed();
+        ctx.server.after_connection_left(&user, remaining, &reason);
+    } else {
+        // RFC 2811 nick delay: an involuntary departure holds the nick so
+        // nobody can take it over before its owner reconnects.
+        if reason == "Ping timeout" {
+            let (nick, account, registered) = {
+                let d = entry.data.lock();
+                (d.nick.clone(), d.account.clone(), d.registered)
+            };
+            if registered {
+                ctx.server
+                    .hold_departed_nick(&nick, account.as_deref(), true);
+            }
         }
+        // Exactly-once cleanup: withdraw from linked peers, leave channels,
+        // broadcast QUIT, release the nick.
+        ctx.server.teardown_user(&entry, &reason);
     }
-
-    // Withdraw this user from linked peers before local teardown clears state.
-    if entry.data.lock().registered {
-        ctx.server.withdraw_local(entry.id, &reason);
-    }
-
-    // Exactly-once cleanup: leave channels, broadcast QUIT, release the nick,
-    // and drop the per-IP connection count.
-    ctx.server.disconnect(&entry, &reason);
     ctx.server.remove_connection(peer.ip());
 
     // Ask the writer to flush queued messages, emit a final ERROR, and close.

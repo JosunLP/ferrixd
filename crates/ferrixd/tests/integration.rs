@@ -3196,3 +3196,164 @@ async fn plugin_network_actions_are_audited_to_operators() {
     .unwrap();
     assert_eq!(purged["removed"], 1);
 }
+
+// ---------------------------------------------------------------------------
+// Multiclient, always-on and rejoin (#40)
+// ---------------------------------------------------------------------------
+
+fn multiclient_context(always_on: bool, rejoin: bool) -> ConnContext {
+    let ctx = test_context_with_account("alice", "pw");
+    ctx.server
+        .set_multiclient_policy(ferrixd::config::MulticlientConfig {
+            enabled: true,
+            always_on,
+            rejoin,
+            ..Default::default()
+        });
+    ctx
+}
+
+#[tokio::test]
+async fn devices_of_one_account_share_one_user() {
+    let ctx = multiclient_context(false, false);
+    let mut a = Conn::spawn(ctx.clone(), 9980);
+    sasl_register(&mut a, "alice", "pw", "alice").await;
+    a.send("JOIN #room").await;
+    a.expect("366").await;
+    let mut bob = Conn::spawn(ctx.clone(), 9981);
+    bob.register("bob").await;
+    bob.send("JOIN #room").await;
+    bob.expect("366").await;
+
+    // A second device logs in to the same account — even asking for the
+    // same nick — and becomes the same user, already in #room.
+    let mut b = Conn::spawn(ctx.clone(), 9982);
+    let welcome = sasl_register(&mut b, "alice", "pw", "alice").await;
+    assert!(welcome.contains(" 001 alice "), "{welcome}");
+    let replay = b.expect("366").await;
+    assert!(
+        replay.contains(":alice!") && replay.contains("JOIN #room"),
+        "{replay}"
+    );
+    assert!(
+        replay.contains("@bob") || replay.contains(" bob"),
+        "{replay}"
+    );
+    assert_eq!(ctx.server.client_count(), 2, "one user, not two");
+
+    // Both devices receive the channel; bob sees one alice.
+    bob.send("PRIVMSG #room :hi alice").await;
+    a.expect("hi alice").await;
+    b.expect("hi alice").await;
+    // What one device sends, the other shows (no echo-message needed).
+    a.send("PRIVMSG #room :from the phone").await;
+    b.expect(":alice!").await;
+    bob.expect("from the phone").await;
+    a.send("PRIVMSG bob :psst").await;
+    let mirrored = b.expect("psst").await;
+    assert!(mirrored.contains("PRIVMSG bob :psst"), "{mirrored}");
+
+    // One device leaving changes nothing for the others.
+    b.send("QUIT :laptop closed").await;
+    b.expect("ERROR").await;
+    bob.send("PRIVMSG #room :still there?").await;
+    let seen = bob.sync().await;
+    assert!(!seen.contains("QUIT"), "{seen}");
+    a.expect("still there?").await;
+    // The last one leaving quits the user.
+    a.send("QUIT :bye").await;
+    bob.expect("QUIT :Quit: bye").await;
+}
+
+#[tokio::test]
+async fn always_on_users_stay_away_and_resume() {
+    let ctx = multiclient_context(true, false);
+    let mut a = Conn::spawn(ctx.clone(), 9983);
+    sasl_register(&mut a, "alice", "pw", "alice").await;
+    a.send("JOIN #room").await;
+    a.expect("366").await;
+    let mut bob = Conn::spawn(ctx.clone(), 9984);
+    bob.register_caps("bob", "away-notify").await;
+    bob.send("JOIN #room").await;
+    bob.expect("366").await;
+
+    a.send("QUIT :gone").await;
+    a.expect("ERROR").await;
+    let away = bob.expect("AWAY").await;
+    assert!(
+        away.contains(":alice!") && away.contains("AWAY :Disconnected"),
+        "{away}"
+    );
+    bob.send("NAMES #room").await;
+    let names = bob.expect("366").await;
+    assert!(
+        names.contains("alice"),
+        "always-on user left the channel: {names}"
+    );
+
+    // Logging in again resumes the session, and the auto-away clears.
+    let mut a2 = Conn::spawn(ctx.clone(), 9985);
+    sasl_register(&mut a2, "alice", "pw", "whatever").await;
+    let replay = a2.expect("366").await;
+    assert!(replay.contains("JOIN #room"), "{replay}");
+    let back = bob.expect("AWAY").await;
+    assert!(
+        back.trim_end().ends_with(" AWAY"),
+        "away not cleared: {back}"
+    );
+
+    // Expiry ends a session nobody returns to.
+    a2.send("QUIT").await;
+    a2.expect("ERROR").await;
+    bob.expect("AWAY").await;
+    let mut policy = ctx.server.multiclient_policy();
+    policy.always_on_expiry_secs = 0;
+    ctx.server.set_multiclient_policy(policy);
+    assert_eq!(ctx.server.expire_always_on(), 1);
+    bob.expect("QUIT").await;
+}
+
+#[tokio::test]
+async fn rejoin_restores_an_accounts_channels() {
+    let ctx = multiclient_context(false, true);
+    let mut a = Conn::spawn(ctx.clone(), 9986);
+    sasl_register(&mut a, "alice", "pw", "alice").await;
+    a.send("JOIN #one,#two").await;
+    a.expect("JOIN #two").await;
+    a.send("QUIT").await;
+    a.expect("ERROR").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut again = Conn::spawn(ctx.clone(), 9987);
+    sasl_register(&mut again, "alice", "pw", "alice").await;
+    // The remembered set is unordered: wait until both joins arrived.
+    let mut joins = again.expect("JOIN #").await;
+    while !(joins.contains("JOIN #one") && joins.contains("JOIN #two")) {
+        joins.push_str(&again.expect("JOIN #").await);
+    }
+}
+
+#[tokio::test]
+async fn kill_ends_every_device_and_always_on() {
+    let ctx = multiclient_context(true, false);
+    let hash = ferrixd::account::AccountStore::hash_password("pw", "root").unwrap();
+    ctx.server.opers.upsert_password("root", hash);
+    let mut a = Conn::spawn(ctx.clone(), 9988);
+    sasl_register(&mut a, "alice", "pw", "alice").await;
+    let mut b = Conn::spawn(ctx.clone(), 9989);
+    sasl_register(&mut b, "alice", "pw", "alice").await;
+    // A nick change on one device shows on the other.
+    a.send("NICK alicia").await;
+    b.expect("NICK :alicia").await;
+    let mut op = Conn::spawn(ctx.clone(), 9990);
+    op.register("op").await;
+    op.send("OPER root pw").await;
+    op.expect("381").await;
+    op.send("KILL alicia :enough").await;
+    a.expect("ERROR").await;
+    b.expect("ERROR").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        ctx.server.find_client("alicia").is_none(),
+        "killed user lingers"
+    );
+}

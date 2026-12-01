@@ -99,6 +99,14 @@ impl ChanRegStore {
             )
             .context("initialising channel schema")?;
         Self::migrate_accounts(&connection).context("migrating the accounts table")?;
+        connection
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS account_channels (
+                    folded   TEXT PRIMARY KEY,
+                    channels TEXT NOT NULL
+                 );",
+            )
+            .context("initialising the account channel table")?;
         let loaded = Self::load(&connection).context("loading channel registrations")?;
         Ok((
             ChanRegStore {
@@ -235,6 +243,51 @@ impl ChanRegStore {
         );
         if let Err(err) = result {
             warn!(%err, account = %record.display, "account registration write failed");
+        }
+    }
+
+    /// Store (or with an empty list, clear) the channels an account was in,
+    /// for `[multiclient] rejoin` (best-effort; logs on failure).
+    pub fn save_account_channels(&self, folded: &str, channels: &[String]) {
+        let connection = self.connection.lock();
+        let result = if channels.is_empty() {
+            connection.execute(
+                "DELETE FROM account_channels WHERE folded = ?1",
+                params![folded],
+            )
+        } else {
+            connection.execute(
+                "INSERT OR REPLACE INTO account_channels (folded, channels) VALUES (?1, ?2)",
+                params![folded, channels.join(",")],
+            )
+        };
+        if let Err(err) = result {
+            warn!(%err, account = %folded, "saving the account's channels failed");
+        }
+    }
+
+    /// Every account's remembered channels.
+    #[must_use]
+    pub fn load_account_channels(&self) -> Vec<(String, Vec<String>)> {
+        let connection = self.connection.lock();
+        let Ok(mut stmt) = connection.prepare("SELECT folded, channels FROM account_channels")
+        else {
+            return Vec::new();
+        };
+        let rows = stmt.query_map([], |row| {
+            let channels: String = row.get(1)?;
+            Ok((
+                row.get::<_, String>(0)?,
+                channels
+                    .split(',')
+                    .filter(|c| !c.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+            ))
+        });
+        match rows {
+            Ok(rows) => rows.flatten().collect(),
+            Err(_) => Vec::new(),
         }
     }
 

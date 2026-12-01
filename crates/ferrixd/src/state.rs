@@ -358,6 +358,10 @@ pub struct Server {
     pub dnsbl: crate::dnsbl::Dnsbl,
     /// Plugin-owned bot pseudo-clients.
     pub bots: crate::bot::Bots,
+    /// `[multiclient]` policy.
+    multiclient: RwLock<crate::config::MulticlientConfig>,
+    /// `[multiclient] rejoin`: folded account → channels it was in.
+    account_channels: DashMap<String, Vec<String>>,
     /// Nick holds and account nick reservation (`[nicks]`).
     pub nicks: crate::nickhold::NickGuard,
     /// RFC 2812 services: authorised definitions and registered services.
@@ -498,6 +502,8 @@ impl Server {
             registration: crate::verify::Registration::default(),
             dnsbl: crate::dnsbl::Dnsbl::default(),
             bots: crate::bot::Bots::default(),
+            multiclient: RwLock::new(crate::config::MulticlientConfig::default()),
+            account_channels: DashMap::new(),
             nicks: crate::nickhold::NickGuard::default(),
             services: crate::service::ServiceRegistry::default(),
             restart: AtomicBool::new(false),
@@ -566,6 +572,191 @@ impl Server {
             crate::cap::Cap::Search => self.search.get().is_some(),
             _ => true,
         }
+    }
+
+    /// The `[multiclient]` policy.
+    #[must_use]
+    pub fn multiclient_policy(&self) -> crate::config::MulticlientConfig {
+        self.multiclient.read().clone()
+    }
+
+    /// Set the `[multiclient]` policy (config apply, tests).
+    pub fn set_multiclient_policy(&self, policy: crate::config::MulticlientConfig) {
+        *self.multiclient.write() = policy;
+    }
+
+    /// The local user a connection logged in to `account` should attach to
+    /// (multiclient), if any: a registered user on this server logged in to
+    /// the same account, with room for another connection.
+    #[must_use]
+    pub fn multiclient_target(&self, account: &str, conn_id: u64) -> Option<Arc<ClientEntry>> {
+        let policy = self.multiclient.read().clone();
+        if !policy.enabled {
+            return None;
+        }
+        let folded = self.fold(account);
+        self.clients.iter().find_map(|entry| {
+            if entry.id == conn_id || entry.was_killed() || entry.torn_down.load(Ordering::SeqCst) {
+                return None;
+            }
+            let d = entry.data.lock();
+            let same = d.registered
+                && !d.service
+                && d.account.as_deref().is_some_and(|a| self.fold(a) == folded);
+            drop(d);
+            (same && entry.live_connections() < policy.max_connections).then(|| entry.clone())
+        })
+    }
+
+    /// Forget a connection entry's own nick claim and id index (it became an
+    /// attached connection of another user).
+    pub fn forget_connection_identity(&self, conn: &ClientEntry) {
+        let nick = conn.nick();
+        if nick != "*" && !nick.is_empty() {
+            let folded = self.fold(&nick);
+            if self.clients.get(&folded).is_some_and(|e| e.id == conn.id) {
+                self.release_nick(&folded);
+            }
+        }
+        self.by_id.remove(&conn.id);
+    }
+
+    /// Whether a user whose own connection just closed stays on the server
+    /// (multiclient): it has other connections, or is always-on.
+    #[must_use]
+    pub fn user_outlives_connection(&self, user: &ClientEntry) -> bool {
+        let policy = self.multiclient.read().clone();
+        if !policy.enabled || user.was_killed() {
+            return false;
+        }
+        let d = user.data.lock();
+        if !d.registered || d.account.is_none() || d.service {
+            return false;
+        }
+        drop(d);
+        user.live_connections() > 1 || policy.always_on
+    }
+
+    /// A connection of `user` closed and `remaining` are left: with none
+    /// left, an always-on user goes away (auto-away) and waits; anyone else
+    /// quits.
+    pub fn after_connection_left(&self, user: &Arc<ClientEntry>, remaining: usize, reason: &str) {
+        if remaining > 0 {
+            return;
+        }
+        let policy = self.multiclient.read().clone();
+        let has_account = user.data.lock().account.is_some();
+        if policy.always_on && has_account && !user.was_killed() {
+            user.mark_detached();
+            if user.data.lock().away.is_none() {
+                self.set_away(user, Some(&policy.auto_away_message));
+                user.auto_away.store(true, Ordering::SeqCst);
+            }
+            tracing::info!(event = "multiclient.detached", nick = %user.nick(), "always-on user has no connections");
+        } else {
+            self.teardown_user(user, reason);
+        }
+    }
+
+    /// Remove a user from the server for good — QUIT to its channels, S2S
+    /// withdrawal, nick release — exactly once, however many of its
+    /// connections report the end.
+    pub fn teardown_user(&self, user: &Arc<ClientEntry>, reason: &str) {
+        if user.torn_down.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if self.multiclient.read().rejoin {
+            let (account, channels) = {
+                let d = user.data.lock();
+                (d.account.clone(), d.channels.clone())
+            };
+            if let Some(account) = account {
+                let names: Vec<String> = channels
+                    .iter()
+                    .filter_map(|f| self.find_channel(f).map(|c| c.data.lock().name.clone()))
+                    .collect();
+                self.remember_account_channels(&account, names);
+            }
+        }
+        if user.data.lock().registered {
+            self.withdraw_local(user.id, reason);
+        }
+        self.disconnect(user, reason);
+    }
+
+    /// End always-on sessions that have had no connection for longer than the
+    /// configured expiry (housekeeping).
+    pub fn expire_always_on(&self) -> usize {
+        let expiry = self.multiclient.read().always_on_expiry_secs;
+        let now = now_unix();
+        let stale: Vec<Arc<ClientEntry>> = self
+            .by_id
+            .iter()
+            .filter(|e| {
+                e.live_connections() == 0
+                    && e.detached_since()
+                        .is_some_and(|t| now.saturating_sub(t) >= expiry)
+            })
+            .map(|e| e.clone())
+            .collect();
+        for user in &stale {
+            self.teardown_user(user, "Always-on session expired");
+        }
+        stale.len()
+    }
+
+    /// Set or clear a user's away state on the server's initiative
+    /// (multiclient auto-away), telling `away-notify` co-members and peers.
+    pub fn set_away(&self, user: &Arc<ClientEntry>, message: Option<&str>) {
+        let (nick, uname, host, channels) = {
+            let mut d = user.data.lock();
+            d.away = message.map(str::to_owned);
+            (
+                d.nick.clone(),
+                d.user.clone(),
+                d.host.clone(),
+                d.channels.clone(),
+            )
+        };
+        let mut line = Line::user(&nick, &uname, &host).command("AWAY");
+        if let Some(msg) = message {
+            line = line.trailing(msg);
+        }
+        let event =
+            crate::deliver::Event::new(line.body()).with_time(format_server_time(now_millis()));
+        let mut seen: HashSet<u64> = HashSet::from([user.id]);
+        for folded in &channels {
+            if let Some(channel) = self.find_channel(folded) {
+                for (member, _) in channel.member_snapshot() {
+                    if seen.insert(member.id) && member.caps().has(crate::cap::Cap::AwayNotify) {
+                        crate::deliver::to_client(&member, &event);
+                    }
+                }
+            }
+        }
+        self.propagate_away(user.id, message);
+    }
+
+    /// `[multiclient] rejoin`: remember the channels an account was in.
+    pub fn remember_account_channels(&self, account: &str, channels: Vec<String>) {
+        let folded = self.fold(account);
+        if let Some(store) = self.chanreg.get() {
+            store.save_account_channels(&folded, &channels);
+        }
+        self.account_channels.insert(folded, channels);
+    }
+
+    /// The channels an account was last in (and forget them).
+    #[must_use]
+    pub fn take_account_channels(&self, account: &str) -> Vec<String> {
+        let folded = self.fold(account);
+        if let Some(store) = self.chanreg.get() {
+            store.save_account_channels(&folded, &[]);
+        }
+        self.account_channels
+            .remove(&folded)
+            .map(|(_, v)| v)
+            .unwrap_or_default()
     }
 
     /// Whether `ip` is the address of a trusted WEBIRC gateway (its users are
@@ -2782,6 +2973,7 @@ impl Server {
         *self.tls_config.write() = Some(config.tls.clone());
         self.nicks.set_policy(config.nicks.clone());
         self.dnsbl.set_config(config.dnsbl.clone());
+        *self.multiclient.write() = config.multiclient.clone();
         self.registration
             .set_config(config.account_registration.clone());
         *self.link_configs.write() = config.links.clone();
@@ -3546,6 +3738,9 @@ impl Server {
 
     /// Attach the persistence store and load existing registrations.
     pub fn attach_chanreg(&self, store: ChanRegStore, records: Vec<RegisteredChannel>) {
+        for (account, channels) in store.load_account_channels() {
+            self.account_channels.insert(account, channels);
+        }
         for record in records {
             self.registered_channels
                 .insert(record.folded.clone(), record);
@@ -5022,8 +5217,31 @@ pub struct ClientEntry {
     /// Unique, stable connection id.
     pub id: u64,
     mailbox: Mailbox,
-    /// Enabled IRCv3 capabilities, read lock-free on the broadcast hot path.
+    /// The capabilities deliveries to this entry are *rendered* with: this
+    /// connection's own, plus — for a multiclient user — those of every
+    /// attached connection (each then gets only the tags it negotiated).
+    /// Read lock-free on the broadcast hot path.
     caps: AtomicU64,
+    /// The capabilities this connection itself negotiated.
+    own_caps: AtomicU64,
+    /// Multiclient: other connections attached to this user (their own
+    /// entries, never in the nick map). Empty for an ordinary client.
+    attached: Mutex<Vec<Arc<ClientEntry>>>,
+    /// Fast path: whether `attached` is non-empty (checked before locking it
+    /// on every delivery).
+    has_attached: AtomicBool,
+    /// Multiclient: whether this entry's own connection is still open.
+    primary_alive: AtomicBool,
+    /// Multiclient: Unix time the last connection left (always-on), 0 while
+    /// any is connected.
+    detached_at: AtomicU64,
+    /// The away state was set automatically when the last connection left.
+    pub auto_away: AtomicBool,
+    /// KILL/K-Line/G-Line: the user is going away for good, always-on or not.
+    killed: AtomicBool,
+    /// The user has been torn down (QUIT sent, nick released) — makes
+    /// [`Server::teardown_user`] idempotent across a user's connections.
+    torn_down: AtomicBool,
     /// Set when a send is dropped because the SendQ was full.
     overflow: AtomicBool,
     /// Notified when the connection must be torn down (SendQ overflow, KILL,
@@ -5050,6 +5268,14 @@ impl ClientEntry {
             id,
             mailbox: tx,
             caps: AtomicU64::new(0),
+            own_caps: AtomicU64::new(0),
+            attached: Mutex::new(Vec::new()),
+            has_attached: AtomicBool::new(false),
+            primary_alive: AtomicBool::new(true),
+            detached_at: AtomicU64::new(0),
+            auto_away: AtomicBool::new(false),
+            killed: AtomicBool::new(false),
+            torn_down: AtomicBool::new(false),
             overflow: AtomicBool::new(false),
             kill: Notify::new(),
             kill_reason: Mutex::new(None),
@@ -5071,10 +5297,21 @@ impl ClientEntry {
         self.kill.notify_one();
     }
 
-    /// Force this connection to close with `reason` (used by KILL / K-Line).
-    /// Any bytes already queued are flushed before the socket closes.
+    /// Force this user off the server with `reason` (KILL / K-Line): every
+    /// connection closes, and an always-on session ends too. Any bytes
+    /// already queued are flushed before each socket closes.
     pub fn request_kill(&self, reason: &str) {
+        self.killed.store(true, Ordering::SeqCst);
         self.signal_kill(reason);
+        for conn in self.attached.lock().iter() {
+            conn.signal_kill(reason);
+        }
+    }
+
+    /// Whether the user was killed (as opposed to a connection dropping).
+    #[must_use]
+    pub fn was_killed(&self) -> bool {
+        self.killed.load(Ordering::SeqCst)
     }
 
     /// Ask the connection's task to change this client's nick (a server
@@ -5109,20 +5346,98 @@ impl ClientEntry {
         self.kill_reason.lock().take()
     }
 
-    /// The client's currently-enabled capabilities (lock-free).
+    /// The capabilities deliveries to this entry are rendered with
+    /// (lock-free). For an ordinary client these are its negotiated caps.
     #[must_use]
     pub fn caps(&self) -> CapSet {
         CapSet::from_bits(self.caps.load(Ordering::Relaxed))
     }
 
-    /// Replace the client's enabled capabilities (lock-free).
-    pub fn set_caps(&self, caps: CapSet) {
-        self.caps.store(caps.bits(), Ordering::Relaxed);
+    /// The capabilities this connection itself negotiated.
+    #[must_use]
+    pub fn own_caps(&self) -> CapSet {
+        CapSet::from_bits(self.own_caps.load(Ordering::Relaxed))
     }
 
-    /// Queue bytes for delivery. If the SendQ is full the client is too slow:
-    /// mark the overflow and signal teardown (the classic SendQ guard, §4.1).
-    pub fn send(&self, bytes: Bytes) {
+    /// Replace this connection's negotiated capabilities.
+    pub fn set_caps(&self, caps: CapSet) {
+        self.own_caps.store(caps.bits(), Ordering::Relaxed);
+        self.recompute_caps();
+    }
+
+    /// Recompute the rendering caps: own ∪ every attached connection's.
+    pub fn recompute_caps(&self) {
+        let mut bits = self.own_caps.load(Ordering::Relaxed);
+        for conn in self.attached.lock().iter() {
+            bits |= conn.own_caps.load(Ordering::Relaxed);
+        }
+        self.caps.store(bits, Ordering::Relaxed);
+    }
+
+    /// Multiclient: attach another connection to this user.
+    pub fn attach(&self, conn: Arc<ClientEntry>) {
+        self.attached.lock().push(conn);
+        self.has_attached.store(true, Ordering::SeqCst);
+        self.detached_at.store(0, Ordering::SeqCst);
+        self.recompute_caps();
+    }
+
+    /// Multiclient: detach a connection; returns how many remain live.
+    pub fn detach(&self, conn_id: u64) -> usize {
+        {
+            let mut attached = self.attached.lock();
+            attached.retain(|c| c.id != conn_id);
+            self.has_attached
+                .store(!attached.is_empty(), Ordering::SeqCst);
+        }
+        self.recompute_caps();
+        self.live_connections()
+    }
+
+    /// Multiclient: the user's own connection has closed.
+    pub fn mark_primary_closed(&self) -> usize {
+        self.primary_alive.store(false, Ordering::SeqCst);
+        // Its caps no longer need rendering.
+        self.own_caps.store(0, Ordering::Relaxed);
+        self.recompute_caps();
+        self.live_connections()
+    }
+
+    /// Open connections serving this user.
+    #[must_use]
+    pub fn live_connections(&self) -> usize {
+        usize::from(self.primary_alive.load(Ordering::SeqCst)) + self.attached.lock().len()
+    }
+
+    /// Every open connection serving this user: its own (if open) and the
+    /// attached ones.
+    #[must_use]
+    pub fn connections(self: &Arc<Self>) -> Vec<Arc<ClientEntry>> {
+        let mut all = Vec::new();
+        if self.primary_alive.load(Ordering::SeqCst) {
+            all.push(self.clone());
+        }
+        all.extend(self.attached.lock().iter().cloned());
+        all
+    }
+
+    /// When the last connection left (always-on), as Unix seconds; `None`
+    /// while one is connected.
+    #[must_use]
+    pub fn detached_since(&self) -> Option<u64> {
+        let at = self.detached_at.load(Ordering::SeqCst);
+        (at > 0).then_some(at)
+    }
+
+    /// Record that the last connection just left.
+    pub fn mark_detached(&self) {
+        self.detached_at.store(now_unix(), Ordering::SeqCst);
+    }
+
+    /// Queue bytes on *this connection only* (direct replies: numerics,
+    /// labeled responses) — never fanned out to a multiclient user's other
+    /// devices.
+    pub fn send_direct(&self, bytes: Bytes) {
         match self.mailbox.try_send(Outbound::Line(bytes)) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) => {
@@ -5130,6 +5445,21 @@ impl ClientEntry {
                 self.signal_kill("SendQ exceeded");
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {}
+        }
+    }
+
+    /// Queue bytes for delivery to the user. If the SendQ is full the
+    /// client is too slow: mark the overflow and signal teardown (the
+    /// classic SendQ guard, §4.1). A multiclient user's attached connections
+    /// each receive a copy, reduced to the tags they negotiated.
+    pub fn send(&self, bytes: Bytes) {
+        if self.has_attached.load(Ordering::Relaxed) {
+            for conn in self.attached.lock().iter() {
+                conn.send_direct(crate::deliver::filter_tags(&bytes, conn.own_caps()));
+            }
+        }
+        if self.primary_alive.load(Ordering::Relaxed) {
+            self.send_direct(bytes);
         }
     }
 

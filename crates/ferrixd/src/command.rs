@@ -983,7 +983,7 @@ impl Session {
                         .command("CAP")
                         .param(&target)
                         .param("LIST")
-                        .trailing(&cap::list_line(self.entry.caps())),
+                        .trailing(&cap::list_line(self.caps())),
                 );
             }
             "REQ" => {
@@ -1006,7 +1006,7 @@ impl Session {
                         );
                     }
                     ReqParse::Ok(changes) => {
-                        let mut caps = self.entry.caps();
+                        let mut caps = self.caps();
                         for (c, enable) in changes {
                             if enable {
                                 caps.insert(c);
@@ -1014,7 +1014,9 @@ impl Session {
                                 caps.remove(c);
                             }
                         }
-                        self.entry.set_caps(caps);
+                        self.conn.set_caps(caps);
+                        // A multiclient user renders for all its connections.
+                        self.entry.recompute_caps();
                         self.send(
                             Line::server(self.server_name())
                                 .command("CAP")
@@ -1036,9 +1038,7 @@ impl Session {
                 self.cap_negotiating = false;
                 // draft/extended-isupport: deliver ISUPPORT during negotiation,
                 // before RPL_WELCOME, for clients that asked for it early.
-                if !self.registered
-                    && !self.isupport_sent
-                    && self.entry.caps().has(Cap::ExtendedIsupport)
+                if !self.registered && !self.isupport_sent && self.caps().has(Cap::ExtendedIsupport)
                 {
                     self.send_isupport();
                     self.isupport_sent = true;
@@ -1065,7 +1065,7 @@ impl Session {
             );
             return;
         }
-        if !self.entry.caps().has(Cap::Sasl) {
+        if !self.caps().has(Cap::Sasl) {
             self.numeric(ERR_SASLFAIL, &[], Some("SASL authentication failed"));
             return;
         }
@@ -1279,7 +1279,7 @@ impl Session {
             deliver::to_client(&dest, &event);
         }
         // The sender sees its own batch frames only with echo-message.
-        let caps = self.entry.caps();
+        let caps = self.caps();
         if caps.has(Cap::EchoMessage) && caps.has(Cap::Multiline) {
             self.deliver_self(&event);
         }
@@ -1484,6 +1484,20 @@ impl Session {
         }
 
         if !self.server.claim_nick(&folded, &self.entry) {
+            // Multiclient: during the handshake, a connection logged in to
+            // the account whose user holds this nick is about to attach to
+            // that user — let it name the nick it will share.
+            if !self.registered
+                && let Some(account) = self.account()
+                && self
+                    .server
+                    .multiclient_target(&account, self.conn.id)
+                    .is_some_and(|user| self.server.fold(&user.nick()) == folded)
+            {
+                self.entry.data.lock().nick = nick.to_owned();
+                self.maybe_register();
+                return true;
+            }
             // The authenticated owner of a reserved nick takes it back: the
             // occupant is renamed to a guest nick on its own task, then the
             // nick is handed over to us.
@@ -1702,7 +1716,7 @@ impl Session {
         }
     }
 
-    fn join_one(&mut self, name: &str, key: Option<&str>) {
+    pub(crate) fn join_one(&mut self, name: &str, key: Option<&str>) {
         if !self.server.is_channel(name) {
             self.numeric(ERR_NOSUCHCHANNEL, &[name], Some("No such channel"));
             return;
@@ -1850,7 +1864,7 @@ impl Session {
         self.send_topic_on_join(&channel, &display);
         // no-implicit-names: clients that negotiated the cap skip the automatic
         // NAMES burst on JOIN (they still get it from an explicit NAMES).
-        if !self.entry.caps().has(Cap::NoImplicitNames) {
+        if !self.caps().has(Cap::NoImplicitNames) {
             self.send_names(&channel, &display);
         }
 
@@ -2103,7 +2117,7 @@ impl Session {
         // Compute the sender's hostmask once; it feeds the history record, the
         // channel relay, and the DM relay below.
         let source_mask = format!("{nick}!{user}@{host}");
-        let echo = self.entry.caps().has(Cap::EchoMessage);
+        let echo = self.caps().has(Cap::EchoMessage);
         let is_bot = self.entry.data.lock().bot;
         let msgid = self.server.history.next_msgid();
         let now_ms = state::now_millis();
@@ -2244,9 +2258,12 @@ impl Session {
                 None => deliver::to_channel(&channel, &event, Some(self.entry.id)),
             }
             // The sender's own copy goes through the session, so a labeled
-            // PRIVMSG gets a labeled echo instead of a bare ACK.
+            // PRIVMSG gets a labeled echo instead of a bare ACK. A multiclient
+            // user's other devices always see what this one sent.
             if echo {
                 self.deliver_self(&event);
+            } else {
+                self.deliver_siblings(&event);
             }
             // Fan out to peers that have members in this channel, carrying our
             // msgid/time/tags so every server shows the same message identity.
@@ -2375,6 +2392,8 @@ impl Session {
             }
             if echo {
                 self.deliver_self(&event);
+            } else if dest.id != self.entry.id {
+                self.deliver_siblings(&event);
             }
             if !is_notice && let Some(away) = dest.data.lock().away.clone() {
                 self.numeric(RPL_AWAY, &[&dest_nick], Some(&away));
@@ -2440,7 +2459,7 @@ impl Session {
         };
         let (nick, user, host) = self.identity();
         let source_mask = format!("{nick}!{user}@{host}");
-        let echo = self.entry.caps().has(Cap::EchoMessage);
+        let echo = self.caps().has(Cap::EchoMessage);
         let is_bot = self.entry.data.lock().bot;
 
         if self.server.is_channel(target) {
@@ -2468,7 +2487,7 @@ impl Session {
                 .with_account(self.account())
                 .with_bot(is_bot);
             deliver::to_channel_capped(&channel, &event, Cap::MessageTags, Some(self.entry.id));
-            if echo && self.entry.caps().has(Cap::MessageTags) {
+            if echo && self.caps().has(Cap::MessageTags) {
                 self.deliver_self(&event);
             }
             // Members on linked servers get it too (typing/react/reply are
@@ -2486,7 +2505,7 @@ impl Session {
                         &remote.nick,
                         &tagstr,
                     );
-                    if echo && self.entry.caps().has(Cap::MessageTags) {
+                    if echo && self.caps().has(Cap::MessageTags) {
                         let event = Event::new(format!(":{source_mask} TAGMSG {}", remote.nick))
                             .with_client_tags(tagstr)
                             .with_time(self.now_time())
@@ -2507,7 +2526,7 @@ impl Session {
             if dest.caps().has(Cap::MessageTags) {
                 deliver::to_client(&dest, &event);
             }
-            if echo && dest.id != self.entry.id && self.entry.caps().has(Cap::MessageTags) {
+            if echo && dest.id != self.entry.id && self.caps().has(Cap::MessageTags) {
                 self.deliver_self(&event);
             }
         }
@@ -2546,6 +2565,16 @@ impl Session {
         }
     }
 
+    /// A channel's topic and (unless `no-implicit-names`) member list, as
+    /// sent after a JOIN — also how an attached multiclient connection
+    /// learns the channels its user is already in.
+    pub(crate) fn replay_channel(&self, channel: &Arc<ChannelEntry>, display: &str) {
+        self.send_topic_on_join(channel, display);
+        if !self.caps().has(Cap::NoImplicitNames) {
+            self.send_names(channel, display);
+        }
+    }
+
     fn send_topic_on_join(&self, channel: &Arc<ChannelEntry>, display: &str) {
         let topic = channel.data.lock().topic.clone();
         if let Some(t) = topic {
@@ -2559,8 +2588,8 @@ impl Session {
     }
 
     fn send_names(&self, channel: &Arc<ChannelEntry>, display: &str) {
-        let multi = self.entry.caps().has(Cap::MultiPrefix);
-        let userhost = self.entry.caps().has(Cap::UserhostInNames);
+        let multi = self.caps().has(Cap::MultiPrefix);
+        let userhost = self.caps().has(Cap::UserhostInNames);
         // Channel status symbol: `@` secret (+s), `*` private (+p), `=` public.
         let (symbol, hide_others) = {
             let d = channel.data.lock();
@@ -2778,7 +2807,7 @@ impl Session {
     /// Emit an extended WHOX reply (`RPL_WHOSPCRPL`, 354) with only the requested
     /// fields, in the canonical WHOX order (realname, if requested, is trailing).
     fn who_reply_x(&self, channel: &str, row: &WhoRow, req: &WhoxRequest) {
-        let multi = self.entry.caps().has(Cap::MultiPrefix);
+        let multi = self.caps().has(Cap::MultiPrefix);
         let has = |c: char| req.fields.contains(c);
         let mut fields: Vec<String> = Vec::new();
         if has('t') {
@@ -2827,7 +2856,7 @@ impl Session {
     }
 
     fn who_reply(&self, channel: &str, row: &WhoRow) {
-        let multi = self.entry.caps().has(Cap::MultiPrefix);
+        let multi = self.caps().has(Cap::MultiPrefix);
         let flags = row.flags(multi);
         let hop_real = format!("{} {}", row.hops, row.realname);
         self.numeric(
@@ -4132,7 +4161,7 @@ impl Session {
         let history = &self.server.history;
         // draft/event-playback: only capable clients get JOIN/PART/… events
         // replayed; everyone else sees pure PRIVMSG/NOTICE history.
-        let events = self.entry.caps().has(Cap::EventPlayback);
+        let events = self.caps().has(Cap::EventPlayback);
         let messages = match sub.as_str() {
             "LATEST" => {
                 let sel = rest
@@ -4184,7 +4213,7 @@ impl Session {
     /// Send history messages wrapped in a `chathistory` batch (if the client has
     /// `batch`), each tagged per its capabilities.
     fn send_history_batch(&self, target: &str, messages: &[Arc<StoredMessage>]) {
-        let caps = self.entry.caps();
+        let caps = self.caps();
         let use_batch = caps.has(Cap::Batch);
         let reference = self.server.history.next_msgid();
         if use_batch {
@@ -5336,7 +5365,7 @@ impl Session {
                 Cap::MessageRedaction,
                 Some(self.entry.id),
             );
-            if self.entry.caps().has(Cap::MessageRedaction) {
+            if self.caps().has(Cap::MessageRedaction) {
                 self.deliver_self(&event);
             }
             self.server
@@ -5379,7 +5408,7 @@ impl Session {
             {
                 deliver::to_client(&dest, &event);
             }
-            if self.entry.caps().has(Cap::MessageRedaction) {
+            if self.caps().has(Cap::MessageRedaction) {
                 self.deliver_self(&event);
             }
             self.server

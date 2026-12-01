@@ -107,7 +107,7 @@ impl Session {
             }
         };
 
-        let caps = self.entry.caps();
+        let caps = self.caps();
         let use_batch = caps.has(Cap::Batch);
         let reference = self.server.history.next_msgid();
         if use_batch {

@@ -153,8 +153,7 @@ async fn bot_task(
         }
     };
     info!(event = "plugin.bot_down", %plugin, %reason, "plugin bot disconnected");
-    server.withdraw_local(entry.id, &reason);
-    server.disconnect(&entry, &reason);
+    server.teardown_user(&entry, &reason);
 }
 
 fn execute(session: &mut Session, command: BotCommand) {

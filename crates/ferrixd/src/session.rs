@@ -22,8 +22,13 @@ use crate::wire::Line;
 pub struct Session {
     /// Shared server state.
     pub server: Arc<Server>,
-    /// This client's registry entry (mailbox + shared data).
+    /// The user this connection acts as: its registry entry (identity,
+    /// channels, nick). For a multiclient connection attached to an existing
+    /// user this is that user, not [`Session::conn`].
     pub entry: Arc<ClientEntry>,
+    /// This connection: its own mailbox (direct replies) and its own
+    /// negotiated capabilities. Same as `entry` unless attached.
+    pub conn: Arc<ClientEntry>,
     /// Peer socket address.
     pub peer: SocketAddr,
     /// SHA-256 fingerprint of the client's TLS certificate, if any (EXTERNAL).
@@ -93,6 +98,7 @@ impl Session {
     ) -> Self {
         Self {
             server,
+            conn: entry.clone(),
             entry,
             peer,
             cert_fp,
@@ -168,7 +174,7 @@ impl Session {
     /// If `msg` carries a `@label` and the client negotiated labeled-response,
     /// start buffering direct replies so they can be labeled.
     pub fn begin_label(&self, msg: &Message<'_>) {
-        if !self.entry.caps().has(Cap::LabeledResponse) {
+        if !self.caps().has(Cap::LabeledResponse) {
             return;
         }
         if let Some(label) = msg.tag("label").flatten() {
@@ -194,13 +200,13 @@ impl Session {
         match buffer.len() {
             0 => {
                 let ack = Line::server(self.server_name()).command("ACK").build();
-                self.entry.send(prepend_tag(&ack, &label_tag));
+                self.conn.send_direct(prepend_tag(&ack, &label_tag));
             }
-            1 => self.entry.send(prepend_tag(&buffer[0], &label_tag)),
+            1 => self.conn.send_direct(prepend_tag(&buffer[0], &label_tag)),
             _ if opens_batch(&buffer[0]) => {
-                self.entry.send(prepend_tag(&buffer[0], &label_tag));
+                self.conn.send_direct(prepend_tag(&buffer[0], &label_tag));
                 for line in &buffer[1..] {
-                    self.entry.send(line.clone());
+                    self.conn.send_direct(line.clone());
                 }
             }
             _ => {
@@ -210,12 +216,12 @@ impl Session {
                     .param(&format!("+{reference}"))
                     .param("labeled-response")
                     .build();
-                self.entry.send(prepend_tag(&open, &label_tag));
+                self.conn.send_direct(prepend_tag(&open, &label_tag));
                 let batch_tag = format!("batch={reference}");
                 for line in &buffer {
-                    self.entry.send(prepend_tag(line, &batch_tag));
+                    self.conn.send_direct(prepend_tag(line, &batch_tag));
                 }
-                self.entry.send(
+                self.conn.send_direct(
                     Line::server(self.server_name())
                         .command("BATCH")
                         .param(&format!("-{reference}"))
@@ -229,8 +235,33 @@ impl Session {
     /// PRIVMSG, …). Unlike [`crate::deliver::to_client`] this honours an
     /// in-flight labeled-response buffer, so the echo carries the `label` tag
     /// rather than the client getting an unlabeled echo plus a spurious `ACK`.
+    ///
+    /// A multiclient user's other connections see it too (it is the user's
+    /// own action, done from another device).
     pub fn deliver_self(&self, event: &crate::deliver::Event) {
-        self.emit(event.render_for(self.entry.caps()));
+        self.emit(event.render_for(self.caps()));
+        self.deliver_siblings(event);
+    }
+
+    /// Deliver an event to this user's *other* connections only (multiclient):
+    /// e.g. a message sent from this device, which the others must show even
+    /// when this connection did not ask for `echo-message`.
+    pub fn deliver_siblings(&self, event: &crate::deliver::Event) {
+        if Arc::ptr_eq(&self.entry, &self.conn) && self.entry.live_connections() <= 1 {
+            return;
+        }
+        for conn in self.entry.connections() {
+            if conn.id != self.conn.id {
+                conn.send_direct(event.render_for(conn.own_caps()));
+            }
+        }
+    }
+
+    /// This connection's negotiated capabilities (what replies to *this*
+    /// connection may use).
+    #[must_use]
+    pub fn caps(&self) -> crate::cap::CapSet {
+        self.conn.own_caps()
     }
 
     /// Queue bytes, capturing them into the labeled-response buffer if one is
@@ -239,7 +270,7 @@ impl Session {
         if let Some(buffer) = self.label_buffer.borrow_mut().as_mut() {
             buffer.push(bytes);
         } else {
-            self.entry.send(bytes);
+            self.conn.send_direct(bytes);
         }
     }
 
@@ -347,7 +378,7 @@ impl Session {
     /// negotiate `standard-replies`, fall back to a human-readable `NOTICE` so
     /// the information is not silently lost.
     fn standard_reply(&self, kind: &str, command: &str, code: &str, context: &[&str], text: &str) {
-        if self.entry.caps().has(Cap::StandardReplies) {
+        if self.caps().has(Cap::StandardReplies) {
             let mut line = Line::server(self.server_name())
                 .command(kind)
                 .param(command)
@@ -424,10 +455,133 @@ impl Session {
             self.quit = Some(format!("K-Lined: {reason}"));
             return;
         }
+
+        // Multiclient: a connection logged in to an account that is already
+        // online here becomes another device of that user.
+        let account = self.entry.data.lock().account.clone();
+        if let Some(account) = &account
+            && let Some(user) = self.server.multiclient_target(account, self.conn.id)
+        {
+            self.attach_to(user);
+            return;
+        }
+
+        // A nick accepted for a multiclient attach that did not happen (the
+        // user left, or has no room) must be claimed properly now.
+        let nick = self.entry.nick();
+        if !self
+            .server
+            .claim_nick(&self.server.fold(&nick), &self.entry)
+        {
+            self.numeric(
+                ERR_NICKNAMEINUSE,
+                &[&nick],
+                Some("Nickname is already in use"),
+            );
+            self.entry.data.lock().nick = "*".to_owned();
+            return;
+        }
+
         self.apply_cloak();
         self.registered = true;
         self.entry.data.lock().registered = true;
+        self.send_welcome_burst();
+        let nick = self.nick_or_star();
+        let (user, host) = {
+            let d = self.entry.data.lock();
+            (d.user.clone(), d.host.clone())
+        };
 
+        // Introduce this new local user to any linked peers (S2S).
+        self.server.introduce_local(&self.entry);
+
+        // Notify anyone MONITORing this nick that it just came online.
+        self.server
+            .monitor_online(&self.entry.nick(), &self.entry.hostmask());
+
+        // Observe-only plugin hook: a client finished registration (cannot be
+        // vetoed — a K-Line/password refusal already returned above).
+        if let Some(plugins) = self.server.plugins() {
+            let outcome = plugins.on_connect(&nick, &user, &host, account.as_deref());
+            self.server.apply_plugin_actions(outcome.actions);
+        }
+
+        // `[multiclient] rejoin`: back into the channels the account was in.
+        if let Some(account) = &account
+            && self.server.multiclient_policy().rejoin
+        {
+            for channel in self.server.take_account_channels(account) {
+                self.join_one(&channel, None);
+            }
+        }
+    }
+
+    /// Become another connection of the already-online `user` (multiclient):
+    /// drop this connection's own identity, take the user's, and replay its
+    /// state — welcome burst, then every channel as a JOIN with topic and
+    /// names — so the new device looks exactly like the others.
+    fn attach_to(&mut self, user: Arc<ClientEntry>) {
+        self.server.forget_connection_identity(&self.conn);
+        let reattached = user.live_connections() == 0;
+        {
+            let (nick, uname, host) = {
+                let d = user.data.lock();
+                (d.nick.clone(), d.user.clone(), d.host.clone())
+            };
+            let mut d = self.conn.data.lock();
+            d.nick = nick;
+            d.user = uname;
+            d.host = host;
+            d.registered = true;
+        }
+        user.attach(self.conn.clone());
+        self.entry = user.clone();
+        self.registered = true;
+        tracing::info!(
+            event = "multiclient.attach",
+            peer = %self.peer,
+            nick = %user.nick(),
+            connections = user.live_connections(),
+            "connection attached to an online user"
+        );
+        self.send_welcome_burst();
+
+        let (nick, uname, host, channels, away) = {
+            let d = user.data.lock();
+            (
+                d.nick.clone(),
+                d.user.clone(),
+                d.host.clone(),
+                d.channels.clone(),
+                d.away.clone(),
+            )
+        };
+        for folded in &channels {
+            let Some(channel) = self.server.find_channel(folded) else {
+                continue;
+            };
+            let display = channel.data.lock().name.clone();
+            self.send(
+                Line::user(&nick, &uname, &host)
+                    .command("JOIN")
+                    .param(&display),
+            );
+            self.replay_channel(&channel, &display);
+        }
+        if reattached
+            && user
+                .auto_away
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            // Back from always-on: the automatic away goes away.
+            self.server.set_away(&user, None);
+        } else if away.is_some() {
+            self.numeric(RPL_NOWAWAY, &[], Some("You have been marked as being away"));
+        }
+    }
+
+    /// The registration burst: 001–005, LUSERS and MOTD.
+    fn send_welcome_burst(&mut self) {
         let nick = self.nick_or_star();
         let (user, host) = {
             let d = self.entry.data.lock();
@@ -473,21 +627,6 @@ impl Session {
         }
         self.send_lusers();
         self.send_motd();
-
-        // Introduce this new local user to any linked peers (S2S).
-        self.server.introduce_local(&self.entry);
-
-        // Notify anyone MONITORing this nick that it just came online.
-        self.server
-            .monitor_online(&self.entry.nick(), &self.entry.hostmask());
-
-        // Observe-only plugin hook: a client finished registration (cannot be
-        // vetoed — a K-Line/password refusal already returned above).
-        if let Some(plugins) = self.server.plugins() {
-            let account = self.entry.data.lock().account.clone();
-            let outcome = plugins.on_connect(&nick, &user, &host, account.as_deref());
-            self.server.apply_plugin_actions(outcome.actions);
-        }
     }
 
     /// Send `RPL_ISUPPORT` (005) with the tokens we advertise, split across as

@@ -217,6 +217,20 @@ DNS blocklist checks at connect time. No `lists` = disabled.
 | `reason` | string | `"Your address is listed in {zone}"` | shown to refused clients; `{zone}` and `{ip}` are substituted |
 | `timeout_ms` | int | `1500` | per-lookup timeout (1–30000); a timeout counts as not listed |
 
+## `[multiclient]` — optional
+
+Several connections per account. `REHASH`-reloadable. See
+[Accounts → multiclient](/guide/accounts#several-devices-one-user-multiclient).
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `enabled` | bool | `false` | a SASL login to an account already online here attaches to that user |
+| `max_connections` | int | `4` | devices per account |
+| `always_on` | bool | `false` | the user stays (auto-away) when its last connection leaves |
+| `always_on_expiry_secs` | int | `604800` | an always-on user without connections quits after this |
+| `auto_away_message` | string | `"Disconnected"` | away message while no device is connected |
+| `rejoin` | bool | `false` | rejoin an account's previous channels on login (persisted with `[persistence]`) |
+
 ## `[control]` — optional
 
 The local administration endpoint for [`ferrixd ctl`](/reference/cli#ferrixd-ctl)

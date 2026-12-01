@@ -261,6 +261,41 @@ Once logged in (any mechanism):
 | Cloak `alice.<network>` | with `cloak_key` set, your host is your identity |
 | Channel registration | `REGISTER #chan` requires a logged-in founder |
 
+## Several devices, one user (multiclient)
+
+With `[multiclient] enabled = true`, a connection that logs in (SASL) to an
+account already online on the same server **attaches** to that user instead
+of becoming a second one — same nick, same channels — the way a bouncer
+would, but built in:
+
+```toml
+[multiclient]
+enabled = true
+max_connections = 4          # devices per account
+always_on = true             # stay present when the last device leaves
+always_on_expiry_secs = 604800
+auto_away_message = "Disconnected"
+rejoin = true                # rejoin the account's channels on next login
+```
+
+- The new device gets the normal welcome burst and then a `JOIN` (with
+  topic and names) for every channel the user is in.
+- Everything sent to the user reaches every device, each with only the
+  IRCv3 tags *it* negotiated. What one device sends, the others show —
+  channel messages and private messages alike, with or without
+  `echo-message`. Nick changes, joins and parts appear everywhere.
+- Linked servers see a single user; nothing changes on the wire.
+- One device leaving changes nothing for the others. With **always-on**,
+  even the last one leaving does not quit the user: it is marked away
+  (`auto_away_message`, announced via `away-notify`) and stays in its
+  channels; logging in again resumes it and clears the away. A session
+  nobody returns to quits after `always_on_expiry_secs`. Missed messages
+  are fetched with `CHATHISTORY` as usual.
+- **Rejoin** remembers an account's channels when its user quits (also
+  across restarts, with `[persistence]`) and joins them again on the next
+  login.
+- `KILL` and server bans end the user on every device, always-on or not.
+
 ## Nick protection
 
 Two opt-in policies in [`[nicks]`](/reference/config#nicks-optional) keep

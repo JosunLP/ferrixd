@@ -262,3 +262,67 @@ fn to_channel_filtered(
         member.entry.send(bytes);
     }
 }
+
+/// Reduce an already-rendered line's IRCv3 tags to those a connection with
+/// `caps` negotiated (multiclient fan-out: the user's line is rendered once
+/// for the union of its connections' caps, then trimmed per connection).
+#[must_use]
+pub fn filter_tags(line: &Bytes, caps: CapSet) -> Bytes {
+    let Some(rest) = line.strip_prefix(b"@") else {
+        return line.clone();
+    };
+    let Some(space) = rest.iter().position(|b| *b == b' ') else {
+        return line.clone();
+    };
+    let (tags, body) = (&rest[..space], &rest[space + 1..]);
+    let allowed = |key: &[u8]| -> bool {
+        match key {
+            b"time" => caps.has(Cap::ServerTime),
+            b"account" => caps.has(Cap::AccountTag),
+            b"batch" => caps.has(Cap::Batch),
+            b"label" => caps.has(Cap::LabeledResponse),
+            _ => caps.has(Cap::MessageTags),
+        }
+    };
+    let kept: Vec<&[u8]> = tags
+        .split(|b| *b == b';')
+        .filter(|tag| {
+            let key = tag.split(|b| *b == b'=').next().unwrap_or(tag);
+            allowed(key)
+        })
+        .collect();
+    if kept.len() == tags.split(|b| *b == b';').count() {
+        return line.clone();
+    }
+    let mut out = Vec::with_capacity(line.len());
+    if !kept.is_empty() {
+        out.push(b'@');
+        out.extend_from_slice(&kept.join(&b';'));
+        out.push(b' ');
+    }
+    out.extend_from_slice(body);
+    Bytes::from(out)
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+
+    #[test]
+    fn tags_are_trimmed_to_the_connection_caps() {
+        let line = Bytes::from_static(
+            b"@time=2026-01-01T00:00:00.000Z;msgid=1;account=a :n!u@h PRIVMSG #c :hi\r\n",
+        );
+        let none = filter_tags(&line, CapSet::empty());
+        assert_eq!(&none[..], b":n!u@h PRIVMSG #c :hi\r\n");
+        let mut time_only = CapSet::empty();
+        time_only.insert(Cap::ServerTime);
+        let trimmed = filter_tags(&line, time_only);
+        assert_eq!(
+            &trimmed[..],
+            b"@time=2026-01-01T00:00:00.000Z :n!u@h PRIVMSG #c :hi\r\n"
+        );
+        let plain = Bytes::from_static(b":n!u@h PRIVMSG #c :hi\r\n");
+        assert_eq!(filter_tags(&plain, time_only), plain);
+    }
+}

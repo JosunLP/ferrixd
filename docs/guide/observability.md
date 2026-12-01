@@ -116,6 +116,7 @@ instead of on the human-readable `message` (which may be reworded):
 | `nick.forced` | info | `peer`, `old`, `new`, `reason` |
 | `control.command` / `control.denied` | info / warn | `cmd`, `args` (passwords redacted) |
 | `server.drain` | warn | `grace_secs` |
+| `multiclient.attach` / `multiclient.detached` / `multiclient.expired` | info | `peer`, `nick`, `connections` / `nick` / `count` |
 | `account.registered` / `account.verified` / `account.dropped` | info | `account` (`peer`, `verified` on registration) |
 | `account.verification_failed` | warn | `account`, `err` |
 | `account.expired` | info | `count` |

@@ -59,6 +59,9 @@ pub struct Config {
     /// DNS blocklist checks at connect time.
     #[serde(default)]
     pub dnsbl: DnsblConfig,
+    /// Multiclient, always-on sessions and channel rejoin per account.
+    #[serde(default)]
+    pub multiclient: MulticlientConfig,
     /// Local administration endpoint for `ferrixd ctl`.
     #[serde(default)]
     pub control: Option<ControlConfig>,
@@ -337,6 +340,57 @@ fn default_dnsbl_reason() -> String {
 }
 fn default_dnsbl_timeout_ms() -> u64 {
     1500
+}
+
+/// Several connections per account, bouncer-style (`[multiclient]`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MulticlientConfig {
+    /// Connections that log in (SASL) to an account already online here
+    /// attach to that user — same nick, same channels — instead of becoming
+    /// a second user.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Most connections one account may attach.
+    #[serde(default = "default_max_connections")]
+    pub max_connections: usize,
+    /// Keep a logged-in user present (marked away) after its last
+    /// connection drops; it resumes on the next login.
+    #[serde(default)]
+    pub always_on: bool,
+    /// Seconds an always-on user without connections stays before it quits.
+    #[serde(default = "default_always_on_expiry")]
+    pub always_on_expiry_secs: u64,
+    /// Away message set while an always-on user has no connection.
+    #[serde(default = "default_auto_away")]
+    pub auto_away_message: String,
+    /// Re-join an account's channels when it logs in again (after a quit or
+    /// restart).
+    #[serde(default)]
+    pub rejoin: bool,
+}
+
+impl Default for MulticlientConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_connections: default_max_connections(),
+            always_on: false,
+            always_on_expiry_secs: default_always_on_expiry(),
+            auto_away_message: default_auto_away(),
+            rejoin: false,
+        }
+    }
+}
+
+fn default_max_connections() -> usize {
+    4
+}
+fn default_always_on_expiry() -> u64 {
+    7 * 86_400
+}
+fn default_auto_away() -> String {
+    "Disconnected".to_owned()
 }
 
 /// The local control endpoint (`[control]`), see [`crate::control`].
