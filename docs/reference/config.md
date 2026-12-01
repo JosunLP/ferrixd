@@ -217,6 +217,23 @@ DNS blocklist checks at connect time. No `lists` = disabled.
 | `reason` | string | `"Your address is listed in {zone}"` | shown to refused clients; `{zone}` and `{ip}` are substituted |
 | `timeout_ms` | int | `1500` | per-lookup timeout (1–30000); a timeout counts as not listed |
 
+## `[control]` — optional
+
+The local administration endpoint for [`ferrixd ctl`](/reference/cli#ferrixd-ctl)
+(and the web admin API). Disabled unless configured.
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `socket` | path | *unset* | Unix domain socket, created mode `0600` — anyone who can open it can administer the server, so keep it in a directory only the service user can reach. Unix only |
+| `bind` | socket address | *unset* | loopback-only TCP endpoint (Windows, containers); requires `token_env` |
+| `token_env` | string | *unset* | name of the environment variable holding the TCP token (≥ 16 characters), compared in constant time |
+| `shutdown_grace_secs` | int | `30` | how long `drain` waits for clients to leave |
+
+```toml
+[control]
+socket = "/run/ferrixd/ctl.sock"
+```
+
 ## `[nicks]` — optional
 
 Nick protection. `REHASH`-reloadable. See

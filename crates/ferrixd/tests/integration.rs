@@ -3020,3 +3020,38 @@ async fn search_finds_visible_messages_only() {
     c.expect("INVALID_PARAMS").await;
     let _ = std::fs::remove_file(&path);
 }
+
+// ---------------------------------------------------------------------------
+// Control endpoint: drain (#44)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn drain_refuses_newcomers_and_moves_clients_off() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 9960);
+    a.register("alice").await;
+    let data = ferrixd::control::execute(
+        &ctx.server,
+        "drain",
+        &[],
+        ferrixd::control::Options {
+            shutdown_grace: Duration::from_millis(300),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(data["draining"], true);
+    a.expect("server is restarting").await;
+    // Newcomers are turned away at once.
+    let mut b = Conn::spawn(ctx.clone(), 9961);
+    let refused = b.expect("ERROR").await;
+    assert!(refused.contains("restarting"), "{refused}");
+    // After the grace period the stragglers are disconnected.
+    a.expect("Server restarting").await;
+    // A second drain is refused.
+    assert!(
+        ferrixd::control::execute(&ctx.server, "drain", &[], Default::default())
+            .await
+            .is_err()
+    );
+}

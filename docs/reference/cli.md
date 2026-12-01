@@ -114,6 +114,50 @@ ferrixd fingerprint /etc/ferrixd/cert.pem
 Prints the SHA-256 fingerprint (lowercase hex) of a PEM certificate — the
 format expected by `[[links]].fingerprint` and `[[accounts]].fingerprints`.
 
+## `ferrixd ctl`
+
+Administers a **running** server through its control endpoint
+([`[control]`](/reference/config#control-optional)) — for scripts,
+Ansible, Kubernetes hooks, or an operator without an IRC client.
+
+```sh
+ferrixd ctl status
+ferrixd ctl kill mallory flooding the network
+ferrixd ctl --json clients | jq '.[] | select(.idle_secs > 3600) | .nick'
+ferrixd ctl backup /backup/ferrixd.db
+ferrixd ctl drain
+```
+
+| Flag | Description |
+| --- | --- |
+| `--socket <PATH>` | control socket to use (default: `[control] socket` from `-c`'s config) |
+| `--addr <ADDR>` | use the loopback TCP endpoint instead; the token is read from `$FERRIXD_CTL_TOKEN` |
+| `--json` | print the raw JSON response |
+
+| Command | What it does |
+| --- | --- |
+| `status` | name, version, uptime, counts, drain state, log filter, certificate expiry |
+| `rehash` | reload the configuration file (like `REHASH`) |
+| `reload-certs` | reload only the TLS certificate and key |
+| `log-level [filter]` | show or change the log filter at runtime, e.g. `info,ferrixd::link=debug` |
+| `clients` | local connections: nick, user, host, IP, account, oper, idle… |
+| `kill <nick> [reason]` | disconnect a local or remote user |
+| `channels` / `links` | channels on this server / linked and known servers |
+| `connect <name>` / `squit <server> [reason]` | bring a configured link up / drop a direct link |
+| `accounts` | every account (self-managed and configured) |
+| `account create <name> <password> [email]` | create a self-managed account |
+| `account delete <name>` | delete it with its registrations, read markers and DMs |
+| `account set-password <name> <password>` | set its password |
+| `channel register <#chan> <founder>` / `channel drop <#chan>` / `channel list` | channel registrations |
+| `channel set-modes <#chan> <modes> [args…]` | change modes as the server (propagated) |
+| `bans list` / `bans add\|del kline\|gline\|dline <mask> [reason]` | server bans |
+| `backup <file>` | consistent online copy of the SQLite database (refuses to overwrite) |
+| `drain` | refuse new connections, ask clients to move, shut down after the grace period |
+| `help` | this list |
+
+Every command is logged as a `control.command` event; passwords are
+redacted. Exit status is `1` when the server reports an error.
+
 ## `ferrixd completions`
 
 ```sh

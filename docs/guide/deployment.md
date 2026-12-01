@@ -175,8 +175,12 @@ Everything durable is the SQLite file. With WAL mode (ferrixd's default),
 a consistent online backup is:
 
 ```sh
-sqlite3 /var/lib/ferrixd/ferrixd.db ".backup /backup/ferrixd-$(date +%F).db"
+ferrixd ctl backup /backup/ferrixd-$(date +%F).db
 ```
+
+(It uses SQLite's online backup API on a background thread while the
+server keeps running; without a [`[control]`](/reference/config#control-optional)
+endpoint, `sqlite3 … ".backup …"` does the same from outside.)
 
 The config directory (`/etc/ferrixd`) completes the picture. Restore =
 stop, put both back, start.
@@ -189,7 +193,19 @@ systemctl restart ferrixd
 ```
 
 The installer replaces the binary atomically (safe while running), the
-restart picks it up. For Docker: rebuild/pull the image, `docker compose up
+restart picks it up.
+
+For a **rolling restart** of one server in a network, drain it first:
+
+```sh
+ferrixd ctl drain
+```
+
+Draining refuses new connections (they get an `ERROR` asking them to try
+another server), tells every connected client the server is restarting,
+waits up to `[control] shutdown_grace_secs` for them to leave, disconnects
+the rest and shuts down gracefully — your service manager then starts the
+new binary. For Docker: rebuild/pull the image, `docker compose up
 -d`. Watch `ferrixd_clients` recover and skim the log for anything new.
 
 ## Pre-flight checklist

@@ -104,6 +104,17 @@ pub async fn serve<S>(
     let mut reader = FramedRead::new(read_half, IrcCodec::new(ctx.max_line));
     let mut writer = FramedWrite::new(write_half, IrcCodec::new(ctx.max_line));
 
+    // Draining for a rolling restart: no new arrivals.
+    if ctx.server.is_draining() {
+        let bytes = Line::bare()
+            .command("ERROR")
+            .trailing("Closing Link: this server is restarting, please try another")
+            .build();
+        let _ = writer.send(bytes).await;
+        let _ = writer.close().await;
+        return;
+    }
+
     // D-Line: refuse a banned IP before doing any further work.
     if let Some(reason) = ctx.server.matches_dline(&peer.ip().to_string()) {
         info!(event = "connection.rejected", %peer, cause = "dline", "connection rejected: D-Lined");

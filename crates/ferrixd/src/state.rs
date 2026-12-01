@@ -357,6 +357,11 @@ pub struct Server {
     pub nicks: crate::nickhold::NickGuard,
     /// RFC 2812 services: authorised definitions and registered services.
     pub services: crate::service::ServiceRegistry,
+    /// Set by `ferrixd ctl drain`: new connections are refused while the
+    /// existing ones are asked to move elsewhere.
+    draining: AtomicBool,
+    /// The SQLite database path, when persistence is on (`ctl backup`).
+    persistence_path: OnceLock<PathBuf>,
     /// Set by `RESTART`: after the graceful shutdown the process re-executes
     /// itself instead of exiting.
     restart: AtomicBool,
@@ -489,6 +494,8 @@ impl Server {
             nicks: crate::nickhold::NickGuard::default(),
             services: crate::service::ServiceRegistry::default(),
             restart: AtomicBool::new(false),
+            draining: AtomicBool::new(false),
+            persistence_path: OnceLock::new(),
             links: DashMap::new(),
             remote_routes: DashMap::new(),
             remote_servers: DashMap::new(),
@@ -722,6 +729,60 @@ impl Server {
         self.shutdown.notify_one();
     }
 
+    /// Whether the server is draining (refusing new connections).
+    #[must_use]
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::SeqCst)
+    }
+
+    /// Begin a drain for a rolling restart: refuse new connections, tell every
+    /// local client, then shut down once they have gone — or after `grace`.
+    /// Returns `false` if a drain was already under way.
+    pub fn start_drain(self: &Arc<Self>, grace: std::time::Duration) -> bool {
+        if self.draining.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        tracing::warn!(
+            event = "server.drain",
+            grace_secs = grace.as_secs(),
+            "draining: refusing new connections"
+        );
+        let notice = |nick: &str| {
+            Line::server(&self.info.name)
+                .command("NOTICE")
+                .param(nick)
+                .trailing("This server is restarting; please reconnect (you may be sent to another server)")
+                .build()
+        };
+        for entry in self.by_id.iter() {
+            entry.send(notice(&entry.nick()));
+        }
+        let server = self.clone();
+        tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + grace;
+            while tokio::time::Instant::now() < deadline && server.client_count() > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            for entry in server.by_id.iter() {
+                entry.request_kill("Server restarting");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            server.request_shutdown();
+        });
+        true
+    }
+
+    /// Record the SQLite database path (persistence on).
+    pub fn set_persistence_path(&self, path: PathBuf) {
+        let _ = self.persistence_path.set(path);
+    }
+
+    /// The SQLite database path, if persistence is on.
+    #[must_use]
+    pub fn persistence_path(&self) -> Option<&PathBuf> {
+        self.persistence_path.get()
+    }
+
     /// Request a graceful shutdown followed by a re-exec of the binary
     /// (`RESTART`).
     pub fn request_restart(&self) {
@@ -913,6 +974,13 @@ impl Server {
     /// arguments arrive as nicks and are translated to network UIDs for the
     /// wire; an unresolvable target cancels the whole change rather than
     /// applying half of it.
+    /// Apply a channel mode change *as the server* (administrative tools):
+    /// the same path plugin mode actions take — parsed and bounded, `o`/`v`
+    /// nicks resolved, announced locally and propagated over S2S.
+    pub fn server_mode(&self, channel: &str, flags: &str, args: &[String]) {
+        self.plugin_mode(channel, flags, args);
+    }
+
     fn plugin_mode(&self, channel: &str, flags: &str, args: &[String]) {
         let Some(entry) = self.find_channel(&self.fold(channel)) else {
             return;
@@ -3252,6 +3320,18 @@ impl Server {
                 .insert(record.folded.clone(), record);
         }
         let _ = self.chanreg.set(store);
+    }
+
+    /// Every registered channel's (display name, founder).
+    #[must_use]
+    pub fn registered_channels_snapshot(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = self
+            .registered_channels
+            .iter()
+            .map(|r| (r.name.clone(), r.founder.clone()))
+            .collect();
+        out.sort();
+        out
     }
 
     /// Whether a channel is registered.

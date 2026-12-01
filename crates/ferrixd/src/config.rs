@@ -59,6 +59,9 @@ pub struct Config {
     /// DNS blocklist checks at connect time.
     #[serde(default)]
     pub dnsbl: DnsblConfig,
+    /// Local administration endpoint for `ferrixd ctl`.
+    #[serde(default)]
+    pub control: Option<ControlConfig>,
     /// Nick protection: hold delay and account nick reservation.
     #[serde(default)]
     pub nicks: NickConfig,
@@ -334,6 +337,31 @@ fn default_dnsbl_reason() -> String {
 }
 fn default_dnsbl_timeout_ms() -> u64 {
     1500
+}
+
+/// The local control endpoint (`[control]`), see [`crate::control`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlConfig {
+    /// Unix domain socket path (created mode 0600). Unix only.
+    #[serde(default)]
+    pub socket: Option<PathBuf>,
+    /// Loopback TCP address — the alternative for Windows or containers.
+    /// Requires `token_env`.
+    #[serde(default)]
+    pub bind: Option<SocketAddr>,
+    /// Name of the environment variable holding the TCP endpoint's token
+    /// (every request must carry it). The socket needs none: its file
+    /// permissions are the authentication.
+    #[serde(default)]
+    pub token_env: Option<String>,
+    /// Seconds `drain` waits for clients to leave before shutting down.
+    #[serde(default = "default_shutdown_grace")]
+    pub shutdown_grace_secs: u64,
+}
+
+fn default_shutdown_grace() -> u64 {
+    30
 }
 
 /// Nick protection (`[nicks]`), see [`crate::nickhold`].
@@ -935,6 +963,34 @@ impl Config {
                 "ws_bind {addr} is not loopback; set allow_plain_nonlocal = true to permit \
                      cleartext WebSocket on a public interface (use wss_bind instead)"
             )));
+        }
+
+        if let Some(control) = &self.control {
+            if control.socket.is_none() && control.bind.is_none() {
+                return Err(ConfigError::Invalid(
+                    "[control] needs a socket path or a loopback bind address".to_owned(),
+                ));
+            }
+            if let Some(addr) = control.bind {
+                if !addr.ip().is_loopback() {
+                    return Err(ConfigError::Invalid(format!(
+                        "control.bind {addr} must be a loopback address"
+                    )));
+                }
+                if control.token_env.is_none() {
+                    return Err(ConfigError::Invalid(
+                        "control.bind requires control.token_env (the TCP endpoint must be authenticated)"
+                            .to_owned(),
+                    ));
+                }
+            }
+            #[cfg(not(unix))]
+            if control.socket.is_some() {
+                return Err(ConfigError::Invalid(
+                    "control.socket needs Unix domain sockets; use control.bind + token_env here"
+                        .to_owned(),
+                ));
+            }
         }
 
         let reg = &self.account_registration;

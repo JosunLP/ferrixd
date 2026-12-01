@@ -204,6 +204,13 @@ recv_rate = 10
 # reason = "Your address ({ip}) is listed in {zone}"
 # timeout_ms = 1500
 
+# --- Local control endpoint for `ferrixd ctl` (optional) ---
+# [control]
+# socket = "/run/ferrixd/ctl.sock"   # mode 0600; Unix only
+# # bind = "127.0.0.1:6699"          # loopback TCP alternative…
+# # token_env = "FERRIXD_CTL_TOKEN"  # …authenticated by this env var's token
+# shutdown_grace_secs = 30           # how long `ctl drain` waits
+
 # --- Nick protection (optional) ---
 # [nicks]
 # delay_secs = 60                 # hold a nick after netsplit/ping timeout (437)

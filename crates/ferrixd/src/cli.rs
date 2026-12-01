@@ -63,6 +63,7 @@ EXAMPLES:
   ferrixd gen-cert -H irc.me.test  Mint a self-signed cert + key
   ferrixd hash-password            Hash a password for [[accounts]]/[[operators]]
   ferrixd fingerprint cert.pem     Print a cert fingerprint for links/EXTERNAL
+  ferrixd ctl status               Ask a running server (needs [control])
   ferrixd completions bash         Print a bash completion script
 
 Set RUST_LOG (or --log) to tune logging, e.g. RUST_LOG=ferrixd=debug.";
@@ -194,6 +195,30 @@ enum Command {
         path: PathBuf,
     },
 
+    /// Administer a running server through its control endpoint
+    /// (`[control]`). `ferrixd ctl help` lists the commands.
+    Ctl {
+        /// Control socket path (default: `[control] socket` from the config).
+        #[arg(long, value_name = "PATH")]
+        socket: Option<PathBuf>,
+        /// Loopback TCP endpoint instead of the socket; the token comes from
+        /// `$FERRIXD_CTL_TOKEN` (or the variable `[control] token_env` names).
+        #[arg(long, value_name = "ADDR")]
+        addr: Option<std::net::SocketAddr>,
+        /// Print the raw JSON response.
+        #[arg(long)]
+        json: bool,
+        /// The command and its arguments, e.g. `status`, `kill mallory spam`.
+        #[arg(
+            required = true,
+            num_args = 1..,
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "COMMAND"
+        )]
+        command: Vec<String>,
+    },
+
     /// Print a shell completion script for the given shell.
     Completions {
         /// Target shell.
@@ -243,6 +268,12 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
         Some(Command::HashPassword { confirm, toml }) => cmd_hash_password(confirm, toml),
         Some(Command::Fingerprint { path }) => cmd_fingerprint(&path),
         Some(Command::Completions { shell }) => cmd_completions(shell),
+        Some(Command::Ctl {
+            socket,
+            addr,
+            json,
+            command,
+        }) => cmd_ctl(&global, socket, addr, json, &command),
     }
 }
 
@@ -368,6 +399,7 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
     // Optional SQLite persistence: load recent history and attach write-behind.
     if let Some(persistence) = &config.persistence {
         let path = persistence.path.display().to_string();
+        server.set_persistence_path(persistence.path.clone());
         let (loaded, sink) = crate::persist::open(&path, persistence.load_limit)
             .context("opening history persistence")?;
         let count = loaded.messages.len();
@@ -483,6 +515,13 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
         ping_interval: Duration::from_secs(config.limits.ping_interval_secs),
     };
     let handshake_timeout = Duration::from_secs(config.limits.handshake_timeout_secs);
+
+    // Optional local control endpoint (`ferrixd ctl`).
+    if let Some(control) = config.control.clone() {
+        crate::control::serve(params.server.clone(), control)
+            .await
+            .context("starting the control endpoint")?;
+    }
 
     // Optional Prometheus metrics endpoint.
     if let Some(metrics_cfg) = &config.metrics {
@@ -670,6 +709,65 @@ async fn flatten_optional(task: Option<tokio::task::JoinHandle<Result<()>>>) -> 
         },
         None => std::future::pending().await,
     }
+}
+
+// ---------------------------------------------------------------------------
+// ctl — talk to a running server
+// ---------------------------------------------------------------------------
+
+fn cmd_ctl(
+    global: &GlobalOpts,
+    socket: Option<PathBuf>,
+    addr: Option<std::net::SocketAddr>,
+    json: bool,
+    command: &[String],
+) -> Result<ExitCode> {
+    use crate::control::Endpoint;
+    let token = |var: &str| {
+        std::env::var(var).with_context(|| format!("the control token is read from ${var}"))
+    };
+    let endpoint = match (socket, addr) {
+        (Some(path), _) => Endpoint::Unix(path),
+        (None, Some(addr)) => Endpoint::Tcp(addr, token("FERRIXD_CTL_TOKEN")?),
+        (None, None) => {
+            let config = Config::load(&global.config).with_context(|| {
+                format!(
+                    "no --socket/--addr given, and the config {} could not be read",
+                    global.config.display()
+                )
+            })?;
+            let control = config
+                .control
+                .context("the configuration has no [control] section")?;
+            match (control.socket, control.bind) {
+                (Some(path), _) => Endpoint::Unix(path),
+                (None, Some(addr)) => {
+                    let var = control
+                        .token_env
+                        .unwrap_or_else(|| "FERRIXD_CTL_TOKEN".to_owned());
+                    Endpoint::Tcp(addr, token(&var)?)
+                }
+                (None, None) => anyhow::bail!("[control] configures no endpoint"),
+            }
+        }
+    };
+    let (cmd, args) = command
+        .split_first()
+        .context("no command given (try `ferrixd ctl help`)")?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("building Tokio runtime")?;
+    let data = runtime.block_on(crate::control::request(&endpoint, cmd, args))?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&data).unwrap_or_default()
+        );
+    } else {
+        println!("{}", crate::control::render_human(&data));
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 // ---------------------------------------------------------------------------
@@ -921,21 +1019,39 @@ fn init_tracing(global: &GlobalOpts, logging: &LoggingConfig, color: bool) {
         .with_env_filter(filter)
         .with_ansi(color)
         .with_target(false);
+    // Every format installs a reloadable filter, so `ferrixd ctl log-level`
+    // can change verbosity at runtime; the handle's type depends on the
+    // format, hence the macro.
+    macro_rules! install {
+        ($builder:expr) => {{
+            let builder = $builder.with_filter_reloading();
+            let handle = builder.reload_handle();
+            builder.init();
+            crate::logctl::install(
+                &directive,
+                Box::new(move |d: &str| {
+                    let filter = EnvFilter::try_new(d).map_err(|e| e.to_string())?;
+                    handle.reload(filter).map_err(|e| e.to_string())
+                }),
+            );
+        }};
+    }
     match effective_log_format(global, logging) {
-        LogFormat::Full => builder.init(),
-        LogFormat::Compact => builder.compact().init(),
-        LogFormat::Pretty => builder.pretty().init(),
+        LogFormat::Full => install!(builder),
+        LogFormat::Compact => install!(builder.compact()),
+        LogFormat::Pretty => install!(builder.pretty()),
         // JSON is for machines: never ANSI, fields flattened to the top level
         // (`{"timestamp":…,"level":…,"event":"link.up","peer":…}`), and the
         // target kept so pipelines can route by module.
-        LogFormat::Json => builder
-            .json()
-            .with_ansi(false)
-            .with_target(true)
-            .flatten_event(true)
-            .with_current_span(false)
-            .with_span_list(false)
-            .init(),
+        LogFormat::Json => install!(
+            builder
+                .json()
+                .with_ansi(false)
+                .with_target(true)
+                .flatten_event(true)
+                .with_current_span(false)
+                .with_span_list(false)
+        ),
     }
 }
 

@@ -933,7 +933,7 @@ fn apply_metadata(map: &mut HashMap<String, String>, key: &str, value: Option<&s
 
 /// Normalise a ban/K-Line mask to full `nick!user@host` glob form. Extended
 /// bans (`~a:…`) and IP masks are left untouched.
-pub(crate) fn normalize_ban_mask(mask: &str) -> String {
+pub fn normalize_ban_mask(mask: &str) -> String {
     if mask.starts_with('~') {
         return mask.to_owned();
     }

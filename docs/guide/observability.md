@@ -114,6 +114,8 @@ instead of on the human-readable `message` (which may be reworded):
 | `server.shutdown` | info | `cause` (`sigint`, `sigterm`, `die`, `restart`) |
 | `server.restart` / `server.reexec` | warn / info | `oper` / `exe` |
 | `nick.forced` | info | `peer`, `old`, `new`, `reason` |
+| `control.command` / `control.denied` | info / warn | `cmd`, `args` (passwords redacted) |
+| `server.drain` | warn | `grace_secs` |
 | `account.registered` / `account.verified` / `account.dropped` | info | `account` (`peer`, `verified` on registration) |
 | `account.verification_failed` | warn | `account`, `err` |
 | `account.expired` | info | `count` |

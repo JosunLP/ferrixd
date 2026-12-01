@@ -474,6 +474,14 @@ impl AccountStore {
             .is_some()
     }
 
+    /// Every account's display name, sorted.
+    #[must_use]
+    pub fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.accounts.iter().map(|a| a.display.clone()).collect();
+        names.sort_unstable_by_key(|n| n.to_ascii_lowercase());
+        names
+    }
+
     /// Whether `name` is a self-managed account.
     #[must_use]
     pub fn is_managed(&self, name: &str) -> bool {
