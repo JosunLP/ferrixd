@@ -150,6 +150,33 @@ password = "long-random-secret"
 hosts = ["127.0.0.1"]
 ```
 
+## `[account_registration]` — optional
+
+Self-registration (`REGISTER`) policy. `REHASH`-reloadable. See
+[Accounts → E-mail verification](/guide/accounts#e-mail-verification-verify).
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `verification` | string | `"none"` | `"none"` (accounts usable at once), `"smtp"` or `"command"` (code must be confirmed with `VERIFY`; the cap advertises `email-required`) |
+| `code_ttl_secs` | int | `86400` | how long a code is valid; an account still unverified then is deleted |
+| `code_length` | int | `8` | code length, 6–32 |
+| `verify_url` | string | *unset* | link included in the message; `{account}`, `{code}`, `{network}` are substituted (URL-encoded) |
+| `subject` | string | `"Your {network} verification code"` | mail subject |
+| `max_per_ip_per_hour` | int | `5` | registrations per source address per hour; `0` = unlimited |
+| `command` | list of strings | `[]` | `verification = "command"`: argv of the delivery program; gets `FERRIXD_ACCOUNT`, `FERRIXD_EMAIL`, `FERRIXD_CODE`, `FERRIXD_NETWORK`, `FERRIXD_VERIFY_URL` in its environment; must exit 0 within 30 s |
+
+`[account_registration.smtp]` (`verification = "smtp"`):
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `host` | string | **required** | relay host (also the TLS name verified against Mozilla's root store) |
+| `port` | int | `587` | relay port |
+| `security` | string | `"starttls"` | `"starttls"`, `"tls"` (implicit, usually port 465) or `"none"` (local relays only) |
+| `username` | string | *unset* | `AUTH PLAIN` login |
+| `password_env` | string | *unset* | name of the environment variable holding the SMTP password |
+| `from` | string | **required** | sender address |
+| `timeout_secs` | int | `20` | per-delivery timeout |
+
 ## `[dnsbl]` — optional
 
 DNS blocklist checks at connect time. No `lists` = disabled.
@@ -260,7 +287,7 @@ S2S peer definitions. See [Federation](/guide/federation).
 
 | Reloadable at runtime | Restart required |
 | --- | --- |
-| `[[accounts]]`, `[[operators]]`, `[[bans]]`, `[[webirc]]`, `[[services]]`, `[nicks]`, `[dnsbl]`, `server.motd`, `server.password`, `[tls]` certificate/key, `[[links]]` definitions | listener bind addresses, `[limits]`, `[persistence]`, `[metrics]`, `[plugins]`, `sid`, `cloak_key`, `casemapping` |
+| `[[accounts]]`, `[[operators]]`, `[[bans]]`, `[[webirc]]`, `[[services]]`, `[nicks]`, `[dnsbl]`, `[account_registration]`, `server.motd`, `server.password`, `[tls]` certificate/key, `[[links]]` definitions | listener bind addresses, `[limits]`, `[persistence]`, `[metrics]`, `[plugins]`, `sid`, `cloak_key`, `casemapping` |
 
 `[tls]` certificate/key reload is live for every TLS listener (no dropped
 connections; a bad PEM leaves the previous material armed). `REHASH`

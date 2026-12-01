@@ -52,6 +52,10 @@ pub struct Config {
     /// default) refuses every `SERVICE` registration.
     #[serde(default)]
     pub services: Vec<ServiceConfig>,
+    /// Self-registration (`REGISTER`) policy: e-mail verification and rate
+    /// limits.
+    #[serde(default)]
+    pub account_registration: RegistrationConfig,
     /// DNS blocklist checks at connect time.
     #[serde(default)]
     pub dnsbl: DnsblConfig,
@@ -119,6 +123,129 @@ pub struct WebircConfig {
     /// Source-address globs (e.g. `127.0.0.1`, `10.0.0.*`) the gateway is
     /// allowed to connect from. A WEBIRC from any other address is refused.
     pub hosts: Vec<String>,
+}
+
+/// Self-registration policy (`[account_registration]`), see
+/// [`crate::verify`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistrationConfig {
+    /// How a new account proves its e-mail address. `none` (the default)
+    /// creates accounts immediately, as before.
+    #[serde(default)]
+    pub verification: VerificationMode,
+    /// Seconds a verification code stays valid; an account that is still
+    /// unverified then is deleted.
+    #[serde(default = "default_code_ttl")]
+    pub code_ttl_secs: u64,
+    /// Length of the generated verification code (6–32 characters).
+    #[serde(default = "default_code_length")]
+    pub code_length: usize,
+    /// Optional link included in the message, with `{account}`, `{code}` and
+    /// `{network}` substituted (URL-encoded).
+    #[serde(default)]
+    pub verify_url: Option<String>,
+    /// Subject line of the verification mail (`{network}` substituted).
+    #[serde(default = "default_verify_subject")]
+    pub subject: String,
+    /// Registrations allowed per source IP per hour; `0` disables the limit.
+    #[serde(default = "default_registrations_per_ip")]
+    pub max_per_ip_per_hour: u32,
+    /// SMTP delivery settings (`verification = "smtp"`).
+    #[serde(default)]
+    pub smtp: Option<SmtpConfig>,
+    /// External delivery command (`verification = "command"`): argv, run
+    /// with `FERRIXD_ACCOUNT`, `FERRIXD_EMAIL`, `FERRIXD_CODE`,
+    /// `FERRIXD_NETWORK` and `FERRIXD_VERIFY_URL` in its environment.
+    #[serde(default)]
+    pub command: Vec<String>,
+}
+
+impl Default for RegistrationConfig {
+    fn default() -> Self {
+        Self {
+            verification: VerificationMode::None,
+            code_ttl_secs: default_code_ttl(),
+            code_length: default_code_length(),
+            verify_url: None,
+            subject: default_verify_subject(),
+            max_per_ip_per_hour: default_registrations_per_ip(),
+            smtp: None,
+            command: Vec::new(),
+        }
+    }
+}
+
+/// How a registration's e-mail address is verified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VerificationMode {
+    /// No verification: `REGISTER` creates a usable account at once.
+    #[default]
+    None,
+    /// Send the code by e-mail through an SMTP relay.
+    Smtp,
+    /// Hand the code to an external program (mailer, webhook, SMS gateway).
+    Command,
+}
+
+/// An SMTP relay (`[account_registration.smtp]`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SmtpConfig {
+    /// Relay host name (also the TLS server name).
+    pub host: String,
+    /// Relay port.
+    #[serde(default = "default_smtp_port")]
+    pub port: u16,
+    /// Transport security: `starttls` (default), `tls` (implicit, port 465)
+    /// or `none` (only for a relay on localhost).
+    #[serde(default)]
+    pub security: SmtpSecurity,
+    /// Login name for `AUTH PLAIN`, if the relay requires it.
+    #[serde(default)]
+    pub username: Option<String>,
+    /// Name of the environment variable holding the SMTP password — the
+    /// secret itself never sits in the config file.
+    #[serde(default)]
+    pub password_env: Option<String>,
+    /// Envelope and header sender address.
+    pub from: String,
+    /// Overall timeout for one delivery, in seconds.
+    #[serde(default = "default_smtp_timeout")]
+    pub timeout_secs: u64,
+}
+
+/// SMTP transport security.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SmtpSecurity {
+    /// Plain connection upgraded with `STARTTLS` (required to succeed).
+    #[default]
+    Starttls,
+    /// TLS from the first byte.
+    Tls,
+    /// No TLS at all.
+    None,
+}
+
+fn default_code_ttl() -> u64 {
+    86_400
+}
+fn default_code_length() -> usize {
+    8
+}
+fn default_verify_subject() -> String {
+    "Your {network} verification code".to_owned()
+}
+fn default_registrations_per_ip() -> u32 {
+    5
+}
+fn default_smtp_port() -> u16 {
+    587
+}
+fn default_smtp_timeout() -> u64 {
+    20
 }
 
 /// DNS blocklist settings (`[dnsbl]`), see [`crate::dnsbl`]. No lists (the
@@ -746,6 +873,36 @@ impl Config {
             return Err(ConfigError::Invalid(format!(
                 "ws_bind {addr} is not loopback; set allow_plain_nonlocal = true to permit \
                      cleartext WebSocket on a public interface (use wss_bind instead)"
+            )));
+        }
+
+        let reg = &self.account_registration;
+        if !(6..=32).contains(&reg.code_length) {
+            return Err(ConfigError::Invalid(
+                "account_registration.code_length must be between 6 and 32".to_owned(),
+            ));
+        }
+        match reg.verification {
+            VerificationMode::Smtp if reg.smtp.is_none() => {
+                return Err(ConfigError::Invalid(
+                    "account_registration.verification = \"smtp\" needs an \
+                     [account_registration.smtp] section"
+                        .to_owned(),
+                ));
+            }
+            VerificationMode::Command if reg.command.is_empty() => {
+                return Err(ConfigError::Invalid(
+                    "account_registration.verification = \"command\" needs a command".to_owned(),
+                ));
+            }
+            _ => {}
+        }
+        if let Some(smtp) = &reg.smtp
+            && !crate::verify::plausible_email(&smtp.from)
+        {
+            return Err(ConfigError::Invalid(format!(
+                "account_registration.smtp.from {:?} is not an e-mail address",
+                smtp.from
             )));
         }
 

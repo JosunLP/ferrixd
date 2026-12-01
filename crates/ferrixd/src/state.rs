@@ -344,6 +344,8 @@ pub struct Server {
     server_bans: Mutex<Vec<ServerBan>>,
     /// IP bans (D-Lines) matched against the source IP at connect time.
     ip_bans: Mutex<Vec<ServerBan>>,
+    /// Self-registration policy (`[account_registration]`).
+    pub registration: crate::verify::Registration,
     /// DNS blocklist checks (`[dnsbl]`).
     pub dnsbl: crate::dnsbl::Dnsbl,
     /// Nick holds and account nick reservation (`[nicks]`).
@@ -475,6 +477,7 @@ impl Server {
             monitors: DashMap::new(),
             server_bans: Mutex::new(Vec::new()),
             ip_bans: Mutex::new(Vec::new()),
+            registration: crate::verify::Registration::default(),
             dnsbl: crate::dnsbl::Dnsbl::default(),
             nicks: crate::nickhold::NickGuard::default(),
             services: crate::service::ServiceRegistry::default(),
@@ -1813,6 +1816,19 @@ impl Server {
             }
         }
 
+        // 1a. Self-managed accounts, so the peer can authenticate users who
+        //     registered anywhere (it keeps whichever copy is newer).
+        for record in self.accounts.managed_records() {
+            link.send(
+                LinkMessage::AccountSync {
+                    account: record.display.clone(),
+                    updated_ms: record.updated_ms,
+                    fields: record.encode_fields(),
+                }
+                .to_line(),
+            );
+        }
+
         // 1b. Network-wide services we know of (ours and those we route),
         //     except the peer's own.
         for svc in self.services.snapshot() {
@@ -2400,6 +2416,8 @@ impl Server {
         self.services.set_configs(config.services.clone());
         self.nicks.set_policy(config.nicks.clone());
         self.dnsbl.set_config(config.dnsbl.clone());
+        self.registration
+            .set_config(config.account_registration.clone());
         *self.link_configs.write() = config.links.clone();
 
         // Self-registered accounts survive a REHASH: re-apply the persisted set
@@ -2417,25 +2435,130 @@ impl Server {
         let records = store.load_accounts();
         let count = records.len();
         for record in records {
-            self.accounts
-                .restore_if_absent(&record.display, record.password_hash, record.scram);
+            self.accounts.restore_record(record);
         }
         count
     }
 
-    /// Persist an account's current credentials (no-op without a backend).
+    /// Persist an account's current record (no-op without a backend, or for
+    /// a config-seeded account).
     pub fn persist_account(&self, name: &str) {
         let Some(store) = self.chanreg.get() else {
             return;
         };
-        if let Some((display, password_hash, scram)) = self.accounts.snapshot(name) {
-            store.upsert_account(&chanreg::AccountRecord {
-                folded: self.fold(name),
-                display,
-                password_hash,
-                scram,
-            });
+        if let Some(record) = self.accounts.record(name) {
+            store.upsert_account(&self.fold(name), &record);
         }
+    }
+
+    /// Persist a self-managed account and announce its new state to the
+    /// network (`SACCT`). Call after every change.
+    pub fn sync_account(&self, name: &str) {
+        self.persist_account(name);
+        if self.links.is_empty() {
+            return;
+        }
+        if let Some(record) = self.accounts.record(name) {
+            let msg = crate::s2s::LinkMessage::AccountSync {
+                account: record.display.clone(),
+                updated_ms: record.updated_ms,
+                fields: record.encode_fields(),
+            };
+            self.propagate_to_links(&msg.to_line());
+        }
+    }
+
+    /// Apply a peer's `SACCT` (last writer wins; config-seeded accounts are
+    /// never overwritten). Returns whether it changed anything (and should be
+    /// forwarded).
+    pub fn apply_remote_account(&self, account: &str, updated_ms: u64, fields: &str) -> bool {
+        let Some(record) =
+            crate::account::AccountRecord::decode_fields(account, updated_ms, fields)
+        else {
+            return false;
+        };
+        if !self.accounts.apply_record(record) {
+            return false;
+        }
+        self.persist_account(account);
+        // Sessions logged in to an account that is no longer usable (e.g. it
+        // was replaced by an unverified registration) are logged out.
+        if !self.accounts.info(account).is_some_and(|i| i.verified) {
+            self.logout_local_sessions(account);
+        }
+        true
+    }
+
+    /// Delete a self-managed account and everything tied to it: channel
+    /// registrations it founded, its read markers and the direct messages it
+    /// authored; local sessions logged in to it are logged out. With
+    /// `propagate` the network is told (`SACCTDEL`). `older_than` guards an
+    /// S2S drop against undoing a newer re-registration.
+    pub fn drop_account(&self, name: &str, older_than: Option<u64>, propagate: bool) -> bool {
+        let folded = self.fold(name);
+        let updated_ms = self
+            .accounts
+            .record(name)
+            .map_or(0, |r| r.updated_ms)
+            .max(now_millis());
+        if !self.accounts.remove_managed(name, older_than) {
+            return false;
+        }
+        if let Some(store) = self.chanreg.get() {
+            store.delete_account(&folded);
+        }
+        let founded: Vec<String> = self
+            .registered_channels
+            .iter()
+            .filter(|r| self.fold(&r.founder) == folded)
+            .map(|r| r.key().clone())
+            .collect();
+        for channel in founded {
+            self.drop_channel_registration(&channel);
+        }
+        let prefix = format!("{folded}\0");
+        self.read_markers.retain(|k, _| !k.starts_with(&prefix));
+        self.history.erase_account_dms(name);
+        self.logout_local_sessions(name);
+        tracing::info!(event = "account.dropped", account = %name, "account deleted");
+        if propagate && !self.links.is_empty() {
+            let msg = crate::s2s::LinkMessage::AccountDrop {
+                account: name.to_owned(),
+                updated_ms,
+            };
+            self.propagate_to_links(&msg.to_line());
+        }
+        true
+    }
+
+    /// Log out every local session logged in to `account` (each on its own
+    /// connection task, through the ordinary account-change path).
+    pub fn logout_local_sessions(&self, account: &str) {
+        let folded = self.fold(account);
+        for entry in self.by_id.iter() {
+            let logged_in = entry
+                .data
+                .lock()
+                .account
+                .as_deref()
+                .is_some_and(|a| self.fold(a) == folded);
+            if logged_in {
+                entry.force_logout();
+            }
+        }
+    }
+
+    /// Remove self-registered accounts whose verification lapsed (run
+    /// periodically). Returns how many were removed.
+    pub fn expire_unverified_accounts(&self) -> usize {
+        let expired = self.accounts.expired_unverified(now_millis());
+        let mut count = 0;
+        for name in expired {
+            if self.drop_account(&name, None, true) {
+                count += 1;
+            }
+        }
+        count
     }
 
     /// Add a server ban (K-Line).
@@ -4535,6 +4658,7 @@ pub struct ClientEntry {
     /// NICK path — see [`ClientEntry::force_nick`].
     pub nudge: Notify,
     forced_nick: Mutex<Option<ForcedNick>>,
+    forced_logout: AtomicBool,
     /// Mutable client state; lock briefly, never across an `.await`.
     pub data: Mutex<ClientData>,
 }
@@ -4553,6 +4677,7 @@ impl ClientEntry {
             kill_reason: Mutex::new(None),
             nudge: Notify::new(),
             forced_nick: Mutex::new(None),
+            forced_logout: AtomicBool::new(false),
             data: Mutex::new(ClientData::new(host)),
         });
         (entry, rx)
@@ -4579,6 +4704,19 @@ impl ClientEntry {
     pub fn force_nick(&self, forced: ForcedNick) {
         *self.forced_nick.lock() = Some(forced);
         self.nudge.notify_one();
+    }
+
+    /// Ask the connection's task to log this client out (its account was
+    /// dropped or changed underneath it).
+    pub fn force_logout(&self) {
+        self.forced_logout.store(true, Ordering::SeqCst);
+        self.nudge.notify_one();
+    }
+
+    /// Take a pending forced logout.
+    #[must_use]
+    pub fn take_forced_logout(&self) -> bool {
+        self.forced_logout.swap(false, Ordering::SeqCst)
     }
 
     /// Take a pending forced nick change, if any.
@@ -5752,6 +5890,98 @@ mod tests {
             LinkHandle::new(sid.to_owned(), name.to_owned(), "d".to_owned(), tx),
             rx,
         )
+    }
+
+    #[test]
+    fn account_sync_is_last_writer_wins_and_spares_config_accounts() {
+        let server = test_server();
+        server
+            .accounts
+            .register("Alice", "pw", None, None)
+            .expect("registers");
+        let mine = server.accounts.record("alice").expect("managed");
+
+        // An older remote copy is ignored; a newer one replaces ours.
+        let mut older = mine.clone();
+        older.email = Some("old@example.test".to_owned());
+        older.updated_ms = mine.updated_ms - 1;
+        assert!(!server.apply_remote_account("Alice", older.updated_ms, &older.encode_fields()));
+        let mut newer = mine.clone();
+        newer.email = Some("new@example.test".to_owned());
+        newer.updated_ms = mine.updated_ms + 10;
+        assert!(server.apply_remote_account("Alice", newer.updated_ms, &newer.encode_fields()));
+        assert_eq!(
+            server
+                .accounts
+                .info("alice")
+                .and_then(|i| i.email)
+                .as_deref(),
+            Some("new@example.test")
+        );
+        // A drop that predates the latest change does not undo it...
+        assert!(!server.drop_account("Alice", Some(newer.updated_ms - 1), false));
+        // ...one that follows it does.
+        assert!(server.drop_account("Alice", Some(newer.updated_ms), false));
+        assert!(!server.accounts.exists("alice"));
+
+        // A config-seeded account is never overwritten by the network.
+        server
+            .accounts
+            .set_password("root", "seed")
+            .expect("seeded");
+        let hijack = crate::account::AccountRecord {
+            updated_ms: u64::MAX,
+            ..newer
+        };
+        assert!(!server.apply_remote_account("root", u64::MAX, &hijack.encode_fields()));
+        assert!(server.accounts.verify_password("root", "seed").is_ok());
+    }
+
+    #[test]
+    fn managed_accounts_are_burst_to_a_new_peer() {
+        let server = test_server();
+        server
+            .accounts
+            .register("Bob", "pw", None, None)
+            .expect("registers");
+        let (b, mut b_rx) = link_handle("2BB", "irc.b");
+        server.try_register_link(b).expect("link registers");
+        server.burst_to_peer("2BB");
+        let burst = drain_link(&mut b_rx);
+        assert!(burst.contains("SACCT Bob "), "{burst}");
+    }
+
+    #[test]
+    fn dropping_an_account_erases_the_dms_it_wrote() {
+        let server = test_server();
+        let dm = |account: &str, text: &str| {
+            Arc::new(crate::history::StoredMessage {
+                msgid: server.history.next_msgid(),
+                time_ms: now_millis(),
+                source: format!("{account}!u@h"),
+                account: Some(account.to_owned()),
+                kind: crate::history::MessageKind::PrivMsg,
+                target: "x".to_owned(),
+                text: text.to_owned(),
+            })
+        };
+        let key = crate::history::pair_key("alice", "bob");
+        server.history.record(&key, dm("Alice", "secret"));
+        server.history.record(&key, dm("Bob", "reply"));
+        server.history.record("#chan", dm("Alice", "public"));
+        assert_eq!(server.history.erase_account_dms("alice"), 1);
+        let left = server
+            .history
+            .latest(&key, &crate::history::Selector::Latest, 10, true);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].text, "reply");
+        assert_eq!(
+            server
+                .history
+                .latest("#chan", &crate::history::Selector::Latest, 10, true)
+                .len(),
+            1
+        );
     }
 
     #[test]

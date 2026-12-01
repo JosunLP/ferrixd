@@ -167,16 +167,85 @@ REGISTER * your@email.example s3cret
 Outcomes are reported as `standard-replies`, e.g.
 `FAIL REGISTER ACCOUNT_EXISTS …` if the name is taken.
 
+- `REGISTER` works during the handshake too (the cap advertises
+  `before-connect`), so a client can create its account before it finishes
+  registering its connection.
 - With `[persistence]` configured, self-registered accounts are stored in
   SQLite and survive restarts.
 - Without it, they last until the process exits — fine for testing, surprising
   in production, so enable persistence on real servers.
+- Self-registered accounts are **network-wide**: every change is synced to
+  linked servers, so you can log in anywhere on the network.
+- Registrations are rate-limited per source address
+  (`max_per_ip_per_hour`, default 5).
 
-::: warning No email verification
-The email parameter is accepted but not verified — there is no outbound
-mail. Treat self-registration as open enrollment, or disable exposure by
-simply not advertising it to your users and seeding accounts via config.
-:::
+### E-mail verification: `VERIFY`
+
+By default an account is usable the moment it is registered. To require a
+verified address, choose how the code is delivered in
+[`[account_registration]`](/reference/config#account-registration-optional):
+
+```toml
+[account_registration]
+verification = "smtp"           # or "command", or "none" (default)
+code_ttl_secs = 86400           # unverified accounts are deleted after this
+verify_url = "https://irc.example.org/verify?account={account}&code={code}"
+
+[account_registration.smtp]
+host = "smtp.example.org"
+port = 587
+security = "starttls"           # starttls | tls | none
+username = "irc@example.org"
+password_env = "FERRIXD_SMTP_PASSWORD"   # the secret stays out of the file
+from = "irc@example.org"
+```
+
+The capability then advertises `email-required`, and the flow is:
+
+```
+REGISTER alice alice@example.org s3cret
+« REGISTER VERIFICATION_REQUIRED alice :Account created; a verification code was sent to …
+VERIFY alice K7PQ2M9X
+« VERIFY SUCCESS alice :Account verified and logged in
+```
+
+Until it is verified the account cannot log in (SASL refuses it). Codes are
+random, stored only as a SHA-256 hash, compared in constant time, and a
+connection gets five wrong guesses. If the mail cannot be sent the user is
+told and the registration is rolled back.
+
+With `verification = "command"` ferrixd runs your program instead of
+speaking SMTP — a mailer script, a webhook, an SMS gateway. It receives
+`FERRIXD_ACCOUNT`, `FERRIXD_EMAIL`, `FERRIXD_CODE`, `FERRIXD_NETWORK` and
+`FERRIXD_VERIFY_URL` in its environment and must exit `0` within 30 seconds:
+
+```toml
+[account_registration]
+verification = "command"
+command = ["/usr/local/bin/ferrixd-send-code"]
+```
+
+## Managing your account: `ACCOUNT`
+
+Self-registered accounts are managed from IRC. Replies are standard replies
+(`NOTE ACCOUNT …` / `FAIL ACCOUNT …`).
+
+| Command | What it does |
+| --- | --- |
+| `ACCOUNT INFO` | your account's type, registration time, e-mail and certificate fingerprints |
+| `ACCOUNT PASSWORD <old> <new>` | change the password (re-derives both the Argon2id hash and the SCRAM credentials) |
+| `ACCOUNT CERT ADD [fingerprint]` | allow a client certificate for SASL EXTERNAL — without an argument, the one you are connected with. At most 16 per account; a fingerprint belongs to one account |
+| `ACCOUNT CERT DEL <fingerprint>` / `ACCOUNT CERT LIST` | remove / list them |
+| `ACCOUNT EMAIL <address\|*>` | change (or with `*` remove) the address; with verification on, the new address takes effect after `VERIFY` |
+| `ACCOUNT DROP <password>` | delete the account and everything tied to it: channel registrations it founded, its read markers, and the direct messages it wrote (right to erasure). Every session logged in to it is logged out, network-wide |
+
+Operators manage other accounts without the password:
+`ACCOUNT INFO <account>` and
+`ACCOUNT SET <account> PASSWORD <new> | EMAIL <address|*> | CERT ADD|DEL <fp> | DROP | VERIFY`.
+
+Accounts seeded from `[[accounts]]` in the config file are **read-only**
+from IRC (`FAIL ACCOUNT ACCOUNT_READONLY`) — the file stays the source of
+truth for them.
 
 ## What an account changes
 

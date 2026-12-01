@@ -202,8 +202,20 @@ impl CapSet {
 /// connections and it is deliberately NOT a [`Cap`] (clients must not `REQ`
 /// it) — so the caller passes the ready-made token, if any.
 #[must_use]
-pub fn ls_line(sts_token: Option<&str>) -> String {
-    let mut tokens: Vec<String> = Cap::ALL.iter().map(|c| c.ls_token()).collect();
+pub fn ls_line(sts_token: Option<&str>, email_required: bool) -> String {
+    let mut tokens: Vec<String> = Cap::ALL
+        .iter()
+        .map(|c| {
+            let token = c.ls_token();
+            // With e-mail verification on, REGISTER needs an address — the
+            // draft's `email-required` key says so.
+            if email_required && *c == Cap::AccountRegistration {
+                format!("{token},email-required")
+            } else {
+                token
+            }
+        })
+        .collect();
     if let Some(sts) = sts_token {
         tokens.push(sts.to_owned());
     }
@@ -275,7 +287,7 @@ mod tests {
 
     #[test]
     fn ls_line_includes_sasl_mechanisms() {
-        let line = ls_line(None);
+        let line = ls_line(None, false);
         assert!(line.contains("sasl=PLAIN,EXTERNAL"));
         assert!(line.contains("server-time"));
         assert!(line.contains("echo-message"));
@@ -283,8 +295,16 @@ mod tests {
     }
 
     #[test]
+    fn ls_line_flags_email_required_when_verifying() {
+        assert!(!ls_line(None, false).contains("email-required"));
+        assert!(ls_line(None, true).contains(
+            "draft/account-registration=before-connect,custom-account-name,email-required"
+        ));
+    }
+
+    #[test]
     fn ls_line_appends_sts_token() {
-        let line = ls_line(Some("sts=port=6697"));
+        let line = ls_line(Some("sts=port=6697"), false);
         assert!(line.ends_with("sts=port=6697"));
         // sts must not be REQable.
         assert_eq!(parse_req("sts"), ReqParse::Unknown);

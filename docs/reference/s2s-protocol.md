@@ -103,6 +103,13 @@ channel-membership and mode arguments always use UIDs, never nicks.
 | `SVC <sid> <name> <type> :<info>` | an RFC 2812 service with distribution `*` registered on server `sid`; accepted only from the link routing `sid`, refused (not forwarded) if the name is taken. Burst after users. Added in 1.4 — older peers ignore the verb |
 | `SVCQUIT <name>` | the service left; a netsplit forgets every service behind the split |
 
+### Accounts
+
+| Frame | Meaning |
+| --- | --- |
+| `SACCT <account> <updated_ms> :<fields>` | a self-registered account was created or changed; `fields` is a `key=value;…` list (IRCv3 tag escaping) carrying the Argon2id hash, SCRAM credential, certificate fingerprints, e-mail, verification state and pending code *hash*. Last writer wins by `updated_ms`; config-seeded accounts are never overwritten. Burst to every new peer. Added in 1.4 |
+| `SACCTDEL <account> <updated_ms>` | the account was dropped; ignored if the receiver holds a newer copy. Every server deletes its own channel registrations, read markers and DM history for it and logs out its local sessions |
+
 ### Nick holds
 
 | Frame | Meaning |

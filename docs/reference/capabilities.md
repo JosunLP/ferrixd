@@ -41,7 +41,7 @@ notes:
 | `draft/chathistory` | draft | server-side history replay — [reference](/reference/chathistory) |
 | `draft/metadata-2` | draft | key-value metadata on users and channels via `METADATA`, incl. `SUB`/`UNSUB`/`SUBS` subscriptions and push notifications when a subscribed key changes |
 | `draft/multiline` | draft | multi-line messages in a batch; the cap's value carries the limits (`max-bytes=4096,max-lines=100`), which are enforced (`FAIL BATCH MULTILINE_MAX_LINES/MULTILINE_MAX_BYTES`). Capable recipients receive a real batch; everyone else gets the lines as individual messages (the spec's fallback) |
-| `draft/account-registration` | draft | account self-registration via `REGISTER` |
+| `draft/account-registration` | draft | account self-registration via `REGISTER` / `VERIFY`; value `before-connect,custom-account-name`, plus `email-required` when `[account_registration] verification` is on |
 | `draft/read-marker` | draft | per-account read markers via `MARKREAD`, synced across a user's connections |
 | `draft/event-playback` | draft | `CHATHISTORY` also replays JOIN/PART/QUIT/NICK/KICK/TOPIC/MODE events |
 | `draft/message-redaction` | draft | delete sent messages from history via `REDACT` (author or channel op), federated over S2S |

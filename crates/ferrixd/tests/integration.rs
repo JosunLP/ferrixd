@@ -2817,3 +2817,128 @@ async fn dnsbl_rejects_listed_addresses_and_marks_others() {
         1
     );
 }
+
+// ---------------------------------------------------------------------------
+// Account self-service (#39) and e-mail verification (#38)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn self_service_password_cert_email_and_drop() {
+    let ctx = test_context_with_account("configured", "seedpw");
+    let mut a = Conn::spawn(ctx.clone(), 9940);
+    a.register_caps("alice", "standard-replies").await;
+    a.send("REGISTER * * pw1").await;
+    a.expect("REGISTER SUCCESS alice").await;
+
+    a.send("ACCOUNT PASSWORD wrong pw2").await;
+    a.expect("INVALID_PASSWORD").await;
+    a.send("ACCOUNT PASSWORD pw1 pw2").await;
+    a.expect("PASSWORD_CHANGED").await;
+
+    // The new password works for SASL, the old one no longer does.
+    let mut b = Conn::spawn(ctx.clone(), 9941);
+    b.send("CAP REQ :sasl").await;
+    b.expect("ACK").await;
+    b.send("AUTHENTICATE PLAIN").await;
+    b.expect("AUTHENTICATE +").await;
+    b.send(&format!("AUTHENTICATE {}", plain_payload("alice", "pw1")))
+        .await;
+    b.expect("904").await;
+    let mut c = Conn::spawn(ctx.clone(), 9942);
+    sasl_register(&mut c, "alice", "pw2", "alice2").await;
+
+    let fp = "ab".repeat(32);
+    a.send(&format!("ACCOUNT CERT ADD {fp}")).await;
+    a.expect("CERT_ADDED").await;
+    a.send("ACCOUNT CERT LIST").await;
+    let list = a.expect("CERT_END").await;
+    assert!(list.contains(&fp), "{list}");
+    a.send("ACCOUNT CERT ADD xyz").await;
+    a.expect("INVALID_CERT").await;
+
+    a.send("ACCOUNT EMAIL alice@example.test").await;
+    a.expect("EMAIL_CHANGED").await;
+    a.send("ACCOUNT INFO").await;
+    let info = a.expect("certfp").await;
+    assert!(info.contains("alice@example.test"), "{info}");
+    assert!(info.contains("self-registered"), "{info}");
+
+    // Config-seeded accounts are read-only from IRC.
+    let mut d = Conn::spawn(ctx.clone(), 9943);
+    sasl_register(&mut d, "configured", "seedpw", "cfg").await;
+    d.send("ACCOUNT PASSWORD seedpw new").await;
+    d.expect("ACCOUNT_READONLY").await;
+
+    a.send("ACCOUNT DROP nope").await;
+    a.expect("INVALID_PASSWORD").await;
+    a.send("ACCOUNT DROP pw2").await;
+    a.expect("DROPPED").await;
+    a.expect("901").await;
+    // The other session logged in to the account is logged out too.
+    c.expect("901").await;
+    assert!(!ctx.server.accounts.exists("alice"));
+    // ... and the name is free again.
+    a.send("REGISTER * * pw3").await;
+    a.expect("REGISTER SUCCESS alice").await;
+}
+
+#[tokio::test]
+async fn registration_requires_email_verification_when_configured() {
+    let ctx = test_context();
+    let out = std::env::temp_dir().join(format!("ferrixd-code-{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&out);
+    ctx.server
+        .registration
+        .set_config(ferrixd::config::RegistrationConfig {
+            verification: ferrixd::config::VerificationMode::Command,
+            command: vec![
+                "/bin/sh".to_owned(),
+                "-c".to_owned(),
+                format!("printf %s \"$FERRIXD_CODE\" > {}", out.display()),
+            ],
+            ..Default::default()
+        });
+
+    let mut c = Conn::spawn(ctx.clone(), 9944);
+    c.send("CAP LS 302").await;
+    let ls = c.expect("CAP * LS").await;
+    assert!(ls.contains("email-required"), "{ls}");
+    c.send("CAP REQ :standard-replies sasl").await;
+    c.expect("ACK").await;
+    // Before registration completes (`before-connect`).
+    c.send("REGISTER bob * pw").await;
+    c.expect("INVALID_EMAIL").await;
+    c.send("REGISTER bob bob@example.test pw").await;
+    c.expect("VERIFICATION_REQUIRED bob").await;
+
+    // Unverified: SASL refuses the account.
+    c.send("AUTHENTICATE PLAIN").await;
+    c.expect("AUTHENTICATE +").await;
+    c.send(&format!("AUTHENTICATE {}", plain_payload("bob", "pw")))
+        .await;
+    c.expect("904").await;
+
+    let mut code = String::new();
+    for _ in 0..50 {
+        if let Ok(text) = std::fs::read_to_string(&out)
+            && !text.is_empty()
+        {
+            code = text;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(code.len(), 8, "code was not delivered");
+    c.send("VERIFY bob WRONGCODE").await;
+    c.expect("INVALID_CODE").await;
+    c.send(&format!("VERIFY bob {}", code.to_lowercase())).await;
+    c.expect("VERIFY SUCCESS bob").await;
+    c.send("NICK bob").await;
+    c.send("USER bob 0 * :bob").await;
+    c.send("CAP END").await;
+    c.expect("001").await;
+    c.send("WHOIS bob").await;
+    let whois = c.expect("318").await;
+    assert!(whois.contains("330 bob bob bob"), "{whois}");
+    let _ = std::fs::remove_file(&out);
+}

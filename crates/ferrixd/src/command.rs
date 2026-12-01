@@ -33,6 +33,7 @@ use crate::session::{MultilineBatch, Session};
 use crate::state::{self, ChannelEntry, ClientEntry, Member, MemberPrefix, Topic, now_unix};
 use crate::wire::Line;
 
+mod accounts;
 mod rfc2812;
 
 /// Uppercase a short ASCII command verb into a stack buffer, avoiding a heap
@@ -76,6 +77,8 @@ pub fn metric_label(msg: &Message<'_>) -> &'static str {
         "AWAY" => "AWAY",
         "BATCH" => "BATCH",
         "REGISTER" => "REGISTER",
+        "VERIFY" => "VERIFY",
+        "ACCOUNT" => "ACCOUNT",
         "JOIN" => "JOIN",
         "PART" => "PART",
         "PRIVMSG" => "PRIVMSG",
@@ -174,6 +177,10 @@ pub fn dispatch(session: &mut Session, msg: &Message<'_>) {
         Some("QUIT") => return session.cmd_quit(params),
         // RFC 2812 service registration (instead of NICK/USER).
         Some("SERVICE") => return session.cmd_service(params),
+        // draft/account-registration advertises `before-connect`: account
+        // registration and verification work during the handshake.
+        Some("REGISTER") => return session.cmd_register(params),
+        Some("VERIFY") => return session.cmd_verify(params),
         // draft/pre-away: a client that negotiated the cap may set its AWAY
         // status before registration completes (bouncers/multi-connection).
         Some("AWAY") if session.entry.caps().has(Cap::PreAway) => {
@@ -204,7 +211,7 @@ pub fn dispatch(session: &mut Session, msg: &Message<'_>) {
 
     match upper {
         Some("BATCH") => session.cmd_batch(params),
-        Some("REGISTER") => session.cmd_register(params),
+        Some("ACCOUNT") => session.cmd_account(params),
         Some("JOIN") => session.cmd_join(params),
         Some("PART") => session.cmd_part(params),
         // Client-only tags ride along with the message across servers, so they
@@ -495,6 +502,20 @@ static HELP_TOPICS: &[(&str, &[&str])] = &[
         &[
             "REGISTER <account|#chan> ...",
             "Register an account or channel.",
+        ],
+    ),
+    (
+        "VERIFY",
+        &[
+            "VERIFY <account> <code>",
+            "Confirm a registration or e-mail change with the code you were sent.",
+        ],
+    ),
+    (
+        "ACCOUNT",
+        &[
+            "ACCOUNT INFO|PASSWORD|CERT|EMAIL|DROP …",
+            "Manage your account: PASSWORD <old> <new>, CERT ADD [fp]|DEL <fp>|LIST, EMAIL <addr|*>, DROP <password>. Operators: ACCOUNT SET <account> …",
         ],
     ),
     (
@@ -939,7 +960,10 @@ impl Session {
                         .command("CAP")
                         .param(&target)
                         .param("LS")
-                        .trailing(&cap::ls_line(sts.as_deref())),
+                        .trailing(&cap::ls_line(
+                            sts.as_deref(),
+                            self.server.registration.email_required(),
+                        )),
                 );
             }
             "LIST" => {
@@ -1244,58 +1268,7 @@ impl Session {
             return;
         }
 
-        // REGISTER <account|*> <email> <password>
-        let Some(&account) = params.first() else {
-            self.fail("REGISTER", "NEED_MORE_PARAMS", &[], "Not enough parameters");
-            return;
-        };
-        let Some(&password) = params.get(2) else {
-            self.fail("REGISTER", "NEED_MORE_PARAMS", &[], "Not enough parameters");
-            return;
-        };
-        let name = if account == "*" {
-            self.entry.nick()
-        } else {
-            account.to_owned()
-        };
-        if !casemap::is_valid_nick(&name) {
-            self.fail(
-                "REGISTER",
-                "BAD_ACCOUNT_NAME",
-                &[&name],
-                "Invalid account name",
-            );
-            return;
-        }
-        if self.server.accounts.exists(&name) {
-            self.fail(
-                "REGISTER",
-                "ACCOUNT_EXISTS",
-                &[&name],
-                "Account already exists",
-            );
-            return;
-        }
-        if self.server.accounts.set_password(&name, password).is_err() {
-            self.fail(
-                "REGISTER",
-                "TEMPORARILY_UNAVAILABLE",
-                &[&name],
-                "Registration failed",
-            );
-            return;
-        }
-        // Persist the new account so it survives a restart and REHASH.
-        self.server.persist_account(&name);
-        self.entry.data.lock().account = Some(name.clone());
-        self.announce_account(Some(&name));
-        self.send(
-            Line::server(self.server_name())
-                .command("REGISTER")
-                .param("SUCCESS")
-                .param(&name)
-                .trailing("Account registered and logged in"),
-        );
+        self.register_account(params);
     }
 
     /// `REGISTER <#channel>` — register the channel to the caller's account.

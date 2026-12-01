@@ -196,6 +196,9 @@ pub async fn serve<S>(
             // A server-forced nick change (nick reservation), applied here so
             // it runs through this session's ordinary NICK path.
             () = entry.nudge.notified() => {
+                if entry.take_forced_logout() {
+                    session.apply_forced_logout();
+                }
                 if let Some(forced) = entry.take_forced_nick() {
                     session.apply_forced_nick(forced);
                 }

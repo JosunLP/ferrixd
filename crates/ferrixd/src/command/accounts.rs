@@ -1,0 +1,735 @@
+//! Account registration and self-service: `REGISTER` (with optional e-mail
+//! verification), `VERIFY`, and the `ACCOUNT` command.
+//!
+//! Only *self-managed* accounts (created with `REGISTER`) can be changed from
+//! IRC; config-seeded accounts stay read-only (`ACCOUNT_READONLY`). Every
+//! change is persisted and synced to linked servers (`SACCT`), so it takes
+//! effect network-wide. Operators manage other accounts with `ACCOUNT SET`.
+
+use super::*;
+use crate::account::{MAX_FINGERPRINTS, PendingVerification};
+use crate::verify::{self, CodeMessage};
+
+/// Failed `VERIFY` attempts a connection may make before it is refused.
+const MAX_VERIFY_FAILURES: u8 = 5;
+
+impl Session {
+    /// `REGISTER <account|*> <email|*> <password>` (draft/account-registration).
+    pub(super) fn register_account(&mut self, params: &[&str]) {
+        let (Some(&account), Some(&email), Some(&password)) =
+            (params.first(), params.get(1), params.get(2))
+        else {
+            self.fail("REGISTER", "NEED_MORE_PARAMS", &[], "Not enough parameters");
+            return;
+        };
+        if self.account().is_some() {
+            self.fail(
+                "REGISTER",
+                "ALREADY_AUTHENTICATED",
+                &[account],
+                "You are already logged in",
+            );
+            return;
+        }
+        let name = if account == "*" {
+            self.entry.nick()
+        } else {
+            account.to_owned()
+        };
+        if !casemap::is_valid_nick(&name) {
+            self.fail(
+                "REGISTER",
+                "BAD_ACCOUNT_NAME",
+                &[&name],
+                "Invalid account name",
+            );
+            return;
+        }
+        let email = (email != "*").then(|| email.to_owned());
+        let policy = self.server.registration.config();
+        let verifying = self.server.registration.email_required();
+        match &email {
+            Some(addr) if !verify::plausible_email(addr) => {
+                self.fail(
+                    "REGISTER",
+                    "INVALID_EMAIL",
+                    &[&name],
+                    "Invalid e-mail address",
+                );
+                return;
+            }
+            None if verifying => {
+                self.fail(
+                    "REGISTER",
+                    "INVALID_EMAIL",
+                    &[&name],
+                    "An e-mail address is required",
+                );
+                return;
+            }
+            _ => {}
+        }
+        if self.server.accounts.exists(&name) {
+            self.fail(
+                "REGISTER",
+                "ACCOUNT_EXISTS",
+                &[&name],
+                "Account already exists",
+            );
+            return;
+        }
+        if !self.server.registration.allow(self.peer.ip()) {
+            self.fail(
+                "REGISTER",
+                "TEMPORARILY_UNAVAILABLE",
+                &[&name],
+                "Too many registrations from your address; try again later",
+            );
+            return;
+        }
+
+        let code = if verifying {
+            match verify::new_code(policy.code_length) {
+                Ok(code) => Some(code),
+                Err(_) => {
+                    self.fail(
+                        "REGISTER",
+                        "TEMPORARILY_UNAVAILABLE",
+                        &[&name],
+                        "Registration failed",
+                    );
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let pending = code.as_ref().map(|code| PendingVerification {
+            code_hash: verify::hash_code(code),
+            expires_ms: state::now_millis()
+                .saturating_add(policy.code_ttl_secs.saturating_mul(1000)),
+            new_email: None,
+        });
+        if self
+            .server
+            .accounts
+            .register(&name, password, email.clone(), pending)
+            .is_err()
+        {
+            self.fail(
+                "REGISTER",
+                "TEMPORARILY_UNAVAILABLE",
+                &[&name],
+                "Registration failed",
+            );
+            return;
+        }
+        // Persist and announce to the network (an unverified account is
+        // synced too, so VERIFY works on any server).
+        self.server.sync_account(&name);
+        tracing::info!(
+            event = "account.registered",
+            peer = %self.peer,
+            account = %name,
+            verified = code.is_none(),
+            "account registered"
+        );
+
+        match (code, email) {
+            (Some(code), Some(email)) => {
+                self.send(
+                    Line::server(self.server_name())
+                        .command("REGISTER")
+                        .param("VERIFICATION_REQUIRED")
+                        .param(&name)
+                        .trailing(&format!(
+                            "Account created; a verification code was sent to {email}"
+                        )),
+                );
+                self.spawn_code_delivery(&name, &email, code, true);
+            }
+            _ => {
+                self.entry.data.lock().account = Some(name.clone());
+                self.announce_account(Some(&name));
+                self.send(
+                    Line::server(self.server_name())
+                        .command("REGISTER")
+                        .param("SUCCESS")
+                        .param(&name)
+                        .trailing("Account registered and logged in"),
+                );
+            }
+        }
+    }
+
+    /// Send `code` to `email` in the background. If delivery fails the user
+    /// is told; a fresh registration is then rolled back so the name is free
+    /// again.
+    fn spawn_code_delivery(&self, account: &str, email: &str, code: String, rollback: bool) {
+        let server = self.server.clone();
+        let entry = self.entry.clone();
+        let policy = server.registration.config();
+        let message = CodeMessage {
+            network: server.info.network.clone(),
+            account: account.to_owned(),
+            email: email.to_owned(),
+            code,
+        };
+        tokio::spawn(async move {
+            if let Err(err) = verify::deliver(&policy, &message).await {
+                tracing::warn!(
+                    event = "account.verification_failed",
+                    account = %message.account,
+                    %err,
+                    "verification code delivery failed"
+                );
+                if rollback {
+                    server.drop_account(&message.account, None, true);
+                }
+                entry.send_line(
+                    Line::server(&server.info.name)
+                        .command("NOTICE")
+                        .param(&entry.nick())
+                        .trailing(&format!(
+                            "Could not send the verification code for {}; please try again later",
+                            message.account
+                        )),
+                );
+            }
+        });
+    }
+
+    /// `VERIFY <account> <code>` — complete a registration (and log in) or
+    /// confirm an `ACCOUNT EMAIL` change.
+    pub(super) fn cmd_verify(&mut self, params: &[&str]) {
+        let (Some(&account), Some(&code)) = (params.first(), params.get(1)) else {
+            self.fail("VERIFY", "NEED_MORE_PARAMS", &[], "Not enough parameters");
+            return;
+        };
+        if self.verify_failures >= MAX_VERIFY_FAILURES {
+            self.fail(
+                "VERIFY",
+                "TEMPORARILY_UNAVAILABLE",
+                &[account],
+                "Too many failed attempts",
+            );
+            return;
+        }
+        let pending = self
+            .server
+            .accounts
+            .record(account)
+            .and_then(|r| r.pending.clone());
+        let valid = pending.as_ref().is_some_and(|p| {
+            p.expires_ms > state::now_millis() && verify::code_matches(code, &p.code_hash)
+        });
+        if !valid {
+            self.verify_failures += 1;
+            self.fail(
+                "VERIFY",
+                "INVALID_CODE",
+                &[account],
+                "Invalid or expired verification code",
+            );
+            return;
+        }
+        let new_email = pending.and_then(|p| p.new_email);
+        let registration = new_email.is_none();
+        self.server.accounts.update_managed(account, |r| {
+            r.verified = true;
+            r.pending = None;
+            if let Some(email) = new_email {
+                r.email = Some(email);
+            }
+        });
+        let shown = self
+            .server
+            .accounts
+            .info(account)
+            .map_or_else(|| account.to_owned(), |i| i.display);
+        self.server.sync_account(&shown);
+        tracing::info!(event = "account.verified", account = %shown, "account verified");
+        if registration && self.account().is_none() {
+            self.entry.data.lock().account = Some(shown.clone());
+            self.announce_account(Some(&shown));
+            self.send(
+                Line::server(self.server_name())
+                    .command("VERIFY")
+                    .param("SUCCESS")
+                    .param(&shown)
+                    .trailing("Account verified and logged in"),
+            );
+        } else {
+            self.send(
+                Line::server(self.server_name())
+                    .command("VERIFY")
+                    .param("SUCCESS")
+                    .param(&shown)
+                    .trailing("Verified"),
+            );
+        }
+    }
+
+    /// Log this client out because its account was dropped or replaced
+    /// (see [`state::ClientEntry::force_logout`]).
+    pub(crate) fn apply_forced_logout(&mut self) {
+        if self.account().is_none() {
+            return;
+        }
+        self.entry.data.lock().account = None;
+        self.announce_account(None);
+        let (nick, user, host) = self.identity();
+        self.numeric(
+            RPL_LOGGEDOUT,
+            &[&format!("{nick}!{user}@{host}")],
+            Some("You are now logged out"),
+        );
+    }
+
+    /// `ACCOUNT <subcommand> …` — self-service account management.
+    pub(super) fn cmd_account(&mut self, params: &[&str]) {
+        let Some(&sub) = params.first() else {
+            self.fail("ACCOUNT", "NEED_MORE_PARAMS", &[], "Not enough parameters");
+            return;
+        };
+        let sub = sub.to_ascii_uppercase();
+        if sub == "SET" {
+            return self.account_set(&params[1..]);
+        }
+        if sub == "INFO" {
+            return self.account_info(params.get(1).copied());
+        }
+        let Some(account) = self.account() else {
+            self.fail(
+                "ACCOUNT",
+                "ACCOUNT_REQUIRED",
+                &[&sub],
+                "You must be logged in",
+            );
+            return;
+        };
+        if !self.server.accounts.is_managed(&account) {
+            self.fail(
+                "ACCOUNT",
+                "ACCOUNT_READONLY",
+                &[&account],
+                "This account is defined in the server configuration",
+            );
+            return;
+        }
+        let args = &params[1..];
+        match sub.as_str() {
+            "PASSWORD" => {
+                let (Some(&old), Some(&new)) = (args.first(), args.get(1)) else {
+                    self.fail(
+                        "ACCOUNT",
+                        "NEED_MORE_PARAMS",
+                        &[&sub],
+                        "Usage: ACCOUNT PASSWORD <old> <new>",
+                    );
+                    return;
+                };
+                if self.server.accounts.verify_password(&account, old).is_err() {
+                    self.fail("ACCOUNT", "INVALID_PASSWORD", &[&account], "Wrong password");
+                    return;
+                }
+                self.account_set_password(&account, new);
+            }
+            "CERT" => self.account_cert(&account, args),
+            "EMAIL" => {
+                let Some(&addr) = args.first() else {
+                    self.fail(
+                        "ACCOUNT",
+                        "NEED_MORE_PARAMS",
+                        &[&sub],
+                        "Usage: ACCOUNT EMAIL <address|*>",
+                    );
+                    return;
+                };
+                self.account_email(&account, addr, true);
+            }
+            "DROP" => {
+                let Some(&password) = args.first() else {
+                    self.fail(
+                        "ACCOUNT",
+                        "NEED_MORE_PARAMS",
+                        &[&sub],
+                        "Usage: ACCOUNT DROP <password>",
+                    );
+                    return;
+                };
+                if self
+                    .server
+                    .accounts
+                    .verify_password(&account, password)
+                    .is_err()
+                {
+                    self.fail("ACCOUNT", "INVALID_PASSWORD", &[&account], "Wrong password");
+                    return;
+                }
+                self.account_drop(&account);
+            }
+            _ => self.fail(
+                "ACCOUNT",
+                "UNKNOWN_SUBCOMMAND",
+                &[&sub],
+                "Unknown subcommand (INFO, PASSWORD, CERT, EMAIL, DROP, SET)",
+            ),
+        }
+    }
+
+    /// `ACCOUNT SET <account> PASSWORD|EMAIL|CERT|DROP|VERIFY …` — the
+    /// operator equivalents, no old password needed.
+    fn account_set(&mut self, args: &[&str]) {
+        if !self.require_oper() {
+            return;
+        }
+        let (Some(&account), Some(&what)) = (args.first(), args.get(1)) else {
+            self.fail(
+                "ACCOUNT",
+                "NEED_MORE_PARAMS",
+                &["SET"],
+                "Usage: ACCOUNT SET <account> <PASSWORD|EMAIL|CERT|DROP|VERIFY> …",
+            );
+            return;
+        };
+        let Some(info) = self.server.accounts.info(account) else {
+            self.fail("ACCOUNT", "NO_SUCH_ACCOUNT", &[account], "No such account");
+            return;
+        };
+        if !info.managed {
+            self.fail(
+                "ACCOUNT",
+                "ACCOUNT_READONLY",
+                &[&info.display],
+                "This account is defined in the server configuration",
+            );
+            return;
+        }
+        let rest = &args[2..];
+        let oper = self.entry.nick();
+        tracing::info!(event = "account.oper_change", %oper, account = %info.display, change = %what, "operator account change");
+        match what.to_ascii_uppercase().as_str() {
+            "PASSWORD" => match rest.first() {
+                Some(&new) => self.account_set_password(&info.display, new),
+                None => self.need_more_params("ACCOUNT"),
+            },
+            "EMAIL" => match rest.first() {
+                Some(&addr) => self.account_email(&info.display, addr, false),
+                None => self.need_more_params("ACCOUNT"),
+            },
+            "CERT" => self.account_cert(&info.display, rest),
+            "DROP" => self.account_drop(&info.display),
+            "VERIFY" => {
+                self.server.accounts.update_managed(&info.display, |r| {
+                    r.verified = true;
+                    if let Some(p) = r.pending.take()
+                        && let Some(email) = p.new_email
+                    {
+                        r.email = Some(email);
+                    }
+                });
+                self.server.sync_account(&info.display);
+                self.note(
+                    "ACCOUNT",
+                    "VERIFIED",
+                    &[&info.display],
+                    "Account marked verified",
+                );
+            }
+            other => self.fail(
+                "ACCOUNT",
+                "UNKNOWN_SUBCOMMAND",
+                &[other],
+                "Unknown subcommand (PASSWORD, EMAIL, CERT, DROP, VERIFY)",
+            ),
+        }
+    }
+
+    /// `ACCOUNT INFO [account]` — your own account, or (operators) anyone's.
+    fn account_info(&self, target: Option<&str>) {
+        let own = self.account();
+        let name = match (target, &own) {
+            (Some(t), Some(o)) if self.server.fold(t) == self.server.fold(o) => o.clone(),
+            (Some(t), _) => {
+                if !self.require_oper() {
+                    return;
+                }
+                t.to_owned()
+            }
+            (None, Some(o)) => o.clone(),
+            (None, None) => {
+                self.fail(
+                    "ACCOUNT",
+                    "ACCOUNT_REQUIRED",
+                    &["INFO"],
+                    "You must be logged in",
+                );
+                return;
+            }
+        };
+        let Some(info) = self.server.accounts.info(&name) else {
+            self.fail("ACCOUNT", "NO_SUCH_ACCOUNT", &[&name], "No such account");
+            return;
+        };
+        let kind = if info.managed {
+            "self-registered"
+        } else {
+            "configured"
+        };
+        self.note("ACCOUNT", "INFO", &[&info.display, "type"], kind);
+        if info.created_ms > 0 {
+            let created = state::format_server_time(info.created_ms);
+            self.note("ACCOUNT", "INFO", &[&info.display, "registered"], &created);
+        }
+        let email = match &info.email {
+            Some(e) if info.verified => e.clone(),
+            Some(e) => format!("{e} (unverified)"),
+            None => "-".to_owned(),
+        };
+        self.note("ACCOUNT", "INFO", &[&info.display, "email"], &email);
+        for fp in &info.fingerprints {
+            self.note("ACCOUNT", "INFO", &[&info.display, "certfp"], fp);
+        }
+    }
+
+    fn account_set_password(&mut self, account: &str, new: &str) {
+        if new.is_empty() || new.len() > 512 {
+            self.fail(
+                "ACCOUNT",
+                "WEAK_PASSWORD",
+                &[account],
+                "Unacceptable password",
+            );
+            return;
+        }
+        if self.server.accounts.change_password(account, new).is_err() {
+            self.fail(
+                "ACCOUNT",
+                "TEMPORARILY_UNAVAILABLE",
+                &[account],
+                "Password change failed",
+            );
+            return;
+        }
+        self.server.sync_account(account);
+        self.note(
+            "ACCOUNT",
+            "PASSWORD_CHANGED",
+            &[account],
+            "Password changed",
+        );
+    }
+
+    /// `CERT ADD [fp]` / `CERT DEL <fp>` / `CERT LIST` for `account`.
+    fn account_cert(&mut self, account: &str, args: &[&str]) {
+        let action = args.first().map(|a| a.to_ascii_uppercase());
+        match action.as_deref() {
+            Some("LIST") | None => {
+                let fps = self
+                    .server
+                    .accounts
+                    .info(account)
+                    .map(|i| i.fingerprints)
+                    .unwrap_or_default();
+                for fp in &fps {
+                    self.note("ACCOUNT", "CERT", &[account], fp);
+                }
+                self.note(
+                    "ACCOUNT",
+                    "CERT_END",
+                    &[account],
+                    &format!("{} certificate fingerprint(s)", fps.len()),
+                );
+            }
+            Some("ADD") => {
+                let Some(fp) = args
+                    .get(1)
+                    .map(|f| f.to_ascii_lowercase().replace(':', ""))
+                    .or_else(|| self.cert_fp.clone())
+                else {
+                    self.fail(
+                        "ACCOUNT",
+                        "NO_CERTIFICATE",
+                        &[account],
+                        "Connect with a TLS client certificate or name a fingerprint",
+                    );
+                    return;
+                };
+                if fp.len() != 64 || !fp.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    self.fail(
+                        "ACCOUNT",
+                        "INVALID_CERT",
+                        &[&fp],
+                        "Not a SHA-256 fingerprint",
+                    );
+                    return;
+                }
+                if let Some(owner) = self.server.accounts.fingerprint_owner(&fp) {
+                    let mine = self.server.fold(&owner) == self.server.fold(account);
+                    self.fail(
+                        "ACCOUNT",
+                        "CERT_IN_USE",
+                        &[&fp],
+                        if mine {
+                            "Already registered to this account"
+                        } else {
+                            "Registered to another account"
+                        },
+                    );
+                    return;
+                }
+                let mut full = false;
+                self.server.accounts.update_managed(account, |r| {
+                    if r.fingerprints.len() >= MAX_FINGERPRINTS {
+                        full = true;
+                    } else {
+                        r.fingerprints.push(fp.clone());
+                    }
+                });
+                if full {
+                    self.fail(
+                        "ACCOUNT",
+                        "TOO_MANY_CERTS",
+                        &[account],
+                        &format!("At most {MAX_FINGERPRINTS} certificates per account"),
+                    );
+                    return;
+                }
+                self.server.sync_account(account);
+                self.note(
+                    "ACCOUNT",
+                    "CERT_ADDED",
+                    &[account, &fp],
+                    "Certificate added (SASL EXTERNAL)",
+                );
+            }
+            Some("DEL") => {
+                let Some(fp) = args.get(1).map(|f| f.to_ascii_lowercase().replace(':', "")) else {
+                    self.fail(
+                        "ACCOUNT",
+                        "NEED_MORE_PARAMS",
+                        &["CERT"],
+                        "Usage: ACCOUNT CERT DEL <fingerprint>",
+                    );
+                    return;
+                };
+                let mut found = false;
+                self.server.accounts.update_managed(account, |r| {
+                    let before = r.fingerprints.len();
+                    r.fingerprints.retain(|f| *f != fp);
+                    found = r.fingerprints.len() != before;
+                });
+                if !found {
+                    self.fail(
+                        "ACCOUNT",
+                        "NO_SUCH_CERT",
+                        &[&fp],
+                        "No such certificate on this account",
+                    );
+                    return;
+                }
+                self.server.sync_account(account);
+                self.note(
+                    "ACCOUNT",
+                    "CERT_REMOVED",
+                    &[account, &fp],
+                    "Certificate removed",
+                );
+            }
+            Some(other) => self.fail(
+                "ACCOUNT",
+                "UNKNOWN_SUBCOMMAND",
+                &[other],
+                "Usage: ACCOUNT CERT ADD [fp] | DEL <fp> | LIST",
+            ),
+        }
+    }
+
+    /// Set (or with `*` clear) an account's e-mail. With verification on and
+    /// `verify` set, the new address only takes effect after `VERIFY`.
+    fn account_email(&mut self, account: &str, addr: &str, verify_it: bool) {
+        if addr == "*" {
+            self.server
+                .accounts
+                .update_managed(account, |r| r.email = None);
+            self.server.sync_account(account);
+            self.note(
+                "ACCOUNT",
+                "EMAIL_CHANGED",
+                &[account],
+                "E-mail address removed",
+            );
+            return;
+        }
+        if !verify::plausible_email(addr) {
+            self.fail(
+                "ACCOUNT",
+                "INVALID_EMAIL",
+                &[addr],
+                "Invalid e-mail address",
+            );
+            return;
+        }
+        if verify_it && self.server.registration.email_required() {
+            let policy = self.server.registration.config();
+            let Ok(code) = verify::new_code(policy.code_length) else {
+                self.fail(
+                    "ACCOUNT",
+                    "TEMPORARILY_UNAVAILABLE",
+                    &[account],
+                    "Please try again later",
+                );
+                return;
+            };
+            let pending = PendingVerification {
+                code_hash: verify::hash_code(&code),
+                expires_ms: state::now_millis()
+                    .saturating_add(policy.code_ttl_secs.saturating_mul(1000)),
+                new_email: Some(addr.to_owned()),
+            };
+            self.server
+                .accounts
+                .update_managed(account, |r| r.pending = Some(pending));
+            self.server.sync_account(account);
+            self.note(
+                "ACCOUNT",
+                "VERIFICATION_REQUIRED",
+                &[account],
+                &format!(
+                    "A verification code was sent to {addr}; confirm with VERIFY {account} <code>"
+                ),
+            );
+            self.spawn_code_delivery(account, addr, code, false);
+            return;
+        }
+        self.server
+            .accounts
+            .update_managed(account, |r| r.email = Some(addr.to_owned()));
+        self.server.sync_account(account);
+        self.note(
+            "ACCOUNT",
+            "EMAIL_CHANGED",
+            &[account],
+            "E-mail address changed",
+        );
+    }
+
+    fn account_drop(&mut self, account: &str) {
+        if !self.server.drop_account(account, None, true) {
+            self.fail(
+                "ACCOUNT",
+                "TEMPORARILY_UNAVAILABLE",
+                &[account],
+                "Could not delete the account",
+            );
+            return;
+        }
+        self.note(
+            "ACCOUNT",
+            "DROPPED",
+            &[account],
+            "Account deleted, with its channel registrations, read markers and direct messages",
+        );
+    }
+}

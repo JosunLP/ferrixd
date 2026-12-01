@@ -19,6 +19,9 @@ use crate::scram::{self, ScramCreds};
 /// PBKDF2 iterations for SCRAM credential derivation.
 const SCRAM_ITERATIONS: u32 = 4096;
 
+/// Most client-certificate fingerprints one account may register itself.
+pub const MAX_FINGERPRINTS: usize = 16;
+
 /// One account's stored credentials.
 #[derive(Debug, Clone)]
 struct Account {
@@ -30,6 +33,204 @@ struct Account {
     scram: Option<ScramCreds>,
     /// SHA-256 certificate fingerprints (lowercase hex) permitted for EXTERNAL.
     fingerprints: Vec<String>,
+    /// Self-managed (created by `REGISTER`, synced over S2S, changeable with
+    /// `ACCOUNT`) rather than seeded from the config, which stays read-only
+    /// from IRC.
+    managed: bool,
+    /// Contact address, if one was given.
+    email: Option<String>,
+    /// Whether the account may log in. `false` only while a `REGISTER` waits
+    /// for its `VERIFY`.
+    verified: bool,
+    /// An outstanding verification code.
+    pending: Option<PendingVerification>,
+    /// Creation time (epoch ms).
+    created_ms: u64,
+    /// Last change (epoch ms) — the S2S sync's last-writer-wins clock.
+    updated_ms: u64,
+}
+
+impl Account {
+    fn seeded(display: &str) -> Self {
+        Self {
+            display: display.to_owned(),
+            password_hash: None,
+            scram: None,
+            fingerprints: Vec::new(),
+            managed: false,
+            email: None,
+            verified: true,
+            pending: None,
+            created_ms: 0,
+            updated_ms: 0,
+        }
+    }
+
+    fn to_record(&self) -> AccountRecord {
+        AccountRecord {
+            display: self.display.clone(),
+            password_hash: self.password_hash.clone(),
+            scram: self.scram.clone(),
+            fingerprints: self.fingerprints.clone(),
+            email: self.email.clone(),
+            verified: self.verified,
+            pending: self.pending.clone(),
+            created_ms: self.created_ms,
+            updated_ms: self.updated_ms,
+        }
+    }
+
+    fn from_record(record: AccountRecord) -> Self {
+        Self {
+            display: record.display,
+            password_hash: record.password_hash,
+            scram: record.scram,
+            fingerprints: record.fingerprints,
+            managed: true,
+            email: record.email,
+            verified: record.verified,
+            pending: record.pending,
+            created_ms: record.created_ms,
+            updated_ms: record.updated_ms,
+        }
+    }
+}
+
+/// An outstanding e-mail verification (`VERIFY`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingVerification {
+    /// SHA-256 (hex) of the code — the code itself is never stored.
+    pub code_hash: String,
+    /// When the code (and, for a fresh registration, the account) lapses.
+    pub expires_ms: u64,
+    /// For an `ACCOUNT EMAIL` change: the address that becomes the account's
+    /// once verified. `None` for a registration.
+    pub new_email: Option<String>,
+}
+
+/// The portable form of a self-managed account: what persistence stores and
+/// what the S2S account sync carries.
+#[derive(Debug, Clone)]
+pub struct AccountRecord {
+    /// Display name.
+    pub display: String,
+    /// Argon2id PHC hash.
+    pub password_hash: Option<String>,
+    /// SCRAM-SHA-256 credentials.
+    pub scram: Option<ScramCreds>,
+    /// Client-certificate fingerprints for SASL EXTERNAL (lowercase hex).
+    pub fingerprints: Vec<String>,
+    /// Contact address.
+    pub email: Option<String>,
+    /// Whether the account may log in.
+    pub verified: bool,
+    /// Outstanding verification.
+    pub pending: Option<PendingVerification>,
+    /// Creation time (epoch ms).
+    pub created_ms: u64,
+    /// Last change (epoch ms).
+    pub updated_ms: u64,
+}
+
+impl AccountRecord {
+    /// Serialise everything but the name and clock as an IRCv3-tag-style
+    /// `key=value;…` list (values escaped) — the `SACCT` payload. Unknown
+    /// keys are ignored on decode, so the record can grow compatibly.
+    #[must_use]
+    pub fn encode_fields(&self) -> String {
+        use ferrix_protocol::tags::escape_value;
+        let mut parts: Vec<String> = Vec::new();
+        let mut push = |key: &str, value: &str| {
+            parts.push(format!("{key}={}", escape_value(value)));
+        };
+        if let Some(hash) = &self.password_hash {
+            push("ph", hash);
+        }
+        if let Some(scram) = &self.scram {
+            push("sc", &scram.encode());
+        }
+        if !self.fingerprints.is_empty() {
+            push("fp", &self.fingerprints.join(","));
+        }
+        if let Some(email) = &self.email {
+            push("em", email);
+        }
+        push("v", if self.verified { "1" } else { "0" });
+        if let Some(p) = &self.pending {
+            push("pc", &p.code_hash);
+            push("pe", &p.expires_ms.to_string());
+            if let Some(new_email) = &p.new_email {
+                push("pn", new_email);
+            }
+        }
+        push("cr", &self.created_ms.to_string());
+        parts.join(";")
+    }
+
+    /// The inverse of [`AccountRecord::encode_fields`].
+    #[must_use]
+    pub fn decode_fields(display: &str, updated_ms: u64, fields: &str) -> Option<Self> {
+        use ferrix_protocol::tags::unescape_value;
+        let mut record = AccountRecord {
+            display: display.to_owned(),
+            password_hash: None,
+            scram: None,
+            fingerprints: Vec::new(),
+            email: None,
+            verified: true,
+            pending: None,
+            created_ms: 0,
+            updated_ms,
+        };
+        let (mut code, mut expires, mut new_email) = (None, None, None);
+        for part in fields.split(';').filter(|p| !p.is_empty()) {
+            let (key, raw) = part.split_once('=').unwrap_or((part, ""));
+            let value = unescape_value(raw).into_owned();
+            match key {
+                "ph" => record.password_hash = Some(value),
+                "sc" => record.scram = Some(ScramCreds::decode(&value)?),
+                "fp" => {
+                    record.fingerprints = value
+                        .split(',')
+                        .filter(|f| !f.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                }
+                "em" => record.email = Some(value),
+                "v" => record.verified = value == "1",
+                "pc" => code = Some(value),
+                "pe" => expires = value.parse().ok(),
+                "pn" => new_email = Some(value),
+                "cr" => record.created_ms = value.parse().unwrap_or(0),
+                _ => {}
+            }
+        }
+        if let (Some(code_hash), Some(expires_ms)) = (code, expires) {
+            record.pending = Some(PendingVerification {
+                code_hash,
+                expires_ms,
+                new_email,
+            });
+        }
+        Some(record)
+    }
+}
+
+/// A read-only view of an account, for `ACCOUNT INFO`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountInfo {
+    /// Display name.
+    pub display: String,
+    /// Self-managed (vs. config-seeded).
+    pub managed: bool,
+    /// Contact address.
+    pub email: Option<String>,
+    /// Whether the account may log in.
+    pub verified: bool,
+    /// Registered certificate fingerprints.
+    pub fingerprints: Vec<String>,
+    /// Creation time (epoch ms; 0 for config accounts).
+    pub created_ms: u64,
 }
 
 /// An in-memory account store.
@@ -103,10 +304,8 @@ impl AccountStore {
             .entry(key)
             .and_modify(|a| a.password_hash = Some(password_hash.clone()))
             .or_insert_with(|| Account {
-                display: name.to_owned(),
                 password_hash: Some(password_hash),
-                scram: None,
-                fingerprints: Vec::new(),
+                ..Account::seeded(name)
             });
     }
 
@@ -119,10 +318,8 @@ impl AccountStore {
             .entry(key)
             .and_modify(|a| a.scram = Some(creds.clone()))
             .or_insert_with(|| Account {
-                display: name.to_owned(),
-                password_hash: None,
                 scram: Some(creds),
-                fingerprints: Vec::new(),
+                ..Account::seeded(name)
             });
     }
 
@@ -150,12 +347,12 @@ impl AccountStore {
             .and_modify(|a| {
                 a.password_hash = Some(hash.clone());
                 a.scram = Some(creds.clone());
+                a.updated_ms = crate::state::now_millis();
             })
             .or_insert_with(|| Account {
-                display: name.to_owned(),
                 password_hash: Some(hash),
                 scram: Some(creds),
-                fingerprints: Vec::new(),
+                ..Account::seeded(name)
             });
         Ok(())
     }
@@ -164,7 +361,7 @@ impl AccountStore {
     #[must_use]
     pub fn scram_lookup(&self, name: &str) -> Option<(String, ScramCreds)> {
         let key = self.casemapping.fold(name);
-        let account = self.accounts.get(&key)?;
+        let account = self.accounts.get(&key).filter(|a| a.verified)?;
         account
             .scram
             .as_ref()
@@ -178,40 +375,184 @@ impl AccountStore {
             .entry(key)
             .and_modify(|a| a.fingerprints.push(fingerprint.clone()))
             .or_insert_with(|| Account {
-                display: name.to_owned(),
-                password_hash: None,
-                scram: None,
                 fingerprints: vec![fingerprint],
+                ..Account::seeded(name)
             });
     }
 
-    /// Export an account's stored credentials for persistence:
-    /// `(display, password_hash, scram)`.
-    #[must_use]
-    pub fn snapshot(&self, name: &str) -> Option<(String, Option<String>, Option<ScramCreds>)> {
-        let account = self.accounts.get(&self.casemapping.fold(name))?;
-        Some((
-            account.display.clone(),
-            account.password_hash.clone(),
-            account.scram.clone(),
-        ))
+    /// Create a self-managed account (`REGISTER`). `pending` is the
+    /// outstanding verification when the account must be verified first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if the name exists or hashing fails.
+    pub fn register(
+        &self,
+        name: &str,
+        password: &str,
+        email: Option<String>,
+        pending: Option<PendingVerification>,
+    ) -> Result<(), String> {
+        let hash = Self::hash_password_random(password)?;
+        let creds = scram::derive(password, &random_salt_bytes()?, SCRAM_ITERATIONS);
+        let now = crate::state::now_millis();
+        match self.accounts.entry(self.casemapping.fold(name)) {
+            dashmap::mapref::entry::Entry::Occupied(_) => Err("account exists".to_owned()),
+            dashmap::mapref::entry::Entry::Vacant(v) => {
+                v.insert(Account {
+                    password_hash: Some(hash),
+                    scram: Some(creds),
+                    managed: true,
+                    email,
+                    verified: pending.is_none(),
+                    pending,
+                    created_ms: now,
+                    updated_ms: now,
+                    ..Account::seeded(name)
+                });
+                Ok(())
+            }
+        }
     }
 
-    /// Restore an account from persisted credentials, unless the name already
+    /// The portable record of a self-managed account (`None` for unknown or
+    /// config-seeded accounts, which are never persisted or synced).
+    #[must_use]
+    pub fn record(&self, name: &str) -> Option<AccountRecord> {
+        let account = self.accounts.get(&self.casemapping.fold(name))?;
+        account.managed.then(|| account.to_record())
+    }
+
+    /// Every self-managed account's record (S2S burst).
+    #[must_use]
+    pub fn managed_records(&self) -> Vec<AccountRecord> {
+        self.accounts
+            .iter()
+            .filter(|a| a.managed)
+            .map(|a| a.to_record())
+            .collect()
+    }
+
+    /// Restore a persisted self-managed account, unless the name already
     /// exists (config-defined accounts win over persisted self-registrations).
-    pub fn restore_if_absent(
-        &self,
-        display: &str,
-        password_hash: Option<String>,
-        scram: Option<ScramCreds>,
-    ) {
-        let key = self.casemapping.fold(display);
-        self.accounts.entry(key).or_insert_with(|| Account {
-            display: display.to_owned(),
-            password_hash,
-            scram,
-            fingerprints: Vec::new(),
-        });
+    pub fn restore_record(&self, record: AccountRecord) {
+        let key = self.casemapping.fold(&record.display);
+        self.accounts
+            .entry(key)
+            .or_insert_with(|| Account::from_record(record));
+    }
+
+    /// Apply a record from a linked server (last writer wins). A
+    /// config-seeded account is never overwritten. Returns whether the store
+    /// changed.
+    pub fn apply_record(&self, record: AccountRecord) -> bool {
+        let key = self.casemapping.fold(&record.display);
+        match self.accounts.entry(key) {
+            dashmap::mapref::entry::Entry::Occupied(mut o) => {
+                let current = o.get();
+                if !current.managed || current.updated_ms >= record.updated_ms {
+                    return false;
+                }
+                o.insert(Account::from_record(record));
+                true
+            }
+            dashmap::mapref::entry::Entry::Vacant(v) => {
+                v.insert(Account::from_record(record));
+                true
+            }
+        }
+    }
+
+    /// Delete a self-managed account. With `older_than`, only if its last
+    /// change predates that time (an S2S drop must not undo a newer
+    /// re-registration). Returns whether one was removed.
+    pub fn remove_managed(&self, name: &str, older_than: Option<u64>) -> bool {
+        self.accounts
+            .remove_if(&self.casemapping.fold(name), |_, a| {
+                a.managed && older_than.is_none_or(|t| a.updated_ms <= t)
+            })
+            .is_some()
+    }
+
+    /// Whether `name` is a self-managed account.
+    #[must_use]
+    pub fn is_managed(&self, name: &str) -> bool {
+        self.accounts
+            .get(&self.casemapping.fold(name))
+            .is_some_and(|a| a.managed)
+    }
+
+    /// A read-only view of an account.
+    #[must_use]
+    pub fn info(&self, name: &str) -> Option<AccountInfo> {
+        let a = self.accounts.get(&self.casemapping.fold(name))?;
+        Some(AccountInfo {
+            display: a.display.clone(),
+            managed: a.managed,
+            email: a.email.clone(),
+            verified: a.verified,
+            fingerprints: a.fingerprints.clone(),
+            created_ms: a.created_ms,
+        })
+    }
+
+    /// Apply `change` to a self-managed account and bump its sync clock.
+    /// Returns `false` for unknown or config-seeded accounts.
+    pub fn update_managed(&self, name: &str, change: impl FnOnce(&mut AccountRecord)) -> bool {
+        let Some(mut entry) = self.accounts.get_mut(&self.casemapping.fold(name)) else {
+            return false;
+        };
+        if !entry.managed {
+            return false;
+        }
+        let mut record = entry.to_record();
+        change(&mut record);
+        record.updated_ms = crate::state::now_millis().max(entry.updated_ms + 1);
+        *entry = Account::from_record(record);
+        true
+    }
+
+    /// Set a self-managed account's password (Argon2id + fresh SCRAM).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if hashing fails or the account is not
+    /// self-managed.
+    pub fn change_password(&self, name: &str, password: &str) -> Result<(), String> {
+        let hash = Self::hash_password_random(password)?;
+        let creds = scram::derive(password, &random_salt_bytes()?, SCRAM_ITERATIONS);
+        if self.update_managed(name, |r| {
+            r.password_hash = Some(hash);
+            r.scram = Some(creds);
+        }) {
+            Ok(())
+        } else {
+            Err("not a self-managed account".to_owned())
+        }
+    }
+
+    /// The account a certificate fingerprint is registered to, if any.
+    #[must_use]
+    pub fn fingerprint_owner(&self, fingerprint: &str) -> Option<String> {
+        self.accounts
+            .iter()
+            .find(|a| a.fingerprints.iter().any(|fp| fp == fingerprint))
+            .map(|a| a.display.clone())
+    }
+
+    /// Self-managed accounts whose registration was never verified and whose
+    /// code has lapsed by `now_ms`.
+    #[must_use]
+    pub fn expired_unverified(&self, now_ms: u64) -> Vec<String> {
+        self.accounts
+            .iter()
+            .filter(|a| {
+                a.managed
+                    && !a.verified
+                    && a.pending.as_ref().is_none_or(|p| p.expires_ms <= now_ms)
+            })
+            .map(|a| a.display.clone())
+            .collect()
     }
 
     /// Remove all accounts (used before re-seeding on `REHASH`).
@@ -248,6 +589,7 @@ impl AccountStore {
         let account = self
             .accounts
             .get(&key)
+            .filter(|a| a.verified)
             .ok_or(AuthError::InvalidCredentials)?;
         let hash = account
             .password_hash
@@ -268,7 +610,7 @@ impl AccountStore {
     /// Returns [`AuthError::InvalidCredentials`] if no account authorizes the
     /// fingerprint (or the requested `name` does not match).
     pub fn verify_fingerprint(&self, name: &str, fingerprint: &str) -> Result<String, AuthError> {
-        for account in self.accounts.iter() {
+        for account in self.accounts.iter().filter(|a| a.verified) {
             let matches = account
                 .fingerprints
                 .iter()

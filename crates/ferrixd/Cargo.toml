@@ -30,6 +30,7 @@ futures-util.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
 rcgen.workspace = true
+webpki-roots.workspace = true
 
 memchr.workspace = true
 smallvec.workspace = true

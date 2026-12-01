@@ -31,6 +31,12 @@ allow = [
 ]
 confidence-threshold = 0.9
 
+# webpki-roots ships Mozilla's CA bundle as data under CDLA-Permissive-2.0, a
+# permissive data license with no copyleft terms. Allowed for that crate only.
+[[licenses.exceptions]]
+crate = "webpki-roots"
+allow = ["CDLA-Permissive-2.0"]
+
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"

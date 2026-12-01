@@ -1000,7 +1000,9 @@ pub fn encode_outbound(
         // no equivalent frame (charybdis services link as servers).
         LinkMessage::Service { .. }
         | LinkMessage::ServiceQuit { .. }
-        | LinkMessage::NickHold { .. } => Vec::new(),
+        | LinkMessage::NickHold { .. }
+        | LinkMessage::AccountSync { .. }
+        | LinkMessage::AccountDrop { .. } => Vec::new(),
     }
 }
 

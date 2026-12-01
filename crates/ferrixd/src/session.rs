@@ -40,6 +40,8 @@ pub struct Session {
     pub sasl: SaslSession,
     /// Whether registration has completed.
     pub registered: bool,
+    /// Failed `VERIFY` attempts on this connection (brute-force guard).
+    pub verify_failures: u8,
     /// Registered as an RFC 2812 service (`SERVICE`), not a user — dispatch
     /// restricts the commands it may use.
     pub is_service: bool,
@@ -101,6 +103,7 @@ impl Session {
             sasl: SaslSession::default(),
             registered: false,
             is_service: false,
+            verify_failures: 0,
             isupport_sent: false,
             quit: None,
             first_command_received: false,

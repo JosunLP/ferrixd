@@ -55,19 +55,7 @@ pub struct RegisteredChannel {
     pub limit: Option<u64>,
 }
 
-/// A persisted self-registered account (credentials only; certificate
-/// fingerprints stay config-managed).
-#[derive(Debug, Clone)]
-pub struct AccountRecord {
-    /// Folded account name (primary key).
-    pub folded: String,
-    /// Display account name.
-    pub display: String,
-    /// Argon2id PHC hash for PLAIN, if password login is allowed.
-    pub password_hash: Option<String>,
-    /// SCRAM-SHA-256 credentials, if derived from a plaintext password.
-    pub scram: Option<ScramCreds>,
-}
+pub use crate::account::AccountRecord;
 
 /// A synchronous SQLite store for channel registrations.
 #[derive(Debug)]
@@ -110,6 +98,7 @@ impl ChanRegStore {
                  );",
             )
             .context("initialising channel schema")?;
+        Self::migrate_accounts(&connection).context("migrating the accounts table")?;
         let loaded = Self::load(&connection).context("loading channel registrations")?;
         Ok((
             ChanRegStore {
@@ -178,8 +167,38 @@ impl ChanRegStore {
         }
     }
 
+    /// Add the columns introduced in 1.4 (account self-service and e-mail
+    /// verification) to an older database. Purely additive: a 1.3 database
+    /// keeps working, and rows written by 1.3 read back as verified accounts
+    /// without e-mail or fingerprints.
+    fn migrate_accounts(connection: &Connection) -> rusqlite::Result<()> {
+        let mut existing = Vec::new();
+        {
+            let mut stmt = connection.prepare("PRAGMA table_info(accounts)")?;
+            let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            for name in names {
+                existing.push(name?);
+            }
+        }
+        for (column, ddl) in [
+            ("email", "email TEXT"),
+            ("verified", "verified INTEGER NOT NULL DEFAULT 1"),
+            ("fingerprints", "fingerprints TEXT NOT NULL DEFAULT ''"),
+            ("pending_code", "pending_code TEXT"),
+            ("pending_expires", "pending_expires INTEGER"),
+            ("pending_email", "pending_email TEXT"),
+            ("created_ms", "created_ms INTEGER NOT NULL DEFAULT 0"),
+            ("updated_ms", "updated_ms INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            if !existing.iter().any(|c| c == column) {
+                connection.execute_batch(&format!("ALTER TABLE accounts ADD COLUMN {ddl}"))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Insert or replace a self-registered account (best-effort; logs on failure).
-    pub fn upsert_account(&self, record: &AccountRecord) {
+    pub fn upsert_account(&self, folded: &str, record: &AccountRecord) {
         let (salt, iterations, stored_key, server_key) = match &record.scram {
             Some(creds) => (
                 Some(creds.salt.clone()),
@@ -189,23 +208,44 @@ impl ChanRegStore {
             ),
             None => (None, None, None, None),
         };
+        let pending = record.pending.as_ref();
         let result = self.connection.lock().execute(
             "INSERT OR REPLACE INTO accounts
                 (folded, display, password_hash, scram_salt, scram_iterations,
-                 scram_stored_key, scram_server_key)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                 scram_stored_key, scram_server_key, email, verified, fingerprints,
+                 pending_code, pending_expires, pending_email, created_ms, updated_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
-                record.folded,
+                folded,
                 record.display,
                 record.password_hash,
                 salt,
                 iterations,
                 stored_key,
                 server_key,
+                record.email,
+                i64::from(record.verified),
+                record.fingerprints.join(","),
+                pending.map(|p| p.code_hash.clone()),
+                pending.map(|p| p.expires_ms as i64),
+                pending.and_then(|p| p.new_email.clone()),
+                record.created_ms as i64,
+                record.updated_ms as i64,
             ],
         );
         if let Err(err) = result {
             warn!(%err, account = %record.display, "account registration write failed");
+        }
+    }
+
+    /// Delete a self-registered account (best-effort; logs on failure).
+    pub fn delete_account(&self, folded: &str) {
+        if let Err(err) = self
+            .connection
+            .lock()
+            .execute("DELETE FROM accounts WHERE folded = ?1", params![folded])
+        {
+            warn!(%err, account = %folded, "account deletion failed");
         }
     }
 
@@ -214,16 +254,18 @@ impl ChanRegStore {
     pub fn load_accounts(&self) -> Vec<AccountRecord> {
         let connection = self.connection.lock();
         let Ok(mut stmt) = connection.prepare(
-            "SELECT folded, display, password_hash, scram_salt, scram_iterations,
-                    scram_stored_key, scram_server_key FROM accounts",
+            "SELECT display, password_hash, scram_salt, scram_iterations,
+                    scram_stored_key, scram_server_key, email, verified, fingerprints,
+                    pending_code, pending_expires, pending_email, created_ms, updated_ms
+             FROM accounts",
         ) else {
             return Vec::new();
         };
         let rows = stmt.query_map([], |row| {
-            let salt: Option<Vec<u8>> = row.get(3)?;
-            let iterations: Option<i64> = row.get(4)?;
-            let stored_key: Option<Vec<u8>> = row.get(5)?;
-            let server_key: Option<Vec<u8>> = row.get(6)?;
+            let salt: Option<Vec<u8>> = row.get(2)?;
+            let iterations: Option<i64> = row.get(3)?;
+            let stored_key: Option<Vec<u8>> = row.get(4)?;
+            let server_key: Option<Vec<u8>> = row.get(5)?;
             let scram = match (salt, iterations, stored_key, server_key) {
                 (Some(salt), Some(iterations), Some(stored), Some(server)) => {
                     match (stored.try_into(), server.try_into()) {
@@ -238,11 +280,31 @@ impl ChanRegStore {
                 }
                 _ => None,
             };
+            let fingerprints: String = row.get(8)?;
+            let pending_code: Option<String> = row.get(9)?;
+            let pending_expires: Option<i64> = row.get(10)?;
+            let pending = match (pending_code, pending_expires) {
+                (Some(code_hash), Some(expires)) => Some(crate::account::PendingVerification {
+                    code_hash,
+                    expires_ms: expires as u64,
+                    new_email: row.get(11)?,
+                }),
+                _ => None,
+            };
             Ok(AccountRecord {
-                folded: row.get(0)?,
-                display: row.get(1)?,
-                password_hash: row.get(2)?,
+                display: row.get(0)?,
+                password_hash: row.get(1)?,
                 scram,
+                email: row.get(6)?,
+                verified: row.get::<_, i64>(7)? != 0,
+                fingerprints: fingerprints
+                    .split(',')
+                    .filter(|f| !f.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+                pending,
+                created_ms: row.get::<_, i64>(12)? as u64,
+                updated_ms: row.get::<_, i64>(13)? as u64,
             })
         });
         match rows {
@@ -307,16 +369,25 @@ mod tests {
 
         let creds = crate::scram::derive("hunter2", b"0123456789abcdef", 4096);
         let record = AccountRecord {
-            folded: "alice".to_owned(),
             display: "Alice".to_owned(),
             password_hash: Some("$argon2id$fake".to_owned()),
             scram: Some(creds.clone()),
+            fingerprints: vec!["ab12".to_owned(), "cd34".to_owned()],
+            email: Some("alice@example.test".to_owned()),
+            verified: false,
+            pending: Some(crate::account::PendingVerification {
+                code_hash: "c0de".to_owned(),
+                expires_ms: 99,
+                new_email: None,
+            }),
+            created_ms: 1,
+            updated_ms: 2,
         };
 
         {
             let (store, _) = ChanRegStore::open(&path).unwrap();
             assert!(store.load_accounts().is_empty());
-            store.upsert_account(&record);
+            store.upsert_account("alice", &record);
         }
 
         let (store, _) = ChanRegStore::open(&path).unwrap();
@@ -330,7 +401,42 @@ mod tests {
         assert_eq!(got_scram.iterations, creds.iterations);
         assert_eq!(got_scram.stored_key, creds.stored_key);
         assert_eq!(got_scram.server_key, creds.server_key);
+        assert_eq!(got.fingerprints, ["ab12", "cd34"]);
+        assert_eq!(got.email.as_deref(), Some("alice@example.test"));
+        assert!(!got.verified);
+        assert_eq!(got.pending, record.pending);
+        assert_eq!((got.created_ms, got.updated_ms), (1, 2));
 
+        store.delete_account("alice");
+        assert!(store.load_accounts().is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_1_3_accounts_table_is_migrated_in_place() {
+        let path = std::env::temp_dir()
+            .join(format!("ferrixd-accmig-{}.db", std::process::id()))
+            .display()
+            .to_string();
+        let _ = std::fs::remove_file(&path);
+        {
+            let old = Connection::open(&path).unwrap();
+            old.execute_batch(
+                "CREATE TABLE accounts (
+                    folded TEXT PRIMARY KEY, display TEXT NOT NULL, password_hash TEXT,
+                    scram_salt BLOB, scram_iterations INTEGER,
+                    scram_stored_key BLOB, scram_server_key BLOB);
+                 INSERT INTO accounts (folded, display, password_hash)
+                    VALUES ('bob', 'Bob', '$argon2id$old');",
+            )
+            .unwrap();
+        }
+        let (store, _) = ChanRegStore::open(&path).unwrap();
+        let loaded = store.load_accounts();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].display, "Bob");
+        assert!(loaded[0].verified, "1.3 accounts stay usable");
+        assert!(loaded[0].fingerprints.is_empty());
         let _ = std::fs::remove_file(&path);
     }
 }

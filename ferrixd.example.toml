@@ -166,6 +166,20 @@ recv_rate = 10
 # password = "long-random-secret"
 # hosts = ["127.0.0.1"]
 
+# --- Self-registration policy (optional) ---
+# [account_registration]
+# verification = "none"           # none | smtp | command
+# code_ttl_secs = 86400           # unverified accounts are deleted after this
+# max_per_ip_per_hour = 5
+# verify_url = "https://irc.example.org/verify?account={account}&code={code}"
+# [account_registration.smtp]
+# host = "smtp.example.org"
+# port = 587
+# security = "starttls"           # starttls | tls | none
+# username = "irc@example.org"
+# password_env = "FERRIXD_SMTP_PASSWORD"
+# from = "irc@example.org"
+
 # --- DNS blocklists (optional) ---
 # Listed addresses are refused (or marked for opers) at connect time.
 # [dnsbl]

@@ -264,6 +264,16 @@ pub enum LinkMessage {
     },
     /// `SVCQUIT <name>` — the service left the network.
     ServiceQuit { name: String },
+    /// `SACCT <account> <updated_ms> :<fields>` — a self-managed account was
+    /// created or changed (see [`crate::account::AccountRecord`]); last writer
+    /// wins by `updated_ms`. Added in 1.4.
+    AccountSync {
+        account: String,
+        updated_ms: u64,
+        fields: String,
+    },
+    /// `SACCTDEL <account> <updated_ms>` — the account was dropped.
+    AccountDrop { account: String, updated_ms: u64 },
     /// `SNICKHOLD <nick> <secs> <account|*>` — RFC 2811 nick delay: a user
     /// left involuntarily (ping timeout), hold the nick network-wide for
     /// `secs` (capped by each receiver). Added in 1.4; older peers ignore it.
@@ -576,6 +586,24 @@ impl LinkMessage {
             LinkMessage::ServiceQuit { name } => {
                 Line::bare().command("SVCQUIT").param(name).build()
             }
+            LinkMessage::AccountSync {
+                account,
+                updated_ms,
+                fields,
+            } => Line::bare()
+                .command("SACCT")
+                .param(account)
+                .param(&updated_ms.to_string())
+                .trailing(fields)
+                .build(),
+            LinkMessage::AccountDrop {
+                account,
+                updated_ms,
+            } => Line::bare()
+                .command("SACCTDEL")
+                .param(account)
+                .param(&updated_ms.to_string())
+                .build(),
             LinkMessage::NickHold {
                 nick,
                 secs,
@@ -769,6 +797,15 @@ impl LinkMessage {
                 info: s(3)?,
             }),
             "SVCQUIT" => Some(LinkMessage::ServiceQuit { name: s(0)? }),
+            "SACCT" => Some(LinkMessage::AccountSync {
+                account: s(0)?,
+                updated_ms: s(1)?.parse().ok()?,
+                fields: s(2)?,
+            }),
+            "SACCTDEL" => Some(LinkMessage::AccountDrop {
+                account: s(0)?,
+                updated_ms: s(1)?.parse().ok()?,
+            }),
             "SNICKHOLD" => Some(LinkMessage::NickHold {
                 nick: s(0)?,
                 secs: s(1)?.parse().ok()?,
@@ -1154,6 +1191,15 @@ mod tests {
         });
         roundtrip(LinkMessage::ServiceQuit {
             name: "stats".to_owned(),
+        });
+        roundtrip(LinkMessage::AccountSync {
+            account: "Alice".to_owned(),
+            updated_ms: 7,
+            fields: "ph=$argon2id$v=19$m=19456,t=2,p=1$x$y;v=1".to_owned(),
+        });
+        roundtrip(LinkMessage::AccountDrop {
+            account: "Alice".to_owned(),
+            updated_ms: 8,
         });
         roundtrip(LinkMessage::NickHold {
             nick: "alice".to_owned(),

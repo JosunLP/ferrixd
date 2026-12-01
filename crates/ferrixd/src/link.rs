@@ -365,6 +365,26 @@ where
                     warn!(%peer_sid, %name, "rejecting SVC for a name already in use");
                 }
             }
+            LinkMessage::AccountSync {
+                account,
+                updated_ms,
+                fields,
+            } => {
+                // Account records are network state, trusted like SBAN (all
+                // links are mutually authenticated); last writer wins, so a
+                // stale or looping copy changes nothing and stops here.
+                if server.apply_remote_account(&account, updated_ms, &fields) {
+                    server.forward_to_links(peer_sid, &raw);
+                }
+            }
+            LinkMessage::AccountDrop {
+                account,
+                updated_ms,
+            } => {
+                if server.drop_account(&account, Some(updated_ms), false) {
+                    server.forward_to_links(peer_sid, &raw);
+                }
+            }
             LinkMessage::NickHold {
                 nick,
                 secs,

@@ -32,6 +32,13 @@ pub enum PersistOp {
         /// The new folded target.
         new: String,
     },
+    /// Erase every direct message an account authored (account deletion —
+    /// the right to erasure). Channel history is left alone: other people's
+    /// conversation there is not the departing account's to delete.
+    EraseAccountDms {
+        /// The account name, matched case-insensitively.
+        account: String,
+    },
     /// A shutdown barrier: the writer acknowledges it once every operation
     /// queued *before* it has been committed. The queue is FIFO, so this is a
     /// complete drain of everything accepted so far.
@@ -294,6 +301,32 @@ impl History {
         for (key, _) in by_age.into_iter().take(batch) {
             self.log.remove(&key);
         }
+    }
+
+    /// Erase, in memory and on disk, every direct message `account` authored
+    /// (see [`PersistOp::EraseAccountDms`]). Returns how many in-memory
+    /// messages were removed.
+    pub fn erase_account_dms(&self, account: &str) -> usize {
+        let mut removed = 0;
+        for entry in self.log.iter() {
+            if pair_parties(entry.key()).is_none() {
+                continue;
+            }
+            let mut ring = entry.value().lock();
+            let before = ring.len();
+            ring.retain(|m| {
+                !m.account
+                    .as_deref()
+                    .is_some_and(|a| a.eq_ignore_ascii_case(account))
+            });
+            removed += before - ring.len();
+        }
+        if let Some(sink) = self.persist.get() {
+            let _ = sink.send(PersistOp::EraseAccountDms {
+                account: account.to_owned(),
+            });
+        }
+        removed
     }
 
     /// Drop a target's ring entirely (e.g. a channel that has been reaped and

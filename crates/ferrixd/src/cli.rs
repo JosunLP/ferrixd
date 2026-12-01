@@ -417,6 +417,29 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
         }
     }
 
+    // Housekeeping: expire registrations that were never verified, and
+    // forget lapsed nick holds and rate-limit windows.
+    {
+        let housekeeping = server.clone();
+        tokio::spawn(async move {
+            let mut timer = tokio::time::interval(Duration::from_secs(60));
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                timer.tick().await;
+                let expired = housekeeping.expire_unverified_accounts();
+                if expired > 0 {
+                    info!(
+                        event = "account.expired",
+                        count = expired,
+                        "unverified accounts expired"
+                    );
+                }
+                housekeeping.nicks.purge_expired();
+                housekeeping.registration.purge();
+            }
+        });
+    }
+
     let params = ConnContext {
         server,
         limits: config.limits.parser_limits(),
