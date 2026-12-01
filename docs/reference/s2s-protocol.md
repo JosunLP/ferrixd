@@ -96,6 +96,13 @@ channel-membership and mode arguments always use UIDs, never nicks.
 | `STAGMSG <source> <target> :<tags>` | tags-only message (`TAGMSG`) — typing/react/reply reach members on other servers |
 | `SREDACT <source> <target> <msgid> :<reason>` | message redaction (draft/message-redaction): flooded; every server deletes the message from its history and tells capable local clients |
 
+### Services
+
+| Frame | Meaning |
+| --- | --- |
+| `SVC <sid> <name> <type> :<info>` | an RFC 2812 service with distribution `*` registered on server `sid`; accepted only from the link routing `sid`, refused (not forwarded) if the name is taken. Burst after users. Added in 1.4 — older peers ignore the verb |
+| `SVCQUIT <name>` | the service left; a netsplit forgets every service behind the split |
+
 ### Network-wide operator actions
 
 | Frame | Meaning |

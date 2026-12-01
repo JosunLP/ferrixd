@@ -111,7 +111,9 @@ instead of on the human-readable `message` (which may be reworded):
 | `event` | Level | Fields |
 | --- | --- | --- |
 | `server.start` | info | `version`, `server`, `network`, `sid`, `tls_bind`, `dev` |
-| `server.shutdown` | info | `cause` (`sigint`, `sigterm`, `die`) |
+| `server.shutdown` | info | `cause` (`sigint`, `sigterm`, `die`, `restart`) |
+| `server.restart` / `server.reexec` | warn / info | `oper` / `exe` |
+| `service.up` / `service.rejected` | info / warn | `peer`, `service`, `distribution` |
 | `connection.accepted` | debug | `peer` |
 | `connection.rejected` | info/debug | `peer`, `cause` (`dline`, `kline`, `per_ip_limit`, `dnsbl`), `reason` |
 | `connection.closed` | info | `peer`, `elapsed`, `reason` |

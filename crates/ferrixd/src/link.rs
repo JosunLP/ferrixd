@@ -350,6 +350,33 @@ where
                     None => server.forward_to_links(peer_sid, &raw),
                 }
             }
+            LinkMessage::Service {
+                sid,
+                name,
+                kind,
+                info,
+            } => {
+                // A peer may announce services only on servers it routes.
+                if !server.route_authorize(peer_sid, &sid) {
+                    warn!(%peer_sid, %sid, %name, "rejecting SVC with unauthorised origin");
+                } else if server.accept_remote_service(&sid, &name, &kind, &info) {
+                    server.forward_to_links(peer_sid, &raw);
+                } else {
+                    warn!(%peer_sid, %name, "rejecting SVC for a name already in use");
+                }
+            }
+            LinkMessage::ServiceQuit { name } => {
+                let folded = server.fold(&name);
+                let owned = server.services.find(&folded).is_some_and(|svc| {
+                    svc.local_id.is_none() && server.route_authorize(peer_sid, &svc.sid)
+                });
+                if owned {
+                    server.services.remove(&folded);
+                    server.forward_to_links(peer_sid, &raw);
+                } else {
+                    warn!(%peer_sid, %name, "rejecting SVCQUIT with unauthorised origin");
+                }
+            }
             LinkMessage::Kill { uid, reason } => {
                 // A peer may KILL a user it routes; a uid in our own namespace is
                 // the legitimate cross-server (network) KILL path.

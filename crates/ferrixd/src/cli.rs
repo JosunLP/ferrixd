@@ -272,11 +272,44 @@ fn cmd_run(global: &GlobalOpts, color: bool, dev: bool) -> Result<ExitCode> {
         .enable_all()
         .build()
         .context("building Tokio runtime")?;
-    runtime.block_on(serve(config, config_path))?;
+    let restart = runtime.block_on(serve(config, config_path))?;
+    // Tear the runtime down — closing every listening socket — before a
+    // RESTART re-executes the binary on the same addresses.
+    runtime.shutdown_timeout(Duration::from_secs(2));
+    if restart {
+        reexec()?;
+    }
     Ok(ExitCode::SUCCESS)
 }
 
-async fn serve(config: Config, config_path: PathBuf) -> Result<()> {
+/// Replace this process with a fresh copy of the same binary and arguments
+/// (`RESTART`). On Unix this is `exec(2)` — same PID, so a supervisor keeps
+/// tracking it; elsewhere a child is spawned and this process exits.
+fn reexec() -> Result<()> {
+    let exe = std::env::current_exe().context("locating the running binary for RESTART")?;
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    info!(event = "server.reexec", exe = %exe.display(), "re-executing for RESTART");
+    let mut command = std::process::Command::new(&exe);
+    command.args(&args);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // `exec` only returns on failure.
+        let err = command.exec();
+        Err(anyhow::Error::new(err).context(format!("re-executing {}", exe.display())))
+    }
+    #[cfg(not(unix))]
+    {
+        command
+            .spawn()
+            .with_context(|| format!("re-executing {}", exe.display()))?;
+        Ok(())
+    }
+}
+
+/// Run the server until it is asked to stop. Returns `true` when the stop was
+/// a `RESTART` (the caller re-executes the binary).
+async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
     let tls_config = tls::build_server_config(&config.tls).context("configuring TLS")?;
     // A hot-swappable holder so `REHASH` can reload the certificate/key without
     // dropping the process; every TLS listener builds its acceptor from this.
@@ -522,7 +555,11 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<()> {
             }
         }
         () = params.server.shutdown_requested() => {
-            info!(event = "server.shutdown", cause = "die", "shutdown requested by an operator (DIE); shutting down");
+            if params.server.restart_requested() {
+                info!(event = "server.shutdown", cause = "restart", "restart requested by an operator (RESTART); shutting down");
+            } else {
+                info!(event = "server.shutdown", cause = "die", "shutdown requested by an operator (DIE); shutting down");
+            }
         }
     }
 
@@ -530,7 +567,7 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<()> {
     // has already accepted a bounded window to reach disk before the process
     // (and with it that thread) goes away.
     drain_persistence(&params.server).await;
-    Ok(())
+    Ok(params.server.restart_requested())
 }
 
 /// How long a graceful shutdown waits for the persistence queue to commit.

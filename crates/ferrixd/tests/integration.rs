@@ -2525,3 +2525,119 @@ async fn private_channels_hide_topic_and_membership_from_outsiders() {
     let names = c.expect("366").await;
     assert!(!names.contains("alice"), "NAMES leaked: {names}");
 }
+
+// ---------------------------------------------------------------------------
+// RFC 2812 completeness: SERVICE/SERVLIST/SQUERY, TRACE, SUMMON/USERS (#53)
+// ---------------------------------------------------------------------------
+
+fn context_with_service() -> ConnContext {
+    let ctx = test_context_with_oper("root", "pw");
+    ctx.server
+        .services
+        .set_configs(vec![ferrixd::config::ServiceConfig {
+            name: "stats".to_owned(),
+            password: "svcpw".to_owned(),
+            hosts: vec!["127.0.0.*".to_owned()],
+        }]);
+    ctx
+}
+
+#[tokio::test]
+async fn services_register_list_and_receive_squery() {
+    let ctx = context_with_service();
+
+    // Wrong password: refused and disconnected.
+    let mut bad = Conn::spawn(ctx.clone(), 9910);
+    bad.send("PASS nope").await;
+    bad.send("SERVICE stats * * 0 0 :Stats").await;
+    bad.expect("464").await;
+
+    let mut svc = Conn::spawn(ctx.clone(), 9911);
+    svc.send("PASS svcpw").await;
+    svc.send("SERVICE stats * * 0 0 :Network statistics").await;
+    let welcome = svc.expect("004").await;
+    assert!(
+        welcome.contains("383 stats :You are service stats"),
+        "{welcome}"
+    );
+    // Services may not act like users.
+    svc.send("JOIN #x").await;
+    svc.expect("481").await;
+
+    let mut a = Conn::spawn(ctx.clone(), 9912);
+    a.register("alice").await;
+    a.send("SERVLIST").await;
+    let list = a.expect("235").await;
+    assert!(
+        list.contains("234 alice stats irc.test * 0 0 :Network statistics"),
+        "{list}"
+    );
+    a.send("SQUERY stats :uptime").await;
+    let got = svc.expect("SQUERY").await;
+    assert!(
+        got.contains(":alice!~alice@127.0.0.1 SQUERY stats :uptime"),
+        "{got}"
+    );
+    // ... and may answer like any client.
+    svc.send("NOTICE alice :up 3 days").await;
+    a.expect("up 3 days").await;
+    a.send("SQUERY nobody :hi").await;
+    a.expect("408").await;
+    // A service is not a user: WHO does not list it, and its name is taken.
+    a.send("WHO *").await;
+    let who = a.expect("315").await;
+    assert!(!who.contains("stats"), "{who}");
+    a.send("NICK stats").await;
+    a.expect("433").await;
+
+    // When it leaves, it is gone from SERVLIST.
+    svc.send("QUIT").await;
+    svc.expect("ERROR").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    a.send("SERVLIST").await;
+    let list = a.expect("235").await;
+    assert!(!list.contains(" 234 "), "{list}");
+}
+
+#[tokio::test]
+async fn trace_shows_operators_details_and_summon_users_are_disabled() {
+    let ctx = context_with_service();
+    let mut a = Conn::spawn(ctx.clone(), 9913);
+    a.register("alice").await;
+    let mut b = Conn::spawn(ctx.clone(), 9914);
+    b.register("bob").await;
+
+    // A plain user sees no other users.
+    b.send("TRACE").await;
+    let trace = b.expect("262").await;
+    assert!(!trace.contains(" 205 "), "{trace}");
+    assert!(
+        trace.contains("262 bob irc.test ferrixd-test :End of TRACE"),
+        "{trace}"
+    );
+
+    a.send("OPER root pw").await;
+    a.expect("381").await;
+    a.send("TRACE").await;
+    let trace = a.expect("262").await;
+    assert!(trace.contains("204 alice Oper opers alice"), "{trace}");
+    assert!(trace.contains("205 alice User users bob"), "{trace}");
+    // bob now sees the operator, still not plain users.
+    b.send("TRACE").await;
+    let trace = b.expect("262").await;
+    assert!(trace.contains("204 bob Oper opers alice"), "{trace}");
+    // A single local target, and an unknown one.
+    a.send("TRACE bob").await;
+    let one = a.expect("262").await;
+    assert!(one.contains("205 alice User users bob"), "{one}");
+    a.send("TRACE no.such.server").await;
+    a.expect("402").await;
+
+    b.send("SUMMON alice").await;
+    b.expect("445").await;
+    b.send("USERS").await;
+    b.expect("446").await;
+    // RESTART is operator-only.
+    b.send("RESTART").await;
+    b.expect("481").await;
+}

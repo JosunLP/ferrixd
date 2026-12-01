@@ -48,6 +48,10 @@ pub struct Config {
     /// real host and IP). Empty (the default) disables the `WEBIRC` command.
     #[serde(default)]
     pub webirc: Vec<WebircConfig>,
+    /// RFC 2812 services allowed to register with `SERVICE`. Empty (the
+    /// default) refuses every `SERVICE` registration.
+    #[serde(default)]
+    pub services: Vec<ServiceConfig>,
     /// Log output settings. The `--log` / `--log-format` flags override these.
     #[serde(default)]
     pub logging: LoggingConfig,
@@ -108,6 +112,20 @@ pub struct WebircConfig {
     pub password: String,
     /// Source-address globs (e.g. `127.0.0.1`, `10.0.0.*`) the gateway is
     /// allowed to connect from. A WEBIRC from any other address is refused.
+    pub hosts: Vec<String>,
+}
+
+/// An authorised RFC 2812 service (`SERVICE` registration).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceConfig {
+    /// The service name it must register as.
+    pub name: String,
+    /// Password the service presents with `PASS` before `SERVICE`; compared
+    /// in constant time.
+    pub password: String,
+    /// Source-address globs the service may connect from. Empty = any.
+    #[serde(default)]
     pub hosts: Vec<String>,
 }
 

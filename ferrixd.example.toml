@@ -157,6 +157,15 @@ recv_rate = 10
 # password = "long-random-shared-secret"
 # hosts = ["127.0.0.1", "10.0.0.*"]  # source-address globs the gateway may use
 
+# --- RFC 2812 services (optional) ---
+# Connections allowed to register with SERVICE instead of NICK/USER. The
+# service sends `PASS <password>` first; `hosts` limits where it may connect
+# from (empty = anywhere).
+# [[services]]
+# name = "stats"
+# password = "long-random-secret"
+# hosts = ["127.0.0.1"]
+
 # --- Log output (optional; --log / --log-format override these) ---
 # [logging]
 # format = "json"                 # full | compact | pretty | json

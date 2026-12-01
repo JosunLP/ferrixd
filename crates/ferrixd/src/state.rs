@@ -344,6 +344,11 @@ pub struct Server {
     server_bans: Mutex<Vec<ServerBan>>,
     /// IP bans (D-Lines) matched against the source IP at connect time.
     ip_bans: Mutex<Vec<ServerBan>>,
+    /// RFC 2812 services: authorised definitions and registered services.
+    pub services: crate::service::ServiceRegistry,
+    /// Set by `RESTART`: after the graceful shutdown the process re-executes
+    /// itself instead of exiting.
+    restart: AtomicBool,
     /// Linked peer servers, keyed by SID (S2S).
     links: DashMap<String, LinkHandle>,
     /// Which directly-connected peer each network SID is reachable through
@@ -466,6 +471,8 @@ impl Server {
             monitors: DashMap::new(),
             server_bans: Mutex::new(Vec::new()),
             ip_bans: Mutex::new(Vec::new()),
+            services: crate::service::ServiceRegistry::default(),
+            restart: AtomicBool::new(false),
             links: DashMap::new(),
             remote_routes: DashMap::new(),
             remote_servers: DashMap::new(),
@@ -628,6 +635,23 @@ impl Server {
                 .any(|m| crate::mask::matches(m, hostmask) || crate::mask::matches(m, ip))
     }
 
+    /// `(servers, users)` reachable through the directly-linked peer `sid`,
+    /// the peer itself included (for `TRACE`).
+    #[must_use]
+    pub fn counts_behind_link(&self, sid: &str) -> (usize, usize) {
+        let servers = 1 + self
+            .remote_servers
+            .iter()
+            .filter(|s| s.sid != sid && self.route_for(&s.sid).as_deref() == Some(sid))
+            .count();
+        let users = self
+            .remote_users
+            .iter()
+            .filter(|u| self.route_for(&u.server_sid).as_deref() == Some(sid))
+            .count();
+        (servers, users)
+    }
+
     /// Snapshot of the K-Lines, for `STATS k`.
     #[must_use]
     pub fn klines_snapshot(&self) -> Vec<ServerBan> {
@@ -650,6 +674,19 @@ impl Server {
     /// request is not lost if it fires before the main loop starts waiting.
     pub fn request_shutdown(&self) {
         self.shutdown.notify_one();
+    }
+
+    /// Request a graceful shutdown followed by a re-exec of the binary
+    /// (`RESTART`).
+    pub fn request_restart(&self) {
+        self.restart.store(true, Ordering::SeqCst);
+        self.request_shutdown();
+    }
+
+    /// Whether the pending shutdown is a `RESTART`.
+    #[must_use]
+    pub fn restart_requested(&self) -> bool {
+        self.restart.load(Ordering::SeqCst)
     }
 
     /// Resolves when a shutdown has been requested via [`Server::request_shutdown`].
@@ -1157,6 +1194,7 @@ impl Server {
         for uid in uids {
             self.remote_quit(&uid, reason);
         }
+        self.services.remove_servers(&split);
     }
 
     /// Announce a newly-linked direct peer to every *other* link, so the whole
@@ -1195,6 +1233,9 @@ impl Server {
         for uid in uids {
             self.remote_quit(&uid, "*.net *.split");
         }
+        let mut gone: HashSet<String> = split_sids.into_iter().collect();
+        gone.insert(sid.to_owned());
+        self.services.remove_servers(&gone);
         // The rest of the network splits the peer's subtree the same way.
         let squit = crate::s2s::LinkMessage::Squit {
             sid: sid.to_owned(),
@@ -1713,11 +1754,12 @@ impl Server {
             link.send(msg.to_line());
         }
 
-        // 1. Local users (+ away state).
+        // 1. Local users (+ away state). Services are announced separately
+        //    (they are not users) once the topology above is in place.
         for entry in self.clients.iter() {
             let uid = self.local_uid(entry.id);
             let d = entry.data.lock();
-            if !d.registered {
+            if !d.registered || d.service {
                 continue;
             }
             link.send(
@@ -1744,6 +1786,25 @@ impl Server {
             }
             if let Some(flags) = umode_flags(d.oper, d.invisible, d.bot) {
                 link.send(LinkMessage::Sumode { uid, flags }.to_line());
+            }
+        }
+
+        // 1b. Network-wide services we know of (ours and those we route),
+        //     except the peer's own.
+        for svc in self.services.snapshot() {
+            if svc.network_wide()
+                && svc.sid != sid
+                && self.route_for(&svc.sid).as_deref() != Some(sid)
+            {
+                link.send(
+                    LinkMessage::Service {
+                        sid: svc.sid,
+                        name: svc.name,
+                        kind: svc.kind,
+                        info: svc.info,
+                    }
+                    .to_line(),
+                );
             }
         }
 
@@ -1907,9 +1968,52 @@ impl Server {
         }
     }
 
-    /// Announce a departing local user to all peers.
+    /// Record a service announced by a peer (`SVC`). Returns `false` — and the
+    /// frame is not forwarded — when the name is already in use network-wide.
+    pub fn accept_remote_service(&self, sid: &str, name: &str, kind: &str, info: &str) -> bool {
+        let folded = self.fold(name);
+        if self.clients.contains_key(&folded) && self.services.find(&folded).is_none() {
+            return false; // a local *user* holds the name
+        }
+        let server = self
+            .links
+            .get(sid)
+            .map(|l| l.name.clone())
+            .or_else(|| self.remote_servers.get(sid).map(|s| s.name.clone()))
+            .unwrap_or_else(|| sid.to_owned());
+        self.services.insert(
+            folded,
+            crate::service::ServiceInfo {
+                name: name.to_owned(),
+                sid: sid.to_owned(),
+                server,
+                distribution: "*".to_owned(),
+                kind: kind.to_owned(),
+                info: info.to_owned(),
+                local_id: None,
+            },
+        )
+    }
+
+    /// Announce a departing local user to all peers. A departing *service*
+    /// is withdrawn with `SVCQUIT` instead (it was never introduced as a user).
     pub fn withdraw_local(&self, client_id: u64, reason: &str) {
         if self.links.is_empty() {
+            return;
+        }
+        let service_name = self.by_id.get(&client_id).and_then(|e| {
+            let d = e.data.lock();
+            d.service.then(|| d.nick.clone())
+        });
+        if let Some(name) = service_name {
+            if self
+                .services
+                .find(&self.fold(&name))
+                .is_some_and(|s| s.network_wide())
+            {
+                let msg = crate::s2s::LinkMessage::ServiceQuit { name };
+                self.propagate_to_links(&msg.to_line());
+            }
             return;
         }
         let msg = crate::s2s::LinkMessage::Quit {
@@ -2235,6 +2339,7 @@ impl Server {
         *self.motd.write() = config.server.motd.clone();
         self.set_client_password(config.server.password.clone());
         *self.webirc.write() = config.webirc.clone();
+        self.services.set_configs(config.services.clone());
         *self.link_configs.write() = config.links.clone();
 
         // Self-registered accounts survive a REHASH: re-apply the persisted set
@@ -4306,6 +4411,11 @@ impl Server {
             }
         }
 
+        // A departing service leaves the service registry.
+        if entry.data.lock().service {
+            self.services.remove(&self.fold(&nick));
+        }
+
         // Drop the id index entry (ids are monotonic and never reused).
         self.by_id.remove(&entry.id);
 
@@ -4615,6 +4725,9 @@ pub struct ClientData {
     /// `SILENCE` list: `nick!user@host` globs whose private messages this
     /// client refuses (a personal, server-side ignore).
     pub silence: HashSet<String>,
+    /// Registered as an RFC 2812 service (`SERVICE`) rather than a user: no
+    /// channels, hidden from `WHO`, addressed with `SQUERY`.
+    pub service: bool,
     /// When the client connected (Unix seconds).
     pub connected_at: u64,
     /// Last time the client sent a command (Unix seconds), for WHOIS idle.
@@ -4642,6 +4755,7 @@ impl ClientData {
             metadata: HashMap::new(),
             metadata_subs: HashSet::new(),
             silence: HashSet::new(),
+            service: false,
             connected_at: now_unix(),
             last_active: now_unix(),
         }
@@ -5542,6 +5656,43 @@ mod tests {
             LinkHandle::new(sid.to_owned(), name.to_owned(), "d".to_owned(), tx),
             rx,
         )
+    }
+
+    #[test]
+    fn network_wide_services_burst_and_split_with_their_server() {
+        let server = test_server();
+        // A local network-wide service and a local-only one.
+        for (name, dist) in [("stats", "*"), ("local", "*.lan")] {
+            server.services.insert(
+                name.to_owned(),
+                crate::service::ServiceInfo {
+                    name: name.to_owned(),
+                    sid: server.info.sid.clone(),
+                    server: server.info.name.clone(),
+                    distribution: dist.to_owned(),
+                    kind: "0".to_owned(),
+                    info: "x".to_owned(),
+                    local_id: Some(7),
+                },
+            );
+        }
+        let (b, mut b_rx) = link_handle("2BB", "irc.b");
+        server.try_register_link(b).expect("link registers");
+        server.burst_to_peer("2BB");
+        let burst = drain_link(&mut b_rx);
+        assert!(burst.contains("SVC 1AA stats 0 :x"), "{burst}");
+        assert!(
+            !burst.contains("local"),
+            "local-only service leaked: {burst}"
+        );
+
+        // A service announced by the peer is known until the peer splits.
+        assert!(server.accept_remote_service("2BB", "remote", "0", "r"));
+        assert!(!server.accept_remote_service("2BB", "remote", "0", "r"));
+        assert!(server.services.find("remote").is_some());
+        server.drop_link("2BB");
+        assert!(server.services.find("remote").is_none());
+        assert!(server.services.find("stats").is_some());
     }
 
     #[test]

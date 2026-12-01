@@ -33,6 +33,8 @@ use crate::session::{MultilineBatch, Session};
 use crate::state::{self, ChannelEntry, ClientEntry, Member, MemberPrefix, Topic, now_unix};
 use crate::wire::Line;
 
+mod rfc2812;
+
 /// Uppercase a short ASCII command verb into a stack buffer, avoiding a heap
 /// allocation on every inbound message. A verb longer than the buffer is never
 /// a valid IRC command, so `None` falls through to `ERR_UNKNOWNCOMMAND`.
@@ -126,6 +128,13 @@ pub fn metric_label(msg: &Message<'_>) -> &'static str {
         "STATS" => "STATS",
         "KNOCK" => "KNOCK",
         "DIE" => "DIE",
+        "SERVICE" => "SERVICE",
+        "SERVLIST" => "SERVLIST",
+        "SQUERY" => "SQUERY",
+        "TRACE" => "TRACE",
+        "RESTART" => "RESTART",
+        "SUMMON" => "SUMMON",
+        "USERS" => "USERS",
         _ => "other",
     }
 }
@@ -163,6 +172,8 @@ pub fn dispatch(session: &mut Session, msg: &Message<'_>) {
         // connection's idle timer (see `crate::connection`).
         Some("PONG") => return,
         Some("QUIT") => return session.cmd_quit(params),
+        // RFC 2812 service registration (instead of NICK/USER).
+        Some("SERVICE") => return session.cmd_service(params),
         // draft/pre-away: a client that negotiated the cap may set its AWAY
         // status before registration completes (bouncers/multi-connection).
         Some("AWAY") if session.entry.caps().has(Cap::PreAway) => {
@@ -173,6 +184,16 @@ pub fn dispatch(session: &mut Session, msg: &Message<'_>) {
 
     if !session.registered {
         session.numeric(ERR_NOTREGISTERED, &[], Some("You have not registered"));
+        return;
+    }
+
+    // A service is not a user: only a small command set applies to it.
+    if session.is_service && !upper.is_some_and(rfc2812::service_may_use) {
+        session.numeric(
+            ERR_NOPRIVILEGES,
+            &[name],
+            Some("Services may not use this command"),
+        );
         return;
     }
 
@@ -242,6 +263,12 @@ pub fn dispatch(session: &mut Session, msg: &Message<'_>) {
         Some("STATS") => session.cmd_stats(params),
         Some("KNOCK") => session.cmd_knock(params),
         Some("DIE") => session.cmd_die(),
+        Some("RESTART") => session.cmd_restart(),
+        Some("TRACE") => session.cmd_trace(params),
+        Some("SERVLIST") => session.cmd_servlist(params),
+        Some("SQUERY") => session.cmd_squery(params),
+        Some("SUMMON") => session.cmd_summon(),
+        Some("USERS") => session.cmd_users(),
         _ => session.numeric(ERR_UNKNOWNCOMMAND, &[name], Some("Unknown command")),
     }
 }
@@ -553,6 +580,35 @@ static HELP_TOPICS: &[(&str, &[&str])] = &[
         ],
     ),
     ("DIE", &["DIE", "Operator: shut the server down."]),
+    (
+        "RESTART",
+        &[
+            "RESTART",
+            "Operator: shut down gracefully and re-execute the server.",
+        ],
+    ),
+    (
+        "TRACE",
+        &[
+            "TRACE [<server|nick>]",
+            "This server's connections and links (details for operators).",
+        ],
+    ),
+    (
+        "SERVICE",
+        &[
+            "SERVICE <name> * <distribution> <type> * :<info>",
+            "Register as an RFC 2812 service (needs a [[services]] entry).",
+        ],
+    ),
+    (
+        "SERVLIST",
+        &["SERVLIST [<mask> [<type>]]", "List the network's services."],
+    ),
+    (
+        "SQUERY",
+        &["SQUERY <service> :<text>", "Send a message to a service."],
+    ),
 ];
 
 /// One `LIST` filter token (advertised as `ELIST=CMNTU`).
@@ -2484,7 +2540,8 @@ impl Session {
             for entry in self.server.clients_snapshot() {
                 let visible = {
                     let d = entry.data.lock();
-                    if !d.registered {
+                    // Services are not users: SERVLIST lists them, WHO doesn't.
+                    if !d.registered || d.service {
                         continue;
                     }
                     if !(crate::mask::matches(mask, &d.nick)

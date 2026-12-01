@@ -40,6 +40,9 @@ pub struct Session {
     pub sasl: SaslSession,
     /// Whether registration has completed.
     pub registered: bool,
+    /// Registered as an RFC 2812 service (`SERVICE`), not a user — dispatch
+    /// restricts the commands it may use.
+    pub is_service: bool,
     /// Whether `RPL_ISUPPORT` has already been sent (draft/extended-isupport
     /// sends it during CAP negotiation; the registration burst then skips it).
     pub isupport_sent: bool,
@@ -97,6 +100,7 @@ impl Session {
             cap_version: 0,
             sasl: SaslSession::default(),
             registered: false,
+            is_service: false,
             isupport_sent: false,
             quit: None,
             first_command_received: false,

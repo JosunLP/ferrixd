@@ -131,6 +131,25 @@ A `WEBIRC` is accepted only when it is the connection's **first** command
 `hosts`, **and** the password matches; the rewritten IP is then re-checked
 against D-lines. Any failure closes the connection. `REHASH`-reloadable.
 
+## `[[services]]` — optional, repeatable
+
+RFC 2812 services allowed to register with `SERVICE`
+([commands](/reference/commands#services)). Empty refuses every `SERVICE`.
+`REHASH`-reloadable.
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `name` | string | **required** | the service name it must register as |
+| `password` | string | **required** | sent by the service with `PASS` before `SERVICE`; compared in constant time |
+| `hosts` | list of globs | `[]` | source addresses the service may connect from; empty = any |
+
+```toml
+[[services]]
+name = "stats"
+password = "long-random-secret"
+hosts = ["127.0.0.1"]
+```
+
 ## `[logging]` — optional
 
 Log output defaults, so a service unit or container needs no extra flags.
@@ -205,7 +224,7 @@ S2S peer definitions. See [Federation](/guide/federation).
 
 | Reloadable at runtime | Restart required |
 | --- | --- |
-| `[[accounts]]`, `[[operators]]`, `[[bans]]`, `[[webirc]]`, `server.motd`, `server.password`, `[tls]` certificate/key, `[[links]]` definitions | listener bind addresses, `[limits]`, `[persistence]`, `[metrics]`, `[plugins]`, `sid`, `cloak_key`, `casemapping` |
+| `[[accounts]]`, `[[operators]]`, `[[bans]]`, `[[webirc]]`, `[[services]]`, `server.motd`, `server.password`, `[tls]` certificate/key, `[[links]]` definitions | listener bind addresses, `[limits]`, `[persistence]`, `[metrics]`, `[plugins]`, `sid`, `cloak_key`, `casemapping` |
 
 `[tls]` certificate/key reload is live for every TLS listener (no dropped
 connections; a bad PEM leaves the previous material armed). `REHASH`

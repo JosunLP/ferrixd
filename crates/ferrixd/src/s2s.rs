@@ -253,6 +253,17 @@ pub enum LinkMessage {
     },
     /// `KILL <uid> :<reason>` — forcibly remove a user (e.g. nick collision).
     Kill { uid: String, reason: String },
+    /// `SVC <sid> <name> <type> :<info>` — an RFC 2812 service registered on
+    /// server `sid` (only network-wide services, distribution `*`, are
+    /// announced). Added in 1.4; older peers ignore the unknown verb.
+    Service {
+        sid: String,
+        name: String,
+        kind: String,
+        info: String,
+    },
+    /// `SVCQUIT <name>` — the service left the network.
+    ServiceQuit { name: String },
     /// `SQUIT <sid> :<reason>` — a server has split off.
     Squit { sid: String, reason: String },
     /// `ERROR :<reason>` — fatal link error.
@@ -542,6 +553,21 @@ impl LinkMessage {
                 .param(uid)
                 .param(host)
                 .build(),
+            LinkMessage::Service {
+                sid,
+                name,
+                kind,
+                info,
+            } => Line::bare()
+                .command("SVC")
+                .param(sid)
+                .param(name)
+                .param(kind)
+                .trailing(info)
+                .build(),
+            LinkMessage::ServiceQuit { name } => {
+                Line::bare().command("SVCQUIT").param(name).build()
+            }
             LinkMessage::Swallops { source, text } => Line::bare()
                 .command("SWALLOPS")
                 .param(source)
@@ -718,6 +744,13 @@ impl LinkMessage {
                 uid: s(0)?,
                 host: s(1)?,
             }),
+            "SVC" => Some(LinkMessage::Service {
+                sid: s(0)?,
+                name: s(1)?,
+                kind: s(2)?,
+                info: s(3)?,
+            }),
+            "SVCQUIT" => Some(LinkMessage::ServiceQuit { name: s(0)? }),
             "SWALLOPS" => Some(LinkMessage::Swallops {
                 source: s(0)?,
                 text: s(1)?,
@@ -1089,6 +1122,15 @@ mod tests {
         roundtrip(LinkMessage::Schghost {
             uid: "42BAAAAAA".into(),
             host: "staff.b.net".into(),
+        });
+        roundtrip(LinkMessage::Service {
+            sid: "1AB".to_owned(),
+            name: "stats".to_owned(),
+            kind: "0".to_owned(),
+            info: "Network statistics".to_owned(),
+        });
+        roundtrip(LinkMessage::ServiceQuit {
+            name: "stats".to_owned(),
         });
         roundtrip(LinkMessage::Swallops {
             source: "alice!~a@host".into(),
