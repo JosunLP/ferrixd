@@ -3454,13 +3454,26 @@ impl Session {
             )
         };
         if !self.server.oper_host_allowed(name, &hostmask, &real_ip) {
+            tracing::warn!(
+                event = "oper.failed",
+                oper = %name,
+                mask = %hostmask,
+                "OPER attempt from a host outside the block's allowlist"
+            );
             self.numeric(ERR_NOOPERHOST, &[], Some("No O-lines for your host"));
             return;
         }
         if self.server.opers.verify_password(name, password).is_err() {
+            tracing::warn!(
+                event = "oper.failed",
+                oper = %name,
+                mask = %hostmask,
+                "OPER attempt with a wrong password"
+            );
             self.numeric(ERR_PASSWDMISMATCH, &[], Some("Password incorrect"));
             return;
         }
+        tracing::info!(event = "oper.up", oper = %name, mask = %hostmask, "operator authenticated");
         self.entry.data.lock().oper = true;
         let nick = self.entry.nick();
         self.send(
@@ -3961,9 +3974,16 @@ impl Session {
             return;
         }
         self.numeric(RPL_REHASHING, &["config"], Some("Rehashing"));
+        let oper = self.entry.nick();
         match self.server.rehash() {
-            Ok(()) => self.notice("Rehash complete"),
-            Err(err) => self.notice(&format!("Rehash failed: {err}")),
+            Ok(()) => {
+                tracing::info!(event = "rehash", %oper, ok = true, "configuration reloaded");
+                self.notice("Rehash complete");
+            }
+            Err(err) => {
+                tracing::warn!(event = "rehash", %oper, ok = false, %err, "configuration reload failed");
+                self.notice(&format!("Rehash failed: {err}"));
+            }
         }
     }
 

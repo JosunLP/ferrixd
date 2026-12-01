@@ -1208,7 +1208,7 @@ impl PluginInstance {
                 Verdict::Block
             }
             Err(err) => {
-                warn!(plugin = %self.name, %err, "plugin trapped; allowing event");
+                warn!(event = "plugin.trap", plugin = %self.name, %err, "plugin trapped; allowing event");
                 self.traps += 1;
                 // A trapped call's queued output is dropped: the hook is
                 // treated as if it never ran (fail-open, no side effects).

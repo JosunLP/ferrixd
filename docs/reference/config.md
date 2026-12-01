@@ -130,6 +130,16 @@ A `WEBIRC` is accepted only when it is the connection's **first** command
 `hosts`, **and** the password matches; the rewritten IP is then re-checked
 against D-lines. Any failure closes the connection. `REHASH`-reloadable.
 
+## `[logging]` — optional
+
+Log output defaults, so a service unit or container needs no extra flags.
+The CLI flags win over these.
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `format` | string | `"full"` | `"full"`, `"compact"`, `"pretty"` or `"json"` (one JSON object per line); `--log-format` overrides |
+| `filter` | string | *unset* | tracing filter (`info`, `ferrixd=debug,info`, …); `--log` overrides, and an unset filter falls back to `RUST_LOG`, then `info`. Validated at load |
+
 ## `[persistence]` — optional
 
 SQLite durability for history, registered channels, and self-registered

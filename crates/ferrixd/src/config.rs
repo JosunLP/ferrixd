@@ -48,6 +48,51 @@ pub struct Config {
     /// real host and IP). Empty (the default) disables the `WEBIRC` command.
     #[serde(default)]
     pub webirc: Vec<WebircConfig>,
+    /// Log output settings. The `--log` / `--log-format` flags override these.
+    #[serde(default)]
+    pub logging: LoggingConfig,
+}
+
+/// Log output settings (`[logging]`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoggingConfig {
+    /// Output format. Unset falls back to `--log-format`, then `full`.
+    #[serde(default)]
+    pub format: Option<LogFormat>,
+    /// A tracing filter (`info`, `ferrixd=debug,info`, …). Unset falls back to
+    /// `--log`, then `RUST_LOG`, then `info`.
+    #[serde(default)]
+    pub filter: Option<String>,
+}
+
+/// How log records are rendered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    /// One line per event with fields (the default).
+    Full,
+    /// Denser single-line output.
+    Compact,
+    /// Multi-line, human-friendly output.
+    Pretty,
+    /// One JSON object per line, for log pipelines (Loki, Elasticsearch,
+    /// Vector, CloudWatch). Event fields are flattened into the top level;
+    /// key events carry a stable `event` field (see the observability guide).
+    Json,
+}
+
+impl LogFormat {
+    /// The lowercase name, as accepted by `--log-format` and `[logging]`.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Compact => "compact",
+            Self::Pretty => "pretty",
+            Self::Json => "json",
+        }
+    }
 }
 
 /// A trusted WEBIRC gateway (IRCv3 `WEBIRC`). A gateway authenticates with a
@@ -572,6 +617,14 @@ impl Config {
                     account.name
                 )));
             }
+        }
+
+        if let Some(filter) = &self.logging.filter
+            && tracing_subscriber::EnvFilter::try_new(filter).is_err()
+        {
+            return Err(ConfigError::Invalid(format!(
+                "logging.filter {filter:?} is not a valid tracing filter"
+            )));
         }
 
         // The fatal frame length must be able to hold a maximal legal message.

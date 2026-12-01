@@ -254,7 +254,7 @@ where
             .await;
         bail!("link refused: {reason}");
     }
-    info!(peer = %name, sid = %sid, "S2S link established");
+    info!(event = "link.up", peer = %name, %sid, protocol = "ferrix", "S2S link established");
 
     // Full-duplex: a writer task drains the mailbox; announce + burst; read loop.
     let shutdown = handle.shutdown_signal();
@@ -264,7 +264,7 @@ where
 
     let result = read_loop(&mut reader, &sid, server, &shutdown).await;
     server.drop_link(&sid);
-    info!(peer = %name, "S2S link down");
+    info!(event = "link.down", peer = %name, protocol = "ferrix", "S2S link down");
     result
 }
 
@@ -851,7 +851,7 @@ where
             .await;
         bail!("link refused: {reason}");
     }
-    info!(peer = %name, sid = %sid, "TS6 link established");
+    info!(event = "link.up", peer = %name, %sid, protocol = "ts6", "TS6 link established");
 
     let ctx = Ts6Ctx {
         mapper: Arc::new(Mutex::new(UidMapper::default())),
@@ -872,7 +872,7 @@ where
     let shutdown = handle.shutdown_signal();
     let result = ts6_read_loop(&mut reader, &sid, server, &ctx, &shutdown).await;
     server.drop_link(&sid);
-    info!(peer = %name, "TS6 link down");
+    info!(event = "link.down", peer = %name, protocol = "ts6", "TS6 link down");
     result
 }
 

@@ -106,7 +106,7 @@ pub async fn serve<S>(
 
     // D-Line: refuse a banned IP before doing any further work.
     if let Some(reason) = ctx.server.matches_dline(&peer.ip().to_string()) {
-        debug!(%peer, "connection rejected: D-Lined");
+        info!(event = "connection.rejected", %peer, cause = "dline", "connection rejected: D-Lined");
         let bytes = Line::bare()
             .command("ERROR")
             .trailing(&format!("Closing Link: D-Lined: {reason}"))
@@ -121,7 +121,7 @@ pub async fn serve<S>(
         .server
         .try_add_connection(peer.ip(), ctx.max_clients_per_ip)
     {
-        debug!(%peer, "connection rejected: per-IP limit reached");
+        debug!(event = "connection.rejected", %peer, cause = "per_ip_limit", "connection rejected: per-IP limit reached");
         let bytes = Line::bare()
             .command("ERROR")
             .trailing("Too many connections from your IP")
@@ -241,7 +241,7 @@ pub async fn serve<S>(
         writer_task.abort();
     }
 
-    info!(%peer, elapsed = ?started.elapsed(), %reason, "connection finished");
+    info!(event = "connection.closed", %peer, elapsed = ?started.elapsed(), %reason, "connection finished");
 }
 
 /// Drain the mailbox to the socket until it closes or a `Close` is processed.

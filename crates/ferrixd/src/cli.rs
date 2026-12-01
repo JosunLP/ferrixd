@@ -24,7 +24,7 @@ use tokio::net::TcpListener;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
-use crate::config::Config;
+use crate::config::{Config, LogFormat, LoggingConfig};
 use crate::connection::ConnContext;
 use crate::state::{self, Server, ServerInfo};
 use crate::{listener, tls};
@@ -101,15 +101,9 @@ struct GlobalOpts {
     #[arg(long, value_name = "FILTER", global = true)]
     log: Option<String>,
 
-    /// Log output format.
-    #[arg(
-        long,
-        value_enum,
-        value_name = "FORMAT",
-        default_value = "full",
-        global = true
-    )]
-    log_format: LogFormat,
+    /// Log output format (overrides `[logging] format`; default `full`).
+    #[arg(long, value_enum, value_name = "FORMAT", global = true)]
+    log_format: Option<LogFormat>,
 
     /// When to colorize output.
     #[arg(
@@ -120,17 +114,6 @@ struct GlobalOpts {
         global = true
     )]
     color: ColorWhen,
-}
-
-/// How log records are rendered.
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum LogFormat {
-    /// One line per event with fields (the default).
-    Full,
-    /// Denser single-line output.
-    Compact,
-    /// Multi-line, human-friendly output.
-    Pretty,
 }
 
 /// When colored output is emitted.
@@ -282,7 +265,7 @@ fn cmd_run(global: &GlobalOpts, color: bool, dev: bool) -> Result<ExitCode> {
         )
     };
 
-    init_tracing(global, color);
+    init_tracing(global, &config.logging, color);
     print_banner(&config, global, color, dev);
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -527,18 +510,18 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<()> {
         }
         signal = tokio::signal::ctrl_c() => {
             match signal {
-                Ok(()) => info!("received Ctrl-C; shutting down"),
+                Ok(()) => info!(event = "server.shutdown", cause = "sigint", "received Ctrl-C; shutting down"),
                 Err(err) => error!(%err, "failed to listen for Ctrl-C; shutting down"),
             }
         }
         signal = terminate_signal() => {
             match signal {
-                Ok(()) => info!("received SIGTERM; shutting down"),
+                Ok(()) => info!(event = "server.shutdown", cause = "sigterm", "received SIGTERM; shutting down"),
                 Err(err) => error!(%err, "failed to listen for SIGTERM; shutting down"),
             }
         }
         () = params.server.shutdown_requested() => {
-            info!("shutdown requested by an operator (DIE); shutting down");
+            info!(event = "server.shutdown", cause = "die", "shutdown requested by an operator (DIE); shutting down");
         }
     }
 
@@ -819,24 +802,68 @@ fn resolve_color(when: ColorWhen) -> bool {
     }
 }
 
-fn init_tracing(global: &GlobalOpts, color: bool) {
-    let filter = match &global.log {
-        Some(directive) => EnvFilter::try_new(directive).unwrap_or_else(|_| EnvFilter::new("info")),
-        None => EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-    };
+/// The effective log format: the flag wins over `[logging] format`, which wins
+/// over the `full` default.
+fn effective_log_format(global: &GlobalOpts, logging: &LoggingConfig) -> LogFormat {
+    global
+        .log_format
+        .or(logging.format)
+        .unwrap_or(LogFormat::Full)
+}
+
+/// The effective log filter directive: `--log`, then `[logging] filter`, then
+/// `RUST_LOG`, then `info`.
+fn effective_log_filter(global: &GlobalOpts, logging: &LoggingConfig) -> String {
+    global
+        .log
+        .clone()
+        .or_else(|| logging.filter.clone())
+        .or_else(|| std::env::var("RUST_LOG").ok())
+        .unwrap_or_else(|| "info".to_owned())
+}
+
+fn init_tracing(global: &GlobalOpts, logging: &LoggingConfig, color: bool) {
+    let directive = effective_log_filter(global, logging);
+    let filter = EnvFilter::try_new(&directive).unwrap_or_else(|_| EnvFilter::new("info"));
     let builder = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_ansi(color)
         .with_target(false);
-    match global.log_format {
+    match effective_log_format(global, logging) {
         LogFormat::Full => builder.init(),
         LogFormat::Compact => builder.compact().init(),
         LogFormat::Pretty => builder.pretty().init(),
+        // JSON is for machines: never ANSI, fields flattened to the top level
+        // (`{"timestamp":…,"level":…,"event":"link.up","peer":…}`), and the
+        // target kept so pipelines can route by module.
+        LogFormat::Json => builder
+            .json()
+            .with_ansi(false)
+            .with_target(true)
+            .flatten_event(true)
+            .with_current_span(false)
+            .with_span_list(false)
+            .init(),
     }
 }
 
 /// The startup banner: a compact, at-a-glance summary of what is coming up.
 fn print_banner(config: &Config, global: &GlobalOpts, color: bool, dev: bool) {
+    // A log shipper reading JSON lines from stdout must never see the
+    // human banner; emit the same facts as one structured event instead.
+    if effective_log_format(global, &config.logging) == LogFormat::Json {
+        info!(
+            event = "server.start",
+            version = env!("CARGO_PKG_VERSION"),
+            server = %config.server.name,
+            network = %config.server.network,
+            sid = %config.server.sid,
+            tls_bind = %config.server.tls_bind,
+            dev,
+            "ferrixd starting"
+        );
+        return;
+    }
     let style = Style::new(color);
     let version = env!("CARGO_PKG_VERSION");
     println!();
@@ -855,16 +882,9 @@ fn print_banner(config: &Config, global: &GlobalOpts, color: bool, dev: bool) {
     let rule = "─".repeat(52);
     println!("  {}", style.dim(&rule));
     print_summary(config, &style);
-    let log = global
-        .log
-        .clone()
-        .or_else(|| std::env::var("RUST_LOG").ok())
-        .unwrap_or_else(|| "info".to_owned());
-    banner_row(
-        &style,
-        "log",
-        &format!("{log} ({})", log_format_name(global.log_format)),
-    );
+    let log = effective_log_filter(global, &config.logging);
+    let format = effective_log_format(global, &config.logging);
+    banner_row(&style, "log", &format!("{log} ({})", format.name()));
     println!("  {}", style.dim(&rule));
     println!();
 }
@@ -948,14 +968,6 @@ fn plural(n: usize, one: &str, many: &str) -> String {
         format!("1 {one}")
     } else {
         format!("{n} {many}")
-    }
-}
-
-fn log_format_name(format: LogFormat) -> &'static str {
-    match format {
-        LogFormat::Full => "full",
-        LogFormat::Compact => "compact",
-        LogFormat::Pretty => "pretty",
     }
 }
 
@@ -1058,6 +1070,77 @@ mod tests {
             )
         );
         assert_eq!(plugins.config["modbot"]["report_channel"].as_str(), "#ops");
+    }
+
+    #[test]
+    fn logging_section_parses_and_flag_wins() {
+        let config = Config::from_toml(&format!(
+            "{DEV_CONFIG}\n[logging]\nformat = \"json\"\nfilter = \"ferrixd=debug,info\"\n"
+        ))
+        .expect("logging block must parse");
+        assert_eq!(config.logging.format, Some(LogFormat::Json));
+        let cli = Cli::parse_from(["ferrixd"]);
+        assert_eq!(
+            effective_log_format(&cli.global, &config.logging),
+            LogFormat::Json
+        );
+        assert_eq!(
+            effective_log_filter(&cli.global, &config.logging),
+            "ferrixd=debug,info"
+        );
+        let cli = Cli::parse_from(["ferrixd", "--log-format", "compact", "--log", "warn"]);
+        assert_eq!(
+            effective_log_format(&cli.global, &config.logging),
+            LogFormat::Compact
+        );
+        assert_eq!(effective_log_filter(&cli.global, &config.logging), "warn");
+    }
+
+    #[test]
+    fn invalid_logging_filter_is_rejected() {
+        let err = Config::from_toml(&format!(
+            "{DEV_CONFIG}\n[logging]\nfilter = \"ferrixd=[\"\n"
+        ))
+        .expect_err("a malformed filter must fail validation");
+        assert!(err.to_string().contains("logging.filter"));
+    }
+
+    #[test]
+    fn json_format_emits_one_object_per_line_with_flattened_fields() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl Write for Buf {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Buf::default();
+        let sink = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_ansi(false)
+            .with_target(true)
+            .flatten_event(true)
+            .with_current_span(false)
+            .with_span_list(false)
+            .with_writer(move || sink.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            info!(event = "link.up", peer = "hub.test", "S2S link established");
+        });
+        let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let line = out.lines().next().expect("one line");
+        assert!(line.starts_with('{') && line.ends_with('}'), "{line}");
+        assert!(line.contains("\"event\":\"link.up\""), "{line}");
+        assert!(line.contains("\"peer\":\"hub.test\""), "{line}");
+        assert!(line.contains("\"level\":\"INFO\""), "{line}");
     }
 
     #[test]

@@ -65,6 +65,7 @@ impl SharedServerTls {
     /// after every other part of the reload has succeeded.
     pub fn install(&self, config: Arc<ServerConfig>) {
         *self.config.write() = config;
+        tracing::info!(event = "tls.reload", "TLS certificate material reloaded");
     }
 }
 

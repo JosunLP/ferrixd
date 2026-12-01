@@ -153,6 +153,11 @@ recv_rate = 10
 # password = "long-random-shared-secret"
 # hosts = ["127.0.0.1", "10.0.0.*"]  # source-address globs the gateway may use
 
+# --- Log output (optional; --log / --log-format override these) ---
+# [logging]
+# format = "json"                 # full | compact | pretty | json
+# filter = "info"                 # tracing filter, e.g. "info,ferrixd::link=debug"
+
 # --- Durable persistence (SQLite; optional) ---
 # When set, chathistory AND channel registrations survive restarts (they share
 # the same database file). Omit for in-memory-only state.

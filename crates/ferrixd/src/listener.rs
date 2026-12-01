@@ -222,5 +222,5 @@ fn prepare(stream: &TcpStream, peer: SocketAddr) {
     if let Err(err) = stream.set_nodelay(true) {
         debug!(%peer, %err, "set_nodelay failed");
     }
-    debug!(%peer, "accepted connection");
+    debug!(event = "connection.accepted", %peer, "accepted connection");
 }

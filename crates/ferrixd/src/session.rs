@@ -407,6 +407,13 @@ impl Session {
         }
         // Refuse a K-Lined hostmask (real IP) before the client is admitted.
         if let Some(reason) = self.server.matches_kline(&self.entry.real_hostmask()) {
+            tracing::info!(
+                event = "connection.rejected",
+                peer = %self.peer,
+                cause = "kline",
+                %reason,
+                "registration refused: K-Lined"
+            );
             self.quit = Some(format!("K-Lined: {reason}"));
             return;
         }
