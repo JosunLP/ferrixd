@@ -286,6 +286,8 @@ async fn tls_registration_end_to_end() {
         key: None,
         self_signed_dev: true,
         dev_hostnames: vec!["localhost".to_owned()],
+        reload_interval_secs: 0,
+        acme: None,
     })
     .expect("server TLS config");
     // run_tls takes the hot-swappable holder (REHASH cert rotation).

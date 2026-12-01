@@ -182,6 +182,8 @@ pub struct Metrics {
     pub registration_timeouts_total: AtomicU64,
     /// Per-command handler-latency histograms.
     pub commands: CommandMetrics,
+    /// `notAfter` of the served TLS certificate (Unix seconds; 0 = unknown).
+    pub tls_cert_not_after: AtomicU64,
     /// Single-label counter families (DNSBL per zone, plugin actions, …).
     pub labelled: LabelledCounters,
 }
@@ -253,6 +255,16 @@ pub fn render(server: &Server) -> String {
         "gauge",
         server.channel_count() as u64,
     );
+
+    let not_after = load(&m.tls_cert_not_after);
+    if not_after > 0 {
+        let _ = writeln!(
+            out,
+            "# HELP ferrixd_tls_cert_not_after_seconds Expiry of the served TLS certificate (Unix time)"
+        );
+        let _ = writeln!(out, "# TYPE ferrixd_tls_cert_not_after_seconds gauge");
+        let _ = writeln!(out, "ferrixd_tls_cert_not_after_seconds {not_after}");
+    }
 
     render_command_histogram(&mut out, &m.commands);
     render_plugin_stats(&mut out, server);

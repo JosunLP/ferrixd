@@ -337,6 +337,27 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
         .map_err(|e| anyhow::anyhow!("applying config: {e}"))?;
     // Hand the server the swappable TLS holder so `REHASH` can reload certs.
     server.attach_tls(shared_tls.clone());
+    server.note_tls_material(&config.tls);
+
+    // Certificate file watch: install a renewed certificate (certbot, lego,
+    // or our own ACME client) without a restart or a REHASH.
+    if config.tls.reload_interval_secs > 0
+        && let Some((cert, key)) = tls::material_paths(&config.tls)
+    {
+        let watched = server.clone();
+        let interval = Duration::from_secs(config.tls.reload_interval_secs);
+        tokio::spawn(crate::acme::watch_material(watched, cert, key, interval));
+    }
+
+    // Built-in ACME certificate management.
+    if let Some(acme) = config.tls.acme.clone() {
+        let acme_server = server.clone();
+        tokio::spawn(async move {
+            if let Err(err) = crate::acme::run(acme, acme_server).await {
+                error!(event = "tls.acme_failed", err = %format!("{err:#}"), "ACME manager stopped");
+            }
+        });
+    }
     info!(
         accounts = server.accounts.len(),
         operators = server.opers.len(),
@@ -973,7 +994,9 @@ fn print_summary(config: &Config, style: &Style) {
         ),
     );
 
-    let tls_source = if config.tls.cert.is_some() {
+    let tls_source = if let Some(acme) = &config.tls.acme {
+        format!("ACME [{}]", acme.domains.join(", "))
+    } else if config.tls.cert.is_some() {
         "certificate files".to_owned()
     } else {
         format!("self-signed [{}]", config.tls.dev_hostnames.join(", "))

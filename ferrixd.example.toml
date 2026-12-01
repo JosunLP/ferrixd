@@ -78,6 +78,18 @@ tls_bind = "0.0.0.0:6697"
 self_signed_dev = true
 dev_hostnames = ["localhost", "irc.example.test"]
 
+# Renewed certificate files are picked up automatically (0 disables).
+# reload_interval_secs = 60
+
+# Option C — let ferrixd obtain and renew its certificate itself (ACME,
+# HTTP-01). Replaces cert/key; http_bind must be reachable as port 80.
+# [tls.acme]
+# domains = ["irc.example.org"]
+# contact = ["mailto:admin@example.org"]
+# dir = "/var/lib/ferrixd/acme"
+# http_bind = "0.0.0.0:80"
+# accept_terms = true
+
 [limits]
 # Wire-length budgets. Kept separate for tags and body per IRCv3.
 max_tag_bytes = 8191

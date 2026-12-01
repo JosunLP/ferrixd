@@ -35,7 +35,12 @@ Two operational notes:
 1. **Permissions.** ferrixd should run as an unprivileged user; make sure
    that user can read the key (a deploy hook that copies the pair into
    `/etc/ferrixd/` with tight ownership is the usual pattern).
-2. **Renewal is hot — no restart.** `REHASH` reloads the certificate and
+2. **Renewal is automatic — no hook, no restart.** ferrixd checks the
+   certificate and key files every `reload_interval_secs` (default 60) and
+   installs a renewed pair on its own; set it to `0` to turn the watch off.
+   A pair that fails to load (say, the key was replaced but not yet the
+   certificate) is reported once and ignored until the files change again —
+   the current certificate stays armed. `REHASH` reloads the certificate and
    key for every TLS listener (client, `wss://`, and the S2S link
    listener) and rebuilds the TLS client configuration used for **all**
    outbound links, without dropping the process or any live connection: only
@@ -57,6 +62,50 @@ ferrixd check
 
 `check` builds the actual TLS configuration, so an unreadable key, a
 mismatched pair, or a malformed PEM fails here with a precise error.
+
+## Option D: built-in ACME (automatic certificates)
+
+ferrixd can obtain and renew its own certificate from Let's Encrypt (or any
+RFC 8555 CA) — no certbot, no deploy hook:
+
+```toml
+[tls.acme]
+domains = ["irc.example.org"]
+contact = ["mailto:admin@example.org"]
+dir = "/var/lib/ferrixd/acme"        # account key, cert.pem, key.pem (0600)
+http_bind = "0.0.0.0:80"             # HTTP-01 challenge responder
+accept_terms = true                  # you agree to the CA's terms of service
+# directory = "https://acme-staging-v02.api.letsencrypt.org/directory"  # for testing
+# renew_before_days = 30
+```
+
+`[tls.acme]` replaces `cert`/`key`. How it works:
+
+- Proof of control uses **HTTP-01**: ferrixd answers
+  `http://<domain>/.well-known/acme-challenge/…` on `http_bind`. The CA
+  connects to port 80 of every listed domain, so that address must be
+  reachable as port 80 (bind it directly — which needs the
+  `CAP_NET_BIND_SERVICE` capability for an unprivileged user — or forward
+  port 80 to it). The listener answers nothing but pending challenges.
+- On first start, before the CA has issued anything, the server runs on a
+  temporary self-signed certificate (logged as `tls.acme_placeholder`) and
+  switches to the real one the moment it arrives — no restart.
+- The certificate is renewed when it expires within `renew_before_days`
+  (checked every 12 hours); a failed attempt is retried with backoff (5
+  minutes, doubling, capped at 6 hours) while the current certificate keeps
+  serving.
+- Files are written atomically (key first, then certificate). Use the
+  staging `directory` while testing to stay clear of production rate limits.
+- Wildcard names are not supported (they need DNS-01). TLS-ALPN-01 is not
+  offered either: it would require the `acme-tls/1` ALPN protocol on the TLS
+  listeners, which would break browser `wss://` clients.
+
+Watch the expiry in Prometheus: `ferrixd_tls_cert_not_after_seconds`
+([metrics](/reference/metrics)).
+
+```promql
+ferrixd_tls_cert_not_after_seconds - time() < 14 * 86400
+```
 
 ## Option B: self-signed (development)
 

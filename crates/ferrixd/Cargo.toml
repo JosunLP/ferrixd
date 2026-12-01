@@ -31,6 +31,7 @@ rustls.workspace = true
 tokio-rustls.workspace = true
 rcgen.workspace = true
 webpki-roots.workspace = true
+ring.workspace = true
 
 memchr.workspace = true
 smallvec.workspace = true
@@ -50,6 +51,7 @@ rusqlite.workspace = true
 wasmi.workspace = true
 
 serde.workspace = true
+serde_json.workspace = true
 toml.workspace = true
 
 clap.workspace = true

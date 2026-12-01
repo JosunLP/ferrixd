@@ -124,7 +124,9 @@ instead of on the human-readable `message` (which may be reworded):
 | `connection.closed` | info | `peer`, `elapsed`, `reason` |
 | `oper.up` / `oper.failed` | info / warn | `oper`, `mask` |
 | `rehash` | info / warn | `oper`, `ok`, `err` |
-| `tls.reload` | info | — |
+| `tls.reload` | info | `cause` (`file_change` when the watcher installed it), `cert` |
+| `tls.reload_failed` | warn | `cert`, `err` |
+| `tls.acme_issued` / `tls.acme_failed` / `tls.acme_placeholder` | info / warn / warn | `domains` / `err`, `retry_secs` |
 | `link.up` / `link.down` | info | `peer`, `sid`, `protocol` |
 | `plugin.trap` | warn | `plugin`, `err` |
 

@@ -50,6 +50,9 @@ rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"]
 # Mozilla's root store, for the outbound TLS clients (SMTP, ACME, S3, plugin
 # HTTP) — compiled in, so behaviour does not depend on the host's CA bundle.
 webpki-roots = "1"
+# Signing for the built-in ACME client (ES256 JWS) — already in the tree as
+# rustls' crypto provider, so this adds no new code.
+ring = "0.17"
 
 # --- data structures & parsing helpers ---
 smallvec = { version = "1", features = ["union", "const_generics"] }
@@ -76,6 +79,8 @@ wat = "1"
 
 # --- config ---
 serde = { version = "1", features = ["derive"] }
+# JSON for the ACME, object-storage and plugin-HTTP protocols.
+serde_json = "1"
 toml = "1"
 
 # --- command-line interface ---

@@ -47,9 +47,25 @@ Identity and listeners.
 | `key` | path | *unset* | PEM private key |
 | `self_signed_dev` | bool | `false` | generate an ephemeral self-signed cert at startup — **development only**; ignored when `cert`/`key` are set |
 | `dev_hostnames` | array of string | `["localhost"]` | SANs for the dev certificate |
+| `reload_interval_secs` | int | `60` | how often the certificate/key files are checked; a changed, valid pair is installed live (a broken one is ignored). `0` disables |
 
 **Validation:** `cert` and `key` must be set together; if neither is set,
-`self_signed_dev` must be `true`.
+`[tls.acme]` must be configured or `self_signed_dev` must be `true`.
+
+### `[tls.acme]` — optional
+
+Built-in certificate management (RFC 8555, HTTP-01). Replaces `cert`/`key`.
+See [TLS → built-in ACME](/guide/tls#option-d-built-in-acme-automatic-certificates).
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `domains` | array of string | **required** | DNS names on the certificate (no wildcards) |
+| `dir` | path | **required** | holds `account.key`, `cert.pem`, `key.pem` (created `0700`, keys `0600`) |
+| `http_bind` | socket address | **required** | HTTP-01 responder; must be reachable as port 80 of every domain |
+| `accept_terms` | bool | `false` | must be `true` — agreement to the CA's terms of service |
+| `contact` | array of string | `[]` | account contacts, e.g. `mailto:admin@example.org` |
+| `directory` | string | Let's Encrypt production | the CA's ACME directory URL |
+| `renew_before_days` | int | `30` | renew when the certificate expires within this many days |
 
 ## `[limits]` — optional
 

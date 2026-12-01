@@ -671,6 +671,52 @@ pub struct TlsConfig {
     /// Subject alternative names for the generated dev certificate.
     #[serde(default = "default_dev_hostnames")]
     pub dev_hostnames: Vec<String>,
+    /// Seconds between checks of the certificate/key files for changes (a
+    /// renewal by certbot/lego, or by the built-in ACME client); a changed,
+    /// valid pair is installed without a restart, a broken one is ignored.
+    /// `0` disables the watch.
+    #[serde(default = "default_tls_reload_interval")]
+    pub reload_interval_secs: u64,
+    /// Built-in certificate management (ACME, RFC 8555). Replaces
+    /// `cert`/`key`: the certificate lives in `acme.dir`.
+    #[serde(default)]
+    pub acme: Option<AcmeConfig>,
+}
+
+/// Built-in ACME certificate management (`[tls.acme]`), see [`crate::acme`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcmeConfig {
+    /// The CA's ACME directory URL. Default: Let's Encrypt production.
+    #[serde(default = "default_acme_directory")]
+    pub directory: String,
+    /// DNS names the certificate covers (the first is its subject).
+    pub domains: Vec<String>,
+    /// Contact URLs for the ACME account, e.g. `mailto:admin@example.org`.
+    #[serde(default)]
+    pub contact: Vec<String>,
+    /// Directory for the account key, certificate and private key.
+    pub dir: PathBuf,
+    /// Where the HTTP-01 challenge responder listens. The CA connects to
+    /// port 80 of every domain, so this must be reachable as such (directly,
+    /// or forwarded).
+    pub http_bind: SocketAddr,
+    /// You must accept the CA's terms of service.
+    #[serde(default)]
+    pub accept_terms: bool,
+    /// Renew when the certificate expires in fewer than this many days.
+    #[serde(default = "default_renew_before_days")]
+    pub renew_before_days: u64,
+}
+
+fn default_tls_reload_interval() -> u64 {
+    60
+}
+fn default_acme_directory() -> String {
+    "https://acme-v02.api.letsencrypt.org/directory".to_owned()
+}
+fn default_renew_before_days() -> u64 {
+    30
 }
 
 /// Wire-length and connection-timing budgets.
@@ -971,9 +1017,33 @@ impl Config {
                 "tls.cert and tls.key must be set together".to_owned(),
             ));
         }
-        if !has_files && !self.tls.self_signed_dev {
+        if let Some(acme) = &self.tls.acme {
+            if has_files {
+                return Err(ConfigError::Invalid(
+                    "tls.acme manages the certificate itself; remove tls.cert/tls.key".to_owned(),
+                ));
+            }
+            if !acme.accept_terms {
+                return Err(ConfigError::Invalid(
+                    "tls.acme.accept_terms must be true: the CA requires agreement to its terms of service"
+                        .to_owned(),
+                ));
+            }
+            if acme.domains.is_empty()
+                || acme
+                    .domains
+                    .iter()
+                    .any(|d| d.is_empty() || d.contains(['/', ' ', '*']))
+            {
+                return Err(ConfigError::Invalid(
+                    "tls.acme.domains must list plain DNS names (no wildcards: HTTP-01 cannot validate them)"
+                        .to_owned(),
+                ));
+            }
+        }
+        if !has_files && !self.tls.self_signed_dev && self.tls.acme.is_none() {
             return Err(ConfigError::Invalid(
-                "tls requires either cert+key or self_signed_dev = true".to_owned(),
+                "tls requires cert+key, [tls.acme], or self_signed_dev = true".to_owned(),
             ));
         }
 

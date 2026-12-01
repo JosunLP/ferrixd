@@ -344,6 +344,9 @@ pub struct Server {
     server_bans: Mutex<Vec<ServerBan>>,
     /// IP bans (D-Lines) matched against the source IP at connect time.
     ip_bans: Mutex<Vec<ServerBan>>,
+    /// The `[tls]` section last applied, for certificate reloads that do not
+    /// re-read the whole file (file watch, ACME renewal).
+    tls_config: RwLock<Option<crate::config::TlsConfig>>,
     /// The message-search index (`soju.im/search`), attached with persistence.
     search: OnceLock<Arc<crate::search::SearchIndex>>,
     /// Self-registration policy (`[account_registration]`).
@@ -479,6 +482,7 @@ impl Server {
             monitors: DashMap::new(),
             server_bans: Mutex::new(Vec::new()),
             ip_bans: Mutex::new(Vec::new()),
+            tls_config: RwLock::new(None),
             search: OnceLock::new(),
             registration: crate::verify::Registration::default(),
             dnsbl: crate::dnsbl::Dnsbl::default(),
@@ -2373,7 +2377,46 @@ impl Server {
             tls.install(staged);
         }
         *self.link_client_config.write() = link_client;
+        self.note_tls_material(&config.tls);
         Ok(())
+    }
+
+    /// Reload only the TLS certificate/key (file watch, ACME renewal) — the
+    /// same staging as `REHASH`: nothing is installed unless both the server
+    /// and the link-client configs build, so a broken pair keeps the old one.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if no TLS config is known or the material is bad.
+    pub fn reload_tls_material(&self) -> Result<(), String> {
+        let cfg = self
+            .tls_config
+            .read()
+            .clone()
+            .ok_or_else(|| "no TLS configuration applied".to_owned())?;
+        let staged = crate::tls::build_server_config(&cfg).map_err(|e| format!("{e:#}"))?;
+        let link_client =
+            crate::tls::build_link_client_config(&cfg).map_err(|e| format!("{e:#}"))?;
+        if let Some(tls) = self.tls.get() {
+            tls.install(staged);
+        }
+        *self.link_client_config.write() = Some(link_client);
+        self.note_tls_material(&cfg);
+        Ok(())
+    }
+
+    /// Record the served certificate's expiry for `/metrics`.
+    pub fn note_tls_material(&self, cfg: &crate::config::TlsConfig) {
+        let not_after = crate::tls::leaf_not_after(cfg).unwrap_or(0);
+        self.metrics
+            .tls_cert_not_after
+            .store(not_after, Ordering::Relaxed);
+    }
+
+    /// The `[tls]` section last applied.
+    #[must_use]
+    pub fn tls_config(&self) -> Option<crate::config::TlsConfig> {
+        self.tls_config.read().clone()
     }
 
     /// Apply the auth/MOTD portions of `config` (used at startup and by `REHASH`).
@@ -2437,6 +2480,7 @@ impl Server {
         self.set_client_password(config.server.password.clone());
         *self.webirc.write() = config.webirc.clone();
         self.services.set_configs(config.services.clone());
+        *self.tls_config.write() = Some(config.tls.clone());
         self.nicks.set_policy(config.nicks.clone());
         self.dnsbl.set_config(config.dnsbl.clone());
         self.registration
@@ -6093,6 +6137,8 @@ mod tests {
             key: None,
             self_signed_dev: true,
             dev_hostnames: vec!["localhost".to_owned()],
+            reload_interval_secs: 0,
+            acme: None,
         };
         let server = test_server();
         assert!(server.link_client_config().is_none());

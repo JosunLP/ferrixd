@@ -5,6 +5,7 @@
 //! (`src/main.rs`) for the process entrypoint.
 
 pub mod account;
+pub mod acme;
 pub mod cap;
 pub mod casemap;
 pub mod chanreg;

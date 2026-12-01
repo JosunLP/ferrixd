@@ -64,6 +64,12 @@ increase(ferrixd_plugin_traps_total[15m]) > 0
 
 Label cardinality is bounded by the number of `.wasm` files in `[plugins].dir`.
 
+## TLS
+
+| Metric | Type | Help |
+| --- | --- | --- |
+| `ferrixd_tls_cert_not_after_seconds` | gauge | `notAfter` of the served certificate (Unix time); updated on every reload. Absent when unknown |
+
 ## Labelled counters
 
 Feature counters with one label, emitted once the first event happens.
