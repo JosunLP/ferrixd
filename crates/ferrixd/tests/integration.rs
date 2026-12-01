@@ -2641,3 +2641,99 @@ async fn trace_shows_operators_details_and_summon_users_are_disabled() {
     b.send("RESTART").await;
     b.expect("481").await;
 }
+
+// ---------------------------------------------------------------------------
+// Nick delay and account nick reservation (#41)
+// ---------------------------------------------------------------------------
+
+/// Log in over SASL PLAIN and register as `nick`.
+async fn sasl_register(c: &mut Conn, account: &str, password: &str, nick: &str) {
+    c.send("CAP REQ :sasl").await;
+    c.expect("ACK").await;
+    c.send("AUTHENTICATE PLAIN").await;
+    c.expect("AUTHENTICATE +").await;
+    c.send(&format!(
+        "AUTHENTICATE {}",
+        plain_payload(account, password)
+    ))
+    .await;
+    c.expect("903").await;
+    c.send(&format!("NICK {nick}")).await;
+    c.send(&format!("USER {nick} 0 * :{nick}")).await;
+    c.send("CAP END").await;
+    c.expect("001").await;
+}
+
+#[tokio::test]
+async fn ping_timeout_holds_the_nick_for_its_account() {
+    let mut ctx = test_context_with_account("alice", "hunter2");
+    ctx.ping_interval = Duration::from_millis(150);
+    ctx.server.nicks.set_policy(ferrixd::config::NickConfig {
+        delay_secs: 60,
+        ..Default::default()
+    });
+
+    // alice logs in, then stops answering PINGs.
+    let mut a = Conn::spawn(ctx.clone(), 9920);
+    sasl_register(&mut a, "alice", "hunter2", "alice").await;
+    a.expect("Ping timeout").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // An impersonator cannot take the nick during the hold...
+    let mut m = Conn::spawn(ctx.clone(), 9921);
+    m.send("NICK alice").await;
+    let reply = m.expect("437").await;
+    assert!(reply.contains("temporarily unavailable"), "{reply}");
+
+    // ... but the owner's account can.
+    let mut back = Conn::spawn(ctx.clone(), 9922);
+    sasl_register(&mut back, "alice", "hunter2", "alice").await;
+    back.send("WHOIS alice").await;
+    back.expect("318").await;
+}
+
+#[tokio::test]
+async fn reserved_account_nicks_rename_squatters_after_the_grace() {
+    let ctx = test_context_with_account("alice", "hunter2");
+    ctx.server.nicks.set_policy(ferrixd::config::NickConfig {
+        reserve_account_nicks: true,
+        reservation_grace_secs: 1,
+        ..Default::default()
+    });
+    let mut m = Conn::spawn(ctx.clone(), 9923);
+    m.send("NICK alice").await;
+    m.send("USER m 0 * :m").await;
+    let welcome = m.expect("001").await;
+    let warned = if welcome.contains("reserved") {
+        welcome
+    } else {
+        m.expect("reserved").await
+    };
+    assert!(warned.contains("within 1 seconds"), "{warned}");
+    let renamed = m.expect(" NICK ").await;
+    assert!(
+        renamed.contains(":alice!") && renamed.contains("NICK :Guest"),
+        "{renamed}"
+    );
+}
+
+#[tokio::test]
+async fn account_owner_reclaims_a_reserved_nick_immediately() {
+    let ctx = test_context_with_account("alice", "hunter2");
+    ctx.server.nicks.set_policy(ferrixd::config::NickConfig {
+        reserve_account_nicks: true,
+        reservation_grace_secs: 300,
+        ..Default::default()
+    });
+    let mut m = Conn::spawn(ctx.clone(), 9924);
+    m.register("alice").await;
+
+    let mut owner = Conn::spawn(ctx.clone(), 9925);
+    sasl_register(&mut owner, "alice", "hunter2", "alice_").await;
+    owner.send("NICK alice").await;
+    owner.expect("Reclaiming alice").await;
+    let got = owner.expect("NICK :alice").await;
+    assert!(got.contains(":alice_!"), "{got}");
+    let lost = m.expect("reclaimed by its account owner").await;
+    assert!(lost.contains("NICK :Guest"), "{lost}");
+}

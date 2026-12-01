@@ -264,6 +264,14 @@ pub enum LinkMessage {
     },
     /// `SVCQUIT <name>` — the service left the network.
     ServiceQuit { name: String },
+    /// `SNICKHOLD <nick> <secs> <account|*>` — RFC 2811 nick delay: a user
+    /// left involuntarily (ping timeout), hold the nick network-wide for
+    /// `secs` (capped by each receiver). Added in 1.4; older peers ignore it.
+    NickHold {
+        nick: String,
+        secs: u64,
+        account: String,
+    },
     /// `SQUIT <sid> :<reason>` — a server has split off.
     Squit { sid: String, reason: String },
     /// `ERROR :<reason>` — fatal link error.
@@ -568,6 +576,16 @@ impl LinkMessage {
             LinkMessage::ServiceQuit { name } => {
                 Line::bare().command("SVCQUIT").param(name).build()
             }
+            LinkMessage::NickHold {
+                nick,
+                secs,
+                account,
+            } => Line::bare()
+                .command("SNICKHOLD")
+                .param(nick)
+                .param(&secs.to_string())
+                .param(account)
+                .build(),
             LinkMessage::Swallops { source, text } => Line::bare()
                 .command("SWALLOPS")
                 .param(source)
@@ -751,6 +769,11 @@ impl LinkMessage {
                 info: s(3)?,
             }),
             "SVCQUIT" => Some(LinkMessage::ServiceQuit { name: s(0)? }),
+            "SNICKHOLD" => Some(LinkMessage::NickHold {
+                nick: s(0)?,
+                secs: s(1)?.parse().ok()?,
+                account: s(2)?,
+            }),
             "SWALLOPS" => Some(LinkMessage::Swallops {
                 source: s(0)?,
                 text: s(1)?,
@@ -1131,6 +1154,11 @@ mod tests {
         });
         roundtrip(LinkMessage::ServiceQuit {
             name: "stats".to_owned(),
+        });
+        roundtrip(LinkMessage::NickHold {
+            nick: "alice".to_owned(),
+            secs: 60,
+            account: "*".to_owned(),
         });
         roundtrip(LinkMessage::Swallops {
             source: "alice!~a@host".into(),

@@ -998,7 +998,9 @@ pub fn encode_outbound(
         LinkMessage::Pass { .. } | LinkMessage::Server { .. } => Vec::new(),
         // RFC 2812 services are a ferrix-protocol extension; a TS6 peer has
         // no equivalent frame (charybdis services link as servers).
-        LinkMessage::Service { .. } | LinkMessage::ServiceQuit { .. } => Vec::new(),
+        LinkMessage::Service { .. }
+        | LinkMessage::ServiceQuit { .. }
+        | LinkMessage::NickHold { .. } => Vec::new(),
     }
 }
 

@@ -344,6 +344,8 @@ pub struct Server {
     server_bans: Mutex<Vec<ServerBan>>,
     /// IP bans (D-Lines) matched against the source IP at connect time.
     ip_bans: Mutex<Vec<ServerBan>>,
+    /// Nick holds and account nick reservation (`[nicks]`).
+    pub nicks: crate::nickhold::NickGuard,
     /// RFC 2812 services: authorised definitions and registered services.
     pub services: crate::service::ServiceRegistry,
     /// Set by `RESTART`: after the graceful shutdown the process re-executes
@@ -471,6 +473,7 @@ impl Server {
             monitors: DashMap::new(),
             server_bans: Mutex::new(Vec::new()),
             ip_bans: Mutex::new(Vec::new()),
+            nicks: crate::nickhold::NickGuard::default(),
             services: crate::service::ServiceRegistry::default(),
             restart: AtomicBool::new(false),
             links: DashMap::new(),
@@ -1189,7 +1192,10 @@ impl Server {
             .remote_users
             .iter()
             .filter(|u| split.contains(&u.server_sid))
-            .map(|u| u.uid.clone())
+            .map(|u| {
+                self.hold_departed_nick(&u.nick, u.account.as_deref(), false);
+                u.uid.clone()
+            })
             .collect();
         for uid in uids {
             self.remote_quit(&uid, reason);
@@ -1228,7 +1234,12 @@ impl Server {
             .remote_users
             .iter()
             .filter(|u| u.server_sid == sid || split_sids.contains(&u.server_sid))
-            .map(|u| u.uid.clone())
+            .map(|u| {
+                // Every server sees the split, so each holds the departing
+                // nicks itself (RFC 2811 nick delay) — no hint needed.
+                self.hold_departed_nick(&u.nick, u.account.as_deref(), false);
+                u.uid.clone()
+            })
             .collect();
         for uid in uids {
             self.remote_quit(&uid, "*.net *.split");
@@ -1968,6 +1979,40 @@ impl Server {
         }
     }
 
+    /// RFC 2811 nick delay for a user who left involuntarily: hold `nick`
+    /// (reclaimable by `account`) for the configured delay, and — for a local
+    /// departure — tell the network (`SNICKHOLD`). A no-op when disabled.
+    pub fn hold_departed_nick(&self, nick: &str, account: Option<&str>, propagate: bool) {
+        let Some(delay) = self.nicks.delay() else {
+            return;
+        };
+        if nick.is_empty() || nick == "*" {
+            return;
+        }
+        let folded = self.fold(nick);
+        self.nicks
+            .hold(&folded, account.map(|a| self.fold(a)), delay);
+        if propagate && !self.links.is_empty() {
+            let msg = crate::s2s::LinkMessage::NickHold {
+                nick: nick.to_owned(),
+                secs: delay.as_secs(),
+                account: account.unwrap_or("*").to_owned(),
+            };
+            self.propagate_to_links(&msg.to_line());
+        }
+    }
+
+    /// Apply a peer's `SNICKHOLD`, never for longer than our own delay (and
+    /// not at all when the delay is disabled here).
+    pub fn apply_remote_nick_hold(&self, nick: &str, secs: u64, account: Option<&str>) {
+        let Some(delay) = self.nicks.delay() else {
+            return;
+        };
+        let duration = delay.min(std::time::Duration::from_secs(secs));
+        self.nicks
+            .hold(&self.fold(nick), account.map(|a| self.fold(a)), duration);
+    }
+
     /// Record a service announced by a peer (`SVC`). Returns `false` — and the
     /// frame is not forwarded — when the name is already in use network-wide.
     pub fn accept_remote_service(&self, sid: &str, name: &str, kind: &str, info: &str) -> bool {
@@ -2340,6 +2385,7 @@ impl Server {
         self.set_client_password(config.server.password.clone());
         *self.webirc.write() = config.webirc.clone();
         self.services.set_configs(config.services.clone());
+        self.nicks.set_policy(config.nicks.clone());
         *self.link_configs.write() = config.links.clone();
 
         // Self-registered accounts survive a REHASH: re-apply the persisted set
@@ -4443,6 +4489,18 @@ impl Server {
     }
 }
 
+/// A server-forced nick change, applied by the client's own connection task.
+#[derive(Debug, Clone)]
+pub struct ForcedNick {
+    /// The nick to switch to; `None` picks a fresh guest nick.
+    pub nick: Option<String>,
+    /// Why, told to the client in a NOTICE.
+    pub reason: String,
+    /// After the rename, hand the freed nick to this client (an account
+    /// owner reclaiming its reserved nick).
+    pub handoff: Option<(Arc<ClientEntry>, String)>,
+}
+
 /// A connected client: its outbound mailbox plus mutable identity/state.
 #[derive(Debug)]
 pub struct ClientEntry {
@@ -4458,6 +4516,11 @@ pub struct ClientEntry {
     pub kill: Notify,
     /// Why the connection is being killed (first writer wins).
     kill_reason: Mutex<Option<String>>,
+    /// Woken to have the connection's own task apply a server-forced nick
+    /// change (reservation grace expiry, owner reclaim) through the normal
+    /// NICK path — see [`ClientEntry::force_nick`].
+    pub nudge: Notify,
+    forced_nick: Mutex<Option<ForcedNick>>,
     /// Mutable client state; lock briefly, never across an `.await`.
     pub data: Mutex<ClientData>,
 }
@@ -4474,6 +4537,8 @@ impl ClientEntry {
             overflow: AtomicBool::new(false),
             kill: Notify::new(),
             kill_reason: Mutex::new(None),
+            nudge: Notify::new(),
+            forced_nick: Mutex::new(None),
             data: Mutex::new(ClientData::new(host)),
         });
         (entry, rx)
@@ -4493,6 +4558,19 @@ impl ClientEntry {
     /// Any bytes already queued are flushed before the socket closes.
     pub fn request_kill(&self, reason: &str) {
         self.signal_kill(reason);
+    }
+
+    /// Ask the connection's task to change this client's nick (a server
+    /// action: no plugin veto, no hold check). The latest request wins.
+    pub fn force_nick(&self, forced: ForcedNick) {
+        *self.forced_nick.lock() = Some(forced);
+        self.nudge.notify_one();
+    }
+
+    /// Take a pending forced nick change, if any.
+    #[must_use]
+    pub fn take_forced_nick(&self) -> Option<ForcedNick> {
+        self.forced_nick.lock().take()
     }
 
     /// Take the recorded teardown reason, if any.
@@ -5656,6 +5734,21 @@ mod tests {
             LinkHandle::new(sid.to_owned(), name.to_owned(), "d".to_owned(), tx),
             rx,
         )
+    }
+
+    #[test]
+    fn netsplit_holds_departing_nicks_when_the_delay_is_on() {
+        let server = test_server();
+        server.nicks.set_policy(crate::config::NickConfig {
+            delay_secs: 30,
+            ..Default::default()
+        });
+        let (b, _b_rx) = link_handle("2BB", "irc.b");
+        server.try_register_link(b).expect("link registers");
+        server.register_remote_user(remote("2BB", "2BBAAAAAB", "bob"));
+        server.drop_link("2BB");
+        assert!(server.nicks.blocks("bob", None));
+        assert!(!server.nicks.blocks("carol", None));
     }
 
     #[test]

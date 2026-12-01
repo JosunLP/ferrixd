@@ -150,6 +150,18 @@ password = "long-random-secret"
 hosts = ["127.0.0.1"]
 ```
 
+## `[nicks]` — optional
+
+Nick protection. `REHASH`-reloadable. See
+[Accounts → Nick protection](/guide/accounts#nick-protection).
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `delay_secs` | int | `0` | RFC 2811 nick delay: after a netsplit or ping timeout the departed user's nick answers `437 ERR_UNAVAILRESOURCE` to everyone else for this long. `0` disables it |
+| `reserve_account_nicks` | bool | `false` | every registered account's name is a nick reserved for that account |
+| `reservation_grace_secs` | int | `30` | how long someone using another account's reserved nick has to log in before being renamed |
+| `guest_prefix` | string | `"Guest"` | forced renames pick `<prefix><5 digits>` |
+
 ## `[logging]` — optional
 
 Log output defaults, so a service unit or container needs no extra flags.
@@ -224,7 +236,7 @@ S2S peer definitions. See [Federation](/guide/federation).
 
 | Reloadable at runtime | Restart required |
 | --- | --- |
-| `[[accounts]]`, `[[operators]]`, `[[bans]]`, `[[webirc]]`, `[[services]]`, `server.motd`, `server.password`, `[tls]` certificate/key, `[[links]]` definitions | listener bind addresses, `[limits]`, `[persistence]`, `[metrics]`, `[plugins]`, `sid`, `cloak_key`, `casemapping` |
+| `[[accounts]]`, `[[operators]]`, `[[bans]]`, `[[webirc]]`, `[[services]]`, `[nicks]`, `server.motd`, `server.password`, `[tls]` certificate/key, `[[links]]` definitions | listener bind addresses, `[limits]`, `[persistence]`, `[metrics]`, `[plugins]`, `sid`, `cloak_key`, `casemapping` |
 
 `[tls]` certificate/key reload is live for every TLS listener (no dropped
 connections; a bad PEM leaves the previous material armed). `REHASH`

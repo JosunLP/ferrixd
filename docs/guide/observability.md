@@ -113,6 +113,7 @@ instead of on the human-readable `message` (which may be reworded):
 | `server.start` | info | `version`, `server`, `network`, `sid`, `tls_bind`, `dev` |
 | `server.shutdown` | info | `cause` (`sigint`, `sigterm`, `die`, `restart`) |
 | `server.restart` / `server.reexec` | warn / info | `oper` / `exe` |
+| `nick.forced` | info | `peer`, `old`, `new`, `reason` |
 | `service.up` / `service.rejected` | info / warn | `peer`, `service`, `distribution` |
 | `connection.accepted` | debug | `peer` |
 | `connection.rejected` | info/debug | `peer`, `cause` (`dline`, `kline`, `per_ip_limit`, `dnsbl`), `reason` |

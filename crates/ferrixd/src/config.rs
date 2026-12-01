@@ -52,6 +52,9 @@ pub struct Config {
     /// default) refuses every `SERVICE` registration.
     #[serde(default)]
     pub services: Vec<ServiceConfig>,
+    /// Nick protection: hold delay and account nick reservation.
+    #[serde(default)]
+    pub nicks: NickConfig,
     /// Log output settings. The `--log` / `--log-format` flags override these.
     #[serde(default)]
     pub logging: LoggingConfig,
@@ -113,6 +116,45 @@ pub struct WebircConfig {
     /// Source-address globs (e.g. `127.0.0.1`, `10.0.0.*`) the gateway is
     /// allowed to connect from. A WEBIRC from any other address is refused.
     pub hosts: Vec<String>,
+}
+
+/// Nick protection (`[nicks]`), see [`crate::nickhold`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NickConfig {
+    /// Seconds a nick stays unavailable (`437`) after its user left through a
+    /// netsplit or ping timeout. `0` (the default) disables the delay.
+    #[serde(default)]
+    pub delay_secs: u64,
+    /// Reserve every registered account's name as a nick for that account.
+    #[serde(default)]
+    pub reserve_account_nicks: bool,
+    /// Seconds a client using someone else's reserved nick has to log in
+    /// before it is renamed to a guest nick.
+    #[serde(default = "default_reservation_grace")]
+    pub reservation_grace_secs: u64,
+    /// Prefix of the guest nicks forced renames pick (`Guest12345`).
+    #[serde(default = "default_guest_prefix")]
+    pub guest_prefix: String,
+}
+
+impl Default for NickConfig {
+    fn default() -> Self {
+        Self {
+            delay_secs: 0,
+            reserve_account_nicks: false,
+            reservation_grace_secs: default_reservation_grace(),
+            guest_prefix: default_guest_prefix(),
+        }
+    }
+}
+
+fn default_reservation_grace() -> u64 {
+    30
+}
+
+fn default_guest_prefix() -> String {
+    "Guest".to_owned()
 }
 
 /// An authorised RFC 2812 service (`SERVICE` registration).
@@ -613,6 +655,15 @@ impl Config {
             return Err(ConfigError::Invalid(format!(
                 "ws_bind {addr} is not loopback; set allow_plain_nonlocal = true to permit \
                      cleartext WebSocket on a public interface (use wss_bind instead)"
+            )));
+        }
+
+        // Guest nicks are `<prefix><5 digits>`; the prefix must leave a valid
+        // nick.
+        if !crate::casemap::is_valid_nick(&format!("{}12345", self.nicks.guest_prefix)) {
+            return Err(ConfigError::Invalid(format!(
+                "nicks.guest_prefix {:?} does not form a valid nick",
+                self.nicks.guest_prefix
             )));
         }
 

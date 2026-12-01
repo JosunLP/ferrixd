@@ -20,6 +20,7 @@ pub mod link;
 pub mod listener;
 pub mod mask;
 pub mod metrics;
+pub mod nickhold;
 pub mod numeric;
 pub mod persist;
 pub mod plugin;

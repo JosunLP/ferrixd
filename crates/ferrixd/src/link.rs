@@ -365,6 +365,17 @@ where
                     warn!(%peer_sid, %name, "rejecting SVC for a name already in use");
                 }
             }
+            LinkMessage::NickHold {
+                nick,
+                secs,
+                account,
+            } => {
+                // A nick-level hint, trusted network-wide like SBAN: every
+                // link is mutually authenticated. Capped by our own policy.
+                let account = (account != "*").then_some(account.as_str());
+                server.apply_remote_nick_hold(&nick, secs, account);
+                server.forward_to_links(peer_sid, &raw);
+            }
             LinkMessage::ServiceQuit { name } => {
                 let folded = server.fold(&name);
                 let owned = server.services.find(&folded).is_some_and(|svc| {

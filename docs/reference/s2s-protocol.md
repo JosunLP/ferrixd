@@ -103,6 +103,12 @@ channel-membership and mode arguments always use UIDs, never nicks.
 | `SVC <sid> <name> <type> :<info>` | an RFC 2812 service with distribution `*` registered on server `sid`; accepted only from the link routing `sid`, refused (not forwarded) if the name is taken. Burst after users. Added in 1.4 — older peers ignore the verb |
 | `SVCQUIT <name>` | the service left; a netsplit forgets every service behind the split |
 
+### Nick holds
+
+| Frame | Meaning |
+| --- | --- |
+| `SNICKHOLD <nick> <secs> <account\|*>` | RFC 2811 nick delay hint: a user left by ping timeout, hold the nick network-wide (each receiver caps `secs` at its own `nicks.delay_secs`, and ignores it when that is `0`). Netsplit holds need no frame — every server sees the split. Added in 1.4 |
+
 ### Network-wide operator actions
 
 | Frame | Meaning |

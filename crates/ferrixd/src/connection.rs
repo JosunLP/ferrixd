@@ -162,6 +162,17 @@ pub async fn serve<S>(
                 break entry.take_kill_reason().unwrap_or_else(|| "Killed".to_owned());
             }
 
+            // A server-forced nick change (nick reservation), applied here so
+            // it runs through this session's ordinary NICK path.
+            () = entry.nudge.notified() => {
+                if let Some(forced) = entry.take_forced_nick() {
+                    session.apply_forced_nick(forced);
+                }
+                if let Some(reason) = session.quit.take() {
+                    break reason;
+                }
+            }
+
             // Idle ping / ping-timeout.
             _ = ping.tick() => {
                 if awaiting_pong {
@@ -213,6 +224,19 @@ pub async fn serve<S>(
         "Excess Flood" => Metrics::incr(&ctx.server.metrics.flood_disconnects_total),
         "Registration timeout" => Metrics::incr(&ctx.server.metrics.registration_timeouts_total),
         _ => {}
+    }
+
+    // RFC 2811 nick delay: an involuntary departure holds the nick so nobody
+    // can take it over before its owner reconnects.
+    if reason == "Ping timeout" {
+        let (nick, account, registered) = {
+            let d = entry.data.lock();
+            (d.nick.clone(), d.account.clone(), d.registered)
+        };
+        if registered {
+            ctx.server
+                .hold_departed_nick(&nick, account.as_deref(), true);
+        }
     }
 
     // Withdraw this user from linked peers before local teardown clears state.

@@ -166,6 +166,13 @@ recv_rate = 10
 # password = "long-random-secret"
 # hosts = ["127.0.0.1"]
 
+# --- Nick protection (optional) ---
+# [nicks]
+# delay_secs = 60                 # hold a nick after netsplit/ping timeout (437)
+# reserve_account_nicks = true    # an account's name is its owner's nick
+# reservation_grace_secs = 30     # time to log in before a forced rename
+# guest_prefix = "Guest"          # forced renames become Guest12345
+
 # --- Log output (optional; --log / --log-format override these) ---
 # [logging]
 # format = "json"                 # full | compact | pretty | json

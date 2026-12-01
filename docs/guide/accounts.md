@@ -192,6 +192,36 @@ Once logged in (any mechanism):
 | Cloak `alice.<network>` | with `cloak_key` set, your host is your identity |
 | Channel registration | `REGISTER #chan` requires a logged-in founder |
 
+## Nick protection
+
+Two opt-in policies in [`[nicks]`](/reference/config#nicks-optional) keep
+nicks from being taken over.
+
+**Nick delay** (RFC 2811 §3.2) — `delay_secs = 60`. When a user disappears
+involuntarily (a netsplit, or a ping timeout), their nick is *held*: anyone
+else who tries it gets `437 ERR_UNAVAILRESOURCE` until the hold runs out. A
+hold remembers the departed user's account, so the owner — reconnecting and
+logging in with SASL — gets the nick straight back. Ping-timeout holds are
+announced to the whole network; netsplit holds are taken by every server on
+its own, since each sees the split. A quit the user chose (`QUIT`, `KILL`)
+holds nothing.
+
+**Account nick reservation** — `reserve_account_nicks = true`. Every
+registered account's name is reserved for that account:
+
+- Someone else may still pick it, but is warned and has
+  `reservation_grace_secs` to log in to the account; otherwise they are
+  renamed to a guest nick (`Guest12345`).
+- The authenticated owner can take it back at once: `NICK alice` while
+  someone else holds it renames the squatter and hands the nick over.
+
+```toml
+[nicks]
+delay_secs = 60
+reserve_account_nicks = true
+reservation_grace_secs = 30
+```
+
 ## Troubleshooting
 
 | Symptom | Likely cause |

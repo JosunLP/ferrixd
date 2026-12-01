@@ -1362,7 +1362,71 @@ impl Session {
             self.numeric(ERR_ERRONEUSNICKNAME, &[nick], Some("Erroneous nickname"));
             return;
         }
+        self.change_nick(nick, true);
+    }
 
+    /// The client's account, folded — the key nick holds and reservations
+    /// compare against.
+    fn folded_account(&self) -> Option<String> {
+        self.account().map(|a| self.server.fold(&a))
+    }
+
+    /// Whether `folded` is a nick reserved for an account other than the
+    /// client's own (`[nicks] reserve_account_nicks`).
+    fn reserved_for_other(&self, folded: &str) -> bool {
+        self.server.nicks.policy().reserve_account_nicks
+            && self.server.accounts.exists(folded)
+            && self.folded_account().as_deref() != Some(folded)
+    }
+
+    /// Apply a server-forced nick change (see [`state::ForcedNick`]): pick
+    /// the requested nick or a fresh guest nick, rename through the ordinary
+    /// path without plugin veto or hold checks, then hand the freed nick on.
+    pub(crate) fn apply_forced_nick(&mut self, forced: state::ForcedNick) {
+        let old = self.entry.nick();
+        let mut renamed = false;
+        if let Some(nick) = &forced.nick {
+            renamed = self.change_nick(nick, false);
+        } else {
+            let prefix = self.server.nicks.policy().guest_prefix;
+            for _ in 0..8 {
+                let mut digits = [0u8; 4];
+                let _ = getrandom::fill(&mut digits);
+                let guest = format!("{prefix}{:05}", u32::from_le_bytes(digits) % 100_000);
+                if self.change_nick(&guest, false) {
+                    renamed = true;
+                    break;
+                }
+            }
+        }
+        if !renamed {
+            return;
+        }
+        if !forced.reason.is_empty() {
+            self.notice(&forced.reason);
+        }
+        tracing::info!(
+            event = "nick.forced",
+            peer = %self.peer,
+            old = %old,
+            new = %self.entry.nick(),
+            reason = %forced.reason,
+            "server-forced nick change"
+        );
+        if let Some((owner, nick)) = forced.handoff {
+            owner.force_nick(state::ForcedNick {
+                nick: Some(nick),
+                reason: String::new(),
+                handoff: None,
+            });
+        }
+    }
+
+    /// Change this client's nick (pre- or post-registration). `enforce`
+    /// applies the policy a *client* request is subject to — plugin veto,
+    /// nick holds and account reservation — and is off for server-forced
+    /// renames. Returns whether the nick changed (or was already this one).
+    fn change_nick(&mut self, nick: &str, enforce: bool) -> bool {
         let folded = self.server.fold(nick);
         let current = self.entry.nick();
         let current_folded = if current == "*" {
@@ -1371,10 +1435,28 @@ impl Session {
             self.server.fold(&current)
         };
 
+        // RFC 2811 nick delay: a held nick is unavailable to everyone but the
+        // account of the user who lost it.
+        if enforce
+            && folded != current_folded
+            && self
+                .server
+                .nicks
+                .blocks(&folded, self.folded_account().as_deref())
+        {
+            self.numeric(
+                ERR_UNAVAILRESOURCE,
+                &[nick],
+                Some("Nick/channel is temporarily unavailable"),
+            );
+            return false;
+        }
+
         // Let WASM plugins veto a registered client's nick change (fail-open;
         // pre-registration nick selection during the handshake is not a
         // moderation event and is left untouched).
-        if self.registered
+        if enforce
+            && self.registered
             && nick != current
             && let Some(plugin_host) = self.server.plugins()
         {
@@ -1386,7 +1468,7 @@ impl Session {
                     .as_deref()
                     .unwrap_or("Nickname change refused by server policy");
                 self.numeric(ERR_ERRONEUSNICKNAME, &[nick], Some(reason));
-                return;
+                return false;
             }
         }
 
@@ -1399,21 +1481,32 @@ impl Session {
                     self.server.propagate_nick_change(self.entry.id, nick);
                 }
             }
-            return;
+            return true;
         }
 
         if !self.server.claim_nick(&folded, &self.entry) {
+            // The authenticated owner of a reserved nick takes it back: the
+            // occupant is renamed to a guest nick on its own task, then the
+            // nick is handed over to us.
+            if enforce && self.try_reclaim_reserved(nick, &folded) {
+                return false;
+            }
             self.numeric(
                 ERR_NICKNAMEINUSE,
                 &[nick],
                 Some("Nickname is already in use"),
             );
-            return;
+            return false;
         }
         if !current_folded.is_empty() {
             self.server.release_nick(&current_folded);
         }
+        // The owner is back: its hold has done its job.
+        self.server.nicks.release(&folded);
         self.entry.data.lock().nick = nick.to_owned();
+        if enforce && self.reserved_for_other(&folded) {
+            self.start_reservation_grace(nick, &folded);
+        }
 
         if self.registered {
             // The old identity becomes WHOWAS history.
@@ -1431,6 +1524,68 @@ impl Session {
         } else {
             self.maybe_register();
         }
+        true
+    }
+
+    /// `NICK <reserved>` from the account owner while a non-owner holds it
+    /// locally: ask the occupant's task to move to a guest nick and hand the
+    /// nick over. Returns whether a reclaim was started.
+    fn try_reclaim_reserved(&self, nick: &str, folded: &str) -> bool {
+        if !self.server.nicks.policy().reserve_account_nicks
+            || !self.server.accounts.exists(folded)
+            || self.folded_account().as_deref() != Some(folded)
+        {
+            return false;
+        }
+        let Some(occupant) = self.server.find_client(folded) else {
+            return false;
+        };
+        let occupant_account = occupant.data.lock().account.clone();
+        if occupant.id == self.entry.id
+            || occupant_account.is_some_and(|a| self.server.fold(&a) == folded)
+        {
+            return false;
+        }
+        occupant.force_nick(state::ForcedNick {
+            nick: None,
+            reason: format!("The nick {nick} was reclaimed by its account owner"),
+            handoff: Some((self.entry.clone(), nick.to_owned())),
+        });
+        self.notice(&format!("Reclaiming {nick} from its current user"));
+        true
+    }
+
+    /// Someone took a nick reserved for another account: warn them, and
+    /// rename them to a guest nick if they have not logged in to that account
+    /// when the grace period ends.
+    fn start_reservation_grace(&self, nick: &str, folded: &str) {
+        let grace = self.server.nicks.policy().reservation_grace_secs;
+        self.notice(&format!(
+            "The nick {nick} is reserved for a registered account. Log in to it \
+             within {grace} seconds or you will be renamed."
+        ));
+        let entry = Arc::downgrade(&self.entry);
+        let server = self.server.clone();
+        let folded = folded.to_owned();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(grace)).await;
+            let Some(entry) = entry.upgrade() else {
+                return;
+            };
+            let (nick, account) = {
+                let d = entry.data.lock();
+                (d.nick.clone(), d.account.clone())
+            };
+            let still_squatting = server.fold(&nick) == folded
+                && account.map(|a| server.fold(&a)).as_deref() != Some(folded.as_str());
+            if still_squatting {
+                entry.force_nick(state::ForcedNick {
+                    nick: None,
+                    reason: format!("The nick {nick} is reserved for a registered account"),
+                    handoff: None,
+                });
+            }
+        });
     }
 
     /// Announce a nick change to the client itself and everyone sharing a channel.
