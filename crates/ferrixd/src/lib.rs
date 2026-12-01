@@ -15,6 +15,7 @@ pub mod command;
 pub mod config;
 pub mod connection;
 pub mod deliver;
+pub mod dnsbl;
 pub mod history;
 pub mod link;
 pub mod listener;

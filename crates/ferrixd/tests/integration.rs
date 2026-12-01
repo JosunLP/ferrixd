@@ -100,8 +100,13 @@ impl Conn {
 
     /// Like [`Conn::spawn`], with an explicit TLS-secured flag (sts tests).
     fn spawn_with(ctx: ConnContext, port: u16, secure: bool) -> Self {
+        Self::spawn_from(ctx, &format!("127.0.0.1:{port}"), secure)
+    }
+
+    /// Like [`Conn::spawn`], from an arbitrary source address.
+    fn spawn_from(ctx: ConnContext, peer: &str, secure: bool) -> Self {
         let (client, server) = tokio::io::duplex(64 * 1024);
-        let peer = format!("127.0.0.1:{port}").parse().unwrap();
+        let peer = peer.parse().unwrap();
         let task = tokio::spawn(ferrixd::connection::serve(server, peer, ctx, None, secure));
         let (rd, writer) = tokio::io::split(client);
         Self {
@@ -2647,7 +2652,7 @@ async fn trace_shows_operators_details_and_summon_users_are_disabled() {
 // ---------------------------------------------------------------------------
 
 /// Log in over SASL PLAIN and register as `nick`.
-async fn sasl_register(c: &mut Conn, account: &str, password: &str, nick: &str) {
+async fn sasl_register(c: &mut Conn, account: &str, password: &str, nick: &str) -> String {
     c.send("CAP REQ :sasl").await;
     c.expect("ACK").await;
     c.send("AUTHENTICATE PLAIN").await;
@@ -2661,7 +2666,7 @@ async fn sasl_register(c: &mut Conn, account: &str, password: &str, nick: &str) 
     c.send(&format!("NICK {nick}")).await;
     c.send(&format!("USER {nick} 0 * :{nick}")).await;
     c.send("CAP END").await;
-    c.expect("001").await;
+    c.expect("001").await
 }
 
 #[tokio::test]
@@ -2685,11 +2690,11 @@ async fn ping_timeout_holds_the_nick_for_its_account() {
     let reply = m.expect("437").await;
     assert!(reply.contains("temporarily unavailable"), "{reply}");
 
-    // ... but the owner's account can.
+    // ... but the owner's account can. (Assert on the welcome alone: this
+    // context's short ping interval would time the client out again.)
     let mut back = Conn::spawn(ctx.clone(), 9922);
-    sasl_register(&mut back, "alice", "hunter2", "alice").await;
-    back.send("WHOIS alice").await;
-    back.expect("318").await;
+    let welcome = sasl_register(&mut back, "alice", "hunter2", "alice").await;
+    assert!(welcome.contains(" 001 alice "), "{welcome}");
 }
 
 #[tokio::test]
@@ -2736,4 +2741,79 @@ async fn account_owner_reclaims_a_reserved_nick_immediately() {
     assert!(got.contains(":alice_!"), "{got}");
     let lost = m.expect("reclaimed by its account owner").await;
     assert!(lost.contains("NICK :Guest"), "{lost}");
+}
+
+// ---------------------------------------------------------------------------
+// DNSBL checks at connect (#42)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn dnsbl_rejects_listed_addresses_and_marks_others() {
+    use ferrixd::config::{DnsblAction, DnsblConfig, DnsblList};
+    use std::net::{IpAddr, Ipv4Addr};
+
+    let ctx = test_context_with_oper("root", "pw");
+    let list = |zone: &str, action| DnsblList {
+        zone: zone.to_owned(),
+        codes: vec![],
+        action,
+        ban_secs: 60,
+        reason: "Listed in {zone} ({ip})".to_owned(),
+        timeout_ms: 500,
+    };
+    ctx.server.dnsbl.set_config(DnsblConfig {
+        lists: vec![
+            list("block.test", DnsblAction::Reject),
+            list("mark.test", DnsblAction::Mark),
+        ],
+        ..DnsblConfig::default()
+    });
+    ctx.server
+        .dnsbl
+        .set_resolver(std::sync::Arc::new(|name: String| {
+            Box::pin(async move {
+                match name.as_str() {
+                    "4.3.2.1.block.test" | "8.7.6.5.mark.test" => {
+                        Ok(vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))])
+                    }
+                    _ => Err(std::io::Error::other("NXDOMAIN")),
+                }
+            })
+        }));
+
+    let mut bad = Conn::spawn_from(ctx.clone(), "1.2.3.4:5000", false);
+    let refused = bad.expect("ERROR").await;
+    assert!(
+        refused.contains("Closing Link: Listed in block.test (1.2.3.4)"),
+        "{refused}"
+    );
+
+    let mut marked = Conn::spawn_from(ctx.clone(), "5.6.7.8:5000", false);
+    marked.register("marked").await;
+
+    // Loopback is never looked up.
+    let mut op = Conn::spawn(ctx.clone(), 9930);
+    op.register("op").await;
+    op.send("OPER root pw").await;
+    op.expect("381").await;
+    op.send("WHOIS marked").await;
+    let whois = op.expect("318").await;
+    assert!(
+        whois.contains("320 op marked :is listed in DNSBL mark.test"),
+        "{whois}"
+    );
+
+    let lookups = ctx
+        .server
+        .metrics
+        .labelled
+        .get("dnsbl_lookups_total", "block.test");
+    assert_eq!(lookups, 2, "loopback must not be looked up");
+    assert_eq!(
+        ctx.server
+            .metrics
+            .labelled
+            .get("dnsbl_hits_total", "block.test"),
+        1
+    );
 }

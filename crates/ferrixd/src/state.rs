@@ -344,6 +344,8 @@ pub struct Server {
     server_bans: Mutex<Vec<ServerBan>>,
     /// IP bans (D-Lines) matched against the source IP at connect time.
     ip_bans: Mutex<Vec<ServerBan>>,
+    /// DNS blocklist checks (`[dnsbl]`).
+    pub dnsbl: crate::dnsbl::Dnsbl,
     /// Nick holds and account nick reservation (`[nicks]`).
     pub nicks: crate::nickhold::NickGuard,
     /// RFC 2812 services: authorised definitions and registered services.
@@ -473,6 +475,7 @@ impl Server {
             monitors: DashMap::new(),
             server_bans: Mutex::new(Vec::new()),
             ip_bans: Mutex::new(Vec::new()),
+            dnsbl: crate::dnsbl::Dnsbl::default(),
             nicks: crate::nickhold::NickGuard::default(),
             services: crate::service::ServiceRegistry::default(),
             restart: AtomicBool::new(false),
@@ -519,6 +522,16 @@ impl Server {
             ok |= host_ok & pass_ok;
         }
         ok
+    }
+
+    /// Whether `ip` is the address of a trusted WEBIRC gateway (its users are
+    /// not checked against DNS blocklists by the gateway's address).
+    #[must_use]
+    pub fn is_webirc_gateway_ip(&self, ip: &str) -> bool {
+        self.webirc
+            .read()
+            .iter()
+            .any(|gw| gw.hosts.iter().any(|h| crate::mask::matches(h, ip)))
     }
 
     /// Check a client's `PASS` credential against the configured connection
@@ -2386,6 +2399,7 @@ impl Server {
         *self.webirc.write() = config.webirc.clone();
         self.services.set_configs(config.services.clone());
         self.nicks.set_policy(config.nicks.clone());
+        self.dnsbl.set_config(config.dnsbl.clone());
         *self.link_configs.write() = config.links.clone();
 
         // Self-registered accounts survive a REHASH: re-apply the persisted set
@@ -4803,6 +4817,9 @@ pub struct ClientData {
     /// `SILENCE` list: `nick!user@host` globs whose private messages this
     /// client refuses (a personal, server-side ignore).
     pub silence: HashSet<String>,
+    /// The DNSBL zone that listed this client's address, for lists with
+    /// `action = "mark"` (shown to operators in `WHOIS`).
+    pub dnsbl_mark: Option<String>,
     /// Registered as an RFC 2812 service (`SERVICE`) rather than a user: no
     /// channels, hidden from `WHO`, addressed with `SQUERY`.
     pub service: bool,
@@ -4834,6 +4851,7 @@ impl ClientData {
             metadata_subs: HashSet::new(),
             silence: HashSet::new(),
             service: false,
+            dnsbl_mark: None,
             connected_at: now_unix(),
             last_active: now_unix(),
         }

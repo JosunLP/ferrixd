@@ -166,6 +166,18 @@ recv_rate = 10
 # password = "long-random-secret"
 # hosts = ["127.0.0.1"]
 
+# --- DNS blocklists (optional) ---
+# Listed addresses are refused (or marked for opers) at connect time.
+# [dnsbl]
+# cache_ttl_secs = 3600
+# max_inflight = 256              # beyond this, connect unchecked (fail open)
+# [[dnsbl.lists]]
+# zone = "dnsbl.dronebl.org"
+# action = "ban"                  # reject | mark | ban
+# ban_secs = 86400
+# reason = "Your address ({ip}) is listed in {zone}"
+# timeout_ms = 1500
+
 # --- Nick protection (optional) ---
 # [nicks]
 # delay_secs = 60                 # hold a nick after netsplit/ping timeout (437)

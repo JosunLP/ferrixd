@@ -2951,6 +2951,14 @@ impl Session {
                 Some("Is actually using host"),
             );
         }
+        // A `mark` DNSBL listing is operator information only.
+        if requester_oper && let Some(zone) = entry.data.lock().dnsbl_mark.clone() {
+            self.numeric(
+                RPL_WHOISSPECIAL,
+                &[&nick],
+                Some(&format!("is listed in DNSBL {zone}")),
+            );
+        }
 
         let mut chanlist = Vec::new();
         for folded in &channels {

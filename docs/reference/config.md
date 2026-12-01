@@ -150,6 +150,30 @@ password = "long-random-secret"
 hosts = ["127.0.0.1"]
 ```
 
+## `[dnsbl]` — optional
+
+DNS blocklist checks at connect time. No `lists` = disabled.
+`REHASH`-reloadable (a reload clears the result cache). See
+[Operators → DNS blocklists](/guide/operators#dns-blocklists).
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `cache_ttl_secs` | int | `3600` | how long a lookup result is cached per address |
+| `max_cache_entries` | int | `65536` | cache cap; when full, expired entries are purged and new results go uncached |
+| `max_inflight` | int | `256` | concurrent checks; beyond it connections are admitted unchecked (fail open) |
+| `lists` | array | `[]` | the blocklists (below) |
+
+`[[dnsbl.lists]]`:
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `zone` | string | **required** | the blocklist zone, e.g. `dnsbl.dronebl.org` |
+| `codes` | list of ints | `[]` | which `127.0.0.<code>` answers count as listed; empty = any |
+| `action` | string | `"reject"` | `"reject"` refuses the connection; `"ban"` also refuses the address for `ban_secs` without further lookups; `"mark"` admits it and shows operators the zone in `WHOIS` (320) |
+| `ban_secs` | int | `86400` | `ban` duration |
+| `reason` | string | `"Your address is listed in {zone}"` | shown to refused clients; `{zone}` and `{ip}` are substituted |
+| `timeout_ms` | int | `1500` | per-lookup timeout (1–30000); a timeout counts as not listed |
+
 ## `[nicks]` — optional
 
 Nick protection. `REHASH`-reloadable. See
@@ -236,7 +260,7 @@ S2S peer definitions. See [Federation](/guide/federation).
 
 | Reloadable at runtime | Restart required |
 | --- | --- |
-| `[[accounts]]`, `[[operators]]`, `[[bans]]`, `[[webirc]]`, `[[services]]`, `[nicks]`, `server.motd`, `server.password`, `[tls]` certificate/key, `[[links]]` definitions | listener bind addresses, `[limits]`, `[persistence]`, `[metrics]`, `[plugins]`, `sid`, `cloak_key`, `casemapping` |
+| `[[accounts]]`, `[[operators]]`, `[[bans]]`, `[[webirc]]`, `[[services]]`, `[nicks]`, `[dnsbl]`, `server.motd`, `server.password`, `[tls]` certificate/key, `[[links]]` definitions | listener bind addresses, `[limits]`, `[persistence]`, `[metrics]`, `[plugins]`, `sid`, `cloak_key`, `casemapping` |
 
 `[tls]` certificate/key reload is live for every TLS listener (no dropped
 connections; a bad PEM leaves the previous material armed). `REHASH`

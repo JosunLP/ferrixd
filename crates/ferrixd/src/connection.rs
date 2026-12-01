@@ -131,12 +131,43 @@ pub async fn serve<S>(
         return;
     }
 
+    // DNS blocklists: refuse (or mark) listed addresses before any session
+    // state exists. Bounded by per-list timeouts; fails open.
+    let dnsbl_mark = match ctx
+        .server
+        .dnsbl
+        .check(
+            peer.ip(),
+            ctx.server.is_webirc_gateway_ip(&peer.ip().to_string()),
+            &ctx.server.metrics,
+        )
+        .await
+    {
+        crate::dnsbl::Verdict::Clean => None,
+        crate::dnsbl::Verdict::Mark { zone } => Some(zone),
+        crate::dnsbl::Verdict::Reject { zone, reason } => {
+            info!(event = "connection.rejected", %peer, cause = "dnsbl", %zone, %reason, "connection rejected: DNSBL listing");
+            ctx.server.remove_connection(peer.ip());
+            let bytes = Line::bare()
+                .command("ERROR")
+                .trailing(&format!("Closing Link: {reason}"))
+                .build();
+            let _ = writer.send(bytes).await;
+            let _ = writer.close().await;
+            return;
+        }
+    };
+
     Metrics::incr(&ctx.server.metrics.connections_total);
 
     // Create the client's registry entry and bounded outbound mailbox.
     let id = ctx.server.alloc_id();
     let (entry, rx) = ClientEntry::new(id, peer.ip().to_string(), ctx.sendq_lines);
-    entry.data.lock().secure = secure;
+    {
+        let mut d = entry.data.lock();
+        d.secure = secure;
+        d.dnsbl_mark = dnsbl_mark;
+    }
     let mut writer_task = tokio::spawn(writer_loop(writer, rx));
 
     let mut session = Session::new(ctx.server.clone(), entry.clone(), peer, cert_fp);

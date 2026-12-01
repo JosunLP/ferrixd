@@ -85,6 +85,40 @@ D-lines are checked at TCP accept time — before the TLS handshake, before
 registration. This makes them the cheapest way to shed an abusive source:
 no handshake CPU is spent on banned IPs.
 
+### DNS blocklists
+
+Known open proxies and drones can be refused before they ever register by
+querying DNS blocklists such as [DroneBL](https://dronebl.org/docs/howtouse)
+at connect time:
+
+```toml
+[dnsbl]
+cache_ttl_secs = 3600
+max_inflight = 256
+
+[[dnsbl.lists]]
+zone = "dnsbl.dronebl.org"
+action = "ban"            # reject | mark | ban
+ban_secs = 86400
+reason = "Your address ({ip}) is listed in {zone}"
+
+[[dnsbl.lists]]
+zone = "rbl.efnetrbl.org"
+codes = [1, 2, 3]         # only these 127.0.0.<code> answers count
+action = "mark"           # admit, but show opers the listing in WHOIS (320)
+```
+
+All lists are queried in parallel while the client is still connecting;
+each lookup is bounded by its `timeout_ms` (default 1500), and a slow or
+failing list counts as *not listed*. The checks never become the weakest
+link: beyond `max_inflight` concurrent checks a connection is admitted
+unchecked rather than queued, and results are cached per address. Loopback,
+private, link-local and CGNAT addresses, and your WEBIRC gateways, are never
+looked up. Both IPv4 and IPv6 (nibble format) are supported.
+
+Lookups, hits and timeouts are counted per zone in
+[`/metrics`](/reference/metrics#labelled-counters).
+
 ### KILL
 
 ```

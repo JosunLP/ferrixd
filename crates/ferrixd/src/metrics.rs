@@ -88,6 +88,83 @@ impl CommandMetrics {
     }
 }
 
+/// Counters with one label, e.g. `ferrixd_dnsbl_hits_total{zone="…"}`.
+///
+/// Callers must only pass label values from a bounded, operator-controlled set
+/// (configured DNSBL zones, loaded plugin names, …) — never client input — so
+/// the series count stays bounded.
+#[derive(Debug, Default)]
+pub struct LabelledCounters {
+    /// `(metric, label value)` → count.
+    values: DashMap<(&'static str, String), AtomicU64>,
+    /// `metric` → `(help, label name)`.
+    meta: DashMap<&'static str, (&'static str, &'static str)>,
+}
+
+impl LabelledCounters {
+    /// Add `by` to `metric{label=value}`.
+    pub fn add(
+        &self,
+        metric: &'static str,
+        help: &'static str,
+        label: &'static str,
+        value: &str,
+        by: u64,
+    ) {
+        if !self.meta.contains_key(metric) {
+            self.meta.insert(metric, (help, label));
+        }
+        if let Some(counter) = self.values.get(&(metric, value.to_owned())) {
+            counter.fetch_add(by, Ordering::Relaxed);
+            return;
+        }
+        self.values
+            .entry((metric, value.to_owned()))
+            .or_default()
+            .fetch_add(by, Ordering::Relaxed);
+    }
+
+    /// Increment `metric{label=value}` by one.
+    pub fn incr(&self, metric: &'static str, help: &'static str, label: &'static str, value: &str) {
+        self.add(metric, help, label, value, 1);
+    }
+
+    /// Current value of `metric{label=value}` (tests, dashboards).
+    #[must_use]
+    pub fn get(&self, metric: &'static str, value: &str) -> u64 {
+        self.values
+            .get(&(metric, value.to_owned()))
+            .map_or(0, |c| c.load(Ordering::Relaxed))
+    }
+
+    fn render(&self, out: &mut String) {
+        let mut metrics: Vec<(&'static str, &'static str, &'static str)> = self
+            .meta
+            .iter()
+            .map(|r| (*r.key(), r.value().0, r.value().1))
+            .collect();
+        metrics.sort_unstable();
+        for (metric, help, label) in metrics {
+            let _ = writeln!(out, "# HELP ferrixd_{metric} {help}");
+            let _ = writeln!(out, "# TYPE ferrixd_{metric} counter");
+            let mut series: Vec<(String, u64)> = self
+                .values
+                .iter()
+                .filter(|r| r.key().0 == metric)
+                .map(|r| (r.key().1.clone(), r.value().load(Ordering::Relaxed)))
+                .collect();
+            series.sort_unstable();
+            for (value, count) in series {
+                let _ = writeln!(
+                    out,
+                    "ferrixd_{metric}{{{label}=\"{}\"}} {count}",
+                    escape_label(&value)
+                );
+            }
+        }
+    }
+}
+
 /// Monotonic server counters.
 #[derive(Debug, Default)]
 pub struct Metrics {
@@ -105,6 +182,8 @@ pub struct Metrics {
     pub registration_timeouts_total: AtomicU64,
     /// Per-command handler-latency histograms.
     pub commands: CommandMetrics,
+    /// Single-label counter families (DNSBL per zone, plugin actions, …).
+    pub labelled: LabelledCounters,
 }
 
 impl Metrics {
@@ -177,6 +256,7 @@ pub fn render(server: &Server) -> String {
 
     render_command_histogram(&mut out, &m.commands);
     render_plugin_stats(&mut out, server);
+    m.labelled.render(&mut out);
     out
 }
 

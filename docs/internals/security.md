@@ -68,6 +68,10 @@ Two structural properties matter as much as the numbers:
 D-lines reject banned IPs **at TCP accept**, before any TLS work — the
 cheapest possible rejection for volumetric abuse.
 
+DNS blocklists (`[dnsbl]`) add reputation-based refusal at connect time; they
+are bounded by per-list timeouts and an in-flight cap and fail open, so an
+unreachable list cannot stall admission.
+
 ## Configuration as a defense
 
 Config parsing is **fail-closed**: unknown keys are startup errors. The

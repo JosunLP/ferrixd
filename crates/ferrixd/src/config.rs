@@ -52,6 +52,9 @@ pub struct Config {
     /// default) refuses every `SERVICE` registration.
     #[serde(default)]
     pub services: Vec<ServiceConfig>,
+    /// DNS blocklist checks at connect time.
+    #[serde(default)]
+    pub dnsbl: DnsblConfig,
     /// Nick protection: hold delay and account nick reservation.
     #[serde(default)]
     pub nicks: NickConfig,
@@ -116,6 +119,94 @@ pub struct WebircConfig {
     /// Source-address globs (e.g. `127.0.0.1`, `10.0.0.*`) the gateway is
     /// allowed to connect from. A WEBIRC from any other address is refused.
     pub hosts: Vec<String>,
+}
+
+/// DNS blocklist settings (`[dnsbl]`), see [`crate::dnsbl`]. No lists (the
+/// default) disables the checks.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsblConfig {
+    /// Seconds a lookup result (listed or not) is cached per address.
+    #[serde(default = "default_dnsbl_cache_ttl")]
+    pub cache_ttl_secs: u64,
+    /// Maximum cached addresses; when full, expired entries are purged and
+    /// new results are not cached.
+    #[serde(default = "default_dnsbl_cache_entries")]
+    pub max_cache_entries: usize,
+    /// Maximum connections being checked at once. Beyond it a connection is
+    /// admitted unchecked (fail open) rather than queued behind DNS.
+    #[serde(default = "default_dnsbl_inflight")]
+    pub max_inflight: usize,
+    /// The blocklists to query.
+    #[serde(default)]
+    pub lists: Vec<DnsblList>,
+}
+
+impl Default for DnsblConfig {
+    fn default() -> Self {
+        Self {
+            cache_ttl_secs: default_dnsbl_cache_ttl(),
+            max_cache_entries: default_dnsbl_cache_entries(),
+            max_inflight: default_dnsbl_inflight(),
+            lists: Vec::new(),
+        }
+    }
+}
+
+/// One DNS blocklist (`[[dnsbl.lists]]`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsblList {
+    /// The blocklist zone, e.g. `dnsbl.dronebl.org`.
+    pub zone: String,
+    /// Which `127.0.0.<code>` answers count as listed. Empty = any.
+    #[serde(default)]
+    pub codes: Vec<u8>,
+    /// What a listing does.
+    #[serde(default)]
+    pub action: DnsblAction,
+    /// For `action = "ban"`: seconds the address stays refused without
+    /// further lookups.
+    #[serde(default = "default_dnsbl_ban_secs")]
+    pub ban_secs: u64,
+    /// Reason shown to refused clients; `{zone}` and `{ip}` are substituted.
+    #[serde(default = "default_dnsbl_reason")]
+    pub reason: String,
+    /// Per-lookup timeout in milliseconds; a slow list counts as "not listed".
+    #[serde(default = "default_dnsbl_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+/// What a DNSBL hit does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DnsblAction {
+    /// Refuse the connection.
+    #[default]
+    Reject,
+    /// Admit the client but mark it (operators see the zone in `WHOIS`).
+    Mark,
+    /// Refuse, and keep refusing the address for `ban_secs` without lookups.
+    Ban,
+}
+
+fn default_dnsbl_cache_ttl() -> u64 {
+    3600
+}
+fn default_dnsbl_cache_entries() -> usize {
+    65_536
+}
+fn default_dnsbl_inflight() -> usize {
+    256
+}
+fn default_dnsbl_ban_secs() -> u64 {
+    86_400
+}
+fn default_dnsbl_reason() -> String {
+    "Your address is listed in {zone}".to_owned()
+}
+fn default_dnsbl_timeout_ms() -> u64 {
+    1500
 }
 
 /// Nick protection (`[nicks]`), see [`crate::nickhold`].
@@ -656,6 +747,21 @@ impl Config {
                 "ws_bind {addr} is not loopback; set allow_plain_nonlocal = true to permit \
                      cleartext WebSocket on a public interface (use wss_bind instead)"
             )));
+        }
+
+        for list in &self.dnsbl.lists {
+            if list.zone.trim_end_matches('.').is_empty() || list.zone.contains(' ') {
+                return Err(ConfigError::Invalid(format!(
+                    "dnsbl zone {:?} is not a valid DNS zone",
+                    list.zone
+                )));
+            }
+            if list.timeout_ms == 0 || list.timeout_ms > 30_000 {
+                return Err(ConfigError::Invalid(format!(
+                    "dnsbl zone {}: timeout_ms must be between 1 and 30000",
+                    list.zone
+                )));
+            }
         }
 
         // Guest nicks are `<prefix><5 digits>`; the prefix must leave a valid

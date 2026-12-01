@@ -64,6 +64,22 @@ increase(ferrixd_plugin_traps_total[15m]) > 0
 
 Label cardinality is bounded by the number of `.wasm` files in `[plugins].dir`.
 
+## Labelled counters
+
+Feature counters with one label, emitted once the first event happens.
+The label values come from your configuration, never from clients, so the
+series count is bounded.
+
+| Metric | Label | Help |
+| --- | --- | --- |
+| `ferrixd_dnsbl_lookups_total` | `zone` | DNSBL lookups performed |
+| `ferrixd_dnsbl_hits_total` | `zone` | addresses found listed |
+| `ferrixd_dnsbl_timeouts_total` | `zone` | lookups that exceeded `timeout_ms` (counted as not listed) |
+| `ferrixd_dnsbl_skipped_total` | `reason` | checks skipped (`inflight`: the `max_inflight` cap was reached) |
+
+A rising timeout rate means a list is slow or unreachable — connections are
+then admitted unchecked for that list.
+
 ## Endpoint behavior
 
 - Plain HTTP/1.1, hand-rolled responder — every request path returns the
