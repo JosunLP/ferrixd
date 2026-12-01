@@ -90,6 +90,31 @@ jobs:
           cp examples/plugins/llm-assistant/llm-assistant.plugin.toml /tmp/plugin/
           ./target/debug/ferrixd plugin inspect /tmp/plugin/llm-assistant.wasm
 
+  # The web client and admin dashboard (web/): strict typecheck, unit and
+  # accessibility tests, production build.
+  web:
+    name: web client
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install dependencies
+        working-directory: web
+        run: npm ci
+      - name: Typecheck
+        working-directory: web
+        run: npm run typecheck
+      - name: Unit and accessibility tests
+        working-directory: web
+        run: npm test
+      - name: Build
+        working-directory: web
+        run: npm run build
+
   supply-chain:
     name: cargo-deny
     runs-on: ubuntu-latest

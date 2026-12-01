@@ -8,3 +8,6 @@
 !Cargo.lock
 !crates
 !ferrixd.example.toml
+!web
+web/node_modules
+web/dist

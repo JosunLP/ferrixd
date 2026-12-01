@@ -139,6 +139,8 @@ ferrixd ctl drain
 | `status` | name, version, uptime, counts, drain state, log filter, certificate expiry |
 | `rehash` | reload the configuration file (like `REHASH`) |
 | `reload-certs` | reload only the TLS certificate and key |
+| `settings` | the runtime switches (`registration`, `calls`, `e2ee`, `multiclient`) with their values and whether they are overridden |
+| `set <setting> on\|off\|default` | flip a runtime switch; it wins over the config file across `REHASH`, persists to `[admin] overrides` when set, and `default` returns to the file's value |
 | `log-level [filter]` | show or change the log filter at runtime, e.g. `info,ferrixd::link=debug` |
 | `clients` | local connections: nick, user, host, IP, account, oper, idle… |
 | `kill <nick> [reason]` | disconnect a local or remote user |

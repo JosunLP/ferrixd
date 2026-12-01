@@ -1,0 +1,13 @@
+{
+  "name": "ferrix chat",
+  "short_name": "ferrix",
+  "description": "Chat on this IRC network in your browser.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#0f1115",
+  "theme_color": "#c2410c",
+  "icons": [
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
+  ]
+}

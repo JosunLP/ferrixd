@@ -26,3 +26,6 @@
 /docs/node_modules
 /docs/.vitepress/cache
 /docs/.vitepress/dist
+
+/web/node_modules
+/web/dist

@@ -1,0 +1,713 @@
+/**
+ * The chat model: buffers (server, channels, queries) with their lines,
+ * members, topic, unread state and typing indicators, kept in bQuery
+ * signals and driven by an {@link IrcClient}.
+ */
+
+import { batch, signal, type Signal } from '@bquery/bquery/reactive';
+
+import type { Batch, IrcClient } from './irc/client';
+import { type Message, formatTime, parseTime } from './irc/message';
+
+export type LineKind =
+  | 'privmsg'
+  | 'notice'
+  | 'action'
+  | 'join'
+  | 'part'
+  | 'quit'
+  | 'kick'
+  | 'nick'
+  | 'topic'
+  | 'mode'
+  | 'info'
+  | 'error';
+
+export interface Line {
+  /** Stable key: msgid, or a local id. */
+  key: string;
+  msgid?: string;
+  time: number;
+  kind: LineKind;
+  nick: string;
+  account?: string;
+  text: string;
+  self: boolean;
+  highlight: boolean;
+  replyTo?: string;
+  reactions: Record<string, string[]>;
+  redacted: boolean;
+}
+
+export interface Member {
+  nick: string;
+  prefix: string;
+  away: boolean;
+  account?: string;
+}
+
+export type BufferKind = 'server' | 'channel' | 'query';
+
+/** Most lines kept per buffer. */
+export const MAX_LINES = 1000;
+/** Lines asked for per history request. */
+export const HISTORY_PAGE = 50;
+const TYPING_MS = 6000;
+
+let localSeq = 0;
+const localKey = () => `local-${++localSeq}`;
+
+export class Buffer {
+  readonly name: Signal<string>;
+  readonly lines = signal<Line[]>([]);
+  readonly members = signal<Map<string, Member>>(new Map());
+  readonly topic = signal('');
+  readonly unread = signal(0);
+  readonly highlights = signal(0);
+  readonly typing = signal<string[]>([]);
+  readonly joined = signal(false);
+  readonly historyDone = signal(false);
+  readonly loadingHistory = signal(false);
+  readonly readMarker = signal(0);
+  private readonly typingTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  constructor(
+    name: string,
+    readonly kind: BufferKind,
+  ) {
+    this.name = signal(name);
+  }
+
+  /** Merge lines in, deduplicating by msgid and keeping time order. */
+  add(lines: Line[], countUnread: boolean): void {
+    if (!lines.length) return;
+    const current = this.lines.peek();
+    const known = new Set(current.map((l) => l.msgid).filter(Boolean));
+    const fresh = lines.filter((l) => !l.msgid || !known.has(l.msgid));
+    if (!fresh.length) return;
+    const merged = [...current, ...fresh];
+    const needsSort = fresh.some((l, i) => (i === 0 ? (current.at(-1)?.time ?? 0) : (fresh[i - 1]?.time ?? 0)) > l.time);
+    if (needsSort) merged.sort((a, b) => a.time - b.time);
+    batch(() => {
+      this.lines.value = merged.slice(-MAX_LINES);
+      if (countUnread) {
+        const marker = this.readMarker.peek();
+        const counted = fresh.filter((l) => !l.self && l.time > marker && isMessage(l.kind));
+        this.unread.value += counted.length;
+        this.highlights.value += counted.filter((l) => l.highlight).length;
+      }
+    });
+  }
+
+  update(key: string, fn: (line: Line) => Line): void {
+    this.lines.value = this.lines.peek().map((l) => (l.msgid === key || l.key === key ? fn(l) : l));
+  }
+
+  setTyping(nick: string, active: boolean): void {
+    clearTimeout(this.typingTimers.get(nick));
+    const others = this.typing.peek().filter((n) => n !== nick);
+    if (active) {
+      this.typing.value = [...others, nick];
+      this.typingTimers.set(
+        nick,
+        setTimeout(() => this.setTyping(nick, false), TYPING_MS),
+      );
+    } else {
+      this.typing.value = others;
+    }
+  }
+
+  setMembers(fn: (members: Map<string, Member>) => void): void {
+    const next = new Map(this.members.peek());
+    fn(next);
+    this.members.value = next;
+  }
+
+  markRead(time: number): void {
+    batch(() => {
+      if (time > this.readMarker.peek()) this.readMarker.value = time;
+      this.unread.value = 0;
+      this.highlights.value = 0;
+    });
+  }
+}
+
+export function isMessage(kind: LineKind): boolean {
+  return kind === 'privmsg' || kind === 'notice' || kind === 'action';
+}
+
+export interface Toast {
+  id: number;
+  kind: 'info' | 'error';
+  text: string;
+}
+
+export class Chat {
+  readonly buffers = signal<Buffer[]>([]);
+  readonly active = signal<string>('');
+  readonly toasts = signal<Toast[]>([]);
+  /** Called with (buffer, line) for messages that should notify. */
+  onNotify: ((buffer: Buffer, line: Line) => void) | null = null;
+  private readonly byKey = new Map<string, Buffer>();
+  /** A channel we asked to join and should focus once joined. */
+  private pendingFocus: string | null = null;
+  private pendingNames = new Map<string, Map<string, Member>>();
+  private toastSeq = 0;
+  readonly server: Buffer;
+
+  constructor(readonly client: IrcClient) {
+    this.server = this.buffer('*', 'server');
+    this.active.value = this.key('*');
+    client.onMessage((msg) => this.handle(msg));
+    client.onBatch((b) => this.handleBatch(b));
+  }
+
+  key(name: string): string {
+    return name === '*' ? '*' : this.client.fold(name);
+  }
+
+  find(name: string): Buffer | undefined {
+    return this.byKey.get(this.key(name));
+  }
+
+  buffer(name: string, kind: BufferKind): Buffer {
+    const key = this.key(name);
+    let buf = this.byKey.get(key);
+    if (!buf) {
+      buf = new Buffer(name, kind);
+      this.byKey.set(key, buf);
+      this.buffers.value = sortBuffers([...this.buffers.peek(), buf]);
+    }
+    return buf;
+  }
+
+  remove(name: string): void {
+    const key = this.key(name);
+    const buf = this.byKey.get(key);
+    if (!buf || buf.kind === 'server') return;
+    this.byKey.delete(key);
+    this.buffers.value = this.buffers.peek().filter((b) => b !== buf);
+    if (this.active.peek() === key) this.active.value = '*';
+  }
+
+  activeBuffer(): Buffer {
+    return this.byKey.get(this.active.value) ?? this.server;
+  }
+
+  toast(text: string, kind: Toast['kind'] = 'info'): void {
+    const id = ++this.toastSeq;
+    this.toasts.value = [...this.toasts.peek(), { id, kind, text }].slice(-4);
+    setTimeout(() => {
+      this.toasts.value = this.toasts.peek().filter((t) => t.id !== id);
+    }, 6000);
+  }
+
+  /** Channels we are (or were, before a disconnect) in. */
+  joinedChannels(): string[] {
+    return this.buffers
+      .peek()
+      .filter((b) => b.kind === 'channel' && b.joined.peek())
+      .map((b) => b.name.peek());
+  }
+
+  private me(nick: string | undefined): boolean {
+    return nick !== undefined && this.client.fold(nick) === this.client.fold(this.client.nick.peek());
+  }
+
+  private mentions(text: string): boolean {
+    const nick = this.client.nick.peek();
+    if (!nick) return false;
+    const escaped = nick.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`(^|[^\\w])${escaped}($|[^\\w])`, 'i').test(text);
+  }
+
+  private line(msg: Message, kind: LineKind, text: string): Line {
+    const nick = msg.source?.name ?? '';
+    const line: Line = {
+      key: msg.tags.msgid ?? localKey(),
+      time: parseTime(msg.tags.time),
+      kind,
+      nick,
+      text,
+      self: this.me(nick),
+      highlight: false,
+      reactions: {},
+      redacted: false,
+    };
+    if (msg.tags.msgid) line.msgid = msg.tags.msgid;
+    if (msg.tags.account) line.account = msg.tags.account;
+    const reply = msg.tags['+draft/reply'];
+    if (reply) line.replyTo = reply;
+    if (isMessage(kind) && !line.self) line.highlight = this.mentions(text);
+    return line;
+  }
+
+  /** The buffer a PRIVMSG/NOTICE/TAGMSG belongs to. */
+  private targetBuffer(msg: Message): Buffer {
+    const target = msg.params[0] ?? '*';
+    const from = msg.source?.name ?? '*';
+    if (this.client.isChannel(target)) return this.buffer(target, 'channel');
+    if (target.startsWith('$') || !msg.source?.user || target === '*') return this.server;
+    return this.me(from) ? this.buffer(target, 'query') : this.buffer(from, 'query');
+  }
+
+  private messageLine(msg: Message): { buffer: Buffer; line: Line } | null {
+    const notice = msg.command === 'NOTICE';
+    let text = msg.params[1] ?? '';
+    let kind: LineKind = notice ? 'notice' : 'privmsg';
+    if (text.startsWith('\x01')) {
+      const body = text.replace(/^\x01|\x01$/g, '');
+      if (!body.startsWith('ACTION ')) return null; // other CTCP stays hidden
+      kind = 'action';
+      text = body.slice(7);
+    }
+    const buffer = this.targetBuffer(msg);
+    return { buffer, line: this.line(msg, kind, text) };
+  }
+
+  private info(text: string, kind: LineKind = 'info', buffer: Buffer = this.server): void {
+    buffer.add(
+      [
+        {
+          key: localKey(),
+          time: Date.now(),
+          kind,
+          nick: '',
+          text,
+          self: false,
+          highlight: false,
+          reactions: {},
+          redacted: false,
+        },
+      ],
+      false,
+    );
+  }
+
+  private visible(buffer: Buffer): boolean {
+    return (
+      this.byKey.get(this.active.peek()) === buffer &&
+      (typeof document === 'undefined' || document.visibilityState === 'visible')
+    );
+  }
+
+  private deliver(buffer: Buffer, line: Line): void {
+    const seen = this.visible(buffer);
+    buffer.add([line], !seen);
+    if (seen && !line.self) this.markRead(buffer);
+    if (!seen && !line.self && (line.highlight || buffer.kind === 'query') && isMessage(line.kind)) {
+      this.onNotify?.(buffer, line);
+    }
+  }
+
+  private handle(msg: Message): void {
+    const p = msg.params;
+    switch (msg.command) {
+      case 'PRIVMSG':
+      case 'NOTICE': {
+        const out = this.messageLine(msg);
+        if (out) {
+          out.buffer.setTyping(out.line.nick, false);
+          this.deliver(out.buffer, out.line);
+        }
+        break;
+      }
+      case 'TAGMSG': {
+        const buffer = this.targetBuffer(msg);
+        const nick = msg.source?.name ?? '';
+        const typing = msg.tags['+typing'];
+        if (typing !== undefined && !this.me(nick)) buffer.setTyping(nick, typing === 'active');
+        const react = msg.tags['+draft/react'];
+        const target = msg.tags['+draft/reply'];
+        if (react && target) {
+          buffer.update(target, (l) => {
+            const who = l.reactions[react] ?? [];
+            if (who.includes(nick)) return l;
+            return { ...l, reactions: { ...l.reactions, [react]: [...who, nick] } };
+          });
+        }
+        break;
+      }
+      case 'REDACT': {
+        const buffer = this.find(p[0] ?? '') ?? this.find(msg.source?.name ?? '');
+        buffer?.update(p[1] ?? '', (l) => ({ ...l, redacted: true, text: '' }));
+        break;
+      }
+      case 'JOIN': {
+        const channel = p[0] ?? '';
+        const nick = msg.source?.name ?? '';
+        const buffer = this.buffer(channel, 'channel');
+        if (this.me(nick)) {
+          buffer.joined.value = true;
+          buffer.name.value = channel;
+          this.saveChannels();
+          this.requestHistory(buffer);
+          if (this.active.peek() === '*' || this.pendingFocus === this.key(channel)) {
+            this.active.value = this.key(channel);
+            this.pendingFocus = null;
+          }
+        } else {
+          buffer.setMembers((m) => {
+            const member: Member = { nick, prefix: '', away: false };
+            const account = p[1];
+            if (account && account !== '*') member.account = account;
+            m.set(this.client.fold(nick), member);
+          });
+          buffer.add([this.line(msg, 'join', '')], false);
+        }
+        break;
+      }
+      case 'PART':
+      case 'KICK': {
+        const channel = p[0] ?? '';
+        const buffer = this.find(channel);
+        if (!buffer) break;
+        const gone = msg.command === 'KICK' ? (p[1] ?? '') : (msg.source?.name ?? '');
+        const reason = (msg.command === 'KICK' ? p[2] : p[1]) ?? '';
+        if (this.me(gone)) {
+          buffer.joined.value = false;
+          buffer.setMembers((m) => m.clear());
+          this.saveChannels();
+          if (msg.command === 'KICK') this.toast(`${msg.source?.name} kicked you from ${channel}: ${reason}`, 'error');
+        } else {
+          buffer.setMembers((m) => m.delete(this.client.fold(gone)));
+        }
+        const line = this.line(msg, msg.command === 'KICK' ? 'kick' : 'part', reason);
+        if (msg.command === 'KICK') line.text = `${gone}${reason ? `: ${reason}` : ''}`;
+        buffer.add([line], false);
+        break;
+      }
+      case 'QUIT': {
+        const nick = msg.source?.name ?? '';
+        const folded = this.client.fold(nick);
+        for (const buffer of this.buffers.peek()) {
+          if (buffer.members.peek().has(folded)) {
+            buffer.setMembers((m) => m.delete(folded));
+            buffer.add([this.line(msg, 'quit', p[0] ?? '')], false);
+          }
+        }
+        break;
+      }
+      case 'NICK': {
+        const from = msg.source?.name ?? '';
+        const to = p[0] ?? '';
+        const folded = this.client.fold(from);
+        for (const buffer of this.buffers.peek()) {
+          const member = buffer.members.peek().get(folded);
+          if (member) {
+            buffer.setMembers((m) => {
+              m.delete(folded);
+              m.set(this.client.fold(to), { ...member, nick: to });
+            });
+            buffer.add([this.line(msg, 'nick', to)], false);
+          }
+        }
+        const query = this.byKey.get(folded);
+        if (query && query.kind === 'query') {
+          this.byKey.delete(folded);
+          this.byKey.set(this.client.fold(to), query);
+          query.name.value = to;
+          if (this.active.peek() === folded) this.active.value = this.client.fold(to);
+        }
+        break;
+      }
+      case 'TOPIC': {
+        const buffer = this.find(p[0] ?? '');
+        if (buffer) {
+          buffer.topic.value = p[1] ?? '';
+          buffer.add([this.line(msg, 'topic', p[1] ?? '')], false);
+        }
+        break;
+      }
+      case '332':
+      case '331': {
+        const buffer = this.find(p[1] ?? '');
+        if (buffer) buffer.topic.value = msg.command === '332' ? (p[2] ?? '') : '';
+        break;
+      }
+      case '353': {
+        const channel = this.key(p[2] ?? '');
+        const pending = this.pendingNames.get(channel) ?? new Map<string, Member>();
+        const prefixes = this.prefixChars();
+        for (const raw of (p[3] ?? '').split(' ').filter(Boolean)) {
+          let i = 0;
+          while (i < raw.length && prefixes.includes(raw[i] ?? '')) i++;
+          const nick = raw.slice(i).split('!')[0] ?? '';
+          pending.set(this.client.fold(nick), { nick, prefix: raw.slice(0, i), away: false });
+        }
+        this.pendingNames.set(channel, pending);
+        break;
+      }
+      case '366': {
+        const channel = this.key(p[1] ?? '');
+        const pending = this.pendingNames.get(channel);
+        this.pendingNames.delete(channel);
+        const buffer = this.byKey.get(channel);
+        if (buffer && pending) buffer.members.value = pending;
+        break;
+      }
+      case 'MODE': {
+        const target = p[0] ?? '';
+        const buffer = this.find(target);
+        if (buffer?.kind === 'channel') {
+          this.applyPrefixModes(buffer, p.slice(1));
+          buffer.add([this.line(msg, 'mode', p.slice(1).join(' '))], false);
+        }
+        break;
+      }
+      case 'AWAY': {
+        const folded = this.client.fold(msg.source?.name ?? '');
+        for (const buffer of this.buffers.peek()) {
+          const member = buffer.members.peek().get(folded);
+          if (member) buffer.setMembers((m) => m.set(folded, { ...member, away: p.length > 0 }));
+        }
+        break;
+      }
+      case 'MARKREAD': {
+        const buffer = this.find(p[0] ?? '');
+        const stamp = (p[1] ?? '').replace(/^timestamp=/, '');
+        if (buffer && stamp && stamp !== '*') {
+          const time = parseTime(stamp);
+          buffer.readMarker.value = Math.max(buffer.readMarker.peek(), time);
+          const unread = buffer.lines.peek().filter((l) => !l.self && isMessage(l.kind) && l.time > time);
+          buffer.unread.value = unread.length;
+          buffer.highlights.value = unread.filter((l) => l.highlight).length;
+        }
+        break;
+      }
+      case 'RENAME': {
+        const buffer = this.find(p[0] ?? '');
+        if (buffer) {
+          const oldKey = this.key(p[0] ?? '');
+          this.byKey.delete(oldKey);
+          this.byKey.set(this.key(p[1] ?? ''), buffer);
+          buffer.name.value = p[1] ?? '';
+          if (this.active.peek() === oldKey) this.active.value = this.key(p[1] ?? '');
+          this.saveChannels();
+        }
+        break;
+      }
+      case 'INVITE':
+        this.toast(`${msg.source?.name} invited you to ${p[1]}`);
+        this.info(`${msg.source?.name} invited you to ${p[1]}`);
+        break;
+      case 'FAIL':
+        this.toast(p.at(-1) ?? 'Error', 'error');
+        this.info(`${p[0]} ${p[1]}: ${p.at(-1)}`, 'error');
+        break;
+      case 'ERROR':
+        this.info(p[0] ?? 'Disconnected', 'error');
+        break;
+      case '001':
+        this.rejoin();
+        this.info(p.at(-1) ?? '');
+        break;
+      default:
+        if (/^[0-9]{3}$/.test(msg.command)) this.numeric(msg);
+    }
+  }
+
+  private numeric(msg: Message): void {
+    const code = Number(msg.command);
+    const text = msg.params.slice(1).join(' ');
+    // Errors (4xx/5xx) surface as toasts; the rest goes to the server buffer.
+    // 422 (no MOTD) and 433 (nick in use, handled during registration) are
+    // routine, not errors worth interrupting the user for.
+    if (code >= 400 && code < 600 && code !== 433 && code !== 422) {
+      this.toast(msg.params.at(-1) ?? text, 'error');
+      this.info(text, 'error');
+    } else if (![5, 353, 366, 324, 329, 333].includes(code)) {
+      this.info(text);
+    }
+  }
+
+  private prefixChars(): string {
+    const prefix = this.client.isupport.get('PREFIX') ?? '(ov)@+';
+    return prefix.split(')')[1] ?? '@+';
+  }
+
+  private applyPrefixModes(buffer: Buffer, args: string[]): void {
+    const prefix = this.client.isupport.get('PREFIX') ?? '(ov)@+';
+    const [modes = 'ov', chars = '@+'] = prefix.replace('(', '').split(')');
+    const [listModes = '', alwaysArg = '', setArg = ''] = (this.client.isupport.get('CHANMODES') ?? 'beI,k,l,').split(',');
+    let adding = true;
+    let argIndex = 1;
+    for (const c of args[0] ?? '') {
+      if (c === '+' || c === '-') {
+        adding = c === '+';
+        continue;
+      }
+      const needs = modes.includes(c) || listModes.includes(c) || alwaysArg.includes(c) || (adding && setArg.includes(c));
+      const arg = needs ? args[argIndex++] : undefined;
+      const idx = modes.indexOf(c);
+      if (idx === -1 || !arg) continue;
+      const folded = this.client.fold(arg);
+      const member = buffer.members.peek().get(folded);
+      if (!member) continue;
+      const char = chars[idx] ?? '';
+      let next = member.prefix.replace(char, '');
+      if (adding) next = [...chars].filter((ch) => ch === char || next.includes(ch)).join('');
+      buffer.setMembers((m) => m.set(folded, { ...member, prefix: next }));
+    }
+  }
+
+  private handleBatch(b: Batch): void {
+    if (b.type !== 'chathistory') {
+      for (const m of b.messages) this.handle(m);
+      return;
+    }
+    const target = b.params[0] ?? '';
+    const buffer = this.find(target) ?? (this.client.isChannel(target) ? this.buffer(target, 'channel') : this.buffer(target, 'query'));
+    const lines: Line[] = [];
+    for (const m of b.messages) {
+      if (m.command !== 'PRIVMSG' && m.command !== 'NOTICE') continue;
+      const out = this.messageLine(m);
+      if (out) lines.push(out.line);
+    }
+    batch(() => {
+      buffer.add(lines, false);
+      buffer.loadingHistory.value = false;
+      if (b.messages.length < HISTORY_PAGE) buffer.historyDone.value = true;
+      const marker = buffer.readMarker.peek();
+      const unread = buffer.lines.peek().filter((l) => !l.self && isMessage(l.kind) && l.time > marker);
+      if (!this.visible(buffer)) {
+        buffer.unread.value = unread.length;
+        buffer.highlights.value = unread.filter((l) => l.highlight).length;
+      }
+    });
+  }
+
+  // ----- actions ---------------------------------------------------------
+
+  /** Ask for the latest history (and the read marker) of a buffer. */
+  requestHistory(buffer: Buffer): void {
+    const name = buffer.name.peek();
+    if (this.client.has('draft/read-marker')) this.client.send('MARKREAD', [name]);
+    if (!this.client.has('draft/chathistory')) return;
+    buffer.loadingHistory.value = true;
+    this.client.send('CHATHISTORY', ['LATEST', name, '*', String(HISTORY_PAGE)]);
+  }
+
+  /** Load the page before the oldest line we have. */
+  loadOlder(buffer: Buffer): void {
+    if (!this.client.has('draft/chathistory') || buffer.loadingHistory.peek() || buffer.historyDone.peek()) return;
+    const oldest = buffer.lines.peek().find((l) => isMessage(l.kind));
+    const ref = oldest?.msgid ? `msgid=${oldest.msgid}` : oldest ? `timestamp=${formatTime(oldest.time)}` : '*';
+    buffer.loadingHistory.value = true;
+    if (ref === '*') this.client.send('CHATHISTORY', ['LATEST', buffer.name.peek(), '*', String(HISTORY_PAGE)]);
+    else this.client.send('CHATHISTORY', ['BEFORE', buffer.name.peek(), ref, String(HISTORY_PAGE)]);
+  }
+
+  markRead(buffer: Buffer): void {
+    const last = buffer.lines.peek().findLast((l) => isMessage(l.kind));
+    const time = last?.time ?? Date.now();
+    const had = buffer.unread.peek() > 0 || time > buffer.readMarker.peek();
+    buffer.markRead(time);
+    if (had && buffer.kind !== 'server' && this.client.has('draft/read-marker')) {
+      this.client.send('MARKREAD', [buffer.name.peek(), `timestamp=${formatTime(time)}`]);
+    }
+  }
+
+  select(key: string): void {
+    this.active.value = key;
+    const buffer = this.byKey.get(key);
+    if (buffer) this.markRead(buffer);
+  }
+
+  join(channel: string, key?: string): void {
+    this.pendingFocus = this.key(channel);
+    this.client.send('JOIN', key ? [channel, key] : [channel]);
+  }
+
+  part(buffer: Buffer, reason = ''): void {
+    if (buffer.kind === 'channel' && buffer.joined.peek()) {
+      this.client.send('PART', reason ? [buffer.name.peek(), reason] : [buffer.name.peek()]);
+    }
+    this.remove(buffer.name.peek());
+    this.saveChannels();
+  }
+
+  openQuery(nick: string): void {
+    const buffer = this.buffer(nick, 'query');
+    if (!buffer.lines.peek().length) this.requestHistory(buffer);
+    this.select(this.key(nick));
+  }
+
+  /** Send text to a buffer: one message per line, or a multiline batch. */
+  say(buffer: Buffer, text: string, replyTo?: string): void {
+    const target = buffer.name.peek();
+    const tags: Record<string, string> = replyTo ? { '+draft/reply': replyTo } : {};
+    const lines = text.replace(/\r/g, '').split('\n');
+    const action = lines.length === 1 && text.startsWith('/me ');
+    const send = (line: string, extra: Record<string, string> = {}) =>
+      this.client.send('PRIVMSG', [target, action ? `\x01ACTION ${line.slice(4)}\x01` : line || ' '], { ...tags, ...extra });
+    if (lines.length > 1 && this.client.has('draft/multiline') && this.client.has('batch')) {
+      const ref = `ml${Date.now().toString(36)}`;
+      this.client.send('BATCH', [`+${ref}`, 'draft/multiline', target], tags);
+      for (const line of lines) this.client.send('PRIVMSG', [target, line || ' '], { batch: ref });
+      this.client.send('BATCH', [`-${ref}`]);
+    } else {
+      for (const line of lines) send(line);
+    }
+    if (this.client.has('message-tags')) this.client.send('TAGMSG', [target], { '+typing': 'done' });
+    if (!this.client.has('echo-message')) {
+      this.deliver(buffer, {
+        key: localKey(),
+        time: Date.now(),
+        kind: action ? 'action' : 'privmsg',
+        nick: this.client.nick.peek(),
+        text: action ? text.slice(4) : text,
+        self: true,
+        highlight: false,
+        reactions: {},
+        redacted: false,
+        ...(replyTo ? { replyTo } : {}),
+      });
+    }
+  }
+
+  react(buffer: Buffer, msgid: string, emoji: string): void {
+    this.client.send('TAGMSG', [buffer.name.peek()], { '+draft/react': emoji, '+draft/reply': msgid });
+  }
+
+  redact(buffer: Buffer, msgid: string): void {
+    this.client.send('REDACT', [buffer.name.peek(), msgid]);
+  }
+
+  private lastTyping = 0;
+  typing(buffer: Buffer): void {
+    if (!this.client.has('message-tags') || buffer.kind === 'server') return;
+    const now = Date.now();
+    if (now - this.lastTyping < 3000) return;
+    this.lastTyping = now;
+    this.client.send('TAGMSG', [buffer.name.peek()], { '+typing': 'active' });
+  }
+
+  // ----- persistence of joined channels -----------------------------------
+
+  private saveChannels(): void {
+    try {
+      localStorage.setItem('ferrix.channels', JSON.stringify(this.joinedChannels()));
+    } catch {
+      /* storage unavailable: nothing to remember */
+    }
+  }
+
+  private rejoin(): void {
+    let saved: string[] = [];
+    try {
+      saved = JSON.parse(localStorage.getItem('ferrix.channels') ?? '[]') as string[];
+    } catch {
+      saved = [];
+    }
+    const channels = new Set([...this.joinedChannels(), ...saved]);
+    for (const channel of channels) this.client.send('JOIN', [channel]);
+  }
+}
+
+function sortBuffers(buffers: Buffer[]): Buffer[] {
+  const rank = { server: 0, channel: 1, query: 2 } as const;
+  return buffers.sort(
+    (a, b) => rank[a.kind] - rank[b.kind] || a.name.peek().localeCompare(b.name.peek(), undefined, { sensitivity: 'base' }),
+  );
+}

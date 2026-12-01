@@ -1,0 +1,120 @@
+/**
+ * Tiny DOM building blocks on top of bQuery: `h()` creates elements with
+ * text content only (never HTML strings), and `bind*` helpers attach
+ * reactive effects whose cleanup runs when the owning view is torn down.
+ */
+
+import { $ } from '@bquery/bquery/core';
+import { effect } from '@bquery/bquery/reactive';
+
+type Child = Node | string | null | undefined | false;
+type Attrs = Record<string, string | number | boolean | EventListener | undefined>;
+
+/** Create an element. `on*` attributes become event listeners; `false`/
+ * `undefined` attributes are skipped; children strings become text nodes. */
+export function h<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  attrs: Attrs = {},
+  ...children: Child[]
+): HTMLElementTagNameMap[K] {
+  const el = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs)) {
+    if (value === undefined || value === false) continue;
+    if (key.startsWith('on') && typeof value === 'function') {
+      $(el).on(key.slice(2).toLowerCase(), value);
+    } else if (key === 'class') {
+      el.className = String(value);
+    } else {
+      el.setAttribute(key, value === true ? '' : String(value));
+    }
+  }
+  append(el, children);
+  return el;
+}
+
+export function append(el: Element, children: Child[]): void {
+  for (const child of children) {
+    if (child === null || child === undefined || child === false) continue;
+    el.append(typeof child === 'string' ? document.createTextNode(child) : child);
+  }
+}
+
+/** A scope collecting effect cleanups. */
+export class Scope {
+  private cleanups: (() => void)[] = [];
+
+  /** Run `fn` now and whenever the signals it reads change. */
+  effect(fn: () => void): void {
+    this.cleanups.push(effect(fn));
+  }
+
+  /** Bind an element's text to a reactive expression. */
+  text(el: Element, fn: () => string): void {
+    this.effect(() => {
+      el.textContent = fn();
+    });
+  }
+
+  /** Bind an attribute (removed when `fn` returns null). */
+  attr(el: Element, name: string, fn: () => string | null): void {
+    this.effect(() => {
+      const v = fn();
+      if (v === null) el.removeAttribute(name);
+      else el.setAttribute(name, v);
+    });
+  }
+
+  /** Toggle a class. */
+  toggle(el: Element, cls: string, fn: () => boolean): void {
+    this.effect(() => {
+      el.classList.toggle(cls, fn());
+    });
+  }
+
+  /** Re-render `el`'s children from `fn` whenever its signals change. */
+  children(el: Element, fn: () => Child[]): void {
+    this.effect(() => {
+      el.replaceChildren();
+      append(el, fn());
+    });
+  }
+
+  onCleanup(fn: () => void): void {
+    this.cleanups.push(fn);
+  }
+
+  dispose(): void {
+    for (const fn of this.cleanups.splice(0)) fn();
+  }
+}
+
+/** A Material-style inline SVG icon from a path list (no external assets). */
+const ICONS: Record<string, string> = {
+  menu: 'M3 6h18M3 12h18M3 18h18',
+  users: 'M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75',
+  send: 'M22 2 11 13M22 2l-7 20-4-9-9-4z',
+  clip: 'm21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48',
+  mic: 'M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3zM19 10v2a7 7 0 0 1-14 0v-2M12 19v3',
+  stop: 'M6 6h12v12H6z',
+  close: 'M18 6 6 18M6 6l12 12',
+  reply: 'm9 14-5-5 5-5M4 9h11a5 5 0 0 1 5 5v6',
+  smile: 'M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20zM8 14s1.5 2 4 2 4-2 4-2M9 9h.01M15 9h.01',
+  trash: 'M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6',
+  gear: 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z',
+  plus: 'M12 5v14M5 12h14',
+  hash: 'M4 9h16M4 15h16M10 3 8 21M16 3l-2 18',
+  at: 'M12 16a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-3.92 7.94',
+  server: 'M2 4h20v6H2zM2 14h20v6H2zM6 7h.01M6 17h.01',
+};
+
+export function icon(name: keyof typeof ICONS | string): SVGSVGElement {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('class', 'icon');
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute('d', ICONS[name] ?? '');
+  svg.append(path);
+  return svg;
+}

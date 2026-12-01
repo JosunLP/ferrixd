@@ -1,0 +1,404 @@
+/**
+ * The message list (incremental rendering, infinite history scroll, read
+ * markers, replies, reactions, redaction) and the composer (multiline,
+ * replies, typing notifications, uploads, voice messages).
+ */
+
+import { signal } from '@bquery/bquery/reactive';
+
+import { t } from '../i18n';
+import type { Buffer, Chat, Line } from '../state';
+import { isMessage } from '../state';
+import { UploadError, VoiceRecorder, upload, voiceMime } from '../upload';
+import { Scope, h, icon } from './dom';
+import { previews, renderText } from './format';
+
+const QUICK_REACTIONS = ['👍', '❤️', '😂', '😮', '😢', '🎉'];
+/** Messages by the same nick within this window are grouped. */
+const GROUP_MS = 5 * 60 * 1000;
+
+/** A stable colour slot (0–11) for a nick. */
+export function nickColour(nick: string): number {
+  let hash = 0;
+  for (const c of nick.toLowerCase()) hash = (hash * 31 + c.charCodeAt(0)) >>> 0;
+  return hash % 12;
+}
+
+function time(ms: number): string {
+  return new Date(ms).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+}
+
+function day(ms: number): string {
+  return new Date(ms).toLocaleDateString(undefined, { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
+}
+
+export interface ComposerState {
+  replyTo: ReturnType<typeof signal<Line | null>>;
+}
+
+export interface MessageContext {
+  chat: Chat;
+  showEvents: () => boolean;
+  canUpload: () => boolean;
+  uploadTarget: () => { endpoint: string; account: string; password: string } | null;
+}
+
+function eventText(line: Line): string {
+  const p = { nick: line.nick, text: line.text };
+  switch (line.kind) {
+    case 'join':
+      return t('chat.joined', p);
+    case 'part':
+      return t('chat.parted', p) + (line.text ? ` (${line.text})` : '');
+    case 'quit':
+      return t('chat.quit', p) + (line.text ? ` (${line.text})` : '');
+    case 'kick':
+      return t('chat.kicked', p);
+    case 'nick':
+      return t('chat.nickChange', p);
+    case 'topic':
+      return t('chat.topicChange', p);
+    case 'mode':
+      return t('chat.modeChange', p);
+    default:
+      return line.text;
+  }
+}
+
+/** Build the message pane for `buffer`. */
+export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): HTMLElement {
+  const { chat } = ctx;
+  const replyTo = signal<Line | null>(null);
+  const list = h('ol', { class: 'lines', 'aria-live': 'polite', 'aria-relevant': 'additions' });
+  const scroller = h('div', { class: 'scroller', id: 'messages', tabindex: '-1' });
+  const older = h('button', { class: 'link', type: 'button', onclick: () => chat.loadOlder(buffer) }, t('chat.loadOlder'));
+  const top = h('div', { class: 'history-top' });
+  scroller.append(top, list);
+
+  scope.effect(() => {
+    const done = buffer.historyDone.value || buffer.kind === 'server';
+    top.replaceChildren(done ? h('p', { class: 'muted' }, t('chat.noMore')) : buffer.loadingHistory.value ? h('span', { class: 'spinner', 'aria-hidden': 'true' }) : older);
+  });
+
+  // Infinite scroll: load older history when the top comes into view.
+  if (typeof IntersectionObserver !== 'undefined') {
+    const io = new IntersectionObserver((entries) => {
+      if (entries.some((e) => e.isIntersecting) && list.childElementCount > 0) chat.loadOlder(buffer);
+    }, { root: scroller, rootMargin: '200px 0px 0px 0px' });
+    io.observe(top);
+    scope.onCleanup(() => io.disconnect());
+  }
+
+  const cache = new WeakMap<Line, { el: HTMLElement; sig: string }>();
+  const byMsgid = (msgid: string) => buffer.lines.peek().find((l) => l.msgid === msgid);
+
+  const renderLine = (line: Line, continuation: boolean): HTMLElement => {
+    if (!isMessage(line.kind)) {
+      return h('li', { class: `line event ${line.kind}` }, h('time', { datetime: new Date(line.time).toISOString() }, time(line.time)), h('span', { class: 'text' }, eventText(line)));
+    }
+    const classes = ['line', line.kind, continuation ? 'cont' : '', line.self ? 'self' : '', line.highlight ? 'highlight' : ''].filter(Boolean).join(' ');
+    const li = h('li', { class: classes, 'data-key': line.key });
+    if (line.replyTo) {
+      const parent = byMsgid(line.replyTo);
+      li.append(
+        h('div', { class: 'quote' }, parent ? h('strong', { class: `nick c${nickColour(parent.nick)}` }, parent.nick) : null, ' ', parent ? (parent.redacted ? t('chat.deleted') : parent.text.slice(0, 140)) : '…'),
+      );
+    }
+    const head = h('div', { class: 'head' });
+    if (!continuation || line.replyTo) {
+      head.append(
+        h('button', { class: `nick c${nickColour(line.nick)}`, type: 'button', onclick: () => !line.self && chat.openQuery(line.nick) }, line.nick),
+        h('time', { datetime: new Date(line.time).toISOString(), title: new Date(line.time).toLocaleString() }, time(line.time)),
+      );
+      li.append(head);
+    }
+    const body = h('div', { class: 'body' });
+    if (line.redacted) {
+      body.append(h('em', { class: 'muted' }, t('chat.deleted')));
+    } else {
+      if (line.kind === 'action') body.append(h('span', { class: 'muted' }, `* ${line.nick} `));
+      body.append(...renderText(line.text));
+    }
+    li.append(body);
+    if (!line.redacted) {
+      const media = previews(line.text);
+      if (media.length) li.append(h('div', { class: 'media' }, ...media));
+    }
+    const reactions = Object.entries(line.reactions);
+    if (reactions.length) {
+      li.append(
+        h(
+          'div',
+          { class: 'reactions' },
+          ...reactions.map(([emoji, who]) =>
+            h('button', { type: 'button', class: 'reaction', title: who.join(', '), onclick: () => line.msgid && chat.react(buffer, line.msgid, emoji) }, `${emoji} ${who.length}`),
+          ),
+        ),
+      );
+    }
+    if (line.msgid && !line.redacted && buffer.kind !== 'server') {
+      const msgid = line.msgid;
+      const actions = h('div', { class: 'actions', role: 'toolbar', 'aria-label': t('chat.react') });
+      actions.append(
+        h('button', { type: 'button', title: t('chat.reply'), 'aria-label': t('chat.reply'), onclick: () => (replyTo.value = line) }, icon('reply')),
+      );
+      if (chat.client.has('message-tags')) {
+        const palette = h('div', { class: 'palette', hidden: true });
+        for (const emoji of QUICK_REACTIONS) {
+          palette.append(h('button', { type: 'button', onclick: () => { chat.react(buffer, msgid, emoji); palette.hidden = true; } }, emoji));
+        }
+        actions.append(
+          h('button', { type: 'button', title: t('chat.react'), 'aria-label': t('chat.react'), onclick: () => (palette.hidden = !palette.hidden) }, icon('smile')),
+          palette,
+        );
+      }
+      if (line.self && chat.client.has('draft/message-redaction')) {
+        actions.append(h('button', { type: 'button', title: t('chat.delete'), 'aria-label': t('chat.delete'), onclick: () => chat.redact(buffer, msgid) }, icon('trash')));
+      }
+      li.append(actions);
+    }
+    return li;
+  };
+
+  const atBottom = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 40;
+
+  scope.effect(() => {
+    const lines = buffer.lines.value;
+    const showEvents = ctx.showEvents();
+    const marker = buffer.readMarker.peek();
+    const stick = atBottom() || list.childElementCount === 0;
+    const firstBefore = list.firstElementChild;
+    const prevHeight = scroller.scrollHeight;
+    const prevTop = scroller.scrollTop;
+
+    const nodes: HTMLElement[] = [];
+    let prev: Line | undefined;
+    let markerShown = false;
+    for (const line of lines) {
+      if (!showEvents && ['join', 'part', 'quit', 'nick'].includes(line.kind)) continue;
+      if (!prev || day(prev.time) !== day(line.time)) nodes.push(h('li', { class: 'day', role: 'separator' }, day(line.time)));
+      if (!markerShown && marker && prev && prev.time <= marker && line.time > marker && !line.self && isMessage(line.kind)) {
+        nodes.push(h('li', { class: 'unread-marker', role: 'separator' }, t('chat.newMessages')));
+        markerShown = true;
+      }
+      const cont = Boolean(prev && isMessage(prev.kind) && isMessage(line.kind) && prev.nick === line.nick && line.time - prev.time < GROUP_MS && !line.replyTo);
+      const sig = `${cont}`;
+      let cached = cache.get(line);
+      if (!cached || cached.sig !== sig) {
+        cached = { el: renderLine(line, cont), sig };
+        cache.set(line, cached);
+      }
+      nodes.push(cached.el);
+      prev = line;
+    }
+    list.replaceChildren(...nodes);
+    if (stick) {
+      scroller.scrollTop = scroller.scrollHeight;
+    } else if (firstBefore && list.firstElementChild !== firstBefore) {
+      // History was prepended: keep the visible messages in place.
+      scroller.scrollTop = prevTop + (scroller.scrollHeight - prevHeight);
+    }
+  });
+
+  scroller.addEventListener('scroll', () => {
+    if (atBottom() && buffer.unread.peek() > 0) chat.markRead(buffer);
+  });
+
+  // Typing indicator.
+  const typing = h('div', { class: 'typing', 'aria-live': 'polite' });
+  scope.text(typing, () => {
+    const who = buffer.typing.value;
+    if (who.length === 0) return '';
+    if (who.length === 1) return t('chat.typingOne', { a: who[0] ?? '' });
+    if (who.length === 2) return t('chat.typingTwo', { a: who[0] ?? '', b: who[1] ?? '' });
+    return t('chat.typingMany');
+  });
+
+  const pane = h('section', { class: 'pane', 'aria-label': buffer.name.peek() }, scroller, typing);
+  if (buffer.kind !== 'server') pane.append(composer(scope, ctx, buffer, replyTo));
+  return pane;
+}
+
+function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: ReturnType<typeof signal<Line | null>>): HTMLElement {
+  const { chat } = ctx;
+  const input = h('textarea', { rows: 1, enterkeyhint: 'send', 'aria-label': t('chat.placeholder', { target: buffer.name.peek() }) });
+  scope.attr(input, 'placeholder', () => t('chat.placeholder', { target: buffer.name.value }));
+  const busy = signal('');
+
+  const resize = () => {
+    input.style.height = 'auto';
+    input.style.height = `${Math.min(input.scrollHeight, 160)}px`;
+  };
+  const send = () => {
+    const text = input.value.replace(/\s+$/, '');
+    if (!text.trim()) return;
+    if (text.startsWith('/') && !text.startsWith('/me ') && !text.startsWith('//')) {
+      command(chat, buffer, text.slice(1));
+    } else {
+      chat.say(buffer, text.startsWith('//') ? text.slice(1) : text, replyTo.peek()?.msgid);
+    }
+    input.value = '';
+    replyTo.value = null;
+    resize();
+  };
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      send();
+    } else if (e.key === 'Escape') {
+      replyTo.value = null;
+    }
+  });
+  input.addEventListener('input', () => {
+    resize();
+    if (input.value) chat.typing(buffer);
+  });
+
+  const doUpload = async (file: Blob, name: string) => {
+    const target = ctx.uploadTarget();
+    if (!target) return;
+    busy.value = t('chat.uploading');
+    try {
+      const url = await upload(target.endpoint, { account: target.account, password: target.password }, file, name);
+      chat.say(buffer, url);
+    } catch (err) {
+      chat.toast(err instanceof UploadError ? err.message : String(err), 'error');
+    } finally {
+      busy.value = '';
+    }
+  };
+
+  const fileInput = h('input', { type: 'file', hidden: true, multiple: true, 'aria-label': t('chat.upload'), tabindex: '-1' });
+  fileInput.addEventListener('change', () => {
+    for (const file of fileInput.files ?? []) void doUpload(file, file.name);
+    fileInput.value = '';
+  });
+  input.addEventListener('paste', (e) => {
+    const files = [...(e.clipboardData?.files ?? [])];
+    if (files.length && ctx.canUpload()) {
+      e.preventDefault();
+      for (const file of files) void doUpload(file, file.name || 'pasted.png');
+    }
+  });
+
+  const attach = h('button', { type: 'button', class: 'icon-button', title: t('chat.upload'), 'aria-label': t('chat.upload'), onclick: () => fileInput.click() }, icon('clip'));
+  let recorder: VoiceRecorder | null = null;
+  const recording = signal(false);
+  const mic = h('button', {
+    type: 'button',
+    class: 'icon-button',
+    onclick: async () => {
+      if (recorder) {
+        const r = recorder;
+        recorder = null;
+        recording.value = false;
+        const { blob, name } = await r.stop();
+        void doUpload(blob, name);
+        return;
+      }
+      try {
+        recorder = await VoiceRecorder.start();
+        recording.value = true;
+      } catch (err) {
+        chat.toast(String(err), 'error');
+      }
+    },
+  });
+  scope.effect(() => {
+    const on = recording.value;
+    mic.replaceChildren(icon(on ? 'stop' : 'mic'));
+    mic.title = on ? t('chat.stopRecording') : t('chat.record');
+    mic.setAttribute('aria-label', mic.title);
+    mic.classList.toggle('recording', on);
+  });
+  scope.onCleanup(() => recorder?.cancel());
+  scope.effect(() => {
+    const allowed = ctx.canUpload();
+    attach.hidden = !allowed;
+    mic.hidden = !allowed || voiceMime() === null;
+  });
+
+  const sendButton = h('button', { type: 'button', class: 'icon-button primary', title: t('chat.send'), 'aria-label': t('chat.send'), onclick: send }, icon('send'));
+
+  const replyBanner = h('div', { class: 'reply-banner' });
+  scope.effect(() => {
+    const line = replyTo.value;
+    replyBanner.hidden = !line;
+    replyBanner.replaceChildren();
+    if (line) {
+      replyBanner.append(
+        h('span', {}, t('chat.replyingTo', { nick: line.nick }), ': ', h('span', { class: 'muted' }, line.text.slice(0, 80))),
+        h('button', { type: 'button', class: 'icon-button', 'aria-label': t('chat.cancel'), onclick: () => (replyTo.value = null) }, icon('close')),
+      );
+      input.focus();
+    }
+  });
+  const status = h('div', { class: 'upload-status', 'aria-live': 'polite' });
+  scope.text(status, () => busy.value);
+
+  // Drag and drop onto the composer.
+  const form = h('div', { class: 'composer' }, replyBanner, status, h('div', { class: 'composer-row' }, attach, mic, input, sendButton), fileInput);
+  form.addEventListener('dragover', (e) => {
+    if (ctx.canUpload()) e.preventDefault();
+  });
+  form.addEventListener('drop', (e) => {
+    if (!ctx.canUpload()) return;
+    e.preventDefault();
+    for (const file of e.dataTransfer?.files ?? []) void doUpload(file, file.name);
+  });
+  return form;
+}
+
+/** Slash commands typed into the composer. */
+export function command(chat: Chat, buffer: Buffer, line: string): void {
+  const [verb = '', ...rest] = line.split(' ');
+  const arg = rest.join(' ');
+  switch (verb.toLowerCase()) {
+    case 'join':
+    case 'j':
+      if (rest[0]) chat.join(rest[0], rest[1]);
+      break;
+    case 'part':
+    case 'leave':
+      chat.part(buffer, arg);
+      break;
+    case 'msg':
+    case 'query':
+      if (rest[0]) {
+        chat.openQuery(rest[0]);
+        const text = rest.slice(1).join(' ');
+        if (text) chat.say(chat.buffer(rest[0], 'query'), text);
+      }
+      break;
+    case 'nick':
+      if (rest[0]) chat.client.send('NICK', [rest[0]]);
+      break;
+    case 'away':
+      chat.client.send('AWAY', arg ? [arg] : []);
+      break;
+    case 'back':
+      chat.client.send('AWAY', []);
+      break;
+    case 'topic':
+      chat.client.send('TOPIC', arg ? [buffer.name.peek(), arg] : [buffer.name.peek()]);
+      break;
+    case 'me':
+      chat.say(buffer, `/me ${arg}`);
+      break;
+    case 'quote':
+    case 'raw':
+      if (arg) {
+        const [cmd = '', ...params] = arg.split(' ');
+        const trailing = arg.indexOf(' :');
+        if (trailing !== -1) {
+          const head = arg.slice(0, trailing).split(' ').slice(1);
+          chat.client.send(cmd.toUpperCase(), [...head, arg.slice(trailing + 2)]);
+        } else {
+          chat.client.send(cmd.toUpperCase(), params);
+        }
+      }
+      break;
+    default:
+      chat.toast(`/${verb}?`, 'error');
+  }
+}

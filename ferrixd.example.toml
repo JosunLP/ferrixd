@@ -212,11 +212,19 @@ recv_rate = 10
 # always_on_expiry_secs = 604800
 # rejoin = false                  # rejoin the account's channels on login
 
-# --- Built-in HTTP(S) server: file uploads (optional) ---
+# --- Built-in HTTP(S) server: web client, IRC over WebSocket, uploads ---
 # [web]
 # bind = "0.0.0.0:8443"
 # tls = true                      # HTTPS with the [tls] certificate
 # public_url = "https://chat.example.org"   # behind a reverse proxy
+# irc = true                      # IRC over WebSocket at wss://…/irc
+# client = true                   # serve the web client from `root`
+# root = "/usr/share/ferrixd/web" # extracted ferrixd-web.tar.gz
+#
+# Admin dashboard + API; log in with an [[operators]] credential.
+# [admin]
+# bind = "127.0.0.1:8080"         # loopback unless tls = true
+# overrides = "/var/lib/ferrixd/overrides.json"  # persist runtime switches
 #
 # File uploads, advertised as soju.im/FILEHOST (needs [web]).
 # [filehost]

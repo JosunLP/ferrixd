@@ -233,13 +233,30 @@ Several connections per account. `REHASH`-reloadable. See
 
 ## `[web]` — optional
 
-The built-in HTTP(S) server for file uploads. See [File Uploads](/guide/uploads).
+The built-in HTTP(S) server: the web client, IRC over WebSocket and file
+uploads on one port. See [Web Client](/guide/web-client) and
+[File Uploads](/guide/uploads).
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `bind` | socket address | — | address to listen on |
 | `tls` | bool | `true` | HTTPS with the `[tls]` certificate; `false` only on loopback (reverse proxy) |
 | `public_url` | string | `https://<server name>:<port>` | externally visible base URL for links and `FILEHOST` |
+| `irc` | bool | `true` | accept IRC over WebSocket at `/irc` on this port |
+| `client` | bool | `false` | serve the [web client](/guide/web-client) from `root` |
+| `root` | path | `/usr/share/ferrixd/web` | directory holding the built web client (`ferrixd-web.tar.gz` from a release) |
+
+## `[admin]` — optional
+
+The [admin dashboard](/guide/web-client#admin-dashboard) and its HTTP API.
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `bind` | socket address | — | address to listen on; must be loopback unless `tls = true` |
+| `tls` | bool | `false` | HTTPS with the `[tls]` certificate (required for a non-loopback bind) |
+| `root` | path | `[web] root` | directory holding `admin.html` |
+| `session_secs` | int | `28800` | admin session lifetime |
+| `overrides` | path | — | JSON file persisting runtime switches changed with `ferrixd ctl set` or the dashboard |
 
 ## `[filehost]` — optional
 
@@ -402,7 +419,7 @@ S2S peer definitions. See [Federation](/guide/federation).
 
 | Reloadable at runtime | Restart required |
 | --- | --- |
-| `[[accounts]]`, `[[operators]]`, `[[bans]]`, `[[webirc]]`, `[[services]]`, `[nicks]`, `[dnsbl]`, `[account_registration]`, `[multiclient]`, `[calls]`, `[e2ee]`, `[filehost]` limits, `server.motd`, `server.password`, `[tls]` certificate/key, `[[links]]` definitions | listener bind addresses, `[limits]`, `[persistence]`, `[metrics]`, `[web]`, `[filehost.storage]`, `[plugins]`, `sid`, `cloak_key`, `casemapping` |
+| `[[accounts]]`, `[[operators]]`, `[[bans]]`, `[[webirc]]`, `[[services]]`, `[nicks]`, `[dnsbl]`, `[account_registration]`, `[multiclient]`, `[calls]`, `[e2ee]`, `[filehost]` limits, `server.motd`, `server.password`, `[tls]` certificate/key, `[[links]]` definitions | listener bind addresses, `[limits]`, `[persistence]`, `[metrics]`, `[web]`, `[admin]`, `[filehost.storage]`, `[plugins]`, `sid`, `cloak_key`, `casemapping` |
 
 `[tls]` certificate/key reload is live for every TLS listener (no dropped
 connections; a bad PEM leaves the previous material armed). `REHASH`
