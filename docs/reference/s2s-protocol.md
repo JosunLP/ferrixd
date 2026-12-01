@@ -155,6 +155,11 @@ Enforced on every inbound frame:
   without duplicate delivery; channel fan-out is deduplicated per link.
 - **UID collisions** resolve deterministically: the smaller network UID
   wins; the loser's server receives a `KILL` for its user.
+- **Server-local channels stay local.** No frame naming a `&` channel
+  (RFC 2811) is ever serialised for a link — membership, messages, modes,
+  topics, kicks, invites, knocks, renames and redactions alike — and such a
+  frame arriving from a peer is dropped and logged. Two servers may each
+  host an unrelated `&ops`.
 
 ## Netsplit semantics
 

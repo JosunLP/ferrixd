@@ -299,6 +299,13 @@ where
             debug!("unhandled link message");
             continue;
         };
+        // `&` channels are server-local (RFC 2811): a peer has no business
+        // telling us about one, and honouring it would merge two unrelated
+        // local channels across the link.
+        if link_msg.names_local_channel() {
+            warn!(%peer_sid, "dropping S2S frame about a server-local & channel");
+            continue;
+        }
         // Serialized copy for multi-hop forwarding: state changes applied from
         // this link are re-announced down every OTHER link (loop-free on a
         // link tree), so servers more than one hop away stay in sync.
@@ -1409,6 +1416,7 @@ mod tests {
             version: "v".to_owned(),
             created: "c".to_owned(),
             casemapping: CaseMapping::Ascii,
+            chantypes: "#&+".to_owned(),
             motd: Vec::new(),
             history_len: 10,
             history_max_targets: 1000,

@@ -22,6 +22,7 @@ Identity and listeners.
 | `name` | string | **required** | advertised server name, used in numerics and message prefixes |
 | `network` | string | `"ferrixnet"` | network name (`ISUPPORT NETWORK=`) |
 | `icon` | string | *unset* | network icon URL (IRCv3 `draft/network-icon`), advertised as `ISUPPORT draft/ICON=`; use an HTTPS URL to a (square) image, optionally with a `{size}` template |
+| `chantypes` | string | `"#&"` | accepted channel prefixes (`CHANTYPES`): any non-repeating subset of `#` (network), `&` (server-local, never linked), `+` (modeless) |
 | `casemapping` | `"ascii"` \| `"rfc1459"` | `"ascii"` | nick/channel case folding; must be identical network-wide |
 | `motd` | array of string | `[]` | message of the day, one entry per line; `REHASH`-reloadable |
 | `cloak_key` | string | *unset* | HMAC key enabling [host cloaking](/guide/operators#host-cloaking); omit to disable; keep secret and identical on linked servers |

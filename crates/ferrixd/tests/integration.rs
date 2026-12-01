@@ -48,6 +48,7 @@ fn test_context() -> ConnContext {
         version: "ferrixd-test".to_owned(),
         created: "2026-07-08 00:00:00 UTC".to_owned(),
         casemapping: CaseMapping::Ascii,
+        chantypes: "#&+".to_owned(),
         motd: Vec::new(),
         history_len: 500,
         history_max_targets: 50_000,
@@ -117,6 +118,13 @@ impl Conn {
 
     async fn expect(&mut self, needle: &str) -> String {
         read_until(&mut self.reader, needle).await
+    }
+
+    /// Round-trip a PING and return everything received before its PONG —
+    /// lets a test assert that something was *not* delivered.
+    async fn sync(&mut self) -> String {
+        self.send("PING :sync-barrier").await;
+        self.expect("sync-barrier").await
     }
 
     /// Complete registration and wait for the welcome numeric.
@@ -814,7 +822,8 @@ async fn isupport_advertises_expanded_tokens() {
     let isupport = a.expect("NETWORK=").await;
     for token in [
         "MODES=",
-        "CHANLIMIT=#:",
+        "CHANLIMIT=#&+:",
+        "CHANTYPES=#&+",
         "UTF8ONLY",
         "CHATHISTORY=",
         "SAFELIST",
@@ -865,6 +874,7 @@ async fn channel_limit_is_enforced() {
         version: "ferrixd-test".to_owned(),
         created: "c".to_owned(),
         casemapping: CaseMapping::Ascii,
+        chantypes: "#&+".to_owned(),
         motd: Vec::new(),
         history_len: 500,
         history_max_targets: 50_000,
@@ -1944,6 +1954,7 @@ fn test_context_with_icon(icon: &str) -> ConnContext {
         version: "ferrixd-test".to_owned(),
         created: "2026-07-08 00:00:00 UTC".to_owned(),
         casemapping: CaseMapping::Ascii,
+        chantypes: "#&+".to_owned(),
         motd: Vec::new(),
         history_len: 500,
         history_max_targets: 50_000,
@@ -2370,4 +2381,147 @@ mod danger {
             .with_custom_certificate_verifier(Arc::new(AcceptAny(provider)))
             .with_no_client_auth()
     }
+}
+
+// ---------------------------------------------------------------------------
+// RFC 2811 channel types and modes (#52)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn local_and_modeless_channels_follow_rfc2811() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 9900);
+    a.register("alice").await;
+
+    // `&` channels are ordinary channels locally: the creator is opped.
+    a.send("JOIN &ops").await;
+    let names = a.expect("366").await;
+    assert!(names.contains("@alice"), "creator not opped: {names}");
+
+    // `+` channels have no operators and accept no mode changes.
+    a.send("JOIN +lobby").await;
+    let names = a.expect("366").await;
+    assert!(names.contains(" :alice"), "modeless NAMES: {names}");
+    assert!(!names.contains("@alice"), "modeless channel opped: {names}");
+    a.send("MODE +lobby +m").await;
+    let reply = a.expect("477").await;
+    assert!(reply.contains("doesn't support modes"), "{reply}");
+    a.send("MODE +lobby").await;
+    let modes = a.expect("324").await;
+    assert!(modes.contains("+lobby +t"), "modeless modes: {modes}");
+    // ... so nobody can change its topic.
+    a.send("TOPIC +lobby :hello").await;
+    a.expect("482").await;
+}
+
+#[tokio::test]
+async fn chantypes_config_limits_accepted_prefixes() {
+    let mut ctx = test_context();
+    // Rebuild the server with only `#` channels enabled.
+    let mut info = ctx.server.info.clone();
+    info.chantypes = "#".to_owned();
+    ctx.server = Server::new(info);
+    let mut a = Conn::spawn(ctx, 9901);
+    let welcome = a.register("alice").await;
+    let _ = welcome;
+    let isupport = a.expect("NETWORK=").await;
+    assert!(isupport.contains("CHANTYPES=# "), "{isupport}");
+    a.send("JOIN &local").await;
+    a.expect("403").await;
+    a.send("JOIN +modeless").await;
+    a.expect("403").await;
+}
+
+#[tokio::test]
+async fn quiet_channels_hide_membership_and_need_an_oper() {
+    let ctx = test_context_with_oper("root", "pw");
+    let mut a = Conn::spawn(ctx.clone(), 9902);
+    a.register("alice").await;
+    a.send("JOIN #q").await;
+    a.expect("366").await;
+    // A channel operator who is not an IRC operator cannot set +q.
+    a.send("MODE #q +q").await;
+    a.expect("482").await;
+    a.send("OPER root pw").await;
+    a.expect("381").await;
+    a.send("MODE #q +q").await;
+    a.expect("MODE #q +q").await;
+
+    let mut b = Conn::spawn(ctx.clone(), 9903);
+    b.register("bob").await;
+    b.send("JOIN #q").await;
+    let names = b.expect("366").await;
+    assert!(!names.contains("alice"), "quiet NAMES leaked: {names}");
+    b.send("PART #q").await;
+    b.expect("PART #q").await;
+    let seen = a.sync().await;
+    assert!(!seen.contains("bob"), "quiet channel leaked bob: {seen}");
+}
+
+#[tokio::test]
+async fn anonymous_mode_is_local_only_and_masks_members() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 9904);
+    a.register("alice").await;
+    a.send("JOIN #net").await;
+    a.expect("366").await;
+    a.send("MODE #net +a").await;
+    a.expect("472").await;
+
+    a.send("JOIN &anon").await;
+    a.expect("366").await;
+    a.send("MODE &anon +a").await;
+    a.expect("MODE &anon +a").await;
+
+    let mut b = Conn::spawn(ctx.clone(), 9905);
+    b.register("bob").await;
+    b.send("JOIN &anon").await;
+    let names = b.expect("366").await;
+    assert!(!names.contains("alice"), "anonymous NAMES leaked: {names}");
+    let join = a.expect("JOIN &anon").await;
+    assert!(
+        join.contains(":anonymous!anonymous@anonymous. JOIN &anon"),
+        "{join}"
+    );
+    b.send("PRIVMSG &anon :who am i").await;
+    let msg = a.expect("who am i").await;
+    assert!(
+        msg.contains(":anonymous!anonymous@anonymous. PRIVMSG &anon :who am i"),
+        "{msg}"
+    );
+    assert!(!msg.contains("bob"), "{msg}");
+    // A nick change does not leak through the anonymous channel.
+    b.send("NICK robert").await;
+    b.expect("NICK").await;
+    let seen = a.sync().await;
+    assert!(!seen.contains("robert"), "nick change leaked: {seen}");
+}
+
+#[tokio::test]
+async fn private_channels_hide_topic_and_membership_from_outsiders() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 9906);
+    a.register("alice").await;
+    a.send("JOIN #priv").await;
+    a.expect("366").await;
+    a.send("TOPIC #priv :secret plans").await;
+    a.expect("TOPIC #priv").await;
+    a.send("MODE #priv +p").await;
+    a.expect("MODE #priv +p").await;
+    a.send("NAMES #priv").await;
+    let names = a.expect("366").await;
+    assert!(names.contains(" * #priv "), "private NAMES symbol: {names}");
+
+    let mut c = Conn::spawn(ctx.clone(), 9907);
+    c.register("carol").await;
+    c.send("LIST").await;
+    let list = c.expect("323").await;
+    assert!(list.contains("#priv"), "private channel unlisted: {list}");
+    assert!(!list.contains("secret plans"), "topic leaked: {list}");
+    c.send("WHOIS alice").await;
+    let whois = c.expect("318").await;
+    assert!(!whois.contains("#priv"), "WHOIS leaked: {whois}");
+    c.send("NAMES #priv").await;
+    let names = c.expect("366").await;
+    assert!(!names.contains("alice"), "NAMES leaked: {names}");
 }

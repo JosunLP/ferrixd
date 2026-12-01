@@ -1421,7 +1421,7 @@ fn register_host_api(linker: &mut Linker<HostState>) -> Result<()> {
                 if !state.require_cap(Capability::Kick, "kick") {
                     return 1;
                 }
-                if !valid_target(&channel) || !channel.starts_with('#') || !valid_target(&nick) {
+                if !valid_target(&channel) || !crate::casemap::is_valid_channel(&channel) || !valid_target(&nick) {
                     return 1;
                 }
                 let reason = sanitize_text(&reason, MAX_REASON_BYTES, true);
@@ -1465,7 +1465,7 @@ fn register_host_api(linker: &mut Linker<HostState>) -> Result<()> {
                 if !state.require_cap(Capability::Mode, "set_mode") {
                     return 1;
                 }
-                if !valid_target(&channel) || !channel.starts_with('#') {
+                if !valid_target(&channel) || !crate::casemap::is_valid_channel(&channel) {
                     return 1;
                 }
                 let Some((flags, args)) = parse_mode_string(&modes) else {
@@ -1504,7 +1504,7 @@ fn register_host_api(linker: &mut Linker<HostState>) -> Result<()> {
                 if !state.require_cap(Capability::Topic, "set_topic") {
                     return 1;
                 }
-                if !valid_target(&channel) || !channel.starts_with('#') {
+                if !valid_target(&channel) || !crate::casemap::is_valid_channel(&channel) {
                     return 1;
                 }
                 // TOPICLEN is advertised in characters and enforced that way

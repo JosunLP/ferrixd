@@ -2,7 +2,9 @@
 
 Channels in ferrixd behave the way IRC veterans expect — `#`-prefixed,
 op/voice prefixes, the classic mode set — with two modern additions:
-**account extbans** and **channel registration** with persistence.
+**account extbans** and **channel registration** with persistence. The RFC
+2811 channel types are there too: server-local `&` channels (on by default)
+and modeless `+` channels (opt-in via `server.chantypes`).
 
 ## Basics
 
@@ -37,8 +39,11 @@ MODE #forge -o+v alice   # …swap for voice
 | `o` | member | channel operator (`@` prefix) |
 | `v` | member | voice — may speak under `+m` (`+` prefix) |
 | `i` | flag | invite-only — join requires `INVITE` or a `+I` match |
+| `a` | flag | anonymous — `&` channels only; everyone appears as `anonymous` |
 | `m` | flag | moderated — only `+o`/`+v` may speak |
 | `n` | flag | no external messages (default on) |
+| `p` | flag | private — listed, but topic and members hidden from non-members |
+| `q` | flag | quiet — no join/part/quit/nick notices between members (opers only) |
 | `s` | flag | secret — hidden from `LIST` and `WHOIS` of non-members |
 | `t` | flag | topic settable by ops only (default on) |
 | `k` | param | join key |
@@ -49,7 +54,22 @@ MODE #forge -o+v alice   # …swap for voice
 
 Up to 6 mode changes are accepted per `MODE` command (`MODES=6`). The
 machine-readable summary clients get is
-`CHANMODES=beI,k,l,imnst` — see [Modes & ISUPPORT](/reference/modes).
+`CHANMODES=beI,k,l,aimnpqst` — see [Modes & ISUPPORT](/reference/modes).
+
+## Local and modeless channels
+
+```
+JOIN &ops        # exists only on this server; never linked
+JOIN +lobby      # no ops, no modes (needs "+" in server.chantypes)
+```
+
+A `&` channel is a perfectly ordinary channel on the server you are
+connected to, but it never crosses a server link: users on other servers
+cannot see or join it, and two servers can each have an unrelated `&ops`.
+That makes it the natural home for oper rooms and the anonymous (`+a`)
+mode. A `+` channel has no operators at all — nobody is opped on creation
+and every mode change is refused — so it suits open lobbies where nobody
+should hold power.
 
 ## Bans, exceptions, invite lists
 

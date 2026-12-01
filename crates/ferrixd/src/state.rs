@@ -168,6 +168,9 @@ pub struct ServerInfo {
     pub created: String,
     /// Case-folding rule for the whole network.
     pub casemapping: CaseMapping,
+    /// Accepted channel prefixes (`CHANTYPES`), a subset of
+    /// [`crate::casemap::SUPPORTED_CHANTYPES`].
+    pub chantypes: String,
     /// Message-of-the-day lines (may be empty).
     pub motd: Vec<String>,
     /// Maximum retained messages per target for `chathistory`.
@@ -246,8 +249,12 @@ impl LinkHandle {
         }
     }
 
-    /// Queue bytes to the peer (best-effort).
+    /// Queue bytes to the peer (best-effort). An empty buffer — what a frame
+    /// about a server-local `&` channel serialises to — is never sent.
     pub fn send(&self, bytes: Bytes) {
+        if bytes.is_empty() {
+            return;
+        }
         let _ = self.tx.try_send(bytes);
     }
 
@@ -560,6 +567,25 @@ impl Server {
         kind: crate::history::MessageKind,
         text: String,
     ) {
+        // RFC 2811: replaying membership through event-playback must not
+        // undo `+q` (members learn nothing of each other) or `+a` (nobody is
+        // identifiable) — quiet channels record no events, anonymous ones
+        // record them as `anonymous`.
+        let (quiet, anonymous) = self.find_channel(folded).map_or((false, false), |c| {
+            let d = c.data.lock();
+            (d.modes.quiet, d.modes.anonymous)
+        });
+        if quiet {
+            return;
+        }
+        let anon_mask;
+        let source_mask = if anonymous {
+            let (n, u, h) = ANONYMOUS;
+            anon_mask = format!("{n}!{u}@{h}");
+            anon_mask.as_str()
+        } else {
+            source_mask
+        };
         self.history.record(
             folded,
             Arc::new(crate::history::StoredMessage {
@@ -681,7 +707,7 @@ impl Server {
     fn plugin_say(&self, target: &str, text: &str, notice: bool) {
         let command = if notice { "NOTICE" } else { "PRIVMSG" };
         let folded = self.fold(target);
-        if crate::casemap::is_valid_channel(target) {
+        if self.is_channel(target) {
             let Some(channel) = self.find_channel(&folded) else {
                 return;
             };
@@ -1982,7 +2008,7 @@ impl Server {
     pub fn deliver_tagmsg(&self, origin_sid: &str, source: &str, target: &str, tags: &str) {
         let source_nick = source.split('!').next().unwrap_or(source);
         let (account, bot) = self.remote_source_meta(source_nick);
-        if crate::casemap::is_valid_channel(target) {
+        if self.is_channel(target) {
             let folded = self.fold(target);
             let Some(channel) = self.find_channel(&folded) else {
                 return;
@@ -2318,6 +2344,14 @@ impl Server {
             *count = count.saturating_sub(1);
         }
         self.ip_conns.remove_if(&ip, |_, &v| v == 0);
+    }
+
+    /// Whether `name` is a channel this server accepts (its prefix is one of
+    /// the configured `CHANTYPES`). The single authority for "is this target
+    /// a channel?" in command handling.
+    #[must_use]
+    pub fn is_channel(&self, name: &str) -> bool {
+        crate::casemap::is_valid_channel_with(name, &self.info.chantypes)
     }
 
     /// Fold a name to its registry key form.
@@ -3197,7 +3231,7 @@ impl Server {
             }
             crate::deliver::Event::new(line.body()).with_time(format_server_time(now_millis()))
         };
-        if crate::casemap::is_valid_channel(target) {
+        if self.is_channel(target) {
             let folded = self.fold(target);
             self.history.redact(&folded, msgid);
             if let Some(channel) = self.find_channel(&folded) {
@@ -3779,6 +3813,12 @@ impl Server {
             for step in steps {
                 match step {
                     Step::Bool(c, adding) => {
+                        // A modeless (`+`) channel has no settable modes, and
+                        // `+a` is only meaningful on a server-local channel —
+                        // a peer cannot impose either (RFC 2811).
+                        if !bool_mode_allowed(&d.name, c) {
+                            continue;
+                        }
                         if let Some(bm) = BOOL_MODES.iter().find(|m| m.letter == c) {
                             (bm.set)(&mut d.modes, adding);
                             accum.push(adding, c);
@@ -4232,9 +4272,22 @@ impl Server {
                     let display = {
                         let mut data = channel.data.lock();
                         data.members.remove(&entry.id);
-                        for member in data.members.values() {
-                            if notified.insert(member.entry.id) {
-                                member.entry.send(quit.render_for(member.entry.caps()));
+                        if data.modes.anonymous && !data.modes.quiet {
+                            // RFC 2811 `+a`: a QUIT would unmask the member,
+                            // so the others see an anonymous PART instead.
+                            let (n, u, h) = ANONYMOUS;
+                            let part = crate::deliver::Event::new(
+                                Line::user(n, u, h).command("PART").param(&data.name).body(),
+                            )
+                            .with_time(format_server_time(now_millis()));
+                            for member in data.members.values() {
+                                member.entry.send(part.render_for(member.entry.caps()));
+                            }
+                        } else if !data.modes.quiet {
+                            for member in data.members.values() {
+                                if notified.insert(member.entry.id) {
+                                    member.entry.send(quit.render_for(member.entry.caps()));
+                                }
                             }
                         }
                         data.name.clone()
@@ -4628,13 +4681,18 @@ pub struct ChannelEntry {
 
 impl ChannelEntry {
     fn new(display_name: &str) -> Self {
+        let modes = if crate::casemap::is_modeless_channel(display_name) {
+            ChannelModes::modeless()
+        } else {
+            ChannelModes::default()
+        };
         Self {
             data: Mutex::new(ChannelData {
                 name: display_name.to_owned(),
                 topic: None,
                 members: HashMap::new(),
                 remote_members: HashMap::new(),
-                modes: ChannelModes::default(),
+                modes,
                 bans: Vec::new(),
                 exceptions: Vec::new(),
                 invex: Vec::new(),
@@ -4923,6 +4981,17 @@ pub struct ChannelModes {
     pub invite_only: bool,
     /// `+s`: secret (hidden from listings).
     pub secret: bool,
+    /// `+p` (RFC 2811): private — hidden from non-members' WHOIS, and its
+    /// topic hidden in non-members' LIST.
+    pub private: bool,
+    /// `+q` (RFC 2811): quiet — members are not told about each other's
+    /// JOIN/PART/QUIT/NICK/KICK. Settable by IRC operators only (the RFC
+    /// reserves it for servers).
+    pub quiet: bool,
+    /// `+a` (RFC 2811): anonymous — other members see messages and membership
+    /// changes as coming from `anonymous!anonymous@anonymous.`. Only on `&`
+    /// (server-local) channels, where nothing leaks over S2S.
+    pub anonymous: bool,
     /// `+k`: channel key (password).
     pub key: Option<String>,
     /// `+l`: member limit.
@@ -4937,8 +5006,23 @@ impl Default for ChannelModes {
             moderated: false,
             invite_only: false,
             secret: false,
+            private: false,
+            quiet: false,
+            anonymous: false,
             key: None,
             limit: None,
+        }
+    }
+}
+
+impl ChannelModes {
+    /// The fixed modes of a modeless (`+`) channel: only `+t` (RFC 2811 §2.2).
+    #[must_use]
+    pub fn modeless() -> Self {
+        Self {
+            no_external: false,
+            topic_lock: true,
+            ..Self::default()
         }
     }
 }
@@ -4962,6 +5046,12 @@ pub(crate) struct BoolMode {
 /// Every simple boolean channel mode, in canonical (advertised) order.
 pub(crate) const BOOL_MODES: &[BoolMode] = &[
     BoolMode {
+        letter: 'a',
+        get: |m| m.anonymous,
+        set: |m, v| m.anonymous = v,
+        persist_bit: chanreg::MODE_ANONYMOUS,
+    },
+    BoolMode {
         letter: 'i',
         get: |m| m.invite_only,
         set: |m, v| m.invite_only = v,
@@ -4980,6 +5070,18 @@ pub(crate) const BOOL_MODES: &[BoolMode] = &[
         persist_bit: chanreg::MODE_NO_EXTERNAL,
     },
     BoolMode {
+        letter: 'p',
+        get: |m| m.private,
+        set: |m, v| m.private = v,
+        persist_bit: chanreg::MODE_PRIVATE,
+    },
+    BoolMode {
+        letter: 'q',
+        get: |m| m.quiet,
+        set: |m, v| m.quiet = v,
+        persist_bit: chanreg::MODE_QUIET,
+    },
+    BoolMode {
         letter: 's',
         get: |m| m.secret,
         set: |m, v| m.secret = v,
@@ -4993,7 +5095,22 @@ pub(crate) const BOOL_MODES: &[BoolMode] = &[
     },
 ];
 
-/// The boolean channel-mode letters as a string (e.g. `imnst`), for the
+/// The identity every member of an anonymous (`+a`) channel appears as to the
+/// others (RFC 2811 §4.2.1): `anonymous!anonymous@anonymous.`.
+pub(crate) const ANONYMOUS: (&str, &str, &str) = ("anonymous", "anonymous", "anonymous.");
+
+/// Whether boolean mode `letter` may be set on the channel named `name`:
+/// modeless (`+`) channels accept none, and anonymous (`+a`) is restricted to
+/// server-local (`&`) channels (RFC 2811 §4.2.1).
+#[must_use]
+pub(crate) fn bool_mode_allowed(name: &str, letter: char) -> bool {
+    if crate::casemap::is_modeless_channel(name) {
+        return false;
+    }
+    letter != 'a' || crate::casemap::is_local_channel(name)
+}
+
+/// The boolean channel-mode letters as a string (e.g. `aimnpqst`), for the
 /// `ISUPPORT CHANMODES` type-D group and `RPL_MYINFO`.
 #[must_use]
 pub(crate) fn bool_mode_letters() -> String {
@@ -5086,6 +5203,7 @@ mod tests {
             version: "v".to_owned(),
             created: "c".to_owned(),
             casemapping: crate::casemap::CaseMapping::Ascii,
+            chantypes: "#&+".to_owned(),
             motd: Vec::new(),
             history_len: 10,
             history_max_targets: 1000,
@@ -5636,7 +5754,7 @@ mod tests {
     fn bool_mode_table_drives_letters_and_render() {
         // Single source of truth: the advertised letters and a full render match
         // the table exactly, so ISUPPORT/MYINFO/apply/render cannot drift.
-        assert_eq!(bool_mode_letters(), "imnst");
+        assert_eq!(bool_mode_letters(), "aimnpqst");
         // Explicit all-off state (channels default to +nt, so don't use Default).
         let mut modes = ChannelModes {
             no_external: false,
@@ -5644,6 +5762,9 @@ mod tests {
             moderated: false,
             invite_only: false,
             secret: false,
+            private: false,
+            quiet: false,
+            anonymous: false,
             key: None,
             limit: None,
         };
@@ -5652,7 +5773,7 @@ mod tests {
             assert!((bm.get)(&modes), "get/set mismatch for +{}", bm.letter);
         }
         let (flags, _) = modes.render(false);
-        assert_eq!(flags, "+imnst");
+        assert_eq!(flags, "+aimnpqst");
     }
 
     #[test]

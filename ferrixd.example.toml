@@ -58,6 +58,10 @@ tls_bind = "0.0.0.0:6697"
 # completing registration (rejected with 464 otherwise).
 # password = "change-me"
 
+# Accepted channel types (RFC 2811), advertised as CHANTYPES: "#" network-wide,
+# "&" local to this server (never linked), "+" modeless (no ops, no modes).
+# chantypes = "#&"
+
 # Optional IRCv3 strict transport security (`sts`) policy. Plaintext clients
 # are told the TLS port to reconnect to; TLS clients are told to remember the
 # policy for `duration` seconds (0 clears it).

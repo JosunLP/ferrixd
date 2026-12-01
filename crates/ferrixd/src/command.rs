@@ -1163,7 +1163,7 @@ impl Session {
             line.param(&format!("-{reference}"))
         };
         let event = Event::new(line.body());
-        if casemap::is_valid_channel(target) {
+        if self.server.is_channel(target) {
             if let Some(channel) = self.server.find_channel(&self.server.fold(target)) {
                 deliver::to_channel_capped(&channel, &event, Cap::Multiline, Some(self.entry.id));
             }
@@ -1182,7 +1182,7 @@ impl Session {
     fn cmd_register(&mut self, params: &[&str]) {
         // A channel name as the first argument registers a channel instead.
         if let Some(&first) = params.first()
-            && casemap::is_valid_channel(first)
+            && self.server.is_channel(first)
         {
             self.register_channel_cmd(first);
             return;
@@ -1493,7 +1493,7 @@ impl Session {
     }
 
     fn join_one(&mut self, name: &str, key: Option<&str>) {
-        if !casemap::is_valid_channel(name) {
+        if !self.server.is_channel(name) {
             self.numeric(ERR_NOSUCHCHANNEL, &[name], Some("No such channel"));
             return;
         }
@@ -1572,14 +1572,18 @@ impl Session {
             }
         }
 
-        // The creator, or the registered founder, becomes channel operator.
-        let is_founder = match self.account() {
-            Some(account) => self
-                .server
-                .channel_founder(&folded)
-                .is_some_and(|f| self.server.fold(&f) == self.server.fold(&account)),
-            None => false,
-        };
+        // The creator, or the registered founder, becomes channel operator —
+        // except on a modeless (`+`) channel, which has no operators at all.
+        let modeless = casemap::is_modeless_channel(name);
+        let created = created && !modeless;
+        let is_founder = !modeless
+            && match self.account() {
+                Some(account) => self
+                    .server
+                    .channel_founder(&folded)
+                    .is_some_and(|f| self.server.fold(&f) == self.server.fold(&account)),
+                None => false,
+            };
         let display = {
             let mut data = channel.data.lock();
             data.members.insert(
@@ -1618,7 +1622,12 @@ impl Session {
             .with_suffix(Cap::ExtendedJoin, format!(" {account_token} :{realname}"));
         // The joiner's own echo goes through the session so a labeled JOIN is
         // answered with a labeled echo (labeled-response).
-        deliver::to_channel(&channel, &event, Some(self.entry.id));
+        self.deliver_membership(&channel, &event, || {
+            let (n, u, h) = state::ANONYMOUS;
+            Event::new(Line::user(n, u, h).command("JOIN").param(&display).body())
+                .with_time(self.now_time())
+                .with_suffix(Cap::ExtendedJoin, format!(" * :{n}"))
+        });
         self.deliver_self(&event);
         self.server.record_channel_event(
             &self.server.fold(&display),
@@ -1703,7 +1712,14 @@ impl Session {
         }
         let event = self.event(line.body());
         // Broadcast to everyone (including the parting client) before removal.
-        deliver::to_channel(&channel, &event, Some(self.entry.id));
+        self.deliver_membership(&channel, &event, || {
+            let (n, u, h) = state::ANONYMOUS;
+            let mut anon = Line::user(n, u, h).command("PART").param(&display);
+            if let Some(reason) = reason {
+                anon = anon.trailing(reason);
+            }
+            Event::new(anon.body()).with_time(self.now_time())
+        });
         self.deliver_self(&event);
         self.server.record_channel_event(
             &folded,
@@ -1792,7 +1808,13 @@ impl Session {
                     }
                 }
                 let set_at = now_unix();
-                let nick = self.entry.nick();
+                // RFC 2811 `+a`: the topic is set by `anonymous`, everywhere.
+                let anonymous = channel.data.lock().modes.anonymous;
+                let nick = if anonymous {
+                    state::ANONYMOUS.0.to_owned()
+                } else {
+                    self.entry.nick()
+                };
                 {
                     let mut d = channel.data.lock();
                     d.topic = if new_topic.is_empty() {
@@ -1805,7 +1827,12 @@ impl Session {
                         })
                     };
                 }
-                let (nick, user, host) = self.identity();
+                let (nick, user, host) = if anonymous {
+                    let (n, u, h) = state::ANONYMOUS;
+                    (n.to_owned(), u.to_owned(), h.to_owned())
+                } else {
+                    self.identity()
+                };
                 let body = Line::user(&nick, &user, &host)
                     .command("TOPIC")
                     .param(&display)
@@ -1875,12 +1902,12 @@ impl Session {
         // STATUSMSG: a leading `@`/`+` on a channel target restricts delivery
         // to members holding at least that prefix (ops, or ops+voiced).
         let (status, target) = match target.split_at_checked(1) {
-            Some(("@", rest)) if casemap::is_valid_channel(rest) => (Some(true), rest),
-            Some(("+", rest)) if casemap::is_valid_channel(rest) => (Some(false), rest),
+            Some(("@", rest)) if self.server.is_channel(rest) => (Some(true), rest),
+            Some(("+", rest)) if self.server.is_channel(rest) => (Some(false), rest),
             _ => (None, target),
         };
 
-        if casemap::is_valid_channel(target) {
+        if self.server.is_channel(target) {
             let folded = self.server.fold(target);
             let Some(channel) = self.server.find_channel(&folded) else {
                 if !is_notice {
@@ -1915,8 +1942,9 @@ impl Session {
                     }
                     return;
                 }
-                data.name.clone()
+                (data.name.clone(), data.modes.anonymous)
             };
+            let (display, anonymous) = display;
 
             // Let WASM plugins veto or rewrite the message before it is
             // recorded or sent. A rewrite replaces the text everywhere: echo,
@@ -1940,6 +1968,23 @@ impl Session {
                 None => None,
             };
             let text = plugin_replacement.as_deref().unwrap_or(text);
+
+            // RFC 2811 `+a`: everyone — the sender's own echo and the history
+            // included — sees the message as from the anonymous identity, with
+            // no account or bot tag that would unmask the author.
+            let (nick, user, host, source_mask, account, is_bot) = if anonymous {
+                let (n, u, h) = state::ANONYMOUS;
+                (
+                    n.to_owned(),
+                    u.to_owned(),
+                    h.to_owned(),
+                    format!("{n}!{u}@{h}"),
+                    None,
+                    false,
+                )
+            } else {
+                (nick, user, host, source_mask, account, is_bot)
+            };
 
             // Record for chathistory before delivery so the stored msgid matches
             // what recipients see live. STATUSMSG stays out of the shared
@@ -2188,7 +2233,7 @@ impl Session {
         let echo = self.entry.caps().has(Cap::EchoMessage);
         let is_bot = self.entry.data.lock().bot;
 
-        if casemap::is_valid_channel(target) {
+        if self.server.is_channel(target) {
             let folded = self.server.fold(target);
             let Some(channel) = self.server.find_channel(&folded) else {
                 self.numeric(ERR_NOSUCHNICK, &[target], Some("No such nick/channel"));
@@ -2258,15 +2303,18 @@ impl Session {
         }
     }
 
-    /// Whether this client may see `channel`'s membership in a listing
-    /// (NAMES/WHO). A secret (`+s`) channel hides its members from anyone who is
-    /// not a member; operators may always see.
+    /// Whether this client may see `channel`'s membership (NAMES/WHO): a
+    /// secret (`+s`) or private (`+p`) channel discloses it only to members
+    /// and operators.
     fn may_list_channel(&self, channel: &Arc<ChannelEntry>) -> bool {
-        let (secret, is_member) = {
+        let (hidden, is_member) = {
             let d = channel.data.lock();
-            (d.modes.secret, d.members.contains_key(&self.entry.id))
+            (
+                d.modes.secret || d.modes.private,
+                d.members.contains_key(&self.entry.id),
+            )
         };
-        !secret || is_member || self.entry.data.lock().oper
+        !hidden || is_member || self.entry.data.lock().oper
     }
 
     fn cmd_names(&mut self, params: &[&str]) {
@@ -2303,15 +2351,26 @@ impl Session {
     fn send_names(&self, channel: &Arc<ChannelEntry>, display: &str) {
         let multi = self.entry.caps().has(Cap::MultiPrefix);
         let userhost = self.entry.caps().has(Cap::UserhostInNames);
-        // Channel status symbol: `@` marks a secret (+s) channel, `=` public.
-        let symbol = if channel.data.lock().modes.secret {
-            "@"
-        } else {
-            "="
+        // Channel status symbol: `@` secret (+s), `*` private (+p), `=` public.
+        let (symbol, hide_others) = {
+            let d = channel.data.lock();
+            let symbol = if d.modes.secret {
+                "@"
+            } else if d.modes.private {
+                "*"
+            } else {
+                "="
+            };
+            // RFC 2811: on a quiet or anonymous channel the membership is not
+            // disclosed — each member sees only themselves.
+            (symbol, d.modes.quiet || d.modes.anonymous)
         };
 
         let mut names: Vec<String> = Vec::new();
         for (entry, prefix) in channel.member_snapshot() {
+            if hide_others && entry.id != self.entry.id {
+                continue;
+            }
             let d = entry.data.lock();
             names.push(if userhost {
                 format!("{}{}!{}@{}", prefix.render(multi), d.nick, d.user, d.host)
@@ -2320,6 +2379,9 @@ impl Session {
             });
         }
         for member in channel.remote_member_snapshot() {
+            if hide_others {
+                break;
+            }
             names.push(if userhost {
                 format!("{}{}", member.prefix.render(multi), member.hostmask())
             } else {
@@ -2364,17 +2426,28 @@ impl Session {
             }
         };
 
-        if casemap::is_valid_channel(target) {
+        if self.server.is_channel(target) {
             let folded = self.server.fold(target);
             if let Some(channel) = self.server.find_channel(&folded)
                 && self.may_list_channel(&channel)
             {
-                let display = channel.data.lock().name.clone();
+                let (display, hide_others) = {
+                    let d = channel.data.lock();
+                    (d.name.clone(), d.modes.quiet || d.modes.anonymous)
+                };
                 for (entry, prefix) in channel.member_snapshot() {
+                    // Quiet/anonymous channels disclose only the requester.
+                    if hide_others && entry.id != self.entry.id {
+                        continue;
+                    }
                     reply(self, &display, &self.who_row_local(&entry, prefix));
                 }
                 // Members on linked servers are part of the channel too.
-                for member in channel.remote_member_snapshot() {
+                for member in channel
+                    .remote_member_snapshot()
+                    .into_iter()
+                    .filter(|_| !hide_others)
+                {
                     if let Some(user) = self
                         .server
                         .find_remote_user(&self.server.fold(&member.nick))
@@ -2671,9 +2744,14 @@ impl Session {
         for folded in &channels {
             if let Some(channel) = self.server.find_channel(folded) {
                 let data = channel.data.lock();
-                // Secret channels stay hidden from non-members only: the target
-                // themself, a co-member, and operators still see them.
-                if data.modes.secret
+                // Secret (and RFC 2811 private) channels stay hidden from
+                // non-members only: the target themself, a co-member, and
+                // operators still see them. Quiet/anonymous channels never
+                // reveal who is in them.
+                if (data.modes.quiet || data.modes.anonymous) && !is_self && !requester_oper {
+                    continue;
+                }
+                if (data.modes.secret || data.modes.private)
                     && !is_self
                     && !requester_oper
                     && !data.has_member(self.entry.id)
@@ -2730,7 +2808,7 @@ impl Session {
             self.need_more_params("MODE");
             return;
         };
-        if casemap::is_valid_channel(target) {
+        if self.server.is_channel(target) {
             self.channel_mode(target, &params[1..]);
         } else {
             self.user_mode(target, &params[1..]);
@@ -2901,6 +2979,17 @@ impl Session {
             }
         }
 
+        // RFC 2811 §2.2: a modeless channel supports no mode changes at all.
+        if casemap::is_modeless_channel(target) {
+            let display = channel.data.lock().name.clone();
+            self.numeric(
+                ERR_NOCHANMODES,
+                &[&display],
+                Some("Channel doesn't support modes"),
+            );
+            return;
+        }
+
         // Setting modes requires channel-operator privilege.
         let (display, is_member, is_op) = {
             let d = channel.data.lock();
@@ -2951,6 +3040,9 @@ impl Session {
         // network UIDs (nicks can differ transiently between servers), and a
         // `-k`/`-l` consumes no argument.
         let mut wire_args: Vec<String> = Vec::new();
+        // `+q` is reserved for servers by RFC 2811; IRC operators act for the
+        // server here. Read before taking the channel lock.
+        let is_oper = self.entry.data.lock().oper;
 
         {
             let mut data = channel.data.lock();
@@ -3061,6 +3153,22 @@ impl Session {
                     // `BOOL_MODES` table; anything else is unknown.
                     other => {
                         if let Some(bm) = state::BOOL_MODES.iter().find(|m| m.letter == other) {
+                            if !state::bool_mode_allowed(display, other) {
+                                self.numeric(
+                                    ERR_UNKNOWNMODE,
+                                    &[&other.to_string()],
+                                    Some(&format!("is unknown mode char to me for {display}")),
+                                );
+                                continue;
+                            }
+                            if other == 'q' && !is_oper {
+                                self.numeric(
+                                    ERR_CHANOPRIVSNEEDED,
+                                    &[display],
+                                    Some("Only IRC operators may set +q"),
+                                );
+                                continue;
+                            }
                             (bm.set)(&mut data.modes, adding);
                             accum.push(adding, other);
                         } else {
@@ -3218,7 +3326,29 @@ impl Session {
             .trailing(reason)
             .body();
         let event = self.event(body);
-        deliver::to_channel(&channel, &event, Some(self.entry.id));
+        // On a quiet (`+q`) channel only the victim is told it was kicked;
+        // the rest of the membership learns nothing (RFC 2811).
+        let quiet = channel.data.lock().modes.quiet;
+        if quiet {
+            if let Some(target) = &local_target
+                && target.id != self.entry.id
+            {
+                deliver::to_client(target, &event);
+            }
+        } else {
+            self.deliver_membership(&channel, &event, || {
+                let (n, u, h) = state::ANONYMOUS;
+                Event::new(
+                    Line::user(n, u, h)
+                        .command("KICK")
+                        .param(&display)
+                        .param(n)
+                        .trailing(reason)
+                        .body(),
+                )
+                .with_time(self.now_time())
+            });
+        }
         self.deliver_self(&event);
         self.server.record_channel_event(
             &self.server.fold(chan),
@@ -3748,7 +3878,7 @@ impl Session {
             return;
         };
         // A nick target maps to the private conversation key with that nick.
-        let folded = if casemap::is_valid_channel(target) {
+        let folded = if self.server.is_channel(target) {
             self.server.fold(target)
         } else {
             pair_key(
@@ -3758,7 +3888,7 @@ impl Session {
         };
 
         // Channel history is visible only to members (privacy).
-        if casemap::is_valid_channel(target)
+        if self.server.is_channel(target)
             && !self
                 .server
                 .find_channel(&folded)
@@ -3925,12 +4055,19 @@ impl Session {
         for channel in self.server.channels_snapshot() {
             let (name, count, secret, is_member, topic, created_at, topic_at) = {
                 let d = channel.data.lock();
+                let is_member = d.has_member(self.entry.id);
                 (
                     d.name.clone(),
                     d.members.len() + d.remote_members.len(),
                     d.modes.secret,
-                    d.has_member(self.entry.id),
-                    d.topic.as_ref().map(|t| t.text.clone()).unwrap_or_default(),
+                    is_member,
+                    // RFC 2811 `+p`: a private channel is listed, but its
+                    // topic is withheld from non-members.
+                    if d.modes.private && !is_member {
+                        String::new()
+                    } else {
+                        d.topic.as_ref().map(|t| t.text.clone()).unwrap_or_default()
+                    },
                     d.created_at,
                     d.topic.as_ref().map(|t| t.set_at),
                 )
@@ -4202,7 +4339,7 @@ impl Session {
     /// channel's metadata goes to its members; a user's to everyone sharing a
     /// channel with them, plus the user itself.
     fn announce_metadata(&self, target: &str, key: &str, value: Option<&str>) {
-        let is_channel = casemap::is_valid_channel(target);
+        let is_channel = self.server.is_channel(target);
         let display = if is_channel {
             self.server
                 .find_channel(&self.server.fold(target))
@@ -4269,7 +4406,7 @@ impl Session {
     /// Whether `target` addresses this client's own metadata.
     fn is_self_target(&self, target: &str) -> bool {
         target == "*"
-            || (!casemap::is_valid_channel(target)
+            || (!self.server.is_channel(target)
                 && self.server.fold(target) == self.server.fold(&self.entry.nick()))
     }
 
@@ -4278,7 +4415,7 @@ impl Session {
         if self.is_self_target(target) {
             return Some(self.entry.data.lock().metadata.clone());
         }
-        if casemap::is_valid_channel(target) {
+        if self.server.is_channel(target) {
             return self
                 .server
                 .find_channel(&self.server.fold(target))
@@ -4295,7 +4432,7 @@ impl Session {
             apply_metadata(&mut self.entry.data.lock().metadata, key, value);
             return true;
         }
-        if casemap::is_valid_channel(target) {
+        if self.server.is_channel(target) {
             let Some(channel) = self.server.find_channel(&self.server.fold(target)) else {
                 return false;
             };
@@ -4315,7 +4452,7 @@ impl Session {
             self.entry.data.lock().metadata.clear();
             return true;
         }
-        if casemap::is_valid_channel(target) {
+        if self.server.is_channel(target) {
             let Some(channel) = self.server.find_channel(&self.server.fold(target)) else {
                 return false;
             };
@@ -4865,7 +5002,7 @@ impl Session {
             return;
         };
         let reason = params.get(2).copied().unwrap_or("");
-        if !casemap::is_valid_channel(new_name) {
+        if !self.server.is_channel(new_name) {
             self.fail(
                 "RENAME",
                 "CANNOT_RENAME",
@@ -4947,7 +5084,7 @@ impl Session {
                 .fold(stored.source.split('!').next().unwrap_or(&stored.source))
         };
 
-        if casemap::is_valid_channel(target) {
+        if self.server.is_channel(target) {
             let folded = self.server.fold(target);
             let Some(channel) = self.server.find_channel(&folded) else {
                 self.fail(
@@ -5313,6 +5450,30 @@ impl Session {
     /// (deduped, excluding self), optionally requiring a capability, and
     /// optionally echoing to the client itself. Returns the ids of everyone the
     /// event reached (including self), so follow-up fan-outs can dedupe.
+    /// Deliver a membership event (JOIN/PART/KICK) on `channel` to the *other*
+    /// members, honouring RFC 2811: on a quiet (`+q`) channel they are not
+    /// told at all, and on an anonymous (`+a`) channel they are told about
+    /// `anonymous` instead — `anon` builds that variant lazily.
+    fn deliver_membership(
+        &self,
+        channel: &Arc<ChannelEntry>,
+        event: &Event,
+        anon: impl FnOnce() -> Event,
+    ) {
+        let (quiet, anonymous) = {
+            let d = channel.data.lock();
+            (d.modes.quiet, d.modes.anonymous)
+        };
+        if quiet {
+            return;
+        }
+        if anonymous {
+            deliver::to_channel(channel, &anon(), Some(self.entry.id));
+        } else {
+            deliver::to_channel(channel, event, Some(self.entry.id));
+        }
+    }
+
     fn propagate(&self, event: &Event, required: Option<Cap>, include_self: bool) -> HashSet<u64> {
         let channels = self.entry.data.lock().channels.clone();
         let mut seen: HashSet<u64> = HashSet::new();
@@ -5320,6 +5481,13 @@ impl Session {
         for folded in &channels {
             if let Some(channel) = self.server.find_channel(folded) {
                 let data = channel.data.lock();
+                // RFC 2811: a quiet (`+q`) channel tells members nothing about
+                // each other, and an anonymous (`+a`) one must not leak who
+                // its members are — so identity changes do not flow through
+                // either (a co-member in another channel still sees them).
+                if data.modes.quiet || data.modes.anonymous {
+                    continue;
+                }
                 for member in data.members.values() {
                     if member.entry.id == self.entry.id {
                         continue;

@@ -25,6 +25,12 @@ pub const MODE_MODERATED: u8 = 4;
 pub const MODE_INVITE_ONLY: u8 = 8;
 /// `+s` secret.
 pub const MODE_SECRET: u8 = 16;
+/// `+p` (private, RFC 2811).
+pub const MODE_PRIVATE: u8 = 32;
+/// `+q` (quiet, RFC 2811).
+pub const MODE_QUIET: u8 = 64;
+/// `+a` (anonymous, RFC 2811; `&` channels only).
+pub const MODE_ANONYMOUS: u8 = 128;
 
 /// A persisted channel registration.
 #[derive(Debug, Clone)]

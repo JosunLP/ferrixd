@@ -90,12 +90,41 @@ pub fn is_valid_nick(nick: &str) -> bool {
     chars.all(is_nick_rest)
 }
 
-/// Validate a channel name. Only `#` channels exist (`CHANTYPES=#`).
+/// Every channel prefix ferrixd understands (RFC 2811): `#` network-wide,
+/// `&` server-local (never propagated over S2S), `+` modeless. Which of them a
+/// server *accepts* is its configured `server.chantypes` (advertised as
+/// `CHANTYPES`); see [`is_valid_channel_with`].
+pub const SUPPORTED_CHANTYPES: &str = "#&+";
+
+/// Validate a channel name syntactically, for any supported channel type.
+///
+/// Used where there is no server context (wire codecs, S2S frames). Command
+/// handlers use `Server::is_channel`, which honours the configured subset.
 #[must_use]
 pub fn is_valid_channel(name: &str) -> bool {
+    is_valid_channel_with(name, SUPPORTED_CHANTYPES)
+}
+
+/// A `&` channel: local to this server, never propagated to linked peers.
+#[must_use]
+pub fn is_local_channel(name: &str) -> bool {
+    name.starts_with('&')
+}
+
+/// A `+` channel: modeless (RFC 2811 §2.2) — no operators, no mode changes,
+/// only the implicit `+t`.
+#[must_use]
+pub fn is_modeless_channel(name: &str) -> bool {
+    name.starts_with('+')
+}
+
+/// Validate a channel name whose prefix must be one of `chantypes`.
+#[must_use]
+pub fn is_valid_channel_with(name: &str, chantypes: &str) -> bool {
     let mut chars = name.chars();
-    if chars.next() != Some('#') {
-        return false;
+    match chars.next() {
+        Some(prefix) if chantypes.contains(prefix) => {}
+        _ => return false,
     }
     if name.len() < 2 || name.chars().count() > MAX_CHANNEL_LEN {
         return false;
@@ -152,6 +181,13 @@ mod tests {
         assert!(!is_valid_channel("nochan"));
         assert!(!is_valid_channel("#has space"));
         assert!(!is_valid_channel("#has,comma"));
+        assert!(is_valid_channel("&local"));
+        assert!(is_valid_channel("+modeless"));
+        assert!(!is_valid_channel("!safe"));
+        assert!(!is_valid_channel_with("&local", "#"));
+        assert!(is_valid_channel_with("&local", "#&"));
+        assert!(!is_valid_channel_with("+x", "#&"));
+        assert!(!is_valid_channel("&"));
         assert!(!is_valid_channel(&format!(
             "#{}",
             "x".repeat(MAX_CHANNEL_LEN)

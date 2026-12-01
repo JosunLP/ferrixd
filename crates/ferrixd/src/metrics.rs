@@ -336,6 +336,7 @@ mod tests {
             version: "v".into(),
             created: "c".into(),
             casemapping: CaseMapping::Ascii,
+            chantypes: "#&+".to_owned(),
             motd: Vec::new(),
             history_len: 10,
             history_max_targets: 1000,

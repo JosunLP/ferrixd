@@ -290,6 +290,7 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<()> {
         version: concat!("ferrixd-", env!("CARGO_PKG_VERSION")).to_owned(),
         created: state::format_datetime(state::now_unix()),
         casemapping: config.server.casemapping,
+        chantypes: config.server.chantypes.clone(),
         motd: config.server.motd.clone(),
         history_len: config.limits.history_len,
         history_max_targets: config.limits.history_max_targets,

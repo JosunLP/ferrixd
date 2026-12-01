@@ -491,8 +491,10 @@ impl Session {
         // CHANMODES type groups: A=list (b,e,I), B=always-param (k), C=param-when-set
         // (l), D=boolean (derived from the single BOOL_MODES table).
         let chanmodes = format!("CHANMODES=beI,k,l,{}", state::bool_mode_letters());
+        let chantypes = &info.chantypes;
         let mut tokens: Vec<String> = vec![
-            "CHANTYPES=#".to_owned(),
+            // Wired to `Server::is_channel`, which every handler consults.
+            format!("CHANTYPES={chantypes}"),
             chanmodes,
             "PREFIX=(ov)@+".to_owned(),
             // These four are enforced by the handlers from the same constants,
@@ -512,7 +514,7 @@ impl Session {
             format!("TOPICLEN={}", crate::command::MAX_TOPIC_LEN),
             format!("KICKLEN={}", crate::command::MAX_KICK_LEN),
             format!("AWAYLEN={}", crate::command::MAX_AWAY_LEN),
-            format!("CHANLIMIT=#:{max_ch}"),
+            format!("CHANLIMIT={chantypes}:{max_ch}"),
             format!("MAXCHANNELS={max_ch}"),
             "CHATHISTORY=100".to_owned(),
             "MSGREFTYPES=timestamp,msgid".to_owned(),

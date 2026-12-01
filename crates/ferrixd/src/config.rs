@@ -284,6 +284,11 @@ pub struct ServerConfig {
     /// a literal `{size}` template is passed through for clients to substitute.
     #[serde(default)]
     pub icon: Option<String>,
+    /// Channel types this server accepts (RFC 2811), advertised as
+    /// `CHANTYPES`: any of `#` (network-wide), `&` (server-local, never
+    /// linked) and `+` (modeless). Default `#&`.
+    #[serde(default = "default_chantypes")]
+    pub chantypes: String,
     /// Network-wide case-folding rule for nicks/channels.
     #[serde(default)]
     pub casemapping: crate::casemap::CaseMapping,
@@ -341,6 +346,10 @@ pub struct StsConfig {
     /// Ask clients to include this server in STS preload lists.
     #[serde(default)]
     pub preload: bool,
+}
+
+fn default_chantypes() -> String {
+    "#&".to_owned()
 }
 
 fn default_network() -> String {
@@ -587,6 +596,24 @@ impl Config {
                 "ws_bind {addr} is not loopback; set allow_plain_nonlocal = true to permit \
                      cleartext WebSocket on a public interface (use wss_bind instead)"
             )));
+        }
+
+        // CHANTYPES: a non-empty set of supported prefixes, each once.
+        let types = &self.server.chantypes;
+        let mut seen = String::new();
+        for c in types.chars() {
+            if !crate::casemap::SUPPORTED_CHANTYPES.contains(c) || seen.contains(c) {
+                return Err(ConfigError::Invalid(format!(
+                    "server.chantypes {types:?} must be a non-repeating subset of \"{}\"",
+                    crate::casemap::SUPPORTED_CHANTYPES
+                )));
+            }
+            seen.push(c);
+        }
+        if seen.is_empty() {
+            return Err(ConfigError::Invalid(
+                "server.chantypes must name at least one channel type".to_owned(),
+            ));
         }
 
         // TLS must have a way to obtain a certificate.

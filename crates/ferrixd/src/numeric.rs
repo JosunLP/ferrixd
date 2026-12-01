@@ -182,3 +182,24 @@ pub const ERR_BADCHANNELKEY: u16 = 475;
 pub const ERR_CHANOPRIVSNEEDED: u16 = 482;
 pub const ERR_UMODEUNKNOWNFLAG: u16 = 501;
 pub const ERR_USERSDONTMATCH: u16 = 502;
+
+// --- RFC 2811 / RFC 2812 completeness (1.4) ---
+pub const RPL_TRACELINK: u16 = 200;
+pub const RPL_TRACECONNECTING: u16 = 201;
+pub const RPL_TRACEHANDSHAKE: u16 = 202;
+pub const RPL_TRACEUNKNOWN: u16 = 203;
+pub const RPL_TRACEOPERATOR: u16 = 204;
+pub const RPL_TRACEUSER: u16 = 205;
+pub const RPL_TRACESERVER: u16 = 206;
+pub const RPL_TRACESERVICE: u16 = 207;
+pub const RPL_TRACENEWTYPE: u16 = 208;
+pub const RPL_TRACECLASS: u16 = 209;
+pub const RPL_SERVLIST: u16 = 234;
+pub const RPL_SERVLISTEND: u16 = 235;
+pub const RPL_TRACEEND: u16 = 262;
+pub const RPL_YOURESERVICE: u16 = 383;
+pub const ERR_NOSUCHSERVICE: u16 = 408;
+pub const ERR_UNAVAILRESOURCE: u16 = 437;
+pub const ERR_SUMMONDISABLED: u16 = 445;
+pub const ERR_USERSDISABLED: u16 = 446;
+pub const ERR_NOCHANMODES: u16 = 477;

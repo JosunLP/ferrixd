@@ -280,9 +280,40 @@ fn prefix_flags(op: bool, voice: bool) -> String {
 }
 
 impl LinkMessage {
-    /// Serialize to a wire line (including CRLF).
+    /// Whether this frame concerns a server-local (`&`) channel. Such
+    /// channels never cross a link (RFC 2811 §2.2): [`LinkMessage::to_line`]
+    /// refuses to serialise these frames, and the link read loop drops them on
+    /// arrival — one chokepoint each way, so no propagation path can leak one.
+    #[must_use]
+    pub fn names_local_channel(&self) -> bool {
+        let local =
+            |name: &str| crate::casemap::is_local_channel(name.trim_start_matches(['@', '+']));
+        match self {
+            LinkMessage::Sjoin { channel, .. }
+            | LinkMessage::Spart { channel, .. }
+            | LinkMessage::ChanMessage { channel, .. }
+            | LinkMessage::Sknock { channel, .. }
+            | LinkMessage::Stopic { channel, .. }
+            | LinkMessage::Smode { channel, .. }
+            | LinkMessage::Skick { channel, .. }
+            | LinkMessage::Sinvite { channel, .. } => local(channel),
+            LinkMessage::UserMessage { target, .. }
+            | LinkMessage::TagMessage { target, .. }
+            | LinkMessage::Sredact { target, .. } => local(target),
+            LinkMessage::Srename { old, new, .. } => local(old) || local(new),
+            _ => false,
+        }
+    }
+
+    /// Serialize to a wire line (including CRLF). A frame naming a
+    /// server-local (`&`) channel serialises to an empty buffer, which
+    /// [`crate::state::LinkHandle::send`] discards (see
+    /// [`LinkMessage::names_local_channel`]).
     #[must_use]
     pub fn to_line(&self) -> Bytes {
+        if self.names_local_channel() {
+            return Bytes::new();
+        }
         match self {
             LinkMessage::Pass { token } => Line::bare().command("PASS").trailing(token).build(),
             LinkMessage::Server {
@@ -853,6 +884,44 @@ pub trait AsyncNext {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+
+    #[test]
+    fn frames_about_local_channels_never_serialise() {
+        let local = LinkMessage::Sjoin {
+            channel: "&ops".to_owned(),
+            uid: "42TAAAAAB".to_owned(),
+            op: true,
+            voice: false,
+            ts: 1,
+        };
+        assert!(local.names_local_channel());
+        assert!(local.to_line().is_empty());
+        let statusmsg = LinkMessage::ChanMessage {
+            source: "a!b@c".to_owned(),
+            channel: "@&ops".to_owned(),
+            notice: false,
+            msgid: None,
+            time_ms: None,
+            tags: None,
+            text: "hi".to_owned(),
+        };
+        assert!(statusmsg.to_line().is_empty());
+        let rename = LinkMessage::Srename {
+            source: "42TAAAAAB".to_owned(),
+            old: "#pub".to_owned(),
+            new: "&priv".to_owned(),
+            reason: String::new(),
+        };
+        assert!(rename.to_line().is_empty());
+        let network = LinkMessage::Spart {
+            channel: "#pub".to_owned(),
+            uid: "42TAAAAAB".to_owned(),
+            reason: "bye".to_owned(),
+        };
+        assert!(!network.names_local_channel());
+        assert!(!network.to_line().is_empty());
+    }
+
     use super::*;
 
     fn roundtrip(msg: LinkMessage) {
