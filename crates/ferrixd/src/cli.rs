@@ -582,6 +582,31 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
         });
     }
 
+    // Optional HTTP(S) server: file uploads (and, later, the web client).
+    if let Some(web) = &config.web {
+        if config.filehost.enabled {
+            let host = crate::filehost::FileHost::open(
+                &config.filehost,
+                &web.base_url(&config.server.name),
+            )
+            .context("starting the file host")?;
+            crate::filehost::spawn_retention(host.clone());
+            let _ = params.server.filehost.set(host);
+        }
+        let addr = web.bind;
+        let web_listener = TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("binding web listener on {addr}"))?;
+        let web_tls = web.tls.then(|| shared_tls.clone());
+        let service = crate::web::WebService::new(params.server.clone());
+        info!(%addr, tls = web.tls, "web endpoint listening");
+        tokio::spawn(async move {
+            if let Err(err) = crate::httpd::serve(web_listener, web_tls, service).await {
+                error!(%err, "web listener exited with error");
+            }
+        });
+    }
+
     // S2S peer links: outbound connectors and an optional listener.
     //
     // Attach the link client TLS unconditionally (TLS material is always present
@@ -1290,6 +1315,17 @@ fn print_summary(config: &Config, style: &Style) {
     if let Some(metrics) = &config.metrics {
         banner_row(style, "metrics", &format!("{}/metrics", metrics.bind));
     }
+    if let Some(web) = &config.web {
+        let mut value = web.base_url(&config.server.name);
+        if config.filehost.enabled {
+            let storage = match &config.filehost.storage {
+                crate::config::StorageConfig::Local { path } => path.clone(),
+                crate::config::StorageConfig::S3 { bucket, .. } => format!("s3://{bucket}"),
+            };
+            value.push_str(&format!(" · uploads → {storage}"));
+        }
+        banner_row(style, "web", &value);
+    }
 
     match &config.persistence {
         Some(p) => banner_row(
@@ -1385,6 +1421,53 @@ mod tests {
         let config = Config::from_toml(DEV_CONFIG).expect("built-in dev config must be valid");
         assert!(config.server.plain_bind.is_some());
         assert!(config.tls.self_signed_dev);
+    }
+
+    #[test]
+    fn web_and_filehost_sections_are_validated() {
+        let base = r#"
+            [server]
+            name = "t.example"
+            network = "n"
+            tls_bind = "127.0.0.1:6697"
+            [tls]
+            self_signed_dev = true
+        "#;
+        let parse = |extra: &str| Config::from_toml(&format!("{base}{extra}"));
+        let config = parse(
+            r#"
+            [web]
+            bind = "0.0.0.0:8443"
+            [filehost]
+            enabled = true
+            [filehost.storage]
+            kind = "s3"
+            endpoint = "https://s3.test"
+            region = "us-east-1"
+            bucket = "b"
+            access_key_env = "A"
+            secret_key_env = "S"
+            "#,
+        );
+        assert!(config.is_err(), "S3 without an index must be refused");
+        let config = parse(
+            r#"
+            [web]
+            bind = "0.0.0.0:8443"
+            public_url = "https://chat.example.org/"
+            [filehost]
+            enabled = true
+            "#,
+        )
+        .expect("local filehost parses");
+        let web = config.web.expect("web section");
+        assert_eq!(web.base_url("x"), "https://chat.example.org");
+        assert!(
+            parse("[filehost]\nenabled = true\n").is_err(),
+            "needs [web]"
+        );
+        assert!(parse("[web]\nbind = \"0.0.0.0:80\"\ntls = false\n").is_err());
+        assert!(parse("[web]\nbind = \"127.0.0.1:8080\"\ntls = false\n").is_ok());
     }
 
     #[test]

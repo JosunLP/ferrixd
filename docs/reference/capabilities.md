@@ -59,6 +59,7 @@ rather than `CAP`, so clients never `REQ` them:
 
 | Feature | Advertised as | Notes |
 | --- | --- | --- |
+| File uploads | `ISUPPORT soju.im/FILEHOST=<url>` | the HTTPS upload endpoint when `[filehost]` is enabled — [guide](/guide/uploads) |
 | Bot mode | `ISUPPORT BOT=B`, umode `+B` | a user sets `MODE <nick> +B` to declare itself a bot; shown in `WHOIS` (`RPL_WHOISBOT`, 335), the `WHO` flags, and a bare `@bot` message tag on its messages (for `message-tags` clients). Synced across S2S links |
 | UTF8ONLY | `ISUPPORT UTF8ONLY` | the wire protocol is UTF-8-validated at parse time, so non-UTF-8 content is never relayed |
 | Network icon | `ISUPPORT draft/ICON=<url>` | set via `[server].icon`; a URL (ideally HTTPS, square) to the network's icon, with an optional `{size}` template |

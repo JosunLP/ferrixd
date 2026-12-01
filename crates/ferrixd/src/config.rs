@@ -59,6 +59,12 @@ pub struct Config {
     /// DNS blocklist checks at connect time.
     #[serde(default)]
     pub dnsbl: DnsblConfig,
+    /// The built-in HTTP(S) server (file uploads, web client).
+    #[serde(default)]
+    pub web: Option<WebConfig>,
+    /// File uploads (`soju.im/FILEHOST`), served by `[web]`.
+    #[serde(default)]
+    pub filehost: FilehostConfig,
     /// 1:1 call signalling (`ferrix.chat/calls`).
     #[serde(default)]
     pub calls: CallsConfig,
@@ -346,6 +352,163 @@ fn default_dnsbl_reason() -> String {
 }
 fn default_dnsbl_timeout_ms() -> u64 {
     1500
+}
+
+/// The built-in HTTP(S) server (`[web]`), see [`crate::web`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebConfig {
+    /// Address to listen on.
+    pub bind: SocketAddr,
+    /// Serve HTTPS with the `[tls]` certificate (default). Plain HTTP is
+    /// only allowed on loopback, behind a TLS-terminating reverse proxy.
+    #[serde(default = "default_true_cfg")]
+    pub tls: bool,
+    /// The externally visible base URL (`https://chat.example.org`), used
+    /// for upload links and `FILEHOST`. Defaults to `https://<server name>:<port>`.
+    #[serde(default)]
+    pub public_url: Option<String>,
+}
+
+impl WebConfig {
+    /// The base URL clients reach this server at, without a trailing slash.
+    #[must_use]
+    pub fn base_url(&self, server_name: &str) -> String {
+        match &self.public_url {
+            Some(url) => url.trim_end_matches('/').to_owned(),
+            None => {
+                let scheme = if self.tls { "https" } else { "http" };
+                format!("{scheme}://{server_name}:{}", self.bind.port())
+            }
+        }
+    }
+}
+
+/// File uploads (`[filehost]`), see [`crate::filehost`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FilehostConfig {
+    /// Accept uploads and advertise `soju.im/FILEHOST` (needs `[web]`).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Largest accepted upload.
+    #[serde(default = "default_upload_max")]
+    pub max_bytes: usize,
+    /// Accepted MIME types; `type/*` wildcards allowed.
+    #[serde(default = "default_upload_types")]
+    pub allowed_types: Vec<String>,
+    /// Total bytes one account may keep stored (0 = unlimited).
+    #[serde(default = "default_upload_quota")]
+    pub quota_bytes: u64,
+    /// Uploads one account may make per hour.
+    #[serde(default = "default_uploads_per_hour")]
+    pub uploads_per_hour: u32,
+    /// Delete uploads after this many days (0 = keep forever).
+    #[serde(default = "default_retention_days")]
+    pub retention_days: u64,
+    /// Longest accepted Ogg/Opus voice message, in seconds (0 = no limit).
+    #[serde(default = "default_voice_max")]
+    pub voice_max_secs: u64,
+    /// SQLite file indexing the uploads (owner, name, type, size, time).
+    /// Defaults to `index.db` inside a local storage directory; required
+    /// for S3 storage.
+    #[serde(default)]
+    pub index: Option<String>,
+    /// Where the files are kept.
+    #[serde(default)]
+    pub storage: StorageConfig,
+}
+
+impl Default for FilehostConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_bytes: default_upload_max(),
+            allowed_types: default_upload_types(),
+            quota_bytes: default_upload_quota(),
+            uploads_per_hour: default_uploads_per_hour(),
+            retention_days: default_retention_days(),
+            voice_max_secs: default_voice_max(),
+            index: None,
+            storage: StorageConfig::default(),
+        }
+    }
+}
+
+/// Upload storage backend (`[filehost.storage]`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+pub enum StorageConfig {
+    /// A local directory.
+    Local {
+        /// The directory (created if missing).
+        path: String,
+    },
+    /// An S3-compatible object store (AWS S3, MinIO, Garage, R2, …).
+    S3 {
+        /// Endpoint URL, e.g. `https://s3.eu-central-1.amazonaws.com`.
+        endpoint: String,
+        /// Signing region (`us-east-1` for most non-AWS stores).
+        region: String,
+        /// Bucket name.
+        bucket: String,
+        /// Environment variable holding the access key id.
+        access_key_env: String,
+        /// Environment variable holding the secret access key.
+        secret_key_env: String,
+        /// Address the bucket as `<endpoint>/<bucket>` (default, works
+        /// everywhere) instead of `<bucket>.<endpoint host>`.
+        #[serde(default = "default_true_cfg")]
+        path_style: bool,
+        /// Object key prefix.
+        #[serde(default)]
+        prefix: String,
+    },
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self::Local {
+            path: "/var/lib/ferrixd/uploads".to_owned(),
+        }
+    }
+}
+
+fn default_upload_max() -> usize {
+    25 * 1024 * 1024
+}
+fn default_upload_types() -> Vec<String> {
+    [
+        "image/png",
+        "image/jpeg",
+        "image/gif",
+        "image/webp",
+        "image/avif",
+        "audio/ogg",
+        "audio/opus",
+        "audio/mpeg",
+        "audio/webm",
+        "audio/mp4",
+        "video/mp4",
+        "video/webm",
+        "application/pdf",
+        "text/plain",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect()
+}
+fn default_upload_quota() -> u64 {
+    500 * 1024 * 1024
+}
+fn default_uploads_per_hour() -> u32 {
+    60
+}
+fn default_retention_days() -> u64 {
+    30
+}
+fn default_voice_max() -> u64 {
+    300
 }
 
 /// 1:1 call signalling (`[calls]`), see [`crate::calls`].
@@ -1162,6 +1325,37 @@ impl Config {
                 "ws_bind {addr} is not loopback; set allow_plain_nonlocal = true to permit \
                      cleartext WebSocket on a public interface (use wss_bind instead)"
             )));
+        }
+
+        if let Some(web) = &self.web {
+            if !web.tls && !web.bind.ip().is_loopback() {
+                return Err(ConfigError::Invalid(format!(
+                    "web.bind {} without TLS must be a loopback address (put a TLS-terminating \
+                     reverse proxy in front and set web.public_url)",
+                    web.bind
+                )));
+            }
+            if let Some(url) = &web.public_url
+                && !(url.starts_with("https://") || url.starts_with("http://"))
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "web.public_url {url} must be an http(s) URL"
+                )));
+            }
+        }
+        if self.filehost.enabled {
+            if self.web.is_none() {
+                return Err(ConfigError::Invalid(
+                    "[filehost] enabled needs a [web] listener".to_owned(),
+                ));
+            }
+            if matches!(self.filehost.storage, StorageConfig::S3 { .. })
+                && self.filehost.index.is_none()
+            {
+                return Err(ConfigError::Invalid(
+                    "[filehost] with S3 storage needs an index path".to_owned(),
+                ));
+            }
         }
 
         if let Some(control) = &self.control {

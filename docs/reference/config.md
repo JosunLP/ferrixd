@@ -231,6 +231,39 @@ Several connections per account. `REHASH`-reloadable. See
 | `auto_away_message` | string | `"Disconnected"` | away message while no device is connected |
 | `rejoin` | bool | `false` | rejoin an account's previous channels on login (persisted with `[persistence]`) |
 
+## `[web]` — optional
+
+The built-in HTTP(S) server for file uploads. See [File Uploads](/guide/uploads).
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `bind` | socket address | — | address to listen on |
+| `tls` | bool | `true` | HTTPS with the `[tls]` certificate; `false` only on loopback (reverse proxy) |
+| `public_url` | string | `https://<server name>:<port>` | externally visible base URL for links and `FILEHOST` |
+
+## `[filehost]` — optional
+
+File uploads (`soju.im/FILEHOST`); needs `[web]`. Limits are
+`REHASH`-reloadable, the storage backend is fixed at startup. See
+[File Uploads](/guide/uploads).
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `enabled` | bool | `false` | accept uploads and advertise the endpoint |
+| `max_bytes` | int | `26214400` | largest upload (25 MiB) |
+| `allowed_types` | string list | images, audio, video, PDF, text/plain | accepted MIME types; `type/*` wildcards |
+| `quota_bytes` | int | `524288000` | stored bytes per account (0 = unlimited) |
+| `uploads_per_hour` | int | `60` | uploads per account per hour |
+| `retention_days` | int | `30` | purge uploads older than this (0 = never) |
+| `voice_max_secs` | int | `300` | longest Ogg/Opus voice message (0 = no limit) |
+| `index` | path | `<local dir>/index.db` | SQLite upload index; required for S3 |
+| `storage.kind` | `"local"` \| `"s3"` | `"local"` | backend |
+| `storage.path` | path | `/var/lib/ferrixd/uploads` | local: directory |
+| `storage.endpoint`, `region`, `bucket` | string | — | S3: where |
+| `storage.access_key_env`, `secret_key_env` | string | — | S3: environment variables holding the credentials |
+| `storage.path_style` | bool | `true` | S3: `<endpoint>/<bucket>` instead of `<bucket>.<host>` |
+| `storage.prefix` | string | `""` | S3: object key prefix |
+
 ## `[calls]` — optional
 
 1:1 call signalling (`ferrix.chat/calls`). `REHASH`-reloadable. See
@@ -369,7 +402,7 @@ S2S peer definitions. See [Federation](/guide/federation).
 
 | Reloadable at runtime | Restart required |
 | --- | --- |
-| `[[accounts]]`, `[[operators]]`, `[[bans]]`, `[[webirc]]`, `[[services]]`, `[nicks]`, `[dnsbl]`, `[account_registration]`, `[multiclient]`, `[calls]`, `[e2ee]`, `server.motd`, `server.password`, `[tls]` certificate/key, `[[links]]` definitions | listener bind addresses, `[limits]`, `[persistence]`, `[metrics]`, `[plugins]`, `sid`, `cloak_key`, `casemapping` |
+| `[[accounts]]`, `[[operators]]`, `[[bans]]`, `[[webirc]]`, `[[services]]`, `[nicks]`, `[dnsbl]`, `[account_registration]`, `[multiclient]`, `[calls]`, `[e2ee]`, `[filehost]` limits, `server.motd`, `server.password`, `[tls]` certificate/key, `[[links]]` definitions | listener bind addresses, `[limits]`, `[persistence]`, `[metrics]`, `[web]`, `[filehost.storage]`, `[plugins]`, `sid`, `cloak_key`, `casemapping` |
 
 `[tls]` certificate/key reload is live for every TLS listener (no dropped
 connections; a bad PEM leaves the previous material armed). `REHASH`

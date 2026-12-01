@@ -364,6 +364,8 @@ pub struct Server {
     pub calls: crate::calls::Calls,
     /// The E2EE key directory (`[e2ee]`).
     pub keys: crate::e2ee::KeyDirectory,
+    /// File uploads (`[filehost]`), set at startup when enabled.
+    pub filehost: std::sync::OnceLock<Arc<crate::filehost::FileHost>>,
     /// `[multiclient] rejoin`: folded account → channels it was in.
     account_channels: DashMap<String, Vec<String>>,
     /// Nick holds and account nick reservation (`[nicks]`).
@@ -509,6 +511,7 @@ impl Server {
             multiclient: RwLock::new(crate::config::MulticlientConfig::default()),
             calls: crate::calls::Calls::default(),
             keys: crate::e2ee::KeyDirectory::default(),
+            filehost: std::sync::OnceLock::new(),
             account_channels: DashMap::new(),
             nicks: crate::nickhold::NickGuard::default(),
             services: crate::service::ServiceRegistry::default(),
@@ -3054,6 +3057,9 @@ impl Server {
         *self.multiclient.write() = config.multiclient.clone();
         self.calls.set_config(config.calls.clone());
         self.keys.set_config(config.e2ee.clone());
+        if let Some(host) = self.filehost.get() {
+            host.set_config(config.filehost.clone());
+        }
         self.registration
             .set_config(config.account_registration.clone());
         *self.link_configs.write() = config.links.clone();
@@ -3157,6 +3163,12 @@ impl Server {
         let prefix = format!("{folded}\0");
         self.read_markers.retain(|k, _| !k.starts_with(&prefix));
         self.history.erase_account_dms(name);
+        if let Some(host) = self.filehost.get().cloned() {
+            let account = folded.clone();
+            tokio::spawn(async move {
+                host.purge_account(&account).await;
+            });
+        }
         for device in self.keys.forget_account(&folded) {
             if let Some(store) = self.chanreg.get() {
                 store.save_device(&folded, &device, None, now_millis());

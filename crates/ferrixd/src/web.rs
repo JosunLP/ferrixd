@@ -1,0 +1,240 @@
+//! The `[web]` HTTP(S) application: file uploads (`soju.im/FILEHOST`) and
+//! downloads. See [`crate::httpd`] for the server and [`crate::filehost`]
+//! for storage and policy.
+//!
+//! | Route | |
+//! | --- | --- |
+//! | `POST /upload` | upload (HTTP Basic auth with account credentials) → `201` + `Location` |
+//! | `HEAD`/`OPTIONS /upload` | discovery: `Accept-Post` lists the accepted types |
+//! | `GET`/`HEAD /files/<id>[/<name>]` | download |
+//! | `DELETE /files/<id>` | delete your own upload |
+//!
+//! Downloads are served with `X-Content-Type-Options: nosniff` and a
+//! sandboxing CSP, inline only for images, audio, video and PDF, so an
+//! uploaded file can never run script in the server's origin.
+
+use std::collections::VecDeque;
+use std::net::IpAddr;
+use std::sync::Arc;
+
+use base64::Engine;
+use dashmap::DashMap;
+
+use crate::httpd::{BoxFuture, Request, Response, Service};
+use crate::state::Server;
+
+/// Failed logins one IP may make per window before it is refused.
+const AUTH_FAILURES: usize = 10;
+/// The failed-login window.
+const AUTH_WINDOW_MS: u64 = 10 * 60 * 1000;
+
+/// The web application.
+#[derive(Debug)]
+pub struct WebService {
+    server: Arc<Server>,
+    failures: DashMap<IpAddr, VecDeque<u64>>,
+}
+
+impl WebService {
+    /// Build the application over `server`.
+    #[must_use]
+    pub fn new(server: Arc<Server>) -> Arc<Self> {
+        Arc::new(Self {
+            server,
+            failures: DashMap::new(),
+        })
+    }
+
+    fn locked_out(&self, ip: IpAddr) -> bool {
+        let now = crate::state::now_millis();
+        self.failures.get_mut(&ip).is_some_and(|mut w| {
+            while w
+                .front()
+                .is_some_and(|&t| now.saturating_sub(t) >= AUTH_WINDOW_MS)
+            {
+                w.pop_front();
+            }
+            w.len() >= AUTH_FAILURES
+        })
+    }
+
+    fn record_failure(&self, ip: IpAddr) {
+        self.failures
+            .entry(ip)
+            .or_default()
+            .push_back(crate::state::now_millis());
+    }
+
+    /// Authenticate HTTP Basic credentials. `Ok(folded account)`, or the
+    /// error response to send.
+    fn authenticate(&self, request: &Request) -> Result<String, Response> {
+        let ip = request.peer.ip();
+        if self.locked_out(ip) {
+            return Err(cors(Response::text(429, "too many failed logins")));
+        }
+        let unauthorized = || {
+            cors(Response::text(401, "authentication required")).with(
+                "WWW-Authenticate",
+                "Basic realm=\"ferrixd\", charset=\"UTF-8\"",
+            )
+        };
+        let Some(encoded) = request.header("authorization").and_then(|v| {
+            v.strip_prefix("Basic ")
+                .or_else(|| v.strip_prefix("basic "))
+        }) else {
+            return Err(unauthorized());
+        };
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(encoded.trim())
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok());
+        let Some((user, password)) = decoded.as_deref().and_then(|d| d.split_once(':')) else {
+            return Err(unauthorized());
+        };
+        match self.server.accounts.verify_password(user, password) {
+            Ok(account) => Ok(self.server.fold(&account)),
+            Err(_) => {
+                self.record_failure(ip);
+                tracing::warn!(event = "web.auth_failed", peer = %request.peer, "failed web login");
+                Err(unauthorized())
+            }
+        }
+    }
+
+    async fn route(self: Arc<Self>, request: Request) -> Response {
+        let path = request.path.clone();
+        let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+        match (request.method.as_str(), segments.as_slice()) {
+            (_, ["upload"]) => self.upload_route(request).await,
+            ("OPTIONS", ["files", ..]) => preflight("GET, HEAD, DELETE, OPTIONS"),
+            ("GET" | "HEAD", ["files", id] | ["files", id, _]) => self.download(id).await,
+            ("DELETE", ["files", id]) => self.delete(&request, id).await,
+            (_, ["files", ..]) => Response::text(405, "method not allowed"),
+            _ => Response::text(404, "not found"),
+        }
+    }
+
+    async fn upload_route(&self, request: Request) -> Response {
+        let Some(host) = self.server.filehost.get().cloned() else {
+            return Response::text(404, "not found");
+        };
+        let accept_post = host.config().allowed_types.join(", ");
+        match request.method.as_str() {
+            "OPTIONS" => preflight("POST, HEAD, OPTIONS").with("Accept-Post", &accept_post),
+            "HEAD" => cors(Response::empty(200)).with("Accept-Post", &accept_post),
+            "POST" => {
+                let account = match self.authenticate(&request) {
+                    Ok(account) => account,
+                    Err(response) => return response,
+                };
+                let Some(mime) = request.header("content-type").map(str::to_owned) else {
+                    return cors(Response::text(415, "Content-Type required"));
+                };
+                let filename = request
+                    .header("content-disposition")
+                    .and_then(crate::filehost::disposition_filename)
+                    .unwrap_or_default();
+                match host.upload(&account, &filename, &mime, request.body).await {
+                    Ok(upload) => {
+                        let url = host.file_url(&upload);
+                        cors(Response::text(201, &url)).with("Location", &url)
+                    }
+                    Err(err) => {
+                        let (status, text) = err.status();
+                        cors(Response::text(status, &text))
+                    }
+                }
+            }
+            _ => Response::text(405, "method not allowed").with("Allow", "POST, HEAD, OPTIONS"),
+        }
+    }
+
+    async fn download(&self, id: &str) -> Response {
+        let Some(host) = self.server.filehost.get().cloned() else {
+            return Response::text(404, "not found");
+        };
+        let Some((upload, body)) = host.get(id).await else {
+            return cors(Response::text(404, "not found"));
+        };
+        let inline = inline_type(&upload.mime);
+        let content_type = if upload.mime.starts_with("text/") {
+            format!("{}; charset=utf-8", upload.mime)
+        } else {
+            upload.mime.clone()
+        };
+        let disposition = format!(
+            "{}; filename*=UTF-8''{}",
+            if inline { "inline" } else { "attachment" },
+            crate::httpd::percent_encode(&upload.name)
+        );
+        cors(Response::new(200, &content_type, body))
+            .with("Content-Disposition", &disposition)
+            .with("X-Content-Type-Options", "nosniff")
+            .with(
+                "Content-Security-Policy",
+                "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; sandbox",
+            )
+            .with("Cache-Control", "public, max-age=31536000, immutable")
+            .with("Cross-Origin-Resource-Policy", "cross-origin")
+    }
+
+    async fn delete(&self, request: &Request, id: &str) -> Response {
+        let Some(host) = self.server.filehost.get().cloned() else {
+            return Response::text(404, "not found");
+        };
+        let account = match self.authenticate(request) {
+            Ok(account) => account,
+            Err(response) => return response,
+        };
+        if host.delete(id, &account, false).await {
+            cors(Response::empty(204))
+        } else {
+            cors(Response::text(404, "not found"))
+        }
+    }
+}
+
+impl Service for WebService {
+    fn body_limit(&self, method: &str, path: &str) -> usize {
+        match (method, path) {
+            ("POST", "/upload") => self
+                .server
+                .filehost
+                .get()
+                .map_or(0, |h| h.config().max_bytes),
+            _ => 0,
+        }
+    }
+
+    fn handle(self: Arc<Self>, request: Request) -> BoxFuture {
+        Box::pin(self.route(request))
+    }
+}
+
+/// Whether a type may be displayed inline (never script-capable types).
+fn inline_type(mime: &str) -> bool {
+    (mime.starts_with("image/") && mime != "image/svg+xml")
+        || mime.starts_with("audio/")
+        || mime.starts_with("video/")
+        || mime == "application/pdf"
+        || mime == "text/plain"
+}
+
+/// Allow cross-origin web clients (credentials travel in `Authorization`,
+/// never cookies, so a wildcard origin is safe).
+fn cors(response: Response) -> Response {
+    response
+        .with("Access-Control-Allow-Origin", "*")
+        .with("Access-Control-Expose-Headers", "Location")
+}
+
+fn preflight(methods: &str) -> Response {
+    cors(Response::empty(204))
+        .with("Allow", methods)
+        .with("Access-Control-Allow-Methods", methods)
+        .with(
+            "Access-Control-Allow-Headers",
+            "Authorization, Content-Type, Content-Disposition",
+        )
+        .with("Access-Control-Max-Age", "86400")
+}

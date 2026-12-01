@@ -72,6 +72,7 @@ export default defineConfig({
             { text: 'Operators & Moderation', link: '/guide/operators' },
             { text: 'Channels', link: '/guide/channels' },
             { text: 'Message History', link: '/guide/history' },
+            { text: 'File Uploads', link: '/guide/uploads' },
             { text: 'Calls & E2EE', link: '/guide/calls-e2ee' },
           ],
         },

@@ -212,6 +212,27 @@ recv_rate = 10
 # always_on_expiry_secs = 604800
 # rejoin = false                  # rejoin the account's channels on login
 
+# --- Built-in HTTP(S) server: file uploads (optional) ---
+# [web]
+# bind = "0.0.0.0:8443"
+# tls = true                      # HTTPS with the [tls] certificate
+# public_url = "https://chat.example.org"   # behind a reverse proxy
+#
+# File uploads, advertised as soju.im/FILEHOST (needs [web]).
+# [filehost]
+# enabled = true
+# max_bytes = 26214400            # 25 MiB
+# quota_bytes = 524288000         # per account; 0 = unlimited
+# uploads_per_hour = 60
+# retention_days = 30             # 0 = keep forever
+# voice_max_secs = 300            # Ogg/Opus voice messages
+# [filehost.storage]
+# kind = "local"
+# path = "/var/lib/ferrixd/uploads"
+# # kind = "s3", endpoint = "https://…", region = "…", bucket = "…",
+# # access_key_env = "FERRIXD_S3_ACCESS_KEY", secret_key_env = "FERRIXD_S3_SECRET_KEY"
+# # (S3 also needs [filehost] index = "/var/lib/ferrixd/uploads.db")
+
 # --- 1:1 call signalling, ferrix.chat/calls (optional) ---
 # [calls]
 # enabled = true

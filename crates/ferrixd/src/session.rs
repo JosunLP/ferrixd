@@ -678,6 +678,10 @@ impl Session {
         if let Some(icon) = &info.icon {
             tokens.push(format!("draft/ICON={icon}"));
         }
+        // soju.im/filehost: where to upload files.
+        if let Some(host) = self.server.filehost.get() {
+            tokens.push(format!("soju.im/FILEHOST={}", host.upload_url()));
+        }
         for chunk in tokens.chunks(13) {
             let refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
             self.numeric(RPL_ISUPPORT, &refs, Some("are supported by this server"));

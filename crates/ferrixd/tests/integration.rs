@@ -3488,3 +3488,157 @@ async fn key_directory_brokers_prekey_bundles() {
     let listed = b.expect("ENDDEVICES").await;
     assert!(!listed.contains("KEYS DEVICE "), "{listed}");
 }
+
+#[tokio::test]
+async fn filehost_uploads_over_http() {
+    use base64::Engine as _;
+    use ferrixd::netclient::{Limits, request};
+    let ctx = test_context_with_account("alice", "pw");
+    let dir = std::env::temp_dir().join(format!("ferrixd-it-uploads-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let host = ferrixd::filehost::FileHost::open(
+        &ferrixd::config::FilehostConfig {
+            enabled: true,
+            max_bytes: 1024,
+            storage: ferrixd::config::StorageConfig::Local {
+                path: dir.display().to_string(),
+            },
+            ..Default::default()
+        },
+        &base,
+    )
+    .unwrap();
+    ctx.server.filehost.set(host).unwrap();
+    tokio::spawn(ferrixd::httpd::serve(
+        listener,
+        None,
+        ferrixd::web::WebService::new(ctx.server.clone()),
+    ));
+
+    // The upload URL is advertised in ISUPPORT.
+    let mut c = Conn::spawn(ctx.clone(), 9998);
+    let welcome = c.register("carol").await;
+    let isupport = c.expect(" 422 ").await;
+    assert!(
+        format!("{welcome}{isupport}").contains(&format!("soju.im/FILEHOST={base}/upload")),
+        "{isupport}"
+    );
+
+    let auth = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode("alice:pw")
+    );
+    let upload = format!("{base}/upload");
+    let no_auth = request(
+        "POST",
+        &upload,
+        &[("Content-Type", "text/plain")],
+        Some(b"x"),
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(no_auth.status, 401);
+    assert!(no_auth.header("www-authenticate").is_some());
+
+    let bad = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode("alice:nope")
+    );
+    let wrong = request(
+        "POST",
+        &upload,
+        &[("Authorization", &bad), ("Content-Type", "text/plain")],
+        Some(b"x"),
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(wrong.status, 401);
+
+    let html = request(
+        "POST",
+        &upload,
+        &[("Authorization", &auth), ("Content-Type", "text/html")],
+        Some(b"<script>"),
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(html.status, 415);
+    let big = request(
+        "POST",
+        &upload,
+        &[("Authorization", &auth), ("Content-Type", "text/plain")],
+        Some(&[b'x'; 2000]),
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(big.status, 413);
+
+    let created = request(
+        "POST",
+        &upload,
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "image/png"),
+            (
+                "Content-Disposition",
+                "attachment; filename=\"cat pic.png\"",
+            ),
+        ],
+        Some(b"\x89PNG fake"),
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        created.status,
+        201,
+        "{:?}",
+        String::from_utf8_lossy(&created.body)
+    );
+    let location = created.header("location").unwrap().to_owned();
+    assert!(
+        location.starts_with(&format!("{base}/files/")) && location.ends_with("/cat%20pic.png"),
+        "{location}"
+    );
+
+    let got = request("GET", &location, &[], None, Limits::default())
+        .await
+        .unwrap();
+    assert_eq!(got.status, 200);
+    assert_eq!(got.body, b"\x89PNG fake");
+    assert_eq!(got.header("content-type"), Some("image/png"));
+    assert_eq!(got.header("x-content-type-options"), Some("nosniff"));
+    assert!(
+        got.header("content-disposition")
+            .unwrap()
+            .starts_with("inline")
+    );
+
+    let options = request("OPTIONS", &upload, &[], None, Limits::default())
+        .await
+        .unwrap();
+    assert!(options.header("accept-post").unwrap().contains("image/png"));
+
+    let id = location.split('/').nth(4).unwrap().to_owned();
+    let deleted = request(
+        "DELETE",
+        &format!("{base}/files/{id}"),
+        &[("Authorization", &auth)],
+        None,
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(deleted.status, 204);
+    let gone = request("GET", &location, &[], None, Limits::default())
+        .await
+        .unwrap();
+    assert_eq!(gone.status, 404);
+    let _ = std::fs::remove_dir_all(&dir);
+}
