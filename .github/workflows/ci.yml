@@ -65,6 +65,31 @@ jobs:
           RUSTUP_TOOLCHAIN: ${{ steps.msrv.outputs.version }}
         run: cargo check --workspace --all-targets --locked
 
+  # The example plugin is a separate crate targeting wasm32; keep it building
+  # against the documented ABI.
+  example-plugin:
+    name: example plugin (wasm32)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: examples/plugins/llm-assistant
+      - name: Build llm-assistant
+        working-directory: examples/plugins/llm-assistant
+        run: cargo build --release --target wasm32-unknown-unknown
+      - name: Inspect it with the daemon
+        run: |
+          cargo build -p ferrixd
+          mkdir -p /tmp/plugin
+          cp examples/plugins/llm-assistant/target/wasm32-unknown-unknown/release/llm_assistant.wasm /tmp/plugin/llm-assistant.wasm
+          cp examples/plugins/llm-assistant/llm-assistant.plugin.toml /tmp/plugin/
+          ./target/debug/ferrixd plugin inspect /tmp/plugin/llm-assistant.wasm
+
   supply-chain:
     name: cargo-deny
     runs-on: ubuntu-latest

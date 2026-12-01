@@ -2,6 +2,8 @@
 /target
 /fuzz/target
 /loadtest/target
+/examples/plugins/*/target
+/examples/plugins/*/Cargo.lock
 
 # Fuzzing state
 /fuzz/corpus

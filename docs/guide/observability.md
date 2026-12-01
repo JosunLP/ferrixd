@@ -131,6 +131,9 @@ instead of on the human-readable `message` (which may be reworded):
 | `tls.acme_issued` / `tls.acme_failed` / `tls.acme_placeholder` | info / warn / warn | `domains` / `err`, `retry_secs` |
 | `link.up` / `link.down` | info | `peer`, `sid`, `protocol` |
 | `plugin.trap` | warn | `plugin`, `err` |
+| `plugin.action` | warn | `plugin`, `action` (`gline`/`connect`/`squit`), `detail`, `outcome` |
+| `plugin.revoked` / `plugin.refused` | warn / error | `plugin`, `capability` / `err` |
+| `plugin.bot_up` / `plugin.bot_down` | info | `plugin`, `nick` / `reason` |
 
 These names are part of the 1.x stability promise; new events and fields
 may be added.

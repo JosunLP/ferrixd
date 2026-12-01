@@ -151,12 +151,27 @@ ferrixd ctl drain
 | `channel register <#chan> <founder>` / `channel drop <#chan>` / `channel list` | channel registrations |
 | `channel set-modes <#chan> <modes> [args…]` | change modes as the server (propagated) |
 | `bans list` / `bans add\|del kline\|gline\|dline <mask> [reason]` | server bans |
+| `bans purge <set-by>` | remove every K/G-Line set by one source, e.g. `plugin:netguard` (G-Line removals propagate) |
+| `plugins` | loaded plugins with their live grants and call/block/trap counters |
+| `plugin revoke <plugin> <capability>` | revoke a grant from a running plugin until the next `REHASH` |
 | `backup <file>` | consistent online copy of the SQLite database (refuses to overwrite) |
 | `drain` | refuse new connections, ask clients to move, shut down after the grace period |
 | `help` | this list |
 
 Every command is logged as a `control.command` event; passwords are
 redacted. Exit status is `1` when the server reports an error.
+
+## `ferrixd plugin inspect`
+
+```sh
+ferrixd plugin inspect /etc/ferrixd/plugins/modbot.wasm [--json]
+```
+
+Prints a plugin module's manifest (sidecar or embedded), SHA-256, hook
+exports, `ferrix.*` imports and the capabilities those imports need —
+without loading it into a server. Exits `1` when it finds a problem (a
+newer ABI than this server, a checksum mismatch, an unknown capability, or
+imports the manifest does not declare).
 
 ## `ferrixd completions`
 

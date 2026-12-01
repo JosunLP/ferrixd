@@ -517,6 +517,47 @@ pub struct PluginsConfig {
     /// disables the tick; the hook is also skipped when no plugin exports it.
     #[serde(default)]
     pub tick_secs: u64,
+    /// What to do with a plugin whose manifest requests capabilities it was
+    /// not granted: `"refuse"` (default) or `"degrade"` (load with the
+    /// granted subset).
+    #[serde(default)]
+    pub on_missing_grants: MissingGrantsPolicy,
+    /// Hosts each plugin may reach with `ferrix.http_request` (plugin name →
+    /// host names). Needs the `http` grant as well.
+    #[serde(default)]
+    pub http: HashMap<String, Vec<String>>,
+    /// Bot pseudo-clients, plugin name → bot settings. Needs the `bot` grant.
+    #[serde(default)]
+    pub bots: HashMap<String, BotConfig>,
+}
+
+/// `[plugins] on_missing_grants`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MissingGrantsPolicy {
+    /// Do not load the plugin.
+    #[default]
+    Refuse,
+    /// Load it with the granted subset.
+    Degrade,
+}
+
+/// A plugin-owned bot pseudo-client (`[plugins.bots.<plugin>]`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BotConfig {
+    /// The bot's nick (a `_` is appended if it is taken).
+    pub nick: String,
+    /// Real name shown in WHOIS.
+    #[serde(default = "default_bot_realname")]
+    pub realname: String,
+    /// Channels joined at startup.
+    #[serde(default)]
+    pub channels: Vec<String>,
+}
+
+fn default_bot_realname() -> String {
+    "ferrixd plugin bot".to_owned()
 }
 
 fn default_plugin_fuel() -> u64 {

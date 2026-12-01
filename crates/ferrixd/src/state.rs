@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -312,6 +312,9 @@ pub struct ServerBan {
 /// The whole mutable server: the two registries plus identity.
 #[derive(Debug)]
 pub struct Server {
+    /// A weak handle on this server, so `&self` paths that must spawn tasks
+    /// (plugin HTTP requests, link dials) can obtain an `Arc`.
+    self_ref: Weak<Server>,
     /// Server identity / policy.
     pub info: ServerInfo,
     /// Authentication material for SASL.
@@ -353,6 +356,8 @@ pub struct Server {
     pub registration: crate::verify::Registration,
     /// DNS blocklist checks (`[dnsbl]`).
     pub dnsbl: crate::dnsbl::Dnsbl,
+    /// Plugin-owned bot pseudo-clients.
+    pub bots: crate::bot::Bots,
     /// Nick holds and account nick reservation (`[nicks]`).
     pub nicks: crate::nickhold::NickGuard,
     /// RFC 2812 services: authorised definitions and registered services.
@@ -472,7 +477,8 @@ impl Server {
         // msgid references (replies, reactions, REDACT) stay unambiguous.
         history.set_msgid_prefix(&info.sid);
         let motd = RwLock::new(info.motd.clone());
-        Arc::new(Self {
+        Arc::new_cyclic(|weak| Self {
+            self_ref: weak.clone(),
             info,
             accounts,
             opers,
@@ -491,6 +497,7 @@ impl Server {
             search: OnceLock::new(),
             registration: crate::verify::Registration::default(),
             dnsbl: crate::dnsbl::Dnsbl::default(),
+            bots: crate::bot::Bots::default(),
             nicks: crate::nickhold::NickGuard::default(),
             services: crate::service::ServiceRegistry::default(),
             restart: AtomicBool::new(false),
@@ -801,6 +808,12 @@ impl Server {
         self.shutdown.notified().await;
     }
 
+    /// A strong handle on this server (always available while `&self` is).
+    #[must_use]
+    pub fn arc(&self) -> Option<Arc<Server>> {
+        self.self_ref.upgrade()
+    }
+
     /// Attach the WebAssembly plugin host.
     pub fn attach_plugins(&self, host: crate::plugin::PluginHost) {
         let _ = self.plugins.set(host);
@@ -836,9 +849,217 @@ impl Server {
                     mask,
                     reason,
                     set_by,
-                } => self.plugin_kline(&mask, &reason, &set_by),
+                } => {
+                    let plugin = set_by.trim_start_matches("plugin:").to_owned();
+                    self.audit_plugin_action(&plugin, "kline", &mask, "applied", false);
+                    self.plugin_kline(&mask, &reason, &set_by);
+                }
+                Action::Gline {
+                    mask,
+                    reason,
+                    set_by,
+                } => {
+                    let plugin = set_by.trim_start_matches("plugin:").to_owned();
+                    self.add_kline(mask.clone(), reason.clone(), set_by.clone());
+                    let affected = self.kill_matching(&mask, &format!("G-Lined: {reason}"));
+                    self.propagate_gline(true, &mask, &set_by, &reason);
+                    self.audit_plugin_action(
+                        &plugin,
+                        "gline",
+                        &mask,
+                        &format!("applied, {affected} local user(s) disconnected"),
+                        true,
+                    );
+                }
+                Action::Connect { plugin, name } => {
+                    let outcome = match self.connect_link(&name) {
+                        Ok(_) => "dialling".to_owned(),
+                        Err(err) => format!("refused: {err}"),
+                    };
+                    self.audit_plugin_action(&plugin, "connect", &name, &outcome, true);
+                }
+                Action::Squit {
+                    plugin,
+                    server,
+                    reason,
+                } => {
+                    let outcome = match self.squit_link(&server, &reason) {
+                        Some(name) => format!("closed link to {name}"),
+                        None => "refused: not a directly-linked server".to_owned(),
+                    };
+                    self.audit_plugin_action(&plugin, "squit", &server, &outcome, true);
+                }
+                Action::Http {
+                    plugin,
+                    id,
+                    method,
+                    url,
+                    headers,
+                    body,
+                } => {
+                    self.audit_plugin_action(&plugin, "http", &url, "sent", false);
+                    self.plugin_http(plugin, id, method, url, headers, body);
+                }
+                Action::BotJoin { plugin, channel } => {
+                    self.audit_plugin_action(&plugin, "bot_join", &channel, "queued", false);
+                    self.bots
+                        .send(&plugin, crate::bot::BotCommand::Join(channel));
+                }
+                Action::BotPart {
+                    plugin,
+                    channel,
+                    reason,
+                } => {
+                    self.audit_plugin_action(&plugin, "bot_part", &channel, "queued", false);
+                    self.bots
+                        .send(&plugin, crate::bot::BotCommand::Part(channel, reason));
+                }
+                Action::BotSay {
+                    plugin,
+                    target,
+                    text,
+                    reply_to,
+                    notice,
+                } => {
+                    self.audit_plugin_action(&plugin, "bot_say", &target, "queued", false);
+                    self.bots.send(
+                        &plugin,
+                        crate::bot::BotCommand::Say {
+                            target,
+                            text,
+                            reply_to,
+                            notice,
+                        },
+                    );
+                }
             }
         }
+    }
+
+    /// Bring up the configured link `name` now (operator `CONNECT`, `ctl
+    /// connect`, plugin `connect`). One attempt; its outcome is logged.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the link cannot be dialled.
+    pub fn connect_link(&self, name: &str) -> Result<String, String> {
+        let server = self
+            .arc()
+            .ok_or_else(|| "server is shutting down".to_owned())?;
+        let peer = self
+            .link_config_by_name(name)
+            .ok_or_else(|| format!("no configured link named {name}"))?;
+        if peer.connect.is_none() {
+            return Err(format!("{} is accept-only (no address)", peer.name));
+        }
+        if self.direct_link(&peer.name).is_some() {
+            return Err(format!("{} is already linked", peer.name));
+        }
+        let client_config = self
+            .link_client_config()
+            .ok_or_else(|| "link TLS is not configured".to_owned())?;
+        let peer_name = peer.name.clone();
+        self.clear_link_admin_down(&peer_name);
+        let name_out = peer_name.clone();
+        tokio::spawn(async move {
+            match crate::link::connect_now(peer, server, client_config).await {
+                Ok(()) => tracing::info!(peer = %peer_name, "dialled link closed"),
+                Err(err) => tracing::warn!(peer = %peer_name, %err, "link dial failed"),
+            }
+        });
+        Ok(name_out)
+    }
+
+    /// Send a server NOTICE to every local IRC operator.
+    pub fn notice_opers(&self, text: &str) {
+        for entry in self.by_id.iter() {
+            let (oper, nick) = {
+                let d = entry.data.lock();
+                (d.oper, d.nick.clone())
+            };
+            if oper {
+                entry.send_line(
+                    Line::server(&self.info.name)
+                        .command("NOTICE")
+                        .param(&nick)
+                        .trailing(text),
+                );
+            }
+        }
+    }
+
+    /// Count a plugin action and, for network-layer ones, write the audit
+    /// trail: a `plugin.action` log event and a notice to every operator.
+    fn audit_plugin_action(
+        &self,
+        plugin: &str,
+        action: &'static str,
+        detail: &str,
+        outcome: &str,
+        network: bool,
+    ) {
+        self.metrics
+            .plugin_actions
+            .entry((plugin.to_owned(), action))
+            .or_default()
+            .fetch_add(1, Ordering::Relaxed);
+        if network {
+            tracing::warn!(event = "plugin.action", %plugin, %action, %detail, %outcome, "plugin network action");
+            self.notice_opers(&format!("Plugin {plugin}: {action} {detail} — {outcome}"));
+        }
+    }
+
+    /// Run a plugin's outbound HTTP request off the hot path, then hand the
+    /// result to the plugin's `ferrix_on_http_response` hook.
+    #[allow(clippy::too_many_arguments)]
+    fn plugin_http(
+        &self,
+        plugin: String,
+        id: u32,
+        method: String,
+        url: String,
+        headers: Vec<(String, String)>,
+        body: Option<String>,
+    ) {
+        let Some(server) = self.arc() else { return };
+        tokio::spawn(async move {
+            let header_refs: Vec<(&str, &str)> = headers
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let limits = crate::netclient::Limits {
+                timeout: std::time::Duration::from_secs(30),
+                max_body: crate::plugin::MAX_HTTP_RESPONSE_BYTES,
+            };
+            let result = crate::netclient::request(
+                &method,
+                &url,
+                &header_refs,
+                body.as_deref().map(str::as_bytes),
+                limits,
+            )
+            .await;
+            let payload = match result {
+                Ok(resp) => {
+                    let headers: serde_json::Map<String, serde_json::Value> = resp
+                        .headers
+                        .iter()
+                        .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+                        .collect();
+                    serde_json::json!({
+                        "id": id,
+                        "status": resp.status,
+                        "headers": headers,
+                        "body": String::from_utf8_lossy(&resp.body),
+                    })
+                }
+                Err(err) => serde_json::json!({"id": id, "error": err.to_string()}),
+            };
+            if let Some(plugins) = server.plugins() {
+                let outcome = plugins.on_http_response(&plugin, &payload.to_string());
+                server.apply_plugin_actions(outcome.actions);
+            }
+        });
     }
 
     /// Deliver a plugin-queued server NOTICE or PRIVMSG to a channel or a
@@ -2441,6 +2662,16 @@ impl Server {
 
         // Only after all validation succeeds, commit the configuration.
         self.apply_config(&config)?;
+        // Plugin grants are re-applied to the running plugins: a capability
+        // removed from the file stops working now, not at the next restart.
+        if let (Some(host), Some(plugins_cfg)) = (self.plugins(), &config.plugins) {
+            for (plugin, capability) in host.update_grants(&plugins_cfg.grants) {
+                tracing::warn!(event = "plugin.revoked", %plugin, %capability, "plugin grant revoked by REHASH");
+                self.notice_opers(&format!(
+                    "Plugin {plugin}: grant {capability} revoked (REHASH)"
+                ));
+            }
+        }
         if let (Some(tls), Some(staged)) = (self.tls.get(), staged_tls) {
             tls.install(staged);
         }

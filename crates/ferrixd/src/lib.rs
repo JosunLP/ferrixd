@@ -6,6 +6,7 @@
 
 pub mod account;
 pub mod acme;
+pub mod bot;
 pub mod cap;
 pub mod casemap;
 pub mod chanreg;
@@ -30,6 +31,7 @@ pub mod nickhold;
 pub mod numeric;
 pub mod persist;
 pub mod plugin;
+pub mod pluginpkg;
 pub mod s2s;
 pub mod sasl;
 pub mod scram;

@@ -256,9 +256,19 @@ recv_rate = 10
 #
 # Per-plugin settings, readable through ferrix.config_get. Lets one .wasm
 # file be deployed with site-specific parameters instead of recompiled.
+# A "$env:NAME" value is read from the server's environment (API keys).
 # [plugins.config."20-modbot"]
 # report_channel = "#ops"
 # threshold = "5"
+#
+# ABI 4: network grants (gline, connect, squit — audited), outbound HTTP to
+# allow-listed hosts, and plugin-owned bot pseudo-clients.
+# (in [plugins]:) on_missing_grants = "refuse"  # or "degrade"
+# [plugins.http]
+# llm-assistant = ["api.openai.com"]
+# [plugins.bots.llm-assistant]
+# nick = "helper"
+# channels = ["#help"]
 
 # --- S2S peer links ---
 # Trust is the pinned TLS certificate fingerprint plus the shared password.

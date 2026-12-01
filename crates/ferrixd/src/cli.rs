@@ -219,11 +219,32 @@ enum Command {
         command: Vec<String>,
     },
 
+    /// Work with plugin modules.
+    Plugin {
+        #[command(subcommand)]
+        action: PluginCommand,
+    },
+
     /// Print a shell completion script for the given shell.
     Completions {
         /// Target shell.
         #[arg(value_enum)]
         shell: clap_complete::Shell,
+    },
+}
+
+/// `ferrixd plugin …` subcommands.
+#[derive(Debug, Subcommand)]
+enum PluginCommand {
+    /// Show a plugin's manifest, hooks, host imports and the capabilities
+    /// they need — without loading it into a server.
+    Inspect {
+        /// The `.wasm` module.
+        #[arg(value_name = "PLUGIN.wasm")]
+        path: PathBuf,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -268,6 +289,9 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
         Some(Command::HashPassword { confirm, toml }) => cmd_hash_password(confirm, toml),
         Some(Command::Fingerprint { path }) => cmd_fingerprint(&path),
         Some(Command::Completions { shell }) => cmd_completions(shell),
+        Some(Command::Plugin {
+            action: PluginCommand::Inspect { path, json },
+        }) => cmd_plugin_inspect(&path, json),
         Some(Command::Ctl {
             socket,
             addr,
@@ -438,7 +462,12 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
         host.set_max_memory(plugins_cfg.max_memory);
         host.set_expose_private_messages(plugins_cfg.expose_private_messages);
         host.set_grants(&plugins_cfg.grants);
-        host.set_plugin_config(&plugins_cfg.config);
+        host.set_plugin_config(&resolve_plugin_secrets(&plugins_cfg.config));
+        host.set_http_allow(&plugins_cfg.http);
+        host.set_missing_grants(match plugins_cfg.on_missing_grants {
+            crate::config::MissingGrantsPolicy::Refuse => crate::plugin::MissingGrants::Refuse,
+            crate::config::MissingGrantsPolicy::Degrade => crate::plugin::MissingGrants::Degrade,
+        });
         if let Some(state_dir) = &plugins_cfg.state_dir {
             if let Err(err) = std::fs::create_dir_all(state_dir) {
                 error!(dir = %state_dir.display(), %err, "failed to create plugin state dir");
@@ -455,6 +484,17 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
         host.set_world(Arc::downgrade(&server) as std::sync::Weak<dyn crate::plugin::WorldView>);
         let ticking = plugins_cfg.tick_secs > 0 && host.wants_timer();
         server.attach_plugins(host);
+        // Bot pseudo-clients for plugins that are loaded and hold `bot`.
+        for (plugin, bot) in &plugins_cfg.bots {
+            let granted = server
+                .plugins()
+                .is_some_and(|h| h.has_capability(plugin, crate::plugin::Capability::Bot));
+            if granted {
+                crate::bot::spawn(&server, plugin, bot);
+            } else {
+                warn!(%plugin, "[plugins.bots] entry ignored: plugin not loaded or lacks the `bot` grant");
+            }
+        }
         // Periodic tick: lets plugins expire cooldowns, flush counters, or post
         // scheduled announcements without an event to ride on. Only spawned
         // when the operator asked for it and a plugin actually exports the hook.
@@ -682,6 +722,33 @@ async fn drain_persistence(server: &Arc<state::Server>) {
     }
 }
 
+/// Plugin settings may reference secrets in the environment (`"$env:NAME"`),
+/// so API keys need not sit in the config file. An unset variable becomes an
+/// empty value (logged).
+fn resolve_plugin_secrets(
+    config: &std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+) -> std::collections::HashMap<String, std::collections::HashMap<String, String>> {
+    config
+        .iter()
+        .map(|(plugin, settings)| {
+            let resolved = settings
+                .iter()
+                .map(|(key, value)| match value.strip_prefix("$env:") {
+                    Some(var) => {
+                        let secret = std::env::var(var).unwrap_or_else(|_| {
+                            warn!(%plugin, %key, %var, "plugin setting refers to an unset environment variable");
+                            String::new()
+                        });
+                        (key.clone(), secret)
+                    }
+                    None => (key.clone(), value.clone()),
+                })
+                .collect();
+            (plugin.clone(), resolved)
+        })
+        .collect()
+}
+
 /// Resolve when the process receives SIGTERM — what `docker stop`, Kubernetes,
 /// and most service managers send — so containers shut down as gracefully as a
 /// Ctrl-C. Pends forever on platforms without Unix signals.
@@ -709,6 +776,78 @@ async fn flatten_optional(task: Option<tokio::task::JoinHandle<Result<()>>>) -> 
         },
         None => std::future::pending().await,
     }
+}
+
+// ---------------------------------------------------------------------------
+// plugin inspect
+// ---------------------------------------------------------------------------
+
+fn cmd_plugin_inspect(path: &Path, json: bool) -> Result<ExitCode> {
+    let report = crate::pluginpkg::inspect(path)?;
+    let source = match &report.source {
+        crate::pluginpkg::Source::Sidecar(p) => format!("sidecar {}", p.display()),
+        crate::pluginpkg::Source::Embedded => "embedded (ferrix.manifest section)".to_owned(),
+        crate::pluginpkg::Source::None => "none (bare module)".to_owned(),
+    };
+    if json {
+        let manifest = report.manifest.as_ref().map(|m| {
+            serde_json::json!({
+                "name": m.name, "version": m.version, "abi": m.abi,
+                "description": m.description, "capabilities": m.capabilities,
+                "config": m.config, "sha256": m.sha256,
+            })
+        });
+        let out = serde_json::json!({
+            "manifest": manifest, "manifest_source": source, "sha256": report.sha256,
+            "hooks": report.hooks, "imports": report.imports, "needs": report.needs,
+            "problems": report.problems,
+        });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+    } else {
+        println!("{}", path.display());
+        println!("  manifest   {source}");
+        if let Some(m) = &report.manifest {
+            println!("  name       {} {}", m.name, m.version);
+            println!(
+                "  abi        {} (server provides {})",
+                m.abi,
+                crate::plugin::ABI_VERSION
+            );
+            if let Some(d) = &m.description {
+                println!("  about      {d}");
+            }
+            println!(
+                "  requests   {}",
+                if m.capabilities.is_empty() {
+                    "-".to_owned()
+                } else {
+                    m.capabilities.join(", ")
+                }
+            );
+            for (k, v) in &m.config {
+                println!("  default    {k} = {v}");
+            }
+        }
+        println!("  sha256     {}", report.sha256);
+        println!("  hooks      {}", report.hooks.join(", "));
+        println!("  imports    {}", report.imports.join(", "));
+        println!(
+            "  needs      {}",
+            if report.needs.is_empty() {
+                "-".to_owned()
+            } else {
+                report.needs.join(", ")
+            }
+        );
+        for problem in &report.problems {
+            println!("  problem    {problem}");
+        }
+    }
+    Ok(if report.problems.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
 // ---------------------------------------------------------------------------

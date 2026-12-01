@@ -4354,47 +4354,22 @@ impl Session {
             self.need_more_params("CONNECT");
             return;
         };
-        let Some(peer) = self.server.link_config_by_name(name) else {
+        if self.server.link_config_by_name(name).is_none() {
             self.numeric(
                 ERR_NOSUCHSERVER,
                 &[name],
                 Some("No configured link by that name"),
             );
             return;
-        };
-        if peer.connect.is_none() {
-            self.notice(&format!(
-                "CONNECT: {} is accept-only (no address)",
-                peer.name
-            ));
-            return;
         }
-        if self.server.direct_link(&peer.name).is_some() {
-            self.notice(&format!("CONNECT: {} is already linked", peer.name));
-            return;
+        match self.server.connect_link(name) {
+            Ok(peer) => self.notice(&format!("Connecting to {peer}...")),
+            Err(err) => self.notice(&format!("CONNECT: {err}")),
         }
-        let Some(client_config) = self.server.link_client_config() else {
-            self.notice("CONNECT: link TLS is not configured");
-            return;
-        };
-        let server = self.server.clone();
-        let peer_name = peer.name.clone();
-        // A manual CONNECT overrides a prior operator SQUIT.
-        server.clear_link_admin_down(&peer_name);
-        self.notice(&format!("Connecting to {peer_name}..."));
-        // Detached: the handshake and (on success) the link's read loop outlive
-        // this command. Failures surface in the server log.
-        tokio::spawn(async move {
-            match crate::link::connect_now(peer, server, client_config).await {
-                Ok(()) => tracing::info!(peer = %peer_name, "operator CONNECT link closed"),
-                Err(err) => tracing::warn!(peer = %peer_name, %err, "operator CONNECT failed"),
-            }
-        });
     }
 
-    /// `SQUIT <server> [:reason]`: operator-initiated teardown of a directly
-    /// linked peer. The peer (and the subtree behind it) splits off via the
-    /// usual netsplit path.
+    /// `SQUIT <server> [:reason]`: drop a directly-linked peer (and the
+    /// subtree behind it).
     fn cmd_squit(&mut self, params: &[&str]) {
         if !self.require_oper() {
             return;

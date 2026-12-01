@@ -67,7 +67,16 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "channel set-modes <#chan> <modes> [args…]",
         "change channel modes as the server",
     ),
+    ("plugins", "loaded plugins with grants and counters"),
+    (
+        "plugin revoke <plugin> <capability>",
+        "revoke a grant until the next REHASH",
+    ),
     ("bans list", "K-, G- and D-Lines"),
+    (
+        "bans purge <set-by>",
+        "remove every ban set by e.g. plugin:<name>",
+    ),
     ("bans add kline|gline|dline <mask> [reason]", "add a ban"),
     ("bans del kline|gline|dline <mask>", "remove a ban"),
     (
@@ -182,6 +191,25 @@ pub async fn execute(
                 .ok_or_else(|| format!("{target} is not a directly-linked server"))
         }
         "accounts" => Ok(accounts(server)),
+        "plugins" => Ok(plugins(server)),
+        "plugin" => {
+            let usage = "plugin revoke <plugin> <capability>";
+            match arg(args, 0, usage)? {
+                "revoke" => {
+                    let name = arg(args, 1, usage)?;
+                    let capability = arg(args, 2, usage)?;
+                    let host = server.plugins().ok_or_else(|| "no plugins are loaded".to_owned())?;
+                    if host.revoke(name, capability) {
+                        warn!(event = "plugin.revoked", plugin = %name, %capability, "plugin grant revoked by control");
+                        server.notice_opers(&format!("Plugin {name}: grant {capability} revoked by the administrator"));
+                        Ok(json!({"revoked": capability, "plugin": name}))
+                    } else {
+                        Err(format!("{name} does not hold {capability}"))
+                    }
+                }
+                _ => Err(format!("usage: {usage}")),
+            }
+        }
         "account" => account(server, args),
         "channel" => channel(server, args),
         "bans" => bans(server, args),
@@ -296,27 +324,32 @@ fn links(server: &Server) -> Value {
 }
 
 fn connect(server: &Arc<Server>, name: &str) -> Result<Value, String> {
-    let peer = server
-        .link_config_by_name(name)
-        .ok_or_else(|| format!("no configured link named {name}"))?;
-    if peer.connect.is_none() {
-        return Err(format!("{} is accept-only (no address)", peer.name));
-    }
-    if server.direct_link(&peer.name).is_some() {
-        return Err(format!("{} is already linked", peer.name));
-    }
-    let client_config = server
-        .link_client_config()
-        .ok_or_else(|| "link TLS is not configured".to_owned())?;
-    let peer_name = peer.name.clone();
-    server.clear_link_admin_down(&peer_name);
-    let link_server = server.clone();
-    tokio::spawn(async move {
-        if let Err(err) = crate::link::connect_now(peer, link_server, client_config).await {
-            warn!(peer = %peer_name, %err, "control CONNECT failed");
-        }
-    });
-    Ok(json!({"connecting": name}))
+    server
+        .connect_link(name)
+        .map(|peer| json!({"connecting": peer}))
+}
+
+fn plugins(server: &Server) -> Value {
+    let Some(host) = server.plugins() else {
+        return json!([]);
+    };
+    let stats = host.stats();
+    Value::Array(
+        host.grants_snapshot()
+            .into_iter()
+            .map(|(name, grants)| {
+                let stat = stats.iter().find(|s| s.name == name);
+                json!({
+                    "name": name,
+                    "grants": grants,
+                    "calls": stat.map_or(0, |s| s.calls),
+                    "blocks": stat.map_or(0, |s| s.blocks),
+                    "traps": stat.map_or(0, |s| s.traps),
+                    "bot": server.bots.owners().contains(&name),
+                })
+            })
+            .collect(),
+    )
 }
 
 fn accounts(server: &Server) -> Value {
@@ -475,6 +508,21 @@ fn bans(server: &Server, args: &[String]) -> Result<Value, String> {
                 ("dline", false) => Ok(json!({"removed": server.remove_dline(raw), "mask": raw})),
                 _ => Err(format!("usage: {usage}")),
             }
+        }
+        "purge" => {
+            let setter = arg(args, 1, "bans purge <set-by>")?;
+            let masks: Vec<String> = server
+                .klines_snapshot()
+                .into_iter()
+                .filter(|b| b.set_by == setter)
+                .map(|b| b.mask)
+                .collect();
+            for mask in &masks {
+                server.remove_kline(mask);
+                // Bulk removal of plugin G-Lines must reach the network too.
+                server.propagate_gline(false, mask, "server administrator", "");
+            }
+            Ok(json!({"removed": masks.len(), "set_by": setter}))
         }
         _ => Err(format!("usage: {usage}")),
     }

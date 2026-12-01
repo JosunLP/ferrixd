@@ -184,6 +184,8 @@ pub struct Metrics {
     pub commands: CommandMetrics,
     /// `notAfter` of the served TLS certificate (Unix seconds; 0 = unknown).
     pub tls_cert_not_after: AtomicU64,
+    /// Actions applied on behalf of plugins, by (plugin, action).
+    pub plugin_actions: DashMap<(String, &'static str), AtomicU64>,
     /// Single-label counter families (DNSBL per zone, plugin actions, …).
     pub labelled: LabelledCounters,
 }
@@ -269,6 +271,26 @@ pub fn render(server: &Server) -> String {
     render_command_histogram(&mut out, &m.commands);
     render_plugin_stats(&mut out, server);
     m.labelled.render(&mut out);
+    let mut actions: Vec<((String, &'static str), u64)> = m
+        .plugin_actions
+        .iter()
+        .map(|r| (r.key().clone(), r.value().load(Ordering::Relaxed)))
+        .collect();
+    if !actions.is_empty() {
+        actions.sort();
+        let _ = writeln!(
+            out,
+            "# HELP ferrixd_plugin_actions_total Actions applied on behalf of plugins"
+        );
+        let _ = writeln!(out, "# TYPE ferrixd_plugin_actions_total counter");
+        for ((plugin, action), count) in actions {
+            let _ = writeln!(
+                out,
+                "ferrixd_plugin_actions_total{{plugin=\"{}\",action=\"{action}\"}} {count}",
+                escape_label(&plugin)
+            );
+        }
+    }
     out
 }
 

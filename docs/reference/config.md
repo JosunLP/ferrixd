@@ -290,10 +290,15 @@ WASM plugin host. See [WASM Plugins](/guide/plugins).
 | `state_dir` | path | *unset* | directory for host-managed per-plugin KV state files; unset → in-memory only |
 | `tick_secs` | int | `0` | seconds between `ferrix_on_timer` calls; `0` disables the tick (as does no plugin exporting the hook) |
 | `grants` | table | `{}` | per-plugin capability grants, plugin name → list of capability names; deny-by-default (see below) |
-| `config` | table | `{}` | per-plugin operator settings, plugin name → string table, read back through `ferrix.config_get` |
+| `config` | table | `{}` | per-plugin operator settings, plugin name → string table, read back through `ferrix.config_get`; a `"$env:NAME"` value is read from the environment |
+| `on_missing_grants` | string | `"refuse"` | a plugin whose manifest requests ungranted capabilities is `"refuse"`d, or loaded with the granted subset (`"degrade"`) |
+| `http` | table | `{}` | plugin name → host names it may reach with `ferrix.http_request` (needs the `http` grant) |
+| `bots` | table | `{}` | plugin name → `{ nick, realname, channels }` bot pseudo-client (needs the `bot` grant) |
 
 Capability names for `grants`: `send_notice`, `send_message`, `kick`, `mode`,
-`topic`, `kline`. An unrecognised name is logged and ignored. Grant the
+`topic`, `kline`, `gline`, `connect`, `squit`, `http`, `bot`. An
+unrecognised name is logged and ignored. Grants are re-applied to the
+running plugins on `REHASH` (a removed grant is revoked immediately). Grant the
 narrowest set that does the job — `kline` bans a hostmask and disconnects
 everyone it matches.
 

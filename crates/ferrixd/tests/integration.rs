@@ -1495,12 +1495,13 @@ async fn statusmsg_reaches_only_prefixed_members() {
 #[tokio::test]
 async fn sts_is_advertised_per_connection_security() {
     let mut ctx = test_context();
-    let info = Arc::get_mut(&mut ctx.server).expect("fresh server");
-    info.info.sts = Some(ferrixd::config::StsConfig {
+    let mut info = ctx.server.info.clone();
+    info.sts = Some(ferrixd::config::StsConfig {
         port: 6697,
         duration: 300,
         preload: true,
     });
+    ctx.server = Server::new(info);
 
     // A plaintext connection is told the TLS port to upgrade to.
     let mut plain = Conn::spawn(ctx.clone(), 9911);
@@ -3054,4 +3055,144 @@ async fn drain_refuses_newcomers_and_moves_clients_off() {
             .await
             .is_err()
     );
+}
+
+// ---------------------------------------------------------------------------
+// Plugin ABI v4: bot pseudo-client + outbound HTTP (#51), network audit (#35)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn plugin_bot_answers_a_mention_through_an_http_round_trip() {
+    use std::collections::HashMap;
+    use tokio::io::AsyncReadExt;
+
+    // A stand-in for an LLM endpoint.
+    let api = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = api.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = api.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let _ = s.read(&mut buf).await;
+            let body = "the answer is 42";
+            let _ = s
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await;
+        }
+    });
+
+    let request =
+        format!(r#"{{"method":"POST","url":"http://127.0.0.1:{port}/v1/chat","body":"{{}}"}}"#);
+    let say = r##"{"target":"#help","text":"the answer is 42"}"##;
+    let esc = |s: &str| s.replace('"', "\\\"");
+    let wat = format!(
+        r##"(module
+          (import "ferrix" "http_request" (func $req (param i32 i32) (result i32)))
+          (import "ferrix" "bot_say" (func $say (param i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0) "{}")
+          (data (i32.const 1024) "{}")
+          (global $next (mut i32) (i32.const 8192))
+          (func (export "alloc") (param i32) (result i32) (global.get $next))
+          (func (export "ferrix_on_bot_message") (param i32 i32) (result i32)
+            (drop (call $req (i32.const 0) (i32.const {})))
+            (i32.const 0))
+          (func (export "ferrix_on_http_response") (param i32 i32) (result i32)
+            (drop (call $say (i32.const 1024) (i32.const {})))
+            (i32.const 0)))"##,
+        esc(&request),
+        esc(say),
+        request.len(),
+        say.len()
+    );
+    let ctx = test_context_with_oper("root", "pw");
+    let mut host = ferrixd::plugin::PluginHost::new(ferrixd::plugin::DEFAULT_FUEL);
+    host.set_grants(&HashMap::from([(
+        "llm".to_owned(),
+        vec!["http".to_owned(), "bot".to_owned()],
+    )]));
+    host.set_http_allow(&HashMap::from([(
+        "llm".to_owned(),
+        vec!["127.0.0.1".to_owned()],
+    )]));
+    host.load_bytes("llm", &wat::parse_str(&wat).unwrap())
+        .unwrap();
+    ctx.server.attach_plugins(host);
+    ferrixd::bot::spawn(
+        &ctx.server,
+        "llm",
+        &ferrixd::config::BotConfig {
+            nick: "helper".to_owned(),
+            realname: "Help bot".to_owned(),
+            channels: vec!["#help".to_owned()],
+        },
+    );
+
+    let mut a = Conn::spawn(ctx.clone(), 9970);
+    a.register("alice").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    a.send("JOIN #help").await;
+    let names = a.expect("366").await;
+    assert!(names.contains("helper"), "bot not in channel: {names}");
+    a.send("WHOIS helper").await;
+    let whois = a.expect("318").await;
+    assert!(whois.contains(" 335 "), "bot-mode missing: {whois}");
+
+    // Unaddressed chatter is ignored; a mention gets an answer.
+    a.send("PRIVMSG #help :anyone around?").await;
+    a.send("PRIVMSG #help :helper: what is the answer?").await;
+    let answer = a.expect("the answer is 42").await;
+    assert!(
+        answer.contains(":helper!~bot@bot.irc.test PRIVMSG #help :the answer is 42"),
+        "{answer}"
+    );
+    let actions = &ctx.server.metrics.plugin_actions;
+    assert_eq!(
+        actions
+            .get(&("llm".to_owned(), "http"))
+            .map(|v| v.load(std::sync::atomic::Ordering::Relaxed)),
+        Some(1)
+    );
+}
+
+#[tokio::test]
+async fn plugin_network_actions_are_audited_to_operators() {
+    let ctx = test_context_with_oper("root", "pw");
+    let mut op = Conn::spawn(ctx.clone(), 9971);
+    op.register("op").await;
+    op.send("OPER root pw").await;
+    op.expect("381").await;
+    ctx.server
+        .apply_plugin_actions(vec![ferrixd::plugin::Action::Gline {
+            mask: "*!*@botnet.example".to_owned(),
+            reason: "drones".to_owned(),
+            set_by: "plugin:netguard".to_owned(),
+        }]);
+    let audit = op.expect("Plugin netguard").await;
+    assert!(audit.contains("gline *!*@botnet.example"), "{audit}");
+    let bans = ferrixd::control::execute(
+        &ctx.server,
+        "bans",
+        &["list".to_owned()],
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bans["klines"][0]["set_by"], "plugin:netguard");
+    // Everything one plugin set can be removed in one go.
+    let purged = ferrixd::control::execute(
+        &ctx.server,
+        "bans",
+        &["purge".to_owned(), "plugin:netguard".to_owned()],
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(purged["removed"], 1);
 }
