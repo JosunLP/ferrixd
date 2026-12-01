@@ -761,6 +761,66 @@ impl Server {
         self.propagate_away(user.id, message);
     }
 
+    /// The capabilities currently offered.
+    #[must_use]
+    pub fn offered_caps(&self) -> Vec<crate::cap::Cap> {
+        crate::cap::Cap::ALL
+            .iter()
+            .copied()
+            .filter(|c| self.cap_available(*c))
+            .collect()
+    }
+
+    /// Tell `cap-notify` connections which capabilities appeared or went
+    /// away since `before` (`CAP NEW` / `CAP DEL`); a removed capability is
+    /// also switched off on every connection that had it.
+    pub fn announce_cap_changes(&self, before: &[crate::cap::Cap]) {
+        let after = self.offered_caps();
+        let (new, del) =
+            crate::cap::availability_change(before, &after, self.registration.email_required());
+        if new.is_none() && del.is_none() {
+            return;
+        }
+        let removed: Vec<crate::cap::Cap> = before
+            .iter()
+            .copied()
+            .filter(|c| !after.contains(c))
+            .collect();
+        for user in self.clients_snapshot() {
+            for conn in user.connections() {
+                let mut caps = conn.own_caps();
+                for cap in &removed {
+                    caps.remove(*cap);
+                }
+                conn.set_caps(caps);
+                if !conn.cap_notify.load(Ordering::Relaxed)
+                    && !conn.own_caps().has(crate::cap::Cap::CapNotify)
+                {
+                    continue;
+                }
+                let nick = conn.nick();
+                let nick = if nick.is_empty() {
+                    "*".to_owned()
+                } else {
+                    nick
+                };
+                for (sub, list) in [("NEW", &new), ("DEL", &del)] {
+                    if let Some(list) = list {
+                        conn.send_direct(
+                            Line::server(&self.info.name)
+                                .command("CAP")
+                                .param(&nick)
+                                .param(sub)
+                                .trailing(list)
+                                .build(),
+                        );
+                    }
+                }
+            }
+            user.recompute_caps();
+        }
+    }
+
     /// Re-apply the switchable settings: override, else config value.
     fn apply_toggles(&self) {
         let base = *self.toggle_base.read();
@@ -828,6 +888,7 @@ impl Server {
     pub fn set_setting(&self, key: &str, value: &str) -> Result<serde_json::Value, String> {
         let parsed = crate::overrides::parse_value(value)
             .ok_or_else(|| format!("invalid value {value:?}; use on, off or default"))?;
+        let before = self.offered_caps();
         {
             let mut ov = self.overrides.write();
             let slot = ov
@@ -836,6 +897,7 @@ impl Server {
             *slot = parsed;
         }
         self.apply_toggles();
+        self.announce_cap_changes(&before);
         if let Some(path) = self.overrides_path.read().clone() {
             self.overrides.read().save(&path)?;
         }
@@ -3089,6 +3151,7 @@ impl Server {
     ///
     /// Returns a message if a password fails to hash or an operator lacks one.
     pub fn apply_config(&self, config: &Config) -> Result<(), String> {
+        let offered_before = self.offered_caps();
         self.accounts.clear();
         for account in &config.accounts {
             if let Some(hash) = &account.password_hash {
@@ -3163,6 +3226,7 @@ impl Server {
             multiclient: config.multiclient.enabled,
         };
         self.apply_toggles();
+        self.announce_cap_changes(&offered_before);
 
         // Self-registered accounts survive a REHASH: re-apply the persisted set
         // on top of the config seed (config-defined names win on collision).
@@ -5426,6 +5490,9 @@ pub struct ClientEntry {
     caps: AtomicU64,
     /// The capabilities this connection itself negotiated.
     own_caps: AtomicU64,
+    /// Whether this connection gets `CAP NEW`/`CAP DEL` (it requested
+    /// `cap-notify`, or negotiated with `CAP LS 302`, which implies it).
+    pub cap_notify: AtomicBool,
     /// Multiclient: other connections attached to this user (their own
     /// entries, never in the nick map). Empty for an ordinary client.
     attached: Mutex<Vec<Arc<ClientEntry>>>,
@@ -5471,6 +5538,7 @@ impl ClientEntry {
             mailbox: tx,
             caps: AtomicU64::new(0),
             own_caps: AtomicU64::new(0),
+            cap_notify: AtomicBool::new(false),
             attached: Mutex::new(Vec::new()),
             has_attached: AtomicBool::new(false),
             primary_alive: AtomicBool::new(true),

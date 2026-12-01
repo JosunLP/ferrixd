@@ -3868,3 +3868,28 @@ async fn admin_api_requires_an_operator_session() {
     .unwrap();
     assert_eq!(after.status, 401);
 }
+
+#[tokio::test]
+async fn runtime_switches_announce_cap_new_and_del() {
+    let ctx = test_context();
+    let mut c = Conn::spawn(ctx.clone(), 10_001);
+    c.send("CAP LS 302").await;
+    c.expect("CAP * LS").await;
+    c.send("NICK notified").await;
+    c.send("USER n 0 * :n").await;
+    c.send("CAP END").await;
+    c.expect(" 001 ").await;
+
+    ctx.server.set_setting("calls", "on").unwrap();
+    c.expect("CAP notified NEW :ferrix.chat/calls").await;
+    c.send("CAP REQ :ferrix.chat/calls").await;
+    c.expect("ACK :ferrix.chat/calls").await;
+    ctx.server.set_setting("calls", "default").unwrap();
+    c.expect("CAP notified DEL :ferrix.chat/calls").await;
+    c.send("CAP LIST").await;
+    let list = c.expect("LIST").await;
+    assert!(
+        !list.contains("ferrix.chat/calls"),
+        "removed with DEL: {list}"
+    );
+}

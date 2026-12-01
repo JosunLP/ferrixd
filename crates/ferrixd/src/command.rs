@@ -982,6 +982,10 @@ impl Session {
                 self.cap_negotiating = true;
                 if params.get(1) == Some(&"302") {
                     self.cap_version = 302;
+                    // CAP 302 implies cap-notify.
+                    self.conn
+                        .cap_notify
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 let sts = self.sts_token();
                 self.send(

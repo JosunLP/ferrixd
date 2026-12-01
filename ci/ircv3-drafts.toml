@@ -1,0 +1,117 @@
+# IRCv3 draft specifications ferrixd implements, tracked against
+# https://github.com/ircv3/ircv3-specifications.
+#
+# `pinned` is the last upstream commit of `path` that ferrixd was checked
+# against ("" = not reviewed yet). The scheduled `spec-watch` workflow runs
+# `scripts/ircv3-drafts.py`, which reports every entry whose file changed
+# since its pin, disappeared, or looks ratified (the spec no longer uses the
+# `draft/` name), and opens or updates a tracking issue.
+#
+# After reviewing a change: adapt the implementation if needed, then
+#   python3 scripts/ircv3-drafts.py --update
+# re-pins every entry to the current upstream commit.
+#
+# Ratification policy (see docs/reference/capabilities.md): add the
+# capability to `cap::RATIFIED` so both names are advertised and accepted,
+# set `status = "ratified"` and `ratified_name` here, note it in the
+# changelog, and drop the `draft/` name after one minor release.
+#
+# kind: cap | isupport | tag
+
+[[spec]]
+name = "draft/chathistory"
+kind = "cap"
+path = "extensions/chathistory.md"
+status = "draft"
+pinned = ""
+
+[[spec]]
+name = "draft/event-playback"
+kind = "cap"
+path = "extensions/chathistory.md"
+status = "draft"
+pinned = ""
+
+[[spec]]
+name = "draft/metadata-2"
+kind = "cap"
+path = "extensions/metadata.md"
+status = "draft"
+pinned = ""
+
+[[spec]]
+name = "draft/multiline"
+kind = "cap"
+path = "extensions/multiline.md"
+status = "draft"
+pinned = ""
+
+[[spec]]
+name = "draft/account-registration"
+kind = "cap"
+path = "extensions/account-registration.md"
+status = "draft"
+pinned = ""
+
+[[spec]]
+name = "draft/read-marker"
+kind = "cap"
+path = "extensions/read-marker.md"
+status = "draft"
+pinned = ""
+
+[[spec]]
+name = "draft/message-redaction"
+kind = "cap"
+path = "extensions/message-redaction.md"
+status = "draft"
+pinned = ""
+
+[[spec]]
+name = "draft/channel-rename"
+kind = "cap"
+path = "extensions/channel-rename.md"
+status = "draft"
+pinned = ""
+
+[[spec]]
+name = "draft/pre-away"
+kind = "cap"
+path = "extensions/pre-away.md"
+status = "draft"
+pinned = ""
+
+[[spec]]
+name = "draft/extended-isupport"
+kind = "cap"
+path = "extensions/extended-isupport.md"
+status = "draft"
+pinned = ""
+
+[[spec]]
+name = "draft/ICON"
+kind = "isupport"
+path = "extensions/network-icon.md"
+status = "draft"
+pinned = ""
+
+[[spec]]
+name = "draft/multiline-concat"
+kind = "tag"
+path = "extensions/multiline.md"
+status = "draft"
+pinned = ""
+
+[[spec]]
+name = "+draft/reply"
+kind = "tag"
+path = "client-tags/reply.md"
+status = "draft"
+pinned = ""
+
+[[spec]]
+name = "+draft/react"
+kind = "tag"
+path = "client-tags/react.md"
+status = "draft"
+pinned = ""
