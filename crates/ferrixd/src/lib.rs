@@ -30,6 +30,7 @@ pub mod plugin;
 pub mod s2s;
 pub mod sasl;
 pub mod scram;
+pub mod search;
 pub mod service;
 pub mod session;
 pub mod state;

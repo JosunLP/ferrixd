@@ -2942,3 +2942,79 @@ async fn registration_requires_email_verification_when_configured() {
     assert!(whois.contains("330 bob bob bob"), "{whois}");
     let _ = std::fs::remove_file(&out);
 }
+
+// ---------------------------------------------------------------------------
+// Server-side message search (#48)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn search_finds_visible_messages_only() {
+    let ctx = test_context();
+    // Without an index the cap is neither offered nor grantable.
+    let mut plain = Conn::spawn(ctx.clone(), 9950);
+    plain.send("CAP LS 302").await;
+    let ls = plain.expect("CAP * LS").await;
+    assert!(!ls.contains("soju.im/search"), "{ls}");
+    plain.send("CAP REQ :soju.im/search").await;
+    plain.expect("NAK").await;
+
+    let path = std::env::temp_dir().join(format!("ferrixd-it-search-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let (_, sink) = ferrixd::persist::open(&path.display().to_string(), 100).unwrap();
+    ctx.server.history.attach_persistence(sink);
+    ctx.server
+        .attach_search(ferrixd::search::SearchIndex::open(&path, 50).unwrap());
+
+    let mut a = Conn::spawn(ctx.clone(), 9951);
+    a.register_caps("alice", "soju.im/search batch server-time")
+        .await;
+    let mut b = Conn::spawn(ctx.clone(), 9952);
+    b.register("bob").await;
+    let mut c = Conn::spawn(ctx.clone(), 9953);
+    c.register_caps("carol", "soju.im/search batch").await;
+    for conn in [&mut a, &mut b] {
+        conn.send("JOIN #rust").await;
+        conn.expect("366").await;
+    }
+    b.send("PRIVMSG #rust :the borrow checker strikes again")
+        .await;
+    b.send("PRIVMSG #rust :unrelated chatter").await;
+    b.send("PRIVMSG alice :can I borrow your laptop?").await;
+    a.expect("laptop").await;
+    // Persistence is write-behind: wait until those rows are committed.
+    ctx.server.history.flush_barrier().unwrap().await.unwrap();
+
+    a.send("SEARCH text=borrow").await;
+    let batch = a.expect("BATCH -").await;
+    assert!(
+        batch.contains("BATCH +") && batch.contains("soju.im/search"),
+        "{batch}"
+    );
+    assert!(
+        batch.contains("PRIVMSG #rust :the borrow checker strikes again"),
+        "{batch}"
+    );
+    assert!(
+        batch.contains("PRIVMSG alice :can I borrow your laptop?"),
+        "{batch}"
+    );
+    assert!(!batch.contains("unrelated"), "{batch}");
+    assert!(batch.contains("@batch="), "{batch}");
+
+    a.send("SEARCH in=#rust;from=bob;limit=1").await;
+    let one = a.expect("BATCH -").await;
+    assert!(
+        one.contains("unrelated chatter") && !one.contains("borrow"),
+        "{one}"
+    );
+
+    // carol is in neither the channel nor the conversation.
+    c.send("SEARCH text=borrow").await;
+    let none = c.expect("BATCH -").await;
+    assert!(!none.contains("@batch="), "{none}");
+    c.send("SEARCH in=#rust").await;
+    c.expect("INVALID_PARAMS").await;
+    c.send("SEARCH bogus=1").await;
+    c.expect("INVALID_PARAMS").await;
+    let _ = std::fs::remove_file(&path);
+}

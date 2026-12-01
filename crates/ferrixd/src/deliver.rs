@@ -108,7 +108,7 @@ impl Event {
     }
 
     /// The cap bits that affect this event's rendered form.
-    fn variant_mask(&self) -> u32 {
+    fn variant_mask(&self) -> u64 {
         let mut mask = 0;
         if self.time.is_some() {
             mask |= Cap::ServerTime.bit();
@@ -235,7 +235,7 @@ fn to_channel_filtered(
     // only a handful of distinct profiles, so a small linear-scanned vector
     // beats a HashMap here — no hashing and no heap allocation in the common
     // case (this sits directly on the message fan-out path).
-    let mut cache: SmallVec<[(u32, Bytes); 4]> = SmallVec::new();
+    let mut cache: SmallVec<[(u64, Bytes); 4]> = SmallVec::new();
     for member in data.members.values() {
         if Some(member.entry.id) == except {
             continue;

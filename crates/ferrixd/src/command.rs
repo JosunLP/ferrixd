@@ -35,6 +35,7 @@ use crate::wire::Line;
 
 mod accounts;
 mod rfc2812;
+mod search;
 
 /// Uppercase a short ASCII command verb into a stack buffer, avoiding a heap
 /// allocation on every inbound message. A verb longer than the buffer is never
@@ -78,6 +79,7 @@ pub fn metric_label(msg: &Message<'_>) -> &'static str {
         "BATCH" => "BATCH",
         "REGISTER" => "REGISTER",
         "VERIFY" => "VERIFY",
+        "SEARCH" => "SEARCH",
         "ACCOUNT" => "ACCOUNT",
         "JOIN" => "JOIN",
         "PART" => "PART",
@@ -212,6 +214,7 @@ pub fn dispatch(session: &mut Session, msg: &Message<'_>) {
     match upper {
         Some("BATCH") => session.cmd_batch(params),
         Some("ACCOUNT") => session.cmd_account(params),
+        Some("SEARCH") => session.cmd_search(params),
         Some("JOIN") => session.cmd_join(params),
         Some("PART") => session.cmd_part(params),
         // Client-only tags ride along with the message across servers, so they
@@ -502,6 +505,13 @@ static HELP_TOPICS: &[(&str, &[&str])] = &[
         &[
             "REGISTER <account|#chan> ...",
             "Register an account or channel.",
+        ],
+    ),
+    (
+        "SEARCH",
+        &[
+            "SEARCH <in=…;from=…;after=…;before=…;text=…;limit=…>",
+            "Search message history (soju.im/search).",
         ],
     ),
     (
@@ -963,6 +973,7 @@ impl Session {
                         .trailing(&cap::ls_line(
                             sts.as_deref(),
                             self.server.registration.email_required(),
+                            |c| self.server.cap_available(c),
                         )),
                 );
             }
@@ -979,6 +990,21 @@ impl Session {
                 self.cap_negotiating = true;
                 let requested = params.get(1).copied().unwrap_or("");
                 match cap::parse_req(requested) {
+                    // A cap this server does not offer is as unknown as a
+                    // misspelt one: the whole request is NAKed.
+                    ReqParse::Ok(changes)
+                        if changes
+                            .iter()
+                            .any(|(c, enable)| *enable && !self.server.cap_available(*c)) =>
+                    {
+                        self.send(
+                            Line::server(self.server_name())
+                                .command("CAP")
+                                .param(&target)
+                                .param("NAK")
+                                .trailing(requested),
+                        );
+                    }
                     ReqParse::Ok(changes) => {
                         let mut caps = self.entry.caps();
                         for (c, enable) in changes {

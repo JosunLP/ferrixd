@@ -233,6 +233,8 @@ accounts. Omit for in-memory-only operation. See
 | --- | --- | --- | --- |
 | `path` | path | **required** | SQLite database file (created if missing; WAL mode) |
 | `load_limit` | int | `5000` | most-recent history rows loaded into RAM at startup |
+| `search` | bool | `true` | offer full-text message search (`soju.im/search`) over the stored history |
+| `search_max_results` | int | `100` | most results one `SEARCH` returns |
 
 ## `[metrics]` — optional
 

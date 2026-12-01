@@ -436,6 +436,21 @@ pub struct PersistenceConfig {
     /// Number of recent messages to load into memory at startup.
     #[serde(default = "default_load_limit")]
     pub load_limit: usize,
+    /// Offer server-side message search (`soju.im/search`) over the stored
+    /// history.
+    #[serde(default = "default_true")]
+    pub search: bool,
+    /// Most results one `SEARCH` returns.
+    #[serde(default = "default_search_max_results")]
+    pub search_max_results: usize,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_search_max_results() -> usize {
+    100
 }
 
 /// WebAssembly plugin host settings.

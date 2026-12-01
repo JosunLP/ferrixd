@@ -46,6 +46,9 @@ pub enum Cap {
     NoImplicitNames,
     PreAway,
     ExtendedIsupport,
+    /// `soju.im/search` — server-side message search (`SEARCH`). Offered only
+    /// when the server has a search index (persistence with `search = true`).
+    Search,
 }
 
 impl Cap {
@@ -80,12 +83,13 @@ impl Cap {
         Cap::NoImplicitNames,
         Cap::PreAway,
         Cap::ExtendedIsupport,
+        Cap::Search,
     ];
 
     /// This capability's bit in a [`CapSet`].
     #[must_use]
-    pub const fn bit(self) -> u32 {
-        1 << (self as u32)
+    pub const fn bit(self) -> u64 {
+        1 << (self as u64)
     }
 
     /// The capability's wire name.
@@ -121,6 +125,7 @@ impl Cap {
             Cap::NoImplicitNames => "no-implicit-names",
             Cap::PreAway => "draft/pre-away",
             Cap::ExtendedIsupport => "draft/extended-isupport",
+            Cap::Search => "soju.im/search",
         }
     }
 
@@ -153,7 +158,7 @@ impl Cap {
 
 /// A set of capabilities, one bit each.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct CapSet(u32);
+pub struct CapSet(u64);
 
 impl CapSet {
     /// The empty set.
@@ -164,13 +169,13 @@ impl CapSet {
 
     /// Reconstruct from raw bits (as stored in the atomic).
     #[must_use]
-    pub const fn from_bits(bits: u32) -> Self {
+    pub const fn from_bits(bits: u64) -> Self {
         Self(bits)
     }
 
     /// The raw bits (for storing in the atomic).
     #[must_use]
-    pub const fn bits(self) -> u32 {
+    pub const fn bits(self) -> u64 {
         self.0
     }
 
@@ -192,7 +197,7 @@ impl CapSet {
 
     /// Keep only the bits in `mask`.
     #[must_use]
-    pub const fn masked(self, mask: u32) -> Self {
+    pub const fn masked(self, mask: u64) -> Self {
         Self(self.0 & mask)
     }
 }
@@ -202,9 +207,14 @@ impl CapSet {
 /// connections and it is deliberately NOT a [`Cap`] (clients must not `REQ`
 /// it) — so the caller passes the ready-made token, if any.
 #[must_use]
-pub fn ls_line(sts_token: Option<&str>, email_required: bool) -> String {
+pub fn ls_line(
+    sts_token: Option<&str>,
+    email_required: bool,
+    available: impl Fn(Cap) -> bool,
+) -> String {
     let mut tokens: Vec<String> = Cap::ALL
         .iter()
+        .filter(|c| available(**c))
         .map(|c| {
             let token = c.ls_token();
             // With e-mail verification on, REGISTER needs an address — the
@@ -268,7 +278,7 @@ mod tests {
 
     #[test]
     fn bits_are_unique() {
-        let mut seen = 0u32;
+        let mut seen = 0u64;
         for cap in Cap::ALL {
             assert_eq!(seen & cap.bit(), 0, "duplicate bit for {}", cap.name());
             seen |= cap.bit();
@@ -287,7 +297,7 @@ mod tests {
 
     #[test]
     fn ls_line_includes_sasl_mechanisms() {
-        let line = ls_line(None, false);
+        let line = ls_line(None, false, |_| true);
         assert!(line.contains("sasl=PLAIN,EXTERNAL"));
         assert!(line.contains("server-time"));
         assert!(line.contains("echo-message"));
@@ -296,15 +306,15 @@ mod tests {
 
     #[test]
     fn ls_line_flags_email_required_when_verifying() {
-        assert!(!ls_line(None, false).contains("email-required"));
-        assert!(ls_line(None, true).contains(
+        assert!(!ls_line(None, false, |_| true).contains("email-required"));
+        assert!(ls_line(None, true, |_| true).contains(
             "draft/account-registration=before-connect,custom-account-name,email-required"
         ));
     }
 
     #[test]
     fn ls_line_appends_sts_token() {
-        let line = ls_line(Some("sts=port=6697"), false);
+        let line = ls_line(Some("sts=port=6697"), false, |_| true);
         assert!(line.ends_with("sts=port=6697"));
         // sts must not be REQable.
         assert_eq!(parse_req("sts"), ReqParse::Unknown);

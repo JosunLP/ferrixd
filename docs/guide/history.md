@@ -94,6 +94,37 @@ If you need long-term archival, scrape it from SQLite directly (schema in
 the [reference](/reference/chathistory#sqlite-schema)) — it's a normal
 database file, safe to read with WAL mode.
 
+## Searching history
+
+With persistence on, ferrixd also offers server-side full-text search
+through the [`soju.im/search`](https://codeberg.org/emersion/soju/src/branch/master/doc/ext/search.md)
+extension — supported by soju-aware clients, and easy to drive by hand:
+
+```
+CAP REQ :soju.im/search batch
+SEARCH text=borrow checker
+SEARCH in=#rust;from=alice;after=2026-11-01T00:00:00.000Z;limit=20
+```
+
+The attribute list uses message-tag syntax: `in` (a channel, or a nick for
+your conversation with them), `from` (sender nick), `after` / `before`
+(`server-time` timestamps), `text` (every word must occur; the last one also
+matches as a prefix) and `limit` (capped by `search_max_results`, default
+100). Results arrive oldest-first in a `soju.im/search` batch, rendered like
+history playback (`@time`, `@msgid`, `@account` as negotiated).
+
+A search only ever covers **the channels you are in right now and your own
+direct-message conversations** — the scope is applied inside the query, not
+afterwards — and membership events are never returned. Words are matched as
+quoted FTS5 terms, so search text can never be interpreted as query syntax.
+
+The index is an SQLite FTS5 table over the stored history, maintained by
+triggers, so redactions, pruning and channel renames keep it exact without
+extra work. A database from an earlier release is indexed once on first
+start. Because storage is write-behind, a message becomes searchable within
+moments of being sent rather than instantly. Disable search with
+`search = false` in `[persistence]`.
+
 ## Interaction with other features
 
 | Feature | Interaction |

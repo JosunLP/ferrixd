@@ -210,6 +210,8 @@ recv_rate = 10
 # [persistence]
 # path = "/var/lib/ferrixd/ferrixd.db"
 # load_limit = 5000               # recent messages to load into RAM at startup
+# search = true                   # full-text SEARCH (soju.im/search) over history
+# search_max_results = 100
 
 # --- Prometheus metrics endpoint (optional; bind to loopback) ---
 # [metrics]

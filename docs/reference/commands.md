@@ -78,6 +78,7 @@ Status-targeted messages are not recorded in the shared channel history.
 
 | Command | | Description |
 | --- | --- | --- |
+| `SEARCH <attrs>` | | full-text search over your channels and conversations (`soju.im/search`; needs `[persistence]`) — attributes `in`, `from`, `after`, `before`, `text`, `limit`; results in a `soju.im/search` batch — [guide](/guide/history#searching-history) |
 | `CHATHISTORY <sub> …` | | `LATEST` / `BEFORE` / `AFTER` / `AROUND` / `BETWEEN` / `TARGETS` — full grammar in the [CHATHISTORY reference](/reference/chathistory); with `draft/event-playback`, JOIN/PART/QUIT/NICK/KICK/TOPIC/MODE events are replayed too |
 | `METADATA <target> GET\|LIST\|SET\|CLEAR\|SUB\|UNSUB\|SUBS …` | | `draft/metadata-2` key-value store on users and channels; ≤ 20 keys, key ≤ 32 chars, value ≤ 300 chars; channel keys are op-gated (`FAIL METADATA KEY_NO_PERMISSION`). `SUB`/`UNSUB`/`SUBS` (770/771/772) manage key subscriptions — a subscriber gets a `METADATA` event whenever a visible user or channel changes that key |
 | `MARKREAD <target> [timestamp=…]` | | get or set your read marker (`draft/read-marker`); markers only move forward and sync to every connection of the same account |
@@ -135,6 +136,7 @@ cap, the same content falls back to a server `NOTICE`. Codes ferrixd emits:
 | `RENAME` | `NEED_MORE_PARAMS`, `CANNOT_RENAME`, `CHANNEL_NAME_IN_USE` |
 | `REGISTER` | `NEED_MORE_PARAMS`, `BAD_ACCOUNT_NAME`, `ACCOUNT_EXISTS`, `ALREADY_AUTHENTICATED`, `INVALID_EMAIL`, `TEMPORARILY_UNAVAILABLE`, `ACCOUNT_REQUIRED`, `INVALID_CHANNEL`, `CHANOPRIVSNEEDED`, `ALREADY_REGISTERED` |
 | `VERIFY` | `NEED_MORE_PARAMS`, `INVALID_CODE`, `TEMPORARILY_UNAVAILABLE` |
+| `SEARCH` | `NEED_MORE_PARAMS`, `INVALID_PARAMS`, `INTERNAL_ERROR` |
 | `ACCOUNT` | `NEED_MORE_PARAMS`, `UNKNOWN_SUBCOMMAND`, `ACCOUNT_REQUIRED`, `ACCOUNT_READONLY`, `NO_SUCH_ACCOUNT`, `INVALID_PASSWORD`, `WEAK_PASSWORD`, `NO_CERTIFICATE`, `INVALID_CERT`, `CERT_IN_USE`, `TOO_MANY_CERTS`, `NO_SUCH_CERT`, `INVALID_EMAIL`, `TEMPORARILY_UNAVAILABLE` |
 
 ## Services

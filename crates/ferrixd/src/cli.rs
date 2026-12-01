@@ -357,6 +357,16 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
         server.history.attach_persistence(sink);
         info!(path = %path, loaded = count, "history persistence enabled");
 
+        // Message search reads the same database through its own read-only
+        // connection (the writer thread created the FTS index above).
+        if persistence.search {
+            let index =
+                crate::search::SearchIndex::open(&persistence.path, persistence.search_max_results)
+                    .context("opening the search index")?;
+            server.attach_search(index);
+            info!(path = %path, "message search enabled");
+        }
+
         // Channel registrations share the database (separate connection/table).
         let (store, records) =
             crate::chanreg::ChanRegStore::open(&path).context("opening channel registrations")?;

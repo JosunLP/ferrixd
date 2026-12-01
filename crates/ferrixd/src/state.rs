@@ -344,6 +344,8 @@ pub struct Server {
     server_bans: Mutex<Vec<ServerBan>>,
     /// IP bans (D-Lines) matched against the source IP at connect time.
     ip_bans: Mutex<Vec<ServerBan>>,
+    /// The message-search index (`soju.im/search`), attached with persistence.
+    search: OnceLock<Arc<crate::search::SearchIndex>>,
     /// Self-registration policy (`[account_registration]`).
     pub registration: crate::verify::Registration,
     /// DNS blocklist checks (`[dnsbl]`).
@@ -477,6 +479,7 @@ impl Server {
             monitors: DashMap::new(),
             server_bans: Mutex::new(Vec::new()),
             ip_bans: Mutex::new(Vec::new()),
+            search: OnceLock::new(),
             registration: crate::verify::Registration::default(),
             dnsbl: crate::dnsbl::Dnsbl::default(),
             nicks: crate::nickhold::NickGuard::default(),
@@ -525,6 +528,26 @@ impl Server {
             ok |= host_ok & pass_ok;
         }
         ok
+    }
+
+    /// Attach the message-search index.
+    pub fn attach_search(&self, index: Arc<crate::search::SearchIndex>) {
+        let _ = self.search.set(index);
+    }
+
+    /// The message-search index, when search is enabled.
+    #[must_use]
+    pub fn search_index(&self) -> Option<&Arc<crate::search::SearchIndex>> {
+        self.search.get()
+    }
+
+    /// Whether this server offers `cap` (some depend on configuration).
+    #[must_use]
+    pub fn cap_available(&self, cap: crate::cap::Cap) -> bool {
+        match cap {
+            crate::cap::Cap::Search => self.search.get().is_some(),
+            _ => true,
+        }
     }
 
     /// Whether `ip` is the address of a trusted WEBIRC gateway (its users are
@@ -4645,7 +4668,7 @@ pub struct ClientEntry {
     pub id: u64,
     mailbox: Mailbox,
     /// Enabled IRCv3 capabilities, read lock-free on the broadcast hot path.
-    caps: AtomicU32,
+    caps: AtomicU64,
     /// Set when a send is dropped because the SendQ was full.
     overflow: AtomicBool,
     /// Notified when the connection must be torn down (SendQ overflow, KILL,
@@ -4671,7 +4694,7 @@ impl ClientEntry {
         let entry = Arc::new(Self {
             id,
             mailbox: tx,
-            caps: AtomicU32::new(0),
+            caps: AtomicU64::new(0),
             overflow: AtomicBool::new(false),
             kill: Notify::new(),
             kill_reason: Mutex::new(None),

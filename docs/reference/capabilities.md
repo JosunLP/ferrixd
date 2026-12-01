@@ -48,6 +48,7 @@ notes:
 | `draft/channel-rename` | draft | rename channels in place via `RENAME`; non-supporting members get a PART/JOIN resync |
 | `draft/pre-away` | draft | set `AWAY` before registration completes (bouncers, multi-connection clients) |
 | `draft/extended-isupport` | draft | receive `RPL_ISUPPORT` during CAP negotiation, before `RPL_WELCOME` |
+| `soju.im/search` | vendor | server-side full-text message search via `SEARCH` — [guide](/guide/history#searching-history). Offered only when `[persistence]` is configured with `search = true` (the default); otherwise neither advertised nor grantable |
 
 ## Server features that are not capabilities
 
