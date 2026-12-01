@@ -6,6 +6,7 @@
 
 pub mod account;
 pub mod acme;
+pub mod admin;
 pub mod bot;
 pub mod calls;
 pub mod cap;
@@ -33,6 +34,7 @@ pub mod metrics;
 pub mod netclient;
 pub mod nickhold;
 pub mod numeric;
+pub mod overrides;
 pub mod persist;
 pub mod plugin;
 pub mod pluginpkg;

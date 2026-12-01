@@ -11,10 +11,11 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anyhow::Result;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpListener;
 use tracing::debug;
 
@@ -46,6 +47,8 @@ pub struct Request {
     pub peer: SocketAddr,
     /// Whether the connection was TLS.
     pub secure: bool,
+    /// The raw bytes read so far (head and any body), for upgrades.
+    raw: Vec<u8>,
 }
 
 impl Request {
@@ -125,9 +128,10 @@ impl Response {
         }
     }
 
-    /// Add a header.
+    /// Set a header, replacing one of the same name.
     #[must_use]
     pub fn with(mut self, name: &str, value: &str) -> Self {
+        self.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
         self.headers.push((name.to_owned(), value.to_owned()));
         self
     }
@@ -176,6 +180,60 @@ fn reason(status: u16) -> &'static str {
 /// A boxed response future.
 pub type BoxFuture = Pin<Box<dyn Future<Output = Response> + Send>>;
 
+/// A byte stream a connection can be handed over as.
+pub trait IoStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> IoStream for T {}
+
+/// A connection taken over by [`Service::upgrade`]: the bytes already read
+/// (the request head) are replayed before the rest of the stream, so a
+/// protocol handler can parse the request itself.
+pub struct Upgraded {
+    prefix: Vec<u8>,
+    pos: usize,
+    inner: Box<dyn IoStream>,
+}
+
+impl std::fmt::Debug for Upgraded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Upgraded")
+            .field("prefix", &self.prefix.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl AsyncRead for Upgraded {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if self.pos < self.prefix.len() {
+            let n = buf.remaining().min(self.prefix.len() - self.pos);
+            let start = self.pos;
+            buf.put_slice(&self.prefix[start..start + n]);
+            self.pos += n;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Upgraded {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 /// An HTTP application.
 pub trait Service: Send + Sync + 'static {
     /// The largest body accepted for `method path` (0 = none), checked
@@ -183,6 +241,19 @@ pub trait Service: Send + Sync + 'static {
     fn body_limit(&self, method: &str, path: &str) -> usize;
     /// Handle one request.
     fn handle(self: Arc<Self>, request: Request) -> BoxFuture;
+    /// Whether this request switches protocols (e.g. a WebSocket upgrade)
+    /// and should be handed to [`Service::upgrade`] instead.
+    fn wants_upgrade(&self, _request: &Request) -> bool {
+        false
+    }
+    /// Take over the connection; the request head is replayed first.
+    fn upgrade(
+        self: Arc<Self>,
+        _request: Request,
+        _stream: Upgraded,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(async {})
+    }
 }
 
 /// Accept connections on `listener` forever, over TLS when `tls` is given.
@@ -225,11 +296,20 @@ pub async fn serve<S: Service>(
 /// Serve one request on an established stream (also the test entry point).
 pub async fn connection<St, S>(mut stream: St, peer: SocketAddr, secure: bool, service: Arc<S>)
 where
-    St: AsyncRead + AsyncWrite + Unpin,
+    St: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     S: Service,
 {
     let mut head_only = false;
     let response = match read_request(&mut stream, peer, secure, &*service).await {
+        Ok(mut request) if service.wants_upgrade(&request) => {
+            let upgraded = Upgraded {
+                prefix: std::mem::take(&mut request.raw),
+                pos: 0,
+                inner: Box::new(stream),
+            };
+            service.upgrade(request, upgraded).await;
+            return;
+        }
         Ok(request) => {
             head_only = request.method == "HEAD";
             service.handle(request).await
@@ -312,6 +392,7 @@ where
         body: Vec::new(),
         peer,
         secure,
+        raw: Vec::new(),
     };
 
     if request
@@ -357,8 +438,77 @@ where
                 .map_err(|_| None)?;
         }
         request.body = body;
+    } else {
+        request.raw = buf;
     }
     Ok(request)
+}
+
+/// The content type for a file extension.
+#[must_use]
+pub fn content_type(path: &str) -> &'static str {
+    let ext = path
+        .rsplit_once('.')
+        .map_or("", |(_, e)| e)
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" | "map" => "application/json",
+        "webmanifest" => "application/manifest+json",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "ico" => "image/x-icon",
+        "webp" => "image/webp",
+        "woff2" => "font/woff2",
+        "txt" => "text/plain; charset=utf-8",
+        "wasm" => "application/wasm",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Serve a file below `root` for the URL path `url_path` (`/` →
+/// `index`). Paths that do not name a file with an extension fall back to
+/// `fallback` (single-page apps). `None` when nothing matches. Traversal
+/// (`..`, backslashes, NUL, hidden files) is refused.
+pub async fn static_file(
+    root: &std::path::Path,
+    url_path: &str,
+    index: &str,
+    fallback: Option<&str>,
+) -> Option<Response> {
+    let decoded = percent_decode(url_path)?;
+    let relative = decoded.trim_start_matches('/');
+    let relative = if relative.is_empty() { index } else { relative };
+    if relative.contains(['\\', '\0'])
+        || relative
+            .split('/')
+            .any(|seg| seg.is_empty() || seg.starts_with('.'))
+    {
+        return None;
+    }
+    let (name, body) = match tokio::fs::read(root.join(relative)).await {
+        Ok(body) => (relative.to_owned(), body),
+        Err(_) => {
+            let last = relative.rsplit('/').next().unwrap_or_default();
+            let fallback = fallback.filter(|_| !last.contains('.'))?;
+            (
+                fallback.to_owned(),
+                tokio::fs::read(root.join(fallback)).await.ok()?,
+            )
+        }
+    };
+    let cache = if name.starts_with("assets/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+    Some(
+        Response::new(200, content_type(&name), body)
+            .with("Cache-Control", cache)
+            .with("X-Content-Type-Options", "nosniff"),
+    )
 }
 
 /// Percent-decode a URL component (`+` is left alone). `None` on invalid
@@ -462,6 +612,35 @@ mod tests {
 
         let junk = roundtrip(b"GARBAGE\r\n\r\n").await;
         assert!(junk.starts_with("HTTP/1.1 400"), "{junk}");
+    }
+
+    #[tokio::test]
+    async fn static_files_refuse_traversal() {
+        let dir = std::env::temp_dir().join(format!("ferrixd-static-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        std::fs::write(dir.join("index.html"), "<p>hi").unwrap();
+        std::fs::write(dir.join("assets/app.js"), "x").unwrap();
+        let get = |p: &'static str| {
+            let dir = dir.clone();
+            async move { static_file(&dir, p, "index.html", Some("index.html")).await }
+        };
+        assert_eq!(get("/").await.unwrap().body, b"<p>hi");
+        let js = get("/assets/app.js").await.unwrap();
+        assert!(
+            js.headers
+                .iter()
+                .any(|(k, v)| k == "Cache-Control" && v.contains("immutable"))
+        );
+        assert_eq!(
+            get("/channel/foo").await.unwrap().body,
+            b"<p>hi",
+            "SPA fallback"
+        );
+        assert!(get("/missing.js").await.is_none());
+        assert!(get("/../etc/passwd").await.is_none());
+        assert!(get("/%2e%2e/etc/passwd").await.is_none());
+        assert!(get("/.git/config").await.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -22,6 +22,15 @@ impl Session {
             self.fail("REGISTER", "NEED_MORE_PARAMS", &[], "Not enough parameters");
             return;
         };
+        if !self.server.registration_open() {
+            self.fail(
+                "REGISTER",
+                "TEMPORARILY_UNAVAILABLE",
+                &[account],
+                "Account registration is closed",
+            );
+            return;
+        }
         if self.account().is_some() {
             self.fail(
                 "REGISTER",

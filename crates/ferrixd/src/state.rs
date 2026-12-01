@@ -366,6 +366,13 @@ pub struct Server {
     pub keys: crate::e2ee::KeyDirectory,
     /// File uploads (`[filehost]`), set at startup when enabled.
     pub filehost: std::sync::OnceLock<Arc<crate::filehost::FileHost>>,
+    /// Runtime setting overrides and where they persist.
+    overrides: RwLock<crate::overrides::Overrides>,
+    overrides_path: RwLock<Option<PathBuf>>,
+    /// The config-file values of the switchable settings.
+    toggle_base: RwLock<crate::overrides::Base>,
+    /// Whether self-registration (`REGISTER`) is open.
+    registration_open: AtomicBool,
     /// `[multiclient] rejoin`: folded account → channels it was in.
     account_channels: DashMap<String, Vec<String>>,
     /// Nick holds and account nick reservation (`[nicks]`).
@@ -512,6 +519,10 @@ impl Server {
             calls: crate::calls::Calls::default(),
             keys: crate::e2ee::KeyDirectory::default(),
             filehost: std::sync::OnceLock::new(),
+            overrides: RwLock::new(crate::overrides::Overrides::default()),
+            overrides_path: RwLock::new(None),
+            toggle_base: RwLock::new(crate::overrides::Base::default()),
+            registration_open: AtomicBool::new(true),
             account_channels: DashMap::new(),
             nicks: crate::nickhold::NickGuard::default(),
             services: crate::service::ServiceRegistry::default(),
@@ -748,6 +759,88 @@ impl Server {
             }
         }
         self.propagate_away(user.id, message);
+    }
+
+    /// Re-apply the switchable settings: override, else config value.
+    fn apply_toggles(&self) {
+        let base = *self.toggle_base.read();
+        let ov = self.overrides.read().clone();
+        let mut calls = self.calls.config();
+        calls.enabled = ov.calls.unwrap_or(base.calls);
+        self.calls.set_config(calls);
+        let mut keys = self.keys.config();
+        keys.enabled = ov.e2ee.unwrap_or(base.e2ee);
+        self.keys.set_config(keys);
+        self.multiclient.write().enabled = ov.multiclient.unwrap_or(base.multiclient);
+        self.registration_open.store(
+            ov.registration.unwrap_or(base.registration),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Whether self-registration is open (the `registration` setting).
+    #[must_use]
+    pub fn registration_open(&self) -> bool {
+        self.registration_open.load(Ordering::Relaxed)
+    }
+
+    /// Load persisted overrides from `path` and keep saving there.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message for an unreadable or malformed file.
+    pub fn load_overrides(&self, path: PathBuf) -> Result<(), String> {
+        *self.overrides.write() = crate::overrides::Overrides::load(&path)?;
+        *self.overrides_path.write() = Some(path);
+        self.apply_toggles();
+        Ok(())
+    }
+
+    /// The switchable settings with their effective values.
+    #[must_use]
+    pub fn settings(&self) -> serde_json::Value {
+        let base = *self.toggle_base.read();
+        let ov = self.overrides.read().clone();
+        serde_json::Value::Array(
+            crate::overrides::SETTINGS
+                .iter()
+                .map(|(key, description)| {
+                    let default = base.get(key).unwrap_or(false);
+                    let overridden = ov.get(key);
+                    serde_json::json!({
+                        "key": key,
+                        "description": description,
+                        "value": overridden.unwrap_or(default),
+                        "default": default,
+                        "overridden": overridden.is_some(),
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    /// Change a switchable setting (`on`, `off` or `default`), apply it and
+    /// persist the overrides.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message for an unknown key or value, or a failed save.
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<serde_json::Value, String> {
+        let parsed = crate::overrides::parse_value(value)
+            .ok_or_else(|| format!("invalid value {value:?}; use on, off or default"))?;
+        {
+            let mut ov = self.overrides.write();
+            let slot = ov
+                .slot(key)
+                .ok_or_else(|| format!("unknown setting {key:?}"))?;
+            *slot = parsed;
+        }
+        self.apply_toggles();
+        if let Some(path) = self.overrides_path.read().clone() {
+            self.overrides.read().save(&path)?;
+        }
+        tracing::info!(event = "settings.changed", %key, %value, "runtime setting changed");
+        Ok(self.settings())
     }
 
     /// Persist and announce a key-directory change (`None` = removed).
@@ -3063,6 +3156,13 @@ impl Server {
         self.registration
             .set_config(config.account_registration.clone());
         *self.link_configs.write() = config.links.clone();
+        *self.toggle_base.write() = crate::overrides::Base {
+            registration: true,
+            calls: config.calls.enabled,
+            e2ee: config.e2ee.enabled,
+            multiclient: config.multiclient.enabled,
+        };
+        self.apply_toggles();
 
         // Self-registered accounts survive a REHASH: re-apply the persisted set
         // on top of the config seed (config-defined names win on collision).

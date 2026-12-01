@@ -1,9 +1,12 @@
-//! The `[web]` HTTP(S) application: file uploads (`soju.im/FILEHOST`) and
-//! downloads. See [`crate::httpd`] for the server and [`crate::filehost`]
-//! for storage and policy.
+//! The `[web]` HTTP(S) application: the first-party web client, IRC over
+//! WebSocket, and file uploads (`soju.im/FILEHOST`). See [`crate::httpd`]
+//! for the server and [`crate::filehost`] for storage and policy.
 //!
 //! | Route | |
 //! | --- | --- |
+//! | `GET /irc` (`Upgrade: websocket`) | IRC over WebSocket (`[web] irc`) |
+//! | `GET /config.json` | what the web client needs to know about this server |
+//! | `GET /…` | the web client's files from `[web] root` (`[web] client`) |
 //! | `POST /upload` | upload (HTTP Basic auth with account credentials) → `201` + `Location` |
 //! | `HEAD`/`OPTIONS /upload` | discovery: `Accept-Post` lists the accepted types |
 //! | `GET`/`HEAD /files/<id>[/<name>]` | download |
@@ -15,12 +18,18 @@
 
 use std::collections::VecDeque;
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine;
 use dashmap::DashMap;
 
-use crate::httpd::{BoxFuture, Request, Response, Service};
+use serde_json::json;
+
+use crate::config::WebConfig;
+use crate::connection::ConnContext;
+use crate::httpd::{BoxFuture, Request, Response, Service, Upgraded};
 use crate::state::Server;
 
 /// Failed logins one IP may make per window before it is refused.
@@ -28,21 +37,75 @@ const AUTH_FAILURES: usize = 10;
 /// The failed-login window.
 const AUTH_WINDOW_MS: u64 = 10 * 60 * 1000;
 
+/// Time allowed for the WebSocket handshake.
+const WS_HANDSHAKE: Duration = Duration::from_secs(15);
+
 /// The web application.
 #[derive(Debug)]
 pub struct WebService {
     server: Arc<Server>,
+    ctx: ConnContext,
+    config: WebConfig,
     failures: DashMap<IpAddr, VecDeque<u64>>,
 }
 
 impl WebService {
-    /// Build the application over `server`.
+    /// Build the application for the connection context `ctx`.
     #[must_use]
-    pub fn new(server: Arc<Server>) -> Arc<Self> {
+    pub fn new(ctx: ConnContext, config: WebConfig) -> Arc<Self> {
         Arc::new(Self {
-            server,
+            server: ctx.server.clone(),
+            ctx,
+            config,
             failures: DashMap::new(),
         })
+    }
+
+    /// `/config.json`: discovery for the web client.
+    fn client_config(&self) -> Response {
+        let info = &self.server.info;
+        Response::json(
+            200,
+            &json!({
+                "network": info.network,
+                "server": info.name,
+                "version": info.version,
+                "websocket_path": self.config.irc.then_some("/irc"),
+                "filehost": self.server.filehost.get().map(|h| h.upload_url()),
+                "registration": self.server.registration_open(),
+                "calls": self.server.cap_available(crate::cap::Cap::Calls),
+                "e2ee": self.server.cap_available(crate::cap::Cap::E2ee),
+            }),
+        )
+        .with("Cache-Control", "no-cache")
+    }
+
+    async fn client_file(&self, path: &str) -> Response {
+        let root = PathBuf::from(&self.config.root);
+        match crate::httpd::static_file(&root, path, "index.html", Some("index.html")).await {
+            Some(response) => {
+                let html = response
+                    .headers
+                    .iter()
+                    .any(|(_, v)| v.starts_with("text/html"));
+                if html {
+                    response
+                        .with(
+                            "Content-Security-Policy",
+                            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+                             connect-src 'self' wss: ws: https:; img-src 'self' data: blob: https:; \
+                             media-src 'self' blob: https:; worker-src 'self'; manifest-src 'self'; \
+                             frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+                        )
+                        .with("X-Frame-Options", "DENY")
+                        .with("Referrer-Policy", "no-referrer")
+                        .with("Permissions-Policy", "camera=(self), microphone=(self), geolocation=()")
+                } else {
+                    response
+                }
+            }
+            None => Response::text(404, "not found"),
+        }
     }
 
     fn locked_out(&self, ip: IpAddr) -> bool {
@@ -110,6 +173,8 @@ impl WebService {
             ("GET" | "HEAD", ["files", id] | ["files", id, _]) => self.download(id).await,
             ("DELETE", ["files", id]) => self.delete(&request, id).await,
             (_, ["files", ..]) => Response::text(405, "method not allowed"),
+            ("GET" | "HEAD", ["config.json"]) => self.client_config(),
+            ("GET" | "HEAD", _) if self.config.client => self.client_file(&path).await,
             _ => Response::text(404, "not found"),
         }
     }
@@ -208,6 +273,41 @@ impl Service for WebService {
 
     fn handle(self: Arc<Self>, request: Request) -> BoxFuture {
         Box::pin(self.route(request))
+    }
+
+    fn wants_upgrade(&self, request: &Request) -> bool {
+        self.config.irc
+            && request.method == "GET"
+            && request.path == "/irc"
+            && request
+                .header("upgrade")
+                .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+    }
+
+    fn upgrade(
+        self: Arc<Self>,
+        request: Request,
+        stream: Upgraded,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        Box::pin(async move {
+            let peer = request.peer;
+            let ws = match tokio::time::timeout(
+                WS_HANDSHAKE,
+                crate::websocket::accept(stream, self.ctx.max_line),
+            )
+            .await
+            {
+                Ok(Ok(ws)) => ws,
+                _ => {
+                    tracing::debug!(%peer, "web: WebSocket handshake failed");
+                    return;
+                }
+            };
+            use tracing::Instrument;
+            crate::connection::serve(ws, peer, self.ctx.clone(), None, request.secure)
+                .instrument(tracing::info_span!("conn", %peer))
+                .await;
+        })
     }
 }
 

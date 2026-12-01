@@ -62,6 +62,9 @@ pub struct Config {
     /// The built-in HTTP(S) server (file uploads, web client).
     #[serde(default)]
     pub web: Option<WebConfig>,
+    /// The admin dashboard and HTTP API.
+    #[serde(default)]
+    pub admin: Option<AdminConfig>,
     /// File uploads (`soju.im/FILEHOST`), served by `[web]`.
     #[serde(default)]
     pub filehost: FilehostConfig,
@@ -368,6 +371,45 @@ pub struct WebConfig {
     /// for upload links and `FILEHOST`. Defaults to `https://<server name>:<port>`.
     #[serde(default)]
     pub public_url: Option<String>,
+    /// Accept IRC over WebSocket at `/irc` on this port.
+    #[serde(default = "default_true_cfg")]
+    pub irc: bool,
+    /// Serve the first-party web client from `root`.
+    #[serde(default)]
+    pub client: bool,
+    /// Directory holding the built web client (and admin dashboard).
+    #[serde(default = "default_web_root")]
+    pub root: String,
+}
+
+fn default_web_root() -> String {
+    "/usr/share/ferrixd/web".to_owned()
+}
+
+/// The admin dashboard and its HTTP API (`[admin]`), see [`crate::admin`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminConfig {
+    /// Address to listen on; must be loopback unless `tls` is on.
+    pub bind: SocketAddr,
+    /// Serve HTTPS with the `[tls]` certificate.
+    #[serde(default)]
+    pub tls: bool,
+    /// Directory holding the built dashboard (`admin.html`); defaults to
+    /// `[web] root`, else `/usr/share/ferrixd/web`.
+    #[serde(default)]
+    pub root: Option<String>,
+    /// Session lifetime.
+    #[serde(default = "default_admin_session")]
+    pub session_secs: u64,
+    /// JSON file persisting settings changed at runtime (survive restarts
+    /// and REHASH); without it changes last until the next restart.
+    #[serde(default)]
+    pub overrides: Option<String>,
+}
+
+fn default_admin_session() -> u64 {
+    8 * 3600
 }
 
 impl WebConfig {
@@ -1342,6 +1384,15 @@ impl Config {
                     "web.public_url {url} must be an http(s) URL"
                 )));
             }
+        }
+        if let Some(admin) = &self.admin
+            && !admin.tls
+            && !admin.bind.ip().is_loopback()
+        {
+            return Err(ConfigError::Invalid(format!(
+                "admin.bind {} must be a loopback address unless admin.tls = true",
+                admin.bind
+            )));
         }
         if self.filehost.enabled {
             if self.web.is_none() {

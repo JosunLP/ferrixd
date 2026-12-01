@@ -33,6 +33,11 @@ const MAX_REQUEST: usize = 64 * 1024;
 /// One-line help per command, also the `help` output.
 pub const COMMANDS: &[(&str, &str)] = &[
     ("status", "server summary"),
+    ("settings", "runtime switches and their values"),
+    (
+        "set <setting> <on|off|default>",
+        "change a runtime switch (persisted with [admin] overrides)",
+    ),
     ("rehash", "reload the configuration file"),
     ("reload-certs", "reload the TLS certificate and key"),
     ("log-level [filter]", "show or change the log filter"),
@@ -157,6 +162,11 @@ pub async fn execute(
             .map(|(usage, what)| json!({"command": usage, "description": what}))
             .collect::<Vec<_>>())),
         "status" => Ok(status(server)),
+        "settings" => Ok(server.settings()),
+        "set" => server.set_setting(
+            arg(args, 0, "set <setting> <on|off|default>")?,
+            arg(args, 1, "set <setting> <on|off|default>")?,
+        ),
         "rehash" => server.rehash().map(|()| json!({"rehashed": true})),
         "reload-certs" => server
             .reload_tls_material()

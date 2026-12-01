@@ -1,0 +1,264 @@
+//! The admin dashboard backend (`[admin]`): a small authenticated JSON API
+//! over [`crate::control::execute`] plus the dashboard's static files.
+//!
+//! - Login with IRC operator credentials (`[[operators]]`) at
+//!   `POST /api/login`; the session lives in an `HttpOnly`,
+//!   `SameSite=Strict` cookie (`Secure` with TLS). Five failed logins per IP
+//!   within 15 minutes lock that IP out for the rest of the window.
+//! - Every state-changing request must carry `X-Ferrixd-Admin: 1`: a custom
+//!   header cannot be sent cross-site without a CORS preflight, which this
+//!   API never grants — together with `SameSite=Strict` that rules out CSRF.
+//! - The listener is loopback-only unless `tls = true`.
+//!
+//! | Route | |
+//! | --- | --- |
+//! | `POST /api/login` `{"name","password"}` | start a session |
+//! | `POST /api/logout` | end it |
+//! | `GET /api/session` | who is logged in |
+//! | `GET /api/overview` | status, settings, per-command latency |
+//! | `POST /api/control` `{"cmd","args":[…]}` | any `ferrixd ctl` operation |
+
+use std::collections::VecDeque;
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use dashmap::DashMap;
+use serde_json::{Value, json};
+use tracing::{info, warn};
+
+use crate::httpd::{BoxFuture, Request, Response, Service};
+use crate::state::Server;
+
+/// Failed logins one IP may make per window.
+const LOGIN_FAILURES: usize = 5;
+/// The failed-login window.
+const LOGIN_WINDOW_MS: u64 = 15 * 60 * 1000;
+/// The session cookie.
+const COOKIE: &str = "ferrixd_admin";
+/// Largest accepted API body.
+const MAX_BODY: usize = 64 * 1024;
+
+#[derive(Debug, Clone)]
+struct AdminSession {
+    name: String,
+    expires_ms: u64,
+}
+
+/// The admin application.
+#[derive(Debug)]
+pub struct AdminService {
+    server: Arc<Server>,
+    root: PathBuf,
+    secure: bool,
+    session_ms: u64,
+    sessions: DashMap<String, AdminSession>,
+    failures: DashMap<IpAddr, VecDeque<u64>>,
+}
+
+impl AdminService {
+    /// Build the application.
+    #[must_use]
+    pub fn new(server: Arc<Server>, root: PathBuf, secure: bool, session_secs: u64) -> Arc<Self> {
+        Arc::new(Self {
+            server,
+            root,
+            secure,
+            session_ms: session_secs.max(60) * 1000,
+            sessions: DashMap::new(),
+            failures: DashMap::new(),
+        })
+    }
+
+    fn locked_out(&self, ip: IpAddr) -> bool {
+        let now = crate::state::now_millis();
+        self.failures.get_mut(&ip).is_some_and(|mut w| {
+            while w
+                .front()
+                .is_some_and(|&t| now.saturating_sub(t) >= LOGIN_WINDOW_MS)
+            {
+                w.pop_front();
+            }
+            w.len() >= LOGIN_FAILURES
+        })
+    }
+
+    /// The session behind the request's cookie.
+    fn session(&self, request: &Request) -> Option<AdminSession> {
+        let token = request.cookie(COOKIE)?;
+        let now = crate::state::now_millis();
+        let session = self.sessions.get(token)?.clone();
+        if session.expires_ms <= now {
+            self.sessions.remove(token);
+            return None;
+        }
+        Some(session)
+    }
+
+    fn cookie(&self, token: &str, max_age_secs: u64) -> String {
+        format!(
+            "{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age_secs}{}",
+            if self.secure { "; Secure" } else { "" }
+        )
+    }
+
+    async fn route(self: Arc<Self>, request: Request) -> Response {
+        let response = if request.path.starts_with("/api/") {
+            self.api(request).await
+        } else if matches!(request.method.as_str(), "GET" | "HEAD") {
+            let path = if request.path == "/" {
+                "/admin.html"
+            } else {
+                request.path.as_str()
+            };
+            crate::httpd::static_file(&self.root, path, "admin.html", Some("admin.html"))
+                .await
+                .unwrap_or_else(|| Response::text(404, "not found"))
+        } else {
+            Response::text(405, "method not allowed")
+        };
+        security_headers(response)
+    }
+
+    async fn api(&self, request: Request) -> Response {
+        let state_changing = request.method != "GET" && request.method != "HEAD";
+        if state_changing && request.header("x-ferrixd-admin") != Some("1") {
+            return Response::json(403, &json!({"error": "missing X-Ferrixd-Admin header"}));
+        }
+        if request.path == "/api/login" && request.method == "POST" {
+            return self.login(&request);
+        }
+        let Some(session) = self.session(&request) else {
+            return Response::json(401, &json!({"error": "not logged in"}));
+        };
+        match (request.method.as_str(), request.path.as_str()) {
+            ("POST", "/api/logout") => {
+                if let Some(token) = request.cookie(COOKIE) {
+                    self.sessions.remove(token);
+                }
+                Response::json(200, &json!({"ok": true})).with("Set-Cookie", &self.cookie("", 0))
+            }
+            ("GET", "/api/session") => Response::json(200, &json!({"name": session.name})),
+            ("GET", "/api/overview") => Response::json(200, &self.overview()),
+            ("POST", "/api/control") => self.control(&request, &session).await,
+            _ => Response::json(404, &json!({"error": "no such endpoint"})),
+        }
+    }
+
+    fn login(&self, request: &Request) -> Response {
+        let ip = request.peer.ip();
+        if self.locked_out(ip) {
+            return Response::json(429, &json!({"error": "too many failed logins, try later"}));
+        }
+        let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+        let (Some(name), Some(password)) = (body["name"].as_str(), body["password"].as_str())
+        else {
+            return Response::json(400, &json!({"error": "name and password required"}));
+        };
+        if self.server.opers.verify_password(name, password).is_err() {
+            self.failures
+                .entry(ip)
+                .or_default()
+                .push_back(crate::state::now_millis());
+            warn!(event = "admin.login_failed", peer = %request.peer, %name, "failed admin login");
+            return Response::json(401, &json!({"error": "invalid credentials"}));
+        }
+        let now = crate::state::now_millis();
+        self.sessions.retain(|_, s| s.expires_ms > now);
+        let Some(token) = random_token() else {
+            return Response::json(503, &json!({"error": "no entropy for a session token"}));
+        };
+        self.sessions.insert(
+            token.clone(),
+            AdminSession {
+                name: name.to_owned(),
+                expires_ms: now + self.session_ms,
+            },
+        );
+        info!(event = "admin.login", peer = %request.peer, %name, "admin logged in");
+        Response::json(200, &json!({"name": name}))
+            .with("Set-Cookie", &self.cookie(&token, self.session_ms / 1000))
+    }
+
+    fn overview(&self) -> Value {
+        let commands: Vec<Value> = self
+            .server
+            .metrics
+            .commands
+            .summary()
+            .into_iter()
+            .take(25)
+            .map(|(command, count, mean_us)| json!({"command": command, "count": count, "mean_us": mean_us}))
+            .collect();
+        json!({
+            "status": crate::control::status(&self.server),
+            "settings": self.server.settings(),
+            "commands": commands,
+            "time_ms": crate::state::now_millis(),
+        })
+    }
+
+    async fn control(&self, request: &Request, session: &AdminSession) -> Response {
+        let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+        let Some(cmd) = body["cmd"].as_str() else {
+            return Response::json(400, &json!({"error": "cmd required"}));
+        };
+        // Destructive process-level operations stay on the local control
+        // socket, where file permissions guard them.
+        if matches!(cmd, "drain" | "backup") {
+            return Response::json(
+                403,
+                &json!({"error": format!("{cmd} is only available through `ferrixd ctl`")}),
+            );
+        }
+        let args: Vec<String> = body["args"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        info!(event = "admin.command", admin = %session.name, %cmd, "admin dashboard command");
+        match crate::control::execute(&self.server, cmd, &args, crate::control::Options::default())
+            .await
+        {
+            Ok(data) => Response::json(200, &json!({"ok": true, "data": data})),
+            Err(error) => Response::json(200, &json!({"ok": false, "error": error})),
+        }
+    }
+}
+
+impl Service for AdminService {
+    fn body_limit(&self, method: &str, path: &str) -> usize {
+        if method == "POST" && path.starts_with("/api/") {
+            MAX_BODY
+        } else {
+            0
+        }
+    }
+
+    fn handle(self: Arc<Self>, request: Request) -> BoxFuture {
+        Box::pin(self.route(request))
+    }
+}
+
+fn security_headers(response: Response) -> Response {
+    response
+        .with(
+            "Content-Security-Policy",
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
+             frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+        )
+        .with("X-Frame-Options", "DENY")
+        .with("Referrer-Policy", "no-referrer")
+        .with("X-Content-Type-Options", "nosniff")
+        .with("Cache-Control", "no-store")
+}
+
+/// A 256-bit session token; `None` without entropy (fail closed).
+fn random_token() -> Option<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).ok()?;
+    Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}

@@ -598,11 +598,44 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
             .await
             .with_context(|| format!("binding web listener on {addr}"))?;
         let web_tls = web.tls.then(|| shared_tls.clone());
-        let service = crate::web::WebService::new(params.server.clone());
+        let service = crate::web::WebService::new(params.clone(), web.clone());
         info!(%addr, tls = web.tls, "web endpoint listening");
         tokio::spawn(async move {
             if let Err(err) = crate::httpd::serve(web_listener, web_tls, service).await {
                 error!(%err, "web listener exited with error");
+            }
+        });
+    }
+
+    // Optional admin dashboard + API (loopback unless TLS).
+    if let Some(admin) = &config.admin {
+        if let Some(path) = &admin.overrides {
+            params
+                .server
+                .load_overrides(std::path::PathBuf::from(path))
+                .map_err(anyhow::Error::msg)
+                .context("loading runtime overrides")?;
+        }
+        let root = admin
+            .root
+            .clone()
+            .or_else(|| config.web.as_ref().map(|w| w.root.clone()))
+            .unwrap_or_else(|| "/usr/share/ferrixd/web".to_owned());
+        let addr = admin.bind;
+        let admin_listener = TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("binding admin listener on {addr}"))?;
+        let admin_tls = admin.tls.then(|| shared_tls.clone());
+        let service = crate::admin::AdminService::new(
+            params.server.clone(),
+            std::path::PathBuf::from(root),
+            admin.tls,
+            admin.session_secs,
+        );
+        info!(%addr, tls = admin.tls, "admin dashboard listening");
+        tokio::spawn(async move {
+            if let Err(err) = crate::httpd::serve(admin_listener, admin_tls, service).await {
+                error!(%err, "admin listener exited with error");
             }
         });
     }
@@ -1325,6 +1358,10 @@ fn print_summary(config: &Config, style: &Style) {
             value.push_str(&format!(" · uploads → {storage}"));
         }
         banner_row(style, "web", &value);
+    }
+    if let Some(admin) = &config.admin {
+        let scheme = if admin.tls { "https" } else { "http" };
+        banner_row(style, "admin", &format!("{scheme}://{}/", admin.bind));
     }
 
     match &config.persistence {

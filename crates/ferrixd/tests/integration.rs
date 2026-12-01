@@ -2198,11 +2198,16 @@ struct WsTestClient<S> {
 
 impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> WsTestClient<S> {
     /// Perform the client handshake and assert the server's `Sec-WebSocket-Accept`.
-    async fn connect(mut io: S, subprotocol: &str) -> Self {
+    async fn connect(io: S, subprotocol: &str) -> Self {
+        Self::connect_path(io, "/", subprotocol).await
+    }
+
+    /// [`Self::connect`] to a given request path.
+    async fn connect_path(mut io: S, path: &str, subprotocol: &str) -> Self {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         // "dGhlIHNhbXBsZSBub25jZQ==" → RFC 6455's worked-example accept value.
         let request = format!(
-            "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n\
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n\
              Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
              Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: {subprotocol}\r\n\r\n"
         );
@@ -3514,7 +3519,17 @@ async fn filehost_uploads_over_http() {
     tokio::spawn(ferrixd::httpd::serve(
         listener,
         None,
-        ferrixd::web::WebService::new(ctx.server.clone()),
+        ferrixd::web::WebService::new(
+            ctx.clone(),
+            ferrixd::config::WebConfig {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                tls: false,
+                public_url: None,
+                irc: true,
+                client: false,
+                root: String::new(),
+            },
+        ),
     ));
 
     // The upload URL is advertised in ISUPPORT.
@@ -3641,4 +3656,215 @@ async fn filehost_uploads_over_http() {
         .unwrap();
     assert_eq!(gone.status, 404);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn web_port_serves_irc_over_websocket_and_the_client() {
+    use ferrixd::netclient::{Limits, request};
+    let ctx = test_context();
+    let root = std::env::temp_dir().join(format!("ferrixd-it-webroot-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("index.html"),
+        "<!doctype html><title>ferrix</title>",
+    )
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(ferrixd::httpd::serve(
+        listener,
+        None,
+        ferrixd::web::WebService::new(
+            ctx.clone(),
+            ferrixd::config::WebConfig {
+                bind: addr,
+                tls: false,
+                public_url: None,
+                irc: true,
+                client: true,
+                root: root.display().to_string(),
+            },
+        ),
+    ));
+    let base = format!("http://{addr}");
+
+    let page = request(
+        "GET",
+        &format!("{base}/channels/rust"),
+        &[],
+        None,
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(page.status, 200);
+    assert!(String::from_utf8_lossy(&page.body).contains("<title>ferrix"));
+    assert!(
+        page.header("content-security-policy")
+            .unwrap()
+            .contains("frame-ancestors 'none'")
+    );
+    let config = request(
+        "GET",
+        &format!("{base}/config.json"),
+        &[],
+        None,
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    let config: serde_json::Value = serde_json::from_slice(&config.body).unwrap();
+    assert_eq!(config["network"], "TestNet");
+    assert_eq!(config["websocket_path"], "/irc");
+
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut ws = WsTestClient::connect_path(tcp, "/irc", "text.ircv3.net").await;
+    ws.send_line("NICK webby").await;
+    ws.send_line("USER webby 0 * :Web").await;
+    let mut welcomed = false;
+    for _ in 0..50 {
+        let (_, payload) = tokio::time::timeout(Duration::from_secs(3), ws.recv_frame())
+            .await
+            .unwrap();
+        if String::from_utf8_lossy(&payload).contains(" 001 webby ") {
+            welcomed = true;
+            break;
+        }
+    }
+    assert!(welcomed, "IRC over the web port");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn admin_api_requires_an_operator_session() {
+    use ferrixd::netclient::{Limits, request};
+    let ctx = test_context_with_oper("root", "s3cret");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(ferrixd::httpd::serve(
+        listener,
+        None,
+        ferrixd::admin::AdminService::new(ctx.server.clone(), std::env::temp_dir(), false, 3600),
+    ));
+    let csrf = ("X-Ferrixd-Admin", "1");
+    let json = ("Content-Type", "application/json");
+
+    let anon = request(
+        "GET",
+        &format!("{base}/api/overview"),
+        &[],
+        None,
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(anon.status, 401);
+    let no_header = request(
+        "POST",
+        &format!("{base}/api/login"),
+        &[json],
+        Some(br#"{"name":"root","password":"s3cret"}"#),
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(no_header.status, 403, "CSRF header required");
+    let wrong = request(
+        "POST",
+        &format!("{base}/api/login"),
+        &[json, csrf],
+        Some(br#"{"name":"root","password":"nope"}"#),
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(wrong.status, 401);
+
+    let ok = request(
+        "POST",
+        &format!("{base}/api/login"),
+        &[json, csrf],
+        Some(br#"{"name":"root","password":"s3cret"}"#),
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok.status, 200);
+    let set_cookie = ok.header("set-cookie").unwrap().to_owned();
+    assert!(
+        set_cookie.contains("HttpOnly") && set_cookie.contains("SameSite=Strict"),
+        "{set_cookie}"
+    );
+    let cookie = set_cookie.split(';').next().unwrap().to_owned();
+    let cookie = ("Cookie", cookie.as_str());
+
+    let overview = request(
+        "GET",
+        &format!("{base}/api/overview"),
+        &[cookie],
+        None,
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(overview.status, 200);
+    let overview: serde_json::Value = serde_json::from_slice(&overview.body).unwrap();
+    assert_eq!(overview["status"]["network"], "TestNet");
+    assert!(
+        overview["settings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["key"] == "registration")
+    );
+
+    // Close registration through the control API; REGISTER is refused.
+    let set = request(
+        "POST",
+        &format!("{base}/api/control"),
+        &[cookie, csrf, json],
+        Some(br#"{"cmd":"set","args":["registration","off"]}"#),
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    let set: serde_json::Value = serde_json::from_slice(&set.body).unwrap();
+    assert_eq!(set["ok"], true, "{set}");
+    assert!(!ctx.server.registration_open());
+    let mut c = Conn::spawn(ctx.clone(), 9999);
+    c.register_caps("newbie", "standard-replies").await;
+    c.send("REGISTER newbie * hunter2hunter2").await;
+    c.expect("FAIL REGISTER TEMPORARILY_UNAVAILABLE").await;
+
+    let drain = request(
+        "POST",
+        &format!("{base}/api/control"),
+        &[cookie, csrf, json],
+        Some(br#"{"cmd":"drain"}"#),
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(drain.status, 403, "process-level ops stay on the socket");
+
+    let out = request(
+        "POST",
+        &format!("{base}/api/logout"),
+        &[cookie, csrf],
+        None,
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.status, 200);
+    let after = request(
+        "GET",
+        &format!("{base}/api/session"),
+        &[cookie],
+        None,
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(after.status, 401);
 }

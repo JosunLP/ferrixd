@@ -76,6 +76,23 @@ pub struct CommandMetrics {
 }
 
 impl CommandMetrics {
+    /// Per-command totals for dashboards: `(command, count, mean µs)`,
+    /// busiest first.
+    #[must_use]
+    pub fn summary(&self) -> Vec<(&'static str, u64, u64)> {
+        let mut rows: Vec<(&'static str, u64, u64)> = self
+            .per_command
+            .iter()
+            .map(|e| {
+                let count = e.count.load(Ordering::Relaxed);
+                let sum = e.sum_us.load(Ordering::Relaxed);
+                (*e.key(), count, sum.checked_div(count).unwrap_or(0))
+            })
+            .collect();
+        rows.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        rows
+    }
+
     /// Record that handling `command` took `micros` microseconds.
     pub fn observe(&self, command: &'static str, micros: u64) {
         // The common (warm) path is a shard read lock; only the first sighting
