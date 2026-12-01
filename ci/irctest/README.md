@@ -1,0 +1,24 @@
+# irctest in CI
+
+The `irctest` job in `.github/workflows/ci.yml` runs the
+[irctest](https://github.com/progval/irctest) conformance suite
+(`not implementation-specific and not deprecated`) against a release build.
+
+- `ferrixd.py` — the irctest controller (copied into
+  `irctest/controllers/` by the job; to be upstreamed).
+- `expected-failures.txt` — the accepted failures; new failures fail CI.
+- `compare.py` — compares the JUnit report with that list and writes the
+  job summary.
+
+Run it locally:
+
+```sh
+cargo build --release -p ferrixd
+git clone https://github.com/progval/irctest && cd irctest
+pip install -r requirements.txt
+cp ../ferrixd/ci/irctest/ferrixd.py irctest/controllers/ferrixd.py
+FERRIXD_BIN=../ferrixd/target/release/ferrixd \
+  pytest --controller irctest.controllers.ferrixd \
+  -m 'not implementation-specific and not deprecated' --junitxml=irctest.xml
+python3 ../ferrixd/ci/irctest/compare.py irctest.xml
+```

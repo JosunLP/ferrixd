@@ -115,6 +115,51 @@ jobs:
         working-directory: web
         run: npm run build
 
+  # The irctest conformance suite (progval/irctest) against a release build.
+  # Fails on failures not in ci/irctest/expected-failures.txt; see
+  # ci/irctest/README.md.
+  irctest:
+    name: irctest conformance
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: progval/irctest
+          path: irctest
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Build ferrixd
+        run: cargo build --release -p ferrixd
+      - name: Install irctest
+        working-directory: irctest
+        run: |
+          pip install -r requirements.txt
+          cp ../ci/irctest/ferrixd.py irctest/controllers/ferrixd.py
+      - name: Run irctest
+        working-directory: irctest
+        env:
+          FERRIXD_BIN: ${{ github.workspace }}/target/release/ferrixd
+        run: |
+          pytest --controller irctest.controllers.ferrixd \
+            -m 'not implementation-specific and not deprecated' \
+            --junitxml=irctest.xml -q -p no:cacheprovider || true
+      - name: Compare with the expected failures
+        working-directory: irctest
+        run: python3 ../ci/irctest/compare.py irctest.xml
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: irctest-report
+          path: |
+            irctest/irctest.xml
+            irctest/failures.txt
+
   supply-chain:
     name: cargo-deny
     runs-on: ubuntu-latest

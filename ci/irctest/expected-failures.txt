@@ -1,0 +1,8 @@
+# irctest tests that are known to fail against ferrixd, one test id per line
+# (`<classname>::<name>` as in the JUnit report). The CI job fails on any
+# failure not listed here, and reports listed tests that pass again.
+#
+# The first CI run records the current failures (artifact `irctest-report`,
+# failures.txt). Review them, paste the accepted ones here, and remove the
+# next line to start enforcing.
+# baseline: pending
