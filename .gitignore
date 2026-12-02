@@ -29,3 +29,7 @@
 
 /web/node_modules
 /web/dist
+
+# Python bytecode (irctest controller, helper scripts)
+__pycache__/
+*.pyc
