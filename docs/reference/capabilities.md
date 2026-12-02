@@ -1,8 +1,9 @@
 # IRCv3 Capabilities
 
-ferrixd advertises **29 capabilities** in `CAP LS 302` (plus `sts` when a
-policy is configured), implemented against the
-[IRCv3 specifications](https://ircv3.net/ircv3.html). Negotiation
+ferrixd advertises **29 capabilities** in `CAP LS 302`, plus `sts` when a
+policy is configured, and `soju.im/search`, `ferrix.chat/calls` and
+`ferrix.chat/e2ee` when those features are enabled. They are implemented
+against the [IRCv3 specifications](https://ircv3.net/ircv3.html). Negotiation
 notes:
 
 - `CAP REQ` is **all-or-nothing**: if any requested token is unknown, the
@@ -41,13 +42,16 @@ notes:
 | `draft/chathistory` | draft | server-side history replay — [reference](/reference/chathistory) |
 | `draft/metadata-2` | draft | key-value metadata on users and channels via `METADATA`, incl. `SUB`/`UNSUB`/`SUBS` subscriptions and push notifications when a subscribed key changes |
 | `draft/multiline` | draft | multi-line messages in a batch; the cap's value carries the limits (`max-bytes=4096,max-lines=100`), which are enforced (`FAIL BATCH MULTILINE_MAX_LINES/MULTILINE_MAX_BYTES`). Capable recipients receive a real batch; everyone else gets the lines as individual messages (the spec's fallback) |
-| `draft/account-registration` | draft | account self-registration via `REGISTER` |
+| `draft/account-registration` | draft | account self-registration via `REGISTER` / `VERIFY`; value `before-connect,custom-account-name`, plus `email-required` when `[account_registration] verification` is on |
 | `draft/read-marker` | draft | per-account read markers via `MARKREAD`, synced across a user's connections |
 | `draft/event-playback` | draft | `CHATHISTORY` also replays JOIN/PART/QUIT/NICK/KICK/TOPIC/MODE events |
 | `draft/message-redaction` | draft | delete sent messages from history via `REDACT` (author or channel op), federated over S2S |
 | `draft/channel-rename` | draft | rename channels in place via `RENAME`; non-supporting members get a PART/JOIN resync |
 | `draft/pre-away` | draft | set `AWAY` before registration completes (bouncers, multi-connection clients) |
 | `draft/extended-isupport` | draft | receive `RPL_ISUPPORT` during CAP negotiation, before `RPL_WELCOME` |
+| `soju.im/search` | vendor | server-side full-text message search via `SEARCH` — [guide](/guide/history#searching-history). Offered only when `[persistence]` is configured with `search = true` (the default); otherwise neither advertised nor grantable |
+| `ferrix.chat/calls` | vendor | 1:1 call signalling over `TAGMSG` plus `CALL ICE` for STUN/TURN — [guide](/guide/calls-e2ee#calls). Offered only with `[calls] enabled = true` |
+| `ferrix.chat/e2ee` | vendor (experimental) | end-to-end encryption key directory via `KEYS` — [guide](/guide/calls-e2ee#end-to-end-encryption-key-directory). Offered only with `[e2ee] enabled = true` |
 
 ## Server features that are not capabilities
 
@@ -56,6 +60,7 @@ rather than `CAP`, so clients never `REQ` them:
 
 | Feature | Advertised as | Notes |
 | --- | --- | --- |
+| File uploads | `ISUPPORT soju.im/FILEHOST=<url>` | the HTTPS upload endpoint when `[filehost]` is enabled — [guide](/guide/uploads) |
 | Bot mode | `ISUPPORT BOT=B`, umode `+B` | a user sets `MODE <nick> +B` to declare itself a bot; shown in `WHOIS` (`RPL_WHOISBOT`, 335), the `WHO` flags, and a bare `@bot` message tag on its messages (for `message-tags` clients). Synced across S2S links |
 | UTF8ONLY | `ISUPPORT UTF8ONLY` | the wire protocol is UTF-8-validated at parse time, so non-UTF-8 content is never relayed |
 | Network icon | `ISUPPORT draft/ICON=<url>` | set via `[server].icon`; a URL (ideally HTTPS, square) to the network's icon, with an optional `{size}` template |
@@ -86,8 +91,40 @@ for.
 
 ## Compatibility
 
-Draft capabilities (`draft/` prefix) track their specifications; when a
-draft is ratified, ferrixd will advertise the ratified name (and, per
-`cap-notify`, connected clients learn about it live). Clients that
-negotiate nothing get a well-behaved RFC 1459 server — every modern
-capability-negotiated behavior is opt-in via CAP.
+Clients that negotiate nothing get a well-behaved RFC 1459 server — every
+modern capability-negotiated behavior is opt-in via CAP.
+
+### Draft specifications and ratification
+
+Draft capabilities, ISUPPORT tokens and tags (`draft/` prefix) follow their
+upstream specifications and are excluded from the stability promise. They
+are tracked systematically:
+
+- [`ci/ircv3-drafts.toml`](https://github.com/JosunLP/ferrixd/blob/main/ci/ircv3-drafts.toml)
+  lists every draft ferrixd implements with its spec file in
+  [ircv3-specifications](https://github.com/ircv3/ircv3-specifications) and
+  the upstream commit it was last checked against. A unit test fails when a
+  `draft/` capability is added without an entry.
+- A weekly workflow (`spec-watch`) compares each pin with upstream and opens
+  — or refreshes — one tracking issue when a spec changed, moved, or no
+  longer uses its `draft/` name (a likely ratification).
+
+When a draft is **ratified**:
+
+1. The ratified name is added to `cap::RATIFIED`. For an **alias window of
+   one minor release** ferrixd advertises both names in `CAP LS`, accepts
+   either in `CAP REQ` (the `ACK` echoes the name you asked for) and lists
+   both in `CAP LIST`. Clients can switch at their own pace.
+2. The changelog announces the new name and the release that drops the
+   alias; the next minor release advertises only the ratified name.
+3. Server-to-server frames never carry capability names, so mixed-version
+   networks are unaffected.
+
+### Live capability changes
+
+Capabilities can appear or disappear while you are connected — a runtime
+switch (`ferrixd ctl set calls on`, the admin dashboard) or a `REHASH` that
+enables or disables a feature. Connections that negotiated `cap-notify`
+(implied by `CAP LS 302`) receive `CAP <nick> NEW :<caps>` and
+`CAP <nick> DEL :<caps>`; a deleted capability is switched off for every
+connection that had it.

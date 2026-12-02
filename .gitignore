@@ -2,6 +2,8 @@
 /target
 /fuzz/target
 /loadtest/target
+/examples/plugins/*/target
+/examples/plugins/*/Cargo.lock
 
 # Fuzzing state
 /fuzz/corpus
@@ -24,3 +26,10 @@
 /docs/node_modules
 /docs/.vitepress/cache
 /docs/.vitepress/dist
+
+/web/node_modules
+/web/dist
+
+# Python bytecode (irctest controller, helper scripts)
+__pycache__/
+*.pyc

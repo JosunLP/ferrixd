@@ -47,9 +47,14 @@ non-negotiable:
 - **Unit tests** live beside their modules; **integration tests** drive
   real connections (including TLS) against an in-process server.
 - **Conformance**: capabilities are implemented against the IRCv3 spec
-  text. Running the [irctest](https://github.com/progval/irctest) suite
-  against a local build is a useful external check, but it is not (yet)
-  wired into CI.
+  text, and CI runs the [irctest](https://github.com/progval/irctest)
+  suite (`not implementation-specific and not deprecated`) against a
+  release build with ferrixd's controller (`ci/irctest/ferrixd.py`). New
+  failures beyond `ci/irctest/expected-failures.txt` fail the job; see
+  `ci/irctest/README.md` to run it locally.
+- **Spec drift**: `ci/ircv3-drafts.toml` pins every implemented draft spec;
+  the weekly `spec-watch` workflow reports upstream changes and likely
+  ratifications ([policy](/reference/capabilities#draft-specifications-and-ratification)).
 - **Fuzzing** the protocol parser (nightly toolchain):
 
   ```sh

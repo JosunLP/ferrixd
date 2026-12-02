@@ -4,6 +4,196 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] — 2026-12-02
+
+The biggest release since 1.0: a first-party web client and admin
+dashboard, file uploads, calls, an E2EE key directory, multiclient
+sessions, built-in ACME, a control socket, message search, account
+self-service, Plugin ABI v4 and the remaining RFC 2811/2812 surface.
+Every new feature is **off by default**; an existing 1.3 configuration,
+database and network keep working unchanged (new S2S frames are optional
+and ignored by older peers).
+
+### Added
+
+**Clients and the web**
+
+- **Web client** ([guide](https://josunlp.github.io/ferrixd/guide/web-client))
+  — a self-hostable TypeScript/bQuery client served by the new `[web]`
+  listener (`client = true`), also released as `ferrixd-web.tar.gz` and
+  bundled in the container image. Guest, SASL (SCRAM-SHA-256 with PLAIN
+  fallback) or in-client registration with e-mail verification; channels,
+  DMs, members, history with infinite scroll, read markers synced across
+  devices, multiline, replies, reactions, typing, redaction, uploads and
+  voice messages with inline previews. Mobile-first, installable PWA,
+  light/dark, English/German, accessibility-audited in CI. (#37)
+- **One HTTPS port** for the web: `[web]` serves the client, IRC over
+  WebSocket at `/irc` and uploads, with the IRC listeners' certificate.
+- **File uploads** via `soju.im/FILEHOST` (`[filehost]`): authenticated
+  uploads to a local directory or any S3-compatible store (AWS SigV4),
+  MIME allow-list, size limit, per-account quota and hourly rate,
+  retention, Ogg/Opus voice-message duration cap, safe downloads
+  (`nosniff`, sandboxing CSP). (#47)
+- **Message search** with `soju.im/search` over an SQLite FTS5 index,
+  scoped in SQL to the caller's channels and DMs. (#48)
+- **1:1 call signalling** (`ferrix.chat/calls`, `[calls]`): WebRTC offers
+  and answers over `TAGMSG` client tags, policed by the server (1:1 only,
+  only the two parties may signal on a call id, account requirement, offer
+  rate limit, maximum duration), and `CALL ICE`
+  with short-lived coturn REST TURN credentials. (#49)
+- **E2EE key directory** (`ferrix.chat/e2ee`, experimental, `[e2ee]`):
+  a blind Signal/OMEMO-style prekey broker (`KEYS PUBLISH|PREKEYS|DEVICES|
+  FETCH|REMOVE`), persisted and synced over S2S; ciphertext never enters
+  the search index. (#50)
+- **Multiclient / always-on** (`[multiclient]`): several connections per
+  account share one user; optional always-on presence with auto-away and
+  channel rejoin on login. (#40)
+
+**Accounts**
+
+- **Self-service** with `ACCOUNT PASSWORD|CERT|EMAIL|INFO|DROP` (DROP
+  erases registrations, read markers and authored DMs) and operator
+  `ACCOUNT SET`. Self-registered accounts are now network state, synced
+  with the new `SACCT`/`SACCTDEL` S2S frames. (#39)
+- **E-mail verification** for `REGISTER` (`verification = "smtp" |
+  "command"`, `VERIFY <account> <code>`), with a built-in SMTP client,
+  hashed single-use codes and per-IP registration limits. (#38)
+- **Nick protection** (`[nicks]`): RFC 2811 nick delay after netsplits and
+  ping timeouts (`SNICKHOLD` hint over S2S) and account nick reservation
+  with a grace period. (#41)
+
+**Operations**
+
+- **Admin dashboard** (`[admin]`, loopback unless TLS): operator login,
+  live stats, busiest commands, runtime switches, and management of users,
+  channels, accounts, bans, links and plugins. HttpOnly/SameSite=Strict
+  sessions, login lockout, CSRF-proof API. (#45)
+- **Control socket and `ferrixd ctl`** (`[control]`): status, rehash,
+  reload-certs, log level, kill, links, accounts, channels, bans, online
+  **backup** and graceful **drain** for rolling upgrades; Unix socket
+  (0600) or token-protected loopback TCP. (#44)
+- **Runtime switches**: `ferrixd ctl settings` / `set <key> on|off|default`
+  for registration, calls, E2EE and multiclient; they override the file
+  across `REHASH` and persist to `[admin] overrides`. Account registration
+  can now be closed.
+- **Automatic TLS**: certificate files are reloaded when they change
+  (`reload_interval_secs`), and built-in **ACME** (`[tls.acme]`, HTTP-01)
+  obtains and renews certificates itself; new
+  `ferrixd_tls_cert_not_after_seconds` metric. (#46)
+- **JSON logs** (`--log-format json`, `[logging]`) with stable `event`
+  fields for log shippers; OPER and REHASH outcomes are now logged. (#43)
+- **DNSBL checks** at connect (`[dnsbl]`): parallel lookups with timeouts,
+  reject/mark/ban actions, caching, per-zone metrics. (#42)
+
+**Protocol**
+
+- **RFC 2811 channels**: `&` server-local and `+` modeless channels
+  (`server.chantypes`), and the `+p` private, `+q` quiet and `+a`
+  anonymous modes. (#52)
+- **RFC 2812 commands**: `SERVICE`/`SERVLIST`/`SQUERY` with `[[services]]`
+  (network-wide via the new `SVC`/`SVCQUIT` frames), `TRACE`, `RESTART`
+  (graceful re-exec); `SUMMON`/`USERS` answer 445/446. (#53)
+- **Live capability changes**: runtime switches and `REHASH` send
+  `CAP NEW`/`CAP DEL` to `cap-notify` connections.
+- **Draft spec tracking**: `ci/ircv3-drafts.toml` pins every implemented
+  IRCv3 draft; a weekly workflow reports upstream changes and likely
+  ratifications, and ratified names get a documented alias window in which
+  both names are advertised and accepted. (#34)
+
+**Plugins — ABI v4**
+
+- **Packages**: a TOML manifest (sidecar or embedded) with version, ABI,
+  capabilities, config defaults and checksum, checked against the grants
+  at load (`on_missing_grants = "refuse" | "degrade"`); `ferrixd plugin
+  inspect`. Bare `.wasm` modules load as before. (#36)
+- **Network grants** `gline`, `connect`, `squit` with their own budget,
+  an audit trail (log, metric, operator notice) and live revocation;
+  grants are re-applied to running plugins on `REHASH`. (#35)
+- **HTTP and bots**: an allowlisted async `http` grant and `bot`
+  pseudo-clients, used by the new `examples/plugins/llm-assistant` — an
+  assistant answering mentions through any OpenAI-compatible API. (#51)
+
+**Quality**
+
+- CI runs the **irctest** conformance suite with ferrixd's controller
+  against an expected-failures baseline (#54), builds and tests the web
+  client, builds the example plugin for wasm32, and checks the MSRV on
+  exactly the advertised toolchain.
+
+### Changed
+
+- **MSRV is now Rust 1.95** (it was advertised as 1.90 but `parking_lot`
+  0.13 already required 1.95).
+- All dependencies refreshed to their latest releases; new: `webpki-roots`
+  (compiled-in Mozilla roots for the outbound SMTP/ACME/S3/HTTP clients),
+  `ring` (already in the tree via rustls) and `serde_json`. The docs
+  toolchain pins a patched Vite.
+- The capability set grew past 32 entries; capabilities that depend on
+  configuration (search, calls, E2EE) are only advertised — and only
+  grantable — when enabled.
+- Container images expose port 8443 for the optional web listener.
+- `[server] description` (default: the network name) is shown in `LINKS`
+  and `WHOIS` (which showed the version) and sent to linked servers.
+- Replies use the ratified IRCv3 `+reply` client tag (the web client and
+  plugin bots send it together with `+draft/reply` for older clients, and
+  read either). All tracked IRCv3 drafts are pinned to their current
+  upstream revision.
+- The irctest conformance job now actually runs ferrixd (the controller
+  bound the cleartext port on `0.0.0.0`, which ferrixd rightly refused) with
+  WebSocket, built-in services, multiclient and libfaketime support — and
+  ferrixd passes the whole default selection with no expected failures
+  (only `ServicesLinksTestCase`, which needs an external services server,
+  is deselected).
+- **Direct-message history is filed by identity**: a logged-in user's
+  conversations belong to its account, a guest's to its nick. Registering
+  (or logging in to) an account named like a former guest no longer
+  reveals that guest's private messages — and, conversely, DM history from
+  1.3 that was filed under a logged-in user's nick is not shown to that
+  account any more.
+- Client tag data is capped at the IRCv3 client limit of 4094 bytes
+  (`[limits] max_tag_bytes`, was 8191); longer input is refused with
+  `417 ERR_INPUTTOOLONG`.
+
+### Fixed
+
+IRC conformance (found with irctest):
+
+- `LUSERS` counted connections still registering as users and reported the
+  current count as the maximum.
+- `PING` without a token, `USER` with an empty username or realname and an
+  empty `PRIVMSG` were accepted; over-long lines and tags were silently
+  dropped (now `417`); non-UTF-8 input was dropped silently (now
+  `FAIL <cmd> INVALID_UTF8`, as `UTF8ONLY` promises); command tokens with
+  digits or `_` got no `421`.
+- `+k`/`+l` accepted invalid keys and limits (now `696
+  ERR_INVALIDMODEPARAM`); `CAP LS` without `302` listed capability values.
+- Joining while away did not tell `away-notify` members; `TAGMSG` had no
+  `msgid`; relayed messages could exceed the 512-byte frame.
+- SASL: a line over 400 bytes, bad base64 and an oversized payload got the
+  wrong numerics.
+- `draft/multiline`: the msgid, time, label and client tags belong on the
+  batch start; fallback recipients get the batch msgid on their first line
+  and no blank lines; the concat tag is `draft/multiline-concat` (no client
+  prefix) and is refused on a blank line.
+- `draft/read-marker`: every `JOIN` (and a multiclient attach) is followed
+  by the channel's `MARKREAD`; a marker set on one device reaches the
+  user's other devices.
+- `CHATHISTORY BETWEEN` backwards returned the wrong end of the range;
+  `CHATHISTORY TARGETS` was not batched, newest-first, limited before
+  filtering, and listed targets whose latest message was outside the
+  window; `TOPIC` changes in event playback did not match their live
+  msgid; `TAGMSG`s with `+draft/persist` or reactions are now kept in
+  history (replayed with `draft/event-playback`).
+- `REGISTER` could claim a name another user is using as their nick; it is
+  now refused like an existing account. `[account_registration]
+  before_connect` can turn pre-connection registration off.
+- Commands that exist only in `FAIL`-based IRCv3 specs (`REGISTER`,
+  `VERIFY`, client `BATCH`, `REDACT`, `MARKREAD`, `CHATHISTORY`, `RENAME`,
+  `METADATA`, `SEARCH`) always answer errors with `FAIL`.
+
+- `REGISTER` was refused before connection registration even though the
+  capability advertised `before-connect`.
+
 ## [1.3.1] — 2026-11-17
 
 Maintenance release: dependency, toolchain and container refresh. No
@@ -253,6 +443,7 @@ daemon is the product, the crates are its implementation.
 - Bounded SendQ, token-bucket rate limits, per-IP connection throttling, ping
   timeouts, K/D/G-lines, and HMAC host cloaking.
 
+[1.4.0]: https://github.com/josunlp/ferrixd/releases/tag/v1.4.0
 [1.3.1]: https://github.com/josunlp/ferrixd/releases/tag/v1.3.1
 [1.3.0]: https://github.com/josunlp/ferrixd/releases/tag/v1.3.0
 [1.2.0]: https://github.com/josunlp/ferrixd/releases/tag/v1.2.0

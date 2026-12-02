@@ -44,10 +44,12 @@ fn test_context() -> ConnContext {
         name: "irc.test".to_owned(),
         sid: "42T".to_owned(),
         network: "TestNet".to_owned(),
+        description: "test server".into(),
         icon: None,
         version: "ferrixd-test".to_owned(),
         created: "2026-07-08 00:00:00 UTC".to_owned(),
         casemapping: CaseMapping::Ascii,
+        chantypes: "#&+".to_owned(),
         motd: Vec::new(),
         history_len: 500,
         history_max_targets: 50_000,
@@ -99,8 +101,13 @@ impl Conn {
 
     /// Like [`Conn::spawn`], with an explicit TLS-secured flag (sts tests).
     fn spawn_with(ctx: ConnContext, port: u16, secure: bool) -> Self {
+        Self::spawn_from(ctx, &format!("127.0.0.1:{port}"), secure)
+    }
+
+    /// Like [`Conn::spawn`], from an arbitrary source address.
+    fn spawn_from(ctx: ConnContext, peer: &str, secure: bool) -> Self {
         let (client, server) = tokio::io::duplex(64 * 1024);
-        let peer = format!("127.0.0.1:{port}").parse().unwrap();
+        let peer = peer.parse().unwrap();
         let task = tokio::spawn(ferrixd::connection::serve(server, peer, ctx, None, secure));
         let (rd, writer) = tokio::io::split(client);
         Self {
@@ -117,6 +124,13 @@ impl Conn {
 
     async fn expect(&mut self, needle: &str) -> String {
         read_until(&mut self.reader, needle).await
+    }
+
+    /// Round-trip a PING and return everything received before its PONG —
+    /// lets a test assert that something was *not* delivered.
+    async fn sync(&mut self) -> String {
+        self.send("PING :sync-barrier").await;
+        self.expect("sync-barrier").await
     }
 
     /// Complete registration and wait for the welcome numeric.
@@ -273,6 +287,8 @@ async fn tls_registration_end_to_end() {
         key: None,
         self_signed_dev: true,
         dev_hostnames: vec!["localhost".to_owned()],
+        reload_interval_secs: 0,
+        acme: None,
     })
     .expect("server TLS config");
     // run_tls takes the hot-swappable holder (REHASH cert rotation).
@@ -814,7 +830,8 @@ async fn isupport_advertises_expanded_tokens() {
     let isupport = a.expect("NETWORK=").await;
     for token in [
         "MODES=",
-        "CHANLIMIT=#:",
+        "CHANLIMIT=#&+:",
+        "CHANTYPES=#&+",
         "UTF8ONLY",
         "CHATHISTORY=",
         "SAFELIST",
@@ -861,10 +878,12 @@ async fn channel_limit_is_enforced() {
         name: "irc.test".to_owned(),
         sid: "42T".to_owned(),
         network: "TestNet".to_owned(),
+        description: "test server".into(),
         icon: None,
         version: "ferrixd-test".to_owned(),
         created: "c".to_owned(),
         casemapping: CaseMapping::Ascii,
+        chantypes: "#&+".to_owned(),
         motd: Vec::new(),
         history_len: 500,
         history_max_targets: 50_000,
@@ -1163,6 +1182,44 @@ async fn direct_message_history_is_recorded() {
     b.send("CHATHISTORY LATEST alice * 10").await;
     let hist = b.expect("BATCH -").await;
     assert!(hist.contains("hey bob"), "DM missing from history: {hist}");
+}
+
+#[tokio::test]
+async fn dm_history_is_filed_by_identity_not_nick() {
+    // A guest named "carol" chats with alice; later someone logs in to the
+    // account "carol". The account must not see the guest's conversation.
+    let ctx = test_context_with_account("carol", "pw");
+    let mut a = Conn::spawn(ctx.clone(), 9703);
+    let mut guest = Conn::spawn(ctx.clone(), 9704);
+    a.register("alice").await;
+    guest.register("carol").await;
+    guest.send("PRIVMSG alice :guest secret").await;
+    a.expect("guest secret").await;
+    guest.send("QUIT").await;
+    guest.expect("ERROR").await;
+
+    let mut owner = Conn::spawn(ctx.clone(), 9705);
+    sasl_register(&mut owner, "carol", "pw", "carol").await;
+    owner
+        .send("CAP REQ :batch draft/chathistory message-tags server-time")
+        .await;
+    owner.expect("ACK").await;
+    owner.send("CHATHISTORY LATEST alice * 10").await;
+    let hist = owner.expect("BATCH -").await;
+    assert!(
+        !hist.contains("guest secret"),
+        "the account saw a guest's DMs: {hist}"
+    );
+    // alice, who took part, still has the conversation (under the guest).
+    a.send("CAP REQ :batch draft/chathistory message-tags server-time")
+        .await;
+    a.expect("ACK").await;
+    owner.send("PRIVMSG alice :hello as the account").await;
+    a.expect("hello as the account").await;
+    a.send("CHATHISTORY LATEST carol * 10").await;
+    let hist = a.expect("BATCH -").await;
+    assert!(hist.contains("hello as the account"), "{hist}");
+    assert!(!hist.contains("guest secret"), "{hist}");
 }
 
 #[tokio::test]
@@ -1478,12 +1535,13 @@ async fn statusmsg_reaches_only_prefixed_members() {
 #[tokio::test]
 async fn sts_is_advertised_per_connection_security() {
     let mut ctx = test_context();
-    let info = Arc::get_mut(&mut ctx.server).expect("fresh server");
-    info.info.sts = Some(ferrixd::config::StsConfig {
+    let mut info = ctx.server.info.clone();
+    info.sts = Some(ferrixd::config::StsConfig {
         port: 6697,
         duration: 300,
         preload: true,
     });
+    ctx.server = Server::new(info);
 
     // A plaintext connection is told the TLS port to upgrade to.
     let mut plain = Conn::spawn(ctx.clone(), 9911);
@@ -1940,10 +1998,12 @@ fn test_context_with_icon(icon: &str) -> ConnContext {
         name: "irc.test".to_owned(),
         sid: "42T".to_owned(),
         network: "TestNet".to_owned(),
+        description: "test server".into(),
         icon: Some(icon.to_owned()),
         version: "ferrixd-test".to_owned(),
         created: "2026-07-08 00:00:00 UTC".to_owned(),
         casemapping: CaseMapping::Ascii,
+        chantypes: "#&+".to_owned(),
         motd: Vec::new(),
         history_len: 500,
         history_max_targets: 50_000,
@@ -2179,11 +2239,16 @@ struct WsTestClient<S> {
 
 impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> WsTestClient<S> {
     /// Perform the client handshake and assert the server's `Sec-WebSocket-Accept`.
-    async fn connect(mut io: S, subprotocol: &str) -> Self {
+    async fn connect(io: S, subprotocol: &str) -> Self {
+        Self::connect_path(io, "/", subprotocol).await
+    }
+
+    /// [`Self::connect`] to a given request path.
+    async fn connect_path(mut io: S, path: &str, subprotocol: &str) -> Self {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         // "dGhlIHNhbXBsZSBub25jZQ==" → RFC 6455's worked-example accept value.
         let request = format!(
-            "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n\
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n\
              Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
              Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: {subprotocol}\r\n\r\n"
         );
@@ -2370,4 +2435,1550 @@ mod danger {
             .with_custom_certificate_verifier(Arc::new(AcceptAny(provider)))
             .with_no_client_auth()
     }
+}
+
+// ---------------------------------------------------------------------------
+// RFC 2811 channel types and modes (#52)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn local_and_modeless_channels_follow_rfc2811() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 9900);
+    a.register("alice").await;
+
+    // `&` channels are ordinary channels locally: the creator is opped.
+    a.send("JOIN &ops").await;
+    let names = a.expect("366").await;
+    assert!(names.contains("@alice"), "creator not opped: {names}");
+
+    // `+` channels have no operators and accept no mode changes.
+    a.send("JOIN +lobby").await;
+    let names = a.expect("366").await;
+    assert!(names.contains(" :alice"), "modeless NAMES: {names}");
+    assert!(!names.contains("@alice"), "modeless channel opped: {names}");
+    a.send("MODE +lobby +m").await;
+    let reply = a.expect("477").await;
+    assert!(reply.contains("doesn't support modes"), "{reply}");
+    a.send("MODE +lobby").await;
+    let modes = a.expect("324").await;
+    assert!(modes.contains("+lobby +t"), "modeless modes: {modes}");
+    // ... so nobody can change its topic.
+    a.send("TOPIC +lobby :hello").await;
+    a.expect("482").await;
+}
+
+#[tokio::test]
+async fn chantypes_config_limits_accepted_prefixes() {
+    let mut ctx = test_context();
+    // Rebuild the server with only `#` channels enabled.
+    let mut info = ctx.server.info.clone();
+    info.chantypes = "#".to_owned();
+    ctx.server = Server::new(info);
+    let mut a = Conn::spawn(ctx, 9901);
+    let welcome = a.register("alice").await;
+    let _ = welcome;
+    let isupport = a.expect("NETWORK=").await;
+    assert!(isupport.contains("CHANTYPES=# "), "{isupport}");
+    a.send("JOIN &local").await;
+    a.expect("403").await;
+    a.send("JOIN +modeless").await;
+    a.expect("403").await;
+}
+
+#[tokio::test]
+async fn quiet_channels_hide_membership_and_need_an_oper() {
+    let ctx = test_context_with_oper("root", "pw");
+    let mut a = Conn::spawn(ctx.clone(), 9902);
+    a.register("alice").await;
+    a.send("JOIN #q").await;
+    a.expect("366").await;
+    // A channel operator who is not an IRC operator cannot set +q.
+    a.send("MODE #q +q").await;
+    a.expect("482").await;
+    a.send("OPER root pw").await;
+    a.expect("381").await;
+    a.send("MODE #q +q").await;
+    a.expect("MODE #q +q").await;
+
+    let mut b = Conn::spawn(ctx.clone(), 9903);
+    b.register("bob").await;
+    b.send("JOIN #q").await;
+    let names = b.expect("366").await;
+    assert!(!names.contains("alice"), "quiet NAMES leaked: {names}");
+    b.send("PART #q").await;
+    b.expect("PART #q").await;
+    let seen = a.sync().await;
+    assert!(!seen.contains("bob"), "quiet channel leaked bob: {seen}");
+}
+
+#[tokio::test]
+async fn anonymous_mode_is_local_only_and_masks_members() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 9904);
+    a.register_caps("alice", "message-tags").await;
+    a.send("JOIN #net").await;
+    a.expect("366").await;
+    a.send("MODE #net +a").await;
+    a.expect("472").await;
+
+    a.send("JOIN &anon").await;
+    a.expect("366").await;
+    a.send("MODE &anon +a").await;
+    a.expect("MODE &anon +a").await;
+
+    let mut b = Conn::spawn(ctx.clone(), 9905);
+    b.register("bob").await;
+    b.send("JOIN &anon").await;
+    let names = b.expect("366").await;
+    assert!(!names.contains("alice"), "anonymous NAMES leaked: {names}");
+    let join = a.expect("JOIN &anon").await;
+    assert!(
+        join.contains(":anonymous!anonymous@anonymous. JOIN &anon"),
+        "{join}"
+    );
+    b.send("PRIVMSG &anon :who am i").await;
+    let msg = a.expect("who am i").await;
+    assert!(
+        msg.contains(":anonymous!anonymous@anonymous. PRIVMSG &anon :who am i"),
+        "{msg}"
+    );
+    assert!(!msg.contains("bob"), "{msg}");
+    // Typing notices and reactions are anonymous too.
+    b.send("CAP REQ :message-tags").await;
+    b.expect("ACK").await;
+    b.send("@+typing=active TAGMSG &anon").await;
+    let typing = a.expect("TAGMSG &anon").await;
+    assert!(
+        typing.contains(":anonymous!anonymous@anonymous. TAGMSG &anon"),
+        "TAGMSG leaked the sender: {typing}"
+    );
+    // A mode change names neither the operator nor the member.
+    a.send("MODE &anon +v bob").await;
+    a.expect("MODE &anon +v").await;
+    let mode = b.expect("MODE &anon").await;
+    assert!(
+        mode.contains(":anonymous!anonymous@anonymous. MODE &anon +v anonymous"),
+        "MODE leaked: {mode}"
+    );
+    // Nobody may pose as the anonymous identity.
+    b.send("NICK Anonymous").await;
+    b.expect("432").await;
+    // A nick change does not leak through the anonymous channel.
+    b.send("NICK robert").await;
+    b.expect("NICK").await;
+    let seen = a.sync().await;
+    assert!(!seen.contains("robert"), "nick change leaked: {seen}");
+}
+
+#[tokio::test]
+async fn private_channels_hide_topic_and_membership_from_outsiders() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 9906);
+    a.register("alice").await;
+    a.send("JOIN #priv").await;
+    a.expect("366").await;
+    a.send("TOPIC #priv :secret plans").await;
+    a.expect("TOPIC #priv").await;
+    a.send("MODE #priv +p").await;
+    a.expect("MODE #priv +p").await;
+    a.send("NAMES #priv").await;
+    let names = a.expect("366").await;
+    assert!(names.contains(" * #priv "), "private NAMES symbol: {names}");
+
+    let mut c = Conn::spawn(ctx.clone(), 9907);
+    c.register("carol").await;
+    c.send("LIST").await;
+    let list = c.expect("323").await;
+    assert!(list.contains("#priv"), "private channel unlisted: {list}");
+    assert!(!list.contains("secret plans"), "topic leaked: {list}");
+    c.send("WHOIS alice").await;
+    let whois = c.expect("318").await;
+    assert!(!whois.contains("#priv"), "WHOIS leaked: {whois}");
+    c.send("NAMES #priv").await;
+    let names = c.expect("366").await;
+    assert!(!names.contains("alice"), "NAMES leaked: {names}");
+}
+
+// ---------------------------------------------------------------------------
+// RFC 2812 completeness: SERVICE/SERVLIST/SQUERY, TRACE, SUMMON/USERS (#53)
+// ---------------------------------------------------------------------------
+
+fn context_with_service() -> ConnContext {
+    let ctx = test_context_with_oper("root", "pw");
+    ctx.server
+        .services
+        .set_configs(vec![ferrixd::config::ServiceConfig {
+            name: "stats".to_owned(),
+            password: "svcpw".to_owned(),
+            hosts: vec!["127.0.0.*".to_owned()],
+        }]);
+    ctx
+}
+
+#[tokio::test]
+async fn services_register_list_and_receive_squery() {
+    let ctx = context_with_service();
+
+    // Wrong password: refused and disconnected.
+    let mut bad = Conn::spawn(ctx.clone(), 9910);
+    bad.send("PASS nope").await;
+    bad.send("SERVICE stats * * 0 0 :Stats").await;
+    bad.expect("464").await;
+
+    let mut svc = Conn::spawn(ctx.clone(), 9911);
+    svc.send("PASS svcpw").await;
+    svc.send("SERVICE stats * * 0 0 :Network statistics").await;
+    let welcome = svc.expect("004").await;
+    assert!(
+        welcome.contains("383 stats :You are service stats"),
+        "{welcome}"
+    );
+    // Services may not act like users.
+    svc.send("JOIN #x").await;
+    svc.expect("481").await;
+
+    let mut a = Conn::spawn(ctx.clone(), 9912);
+    a.register("alice").await;
+    a.send("SERVLIST").await;
+    let list = a.expect("235").await;
+    assert!(
+        list.contains("234 alice stats irc.test * 0 0 :Network statistics"),
+        "{list}"
+    );
+    a.send("SQUERY stats :uptime").await;
+    let got = svc.expect("SQUERY").await;
+    assert!(
+        got.contains(":alice!~alice@127.0.0.1 SQUERY stats :uptime"),
+        "{got}"
+    );
+    // ... and may answer like any client.
+    svc.send("NOTICE alice :up 3 days").await;
+    a.expect("up 3 days").await;
+    a.send("SQUERY nobody :hi").await;
+    a.expect("408").await;
+    // A service is not a user: WHO does not list it, and its name is taken.
+    a.send("WHO *").await;
+    let who = a.expect("315").await;
+    assert!(!who.contains("stats"), "{who}");
+    a.send("NICK stats").await;
+    a.expect("433").await;
+
+    // When it leaves, it is gone from SERVLIST.
+    svc.send("QUIT").await;
+    svc.expect("ERROR").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    a.send("SERVLIST").await;
+    let list = a.expect("235").await;
+    assert!(!list.contains(" 234 "), "{list}");
+}
+
+#[tokio::test]
+async fn trace_shows_operators_details_and_summon_users_are_disabled() {
+    let ctx = context_with_service();
+    let mut a = Conn::spawn(ctx.clone(), 9913);
+    a.register("alice").await;
+    let mut b = Conn::spawn(ctx.clone(), 9914);
+    b.register("bob").await;
+
+    // A plain user sees no other users.
+    b.send("TRACE").await;
+    let trace = b.expect("262").await;
+    assert!(!trace.contains(" 205 "), "{trace}");
+    assert!(
+        trace.contains("262 bob irc.test ferrixd-test :End of TRACE"),
+        "{trace}"
+    );
+
+    a.send("OPER root pw").await;
+    a.expect("381").await;
+    a.send("TRACE").await;
+    let trace = a.expect("262").await;
+    assert!(trace.contains("204 alice Oper opers alice"), "{trace}");
+    assert!(trace.contains("205 alice User users bob"), "{trace}");
+    // bob now sees the operator, still not plain users.
+    b.send("TRACE").await;
+    let trace = b.expect("262").await;
+    assert!(trace.contains("204 bob Oper opers alice"), "{trace}");
+    // A single local target, and an unknown one.
+    a.send("TRACE bob").await;
+    let one = a.expect("262").await;
+    assert!(one.contains("205 alice User users bob"), "{one}");
+    a.send("TRACE no.such.server").await;
+    a.expect("402").await;
+
+    b.send("SUMMON alice").await;
+    b.expect("445").await;
+    b.send("USERS").await;
+    b.expect("446").await;
+    // RESTART is operator-only.
+    b.send("RESTART").await;
+    b.expect("481").await;
+}
+
+// ---------------------------------------------------------------------------
+// Nick delay and account nick reservation (#41)
+// ---------------------------------------------------------------------------
+
+/// Log in over SASL PLAIN and register as `nick`.
+async fn sasl_register(c: &mut Conn, account: &str, password: &str, nick: &str) -> String {
+    c.send("CAP REQ :sasl").await;
+    c.expect("ACK").await;
+    c.send("AUTHENTICATE PLAIN").await;
+    c.expect("AUTHENTICATE +").await;
+    c.send(&format!(
+        "AUTHENTICATE {}",
+        plain_payload(account, password)
+    ))
+    .await;
+    c.expect("903").await;
+    c.send(&format!("NICK {nick}")).await;
+    c.send(&format!("USER {nick} 0 * :{nick}")).await;
+    c.send("CAP END").await;
+    c.expect("001").await
+}
+
+#[tokio::test]
+async fn ping_timeout_holds_the_nick_for_its_account() {
+    let mut ctx = test_context_with_account("alice", "hunter2");
+    ctx.ping_interval = Duration::from_millis(150);
+    ctx.server.nicks.set_policy(ferrixd::config::NickConfig {
+        delay_secs: 60,
+        ..Default::default()
+    });
+
+    // alice logs in, then stops answering PINGs.
+    let mut a = Conn::spawn(ctx.clone(), 9920);
+    sasl_register(&mut a, "alice", "hunter2", "alice").await;
+    a.expect("Ping timeout").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // An impersonator cannot take the nick during the hold...
+    let mut m = Conn::spawn(ctx.clone(), 9921);
+    m.send("NICK alice").await;
+    let reply = m.expect("437").await;
+    assert!(reply.contains("temporarily unavailable"), "{reply}");
+
+    // ... but the owner's account can. (Assert on the welcome alone: this
+    // context's short ping interval would time the client out again.)
+    let mut back = Conn::spawn(ctx.clone(), 9922);
+    let welcome = sasl_register(&mut back, "alice", "hunter2", "alice").await;
+    assert!(welcome.contains(" 001 alice "), "{welcome}");
+}
+
+#[tokio::test]
+async fn reserved_account_nicks_rename_squatters_after_the_grace() {
+    let ctx = test_context_with_account("alice", "hunter2");
+    ctx.server.nicks.set_policy(ferrixd::config::NickConfig {
+        reserve_account_nicks: true,
+        reservation_grace_secs: 1,
+        ..Default::default()
+    });
+    let mut m = Conn::spawn(ctx.clone(), 9923);
+    m.send("NICK alice").await;
+    m.send("USER m 0 * :m").await;
+    let welcome = m.expect("001").await;
+    let warned = if welcome.contains("reserved") {
+        welcome
+    } else {
+        m.expect("reserved").await
+    };
+    assert!(warned.contains("within 1 seconds"), "{warned}");
+    let renamed = m.expect(" NICK ").await;
+    assert!(
+        renamed.contains(":alice!") && renamed.contains("NICK :Guest"),
+        "{renamed}"
+    );
+}
+
+#[tokio::test]
+async fn account_owner_reclaims_a_reserved_nick_immediately() {
+    let ctx = test_context_with_account("alice", "hunter2");
+    ctx.server.nicks.set_policy(ferrixd::config::NickConfig {
+        reserve_account_nicks: true,
+        reservation_grace_secs: 300,
+        ..Default::default()
+    });
+    let mut m = Conn::spawn(ctx.clone(), 9924);
+    m.register("alice").await;
+
+    let mut owner = Conn::spawn(ctx.clone(), 9925);
+    sasl_register(&mut owner, "alice", "hunter2", "alice_").await;
+    owner.send("NICK alice").await;
+    owner.expect("Reclaiming alice").await;
+    let got = owner.expect("NICK :alice").await;
+    assert!(got.contains(":alice_!"), "{got}");
+    let lost = m.expect("reclaimed by its account owner").await;
+    assert!(lost.contains("NICK :Guest"), "{lost}");
+}
+
+// ---------------------------------------------------------------------------
+// DNSBL checks at connect (#42)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn dnsbl_rejects_listed_addresses_and_marks_others() {
+    use ferrixd::config::{DnsblAction, DnsblConfig, DnsblList};
+    use std::net::{IpAddr, Ipv4Addr};
+
+    let ctx = test_context_with_oper("root", "pw");
+    let list = |zone: &str, action| DnsblList {
+        zone: zone.to_owned(),
+        codes: vec![],
+        action,
+        ban_secs: 60,
+        reason: "Listed in {zone} ({ip})".to_owned(),
+        timeout_ms: 500,
+    };
+    ctx.server.dnsbl.set_config(DnsblConfig {
+        lists: vec![
+            list("block.test", DnsblAction::Reject),
+            list("mark.test", DnsblAction::Mark),
+        ],
+        ..DnsblConfig::default()
+    });
+    ctx.server
+        .dnsbl
+        .set_resolver(std::sync::Arc::new(|name: String| {
+            Box::pin(async move {
+                match name.as_str() {
+                    "4.3.2.1.block.test" | "8.7.6.5.mark.test" => {
+                        Ok(vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))])
+                    }
+                    _ => Err(std::io::Error::other("NXDOMAIN")),
+                }
+            })
+        }));
+
+    let mut bad = Conn::spawn_from(ctx.clone(), "1.2.3.4:5000", false);
+    let refused = bad.expect("ERROR").await;
+    assert!(
+        refused.contains("Closing Link: Listed in block.test (1.2.3.4)"),
+        "{refused}"
+    );
+
+    let mut marked = Conn::spawn_from(ctx.clone(), "5.6.7.8:5000", false);
+    marked.register("marked").await;
+
+    // Loopback is never looked up.
+    let mut op = Conn::spawn(ctx.clone(), 9930);
+    op.register("op").await;
+    op.send("OPER root pw").await;
+    op.expect("381").await;
+    op.send("WHOIS marked").await;
+    let whois = op.expect("318").await;
+    assert!(
+        whois.contains("320 op marked :is listed in DNSBL mark.test"),
+        "{whois}"
+    );
+
+    let lookups = ctx
+        .server
+        .metrics
+        .labelled
+        .get("dnsbl_lookups_total", "block.test");
+    assert_eq!(lookups, 2, "loopback must not be looked up");
+    assert_eq!(
+        ctx.server
+            .metrics
+            .labelled
+            .get("dnsbl_hits_total", "block.test"),
+        1
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Account self-service (#39) and e-mail verification (#38)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn self_service_password_cert_email_and_drop() {
+    let ctx = test_context_with_account("configured", "seedpw");
+    let mut a = Conn::spawn(ctx.clone(), 9940);
+    a.register_caps("alice", "standard-replies").await;
+    a.send("REGISTER * * pw1").await;
+    a.expect("REGISTER SUCCESS alice").await;
+
+    a.send("ACCOUNT PASSWORD wrong pw2").await;
+    a.expect("INVALID_PASSWORD").await;
+    a.send("ACCOUNT PASSWORD pw1 pw2").await;
+    a.expect("PASSWORD_CHANGED").await;
+
+    // The new password works for SASL, the old one no longer does.
+    let mut b = Conn::spawn(ctx.clone(), 9941);
+    b.send("CAP REQ :sasl").await;
+    b.expect("ACK").await;
+    b.send("AUTHENTICATE PLAIN").await;
+    b.expect("AUTHENTICATE +").await;
+    b.send(&format!("AUTHENTICATE {}", plain_payload("alice", "pw1")))
+        .await;
+    b.expect("904").await;
+    let mut c = Conn::spawn(ctx.clone(), 9942);
+    sasl_register(&mut c, "alice", "pw2", "alice2").await;
+    c.send("CAP REQ :standard-replies").await;
+    c.expect("ACK").await;
+    // Guessing the current password is bounded per connection.
+    for _ in 0..5 {
+        c.send("ACCOUNT DROP guess").await;
+        c.expect("INVALID_PASSWORD").await;
+    }
+    c.send("ACCOUNT DROP pw2").await;
+    c.expect("Too many failed attempts").await;
+    assert!(ctx.server.accounts.exists("alice"));
+
+    let fp = "ab".repeat(32);
+    a.send(&format!("ACCOUNT CERT ADD {fp}")).await;
+    a.expect("CERT_ADDED").await;
+    a.send("ACCOUNT CERT LIST").await;
+    let list = a.expect("CERT_END").await;
+    assert!(list.contains(&fp), "{list}");
+    a.send("ACCOUNT CERT ADD xyz").await;
+    a.expect("INVALID_CERT").await;
+
+    a.send("ACCOUNT EMAIL alice@example.test").await;
+    a.expect("EMAIL_CHANGED").await;
+    a.send("ACCOUNT INFO").await;
+    let info = a.expect("certfp").await;
+    assert!(info.contains("alice@example.test"), "{info}");
+    assert!(info.contains("self-registered"), "{info}");
+
+    // Config-seeded accounts are read-only from IRC.
+    let mut d = Conn::spawn(ctx.clone(), 9943);
+    sasl_register(&mut d, "configured", "seedpw", "cfg").await;
+    d.send("ACCOUNT PASSWORD seedpw new").await;
+    d.expect("ACCOUNT_READONLY").await;
+
+    a.send("ACCOUNT DROP nope").await;
+    a.expect("INVALID_PASSWORD").await;
+    a.send("ACCOUNT DROP pw2").await;
+    a.expect("DROPPED").await;
+    a.expect("901").await;
+    // The other session logged in to the account is logged out too.
+    c.expect("901").await;
+    assert!(!ctx.server.accounts.exists("alice"));
+    // ... and the name is free again.
+    a.send("REGISTER * * pw3").await;
+    a.expect("REGISTER SUCCESS alice").await;
+}
+
+#[tokio::test]
+async fn registration_requires_email_verification_when_configured() {
+    let ctx = test_context();
+    let out = std::env::temp_dir().join(format!("ferrixd-code-{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&out);
+    ctx.server
+        .registration
+        .set_config(ferrixd::config::RegistrationConfig {
+            verification: ferrixd::config::VerificationMode::Command,
+            command: vec![
+                "/bin/sh".to_owned(),
+                "-c".to_owned(),
+                format!("printf %s \"$FERRIXD_CODE\" > {}", out.display()),
+            ],
+            ..Default::default()
+        });
+
+    let mut c = Conn::spawn(ctx.clone(), 9944);
+    c.send("CAP LS 302").await;
+    let ls = c.expect("CAP * LS").await;
+    assert!(ls.contains("email-required"), "{ls}");
+    c.send("CAP REQ :standard-replies sasl").await;
+    c.expect("ACK").await;
+    // Before registration completes (`before-connect`).
+    c.send("REGISTER bob * pw").await;
+    c.expect("INVALID_EMAIL").await;
+    c.send("REGISTER bob bob@example.test pw").await;
+    c.expect("VERIFICATION_REQUIRED bob").await;
+
+    // Unverified: SASL refuses the account.
+    c.send("AUTHENTICATE PLAIN").await;
+    c.expect("AUTHENTICATE +").await;
+    c.send(&format!("AUTHENTICATE {}", plain_payload("bob", "pw")))
+        .await;
+    c.expect("904").await;
+
+    let mut code = String::new();
+    for _ in 0..50 {
+        if let Ok(text) = std::fs::read_to_string(&out)
+            && !text.is_empty()
+        {
+            code = text;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(code.len(), 8, "code was not delivered");
+    c.send("VERIFY bob WRONGCODE").await;
+    c.expect("INVALID_CODE").await;
+    c.send(&format!("VERIFY bob {}", code.to_lowercase())).await;
+    c.expect("VERIFY SUCCESS bob").await;
+    c.send("NICK bob").await;
+    c.send("USER bob 0 * :bob").await;
+    c.send("CAP END").await;
+    c.expect("001").await;
+    c.send("WHOIS bob").await;
+    let whois = c.expect("318").await;
+    assert!(whois.contains("330 bob bob bob"), "{whois}");
+    let _ = std::fs::remove_file(&out);
+}
+
+// ---------------------------------------------------------------------------
+// Server-side message search (#48)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn search_finds_visible_messages_only() {
+    let ctx = test_context();
+    // Without an index the cap is neither offered nor grantable.
+    let mut plain = Conn::spawn(ctx.clone(), 9950);
+    plain.send("CAP LS 302").await;
+    let ls = plain.expect("CAP * LS").await;
+    assert!(!ls.contains("soju.im/search"), "{ls}");
+    plain.send("CAP REQ :soju.im/search").await;
+    plain.expect("NAK").await;
+
+    let path = std::env::temp_dir().join(format!("ferrixd-it-search-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let (_, sink) = ferrixd::persist::open(&path.display().to_string(), 100).unwrap();
+    ctx.server.history.attach_persistence(sink);
+    ctx.server
+        .attach_search(ferrixd::search::SearchIndex::open(&path, 50).unwrap());
+
+    let mut a = Conn::spawn(ctx.clone(), 9951);
+    a.register_caps("alice", "soju.im/search batch server-time")
+        .await;
+    let mut b = Conn::spawn(ctx.clone(), 9952);
+    b.register("bob").await;
+    let mut c = Conn::spawn(ctx.clone(), 9953);
+    c.register_caps("carol", "soju.im/search batch").await;
+    for conn in [&mut a, &mut b] {
+        conn.send("JOIN #rust").await;
+        conn.expect("366").await;
+    }
+    b.send("PRIVMSG #rust :the borrow checker strikes again")
+        .await;
+    b.send("PRIVMSG #rust :unrelated chatter").await;
+    b.send("PRIVMSG alice :can I borrow your laptop?").await;
+    a.expect("laptop").await;
+    // Persistence is write-behind: wait until those rows are committed.
+    ctx.server.history.flush_barrier().unwrap().await.unwrap();
+
+    a.send("SEARCH text=borrow").await;
+    let batch = a.expect("BATCH -").await;
+    assert!(
+        batch.contains("BATCH +") && batch.contains("soju.im/search"),
+        "{batch}"
+    );
+    assert!(
+        batch.contains("PRIVMSG #rust :the borrow checker strikes again"),
+        "{batch}"
+    );
+    assert!(
+        batch.contains("PRIVMSG alice :can I borrow your laptop?"),
+        "{batch}"
+    );
+    assert!(!batch.contains("unrelated"), "{batch}");
+    assert!(batch.contains("@batch="), "{batch}");
+
+    a.send("SEARCH in=#rust;from=bob;limit=1").await;
+    let one = a.expect("BATCH -").await;
+    assert!(
+        one.contains("unrelated chatter") && !one.contains("borrow"),
+        "{one}"
+    );
+
+    // carol is in neither the channel nor the conversation.
+    c.send("SEARCH text=borrow").await;
+    let none = c.expect("BATCH -").await;
+    assert!(!none.contains("@batch="), "{none}");
+    c.send("SEARCH in=#rust").await;
+    c.expect("INVALID_PARAMS").await;
+    c.send("SEARCH bogus=1").await;
+    c.expect("INVALID_PARAMS").await;
+    let _ = std::fs::remove_file(&path);
+}
+
+// ---------------------------------------------------------------------------
+// Control endpoint: drain (#44)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn drain_refuses_newcomers_and_moves_clients_off() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 9960);
+    a.register("alice").await;
+    let data = ferrixd::control::execute(
+        &ctx.server,
+        "drain",
+        &[],
+        ferrixd::control::Options {
+            shutdown_grace: Duration::from_millis(300),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(data["draining"], true);
+    a.expect("server is restarting").await;
+    // Newcomers are turned away at once.
+    let mut b = Conn::spawn(ctx.clone(), 9961);
+    let refused = b.expect("ERROR").await;
+    assert!(refused.contains("restarting"), "{refused}");
+    // After the grace period the stragglers are disconnected.
+    a.expect("Server restarting").await;
+    // A second drain is refused.
+    assert!(
+        ferrixd::control::execute(&ctx.server, "drain", &[], Default::default())
+            .await
+            .is_err()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Plugin ABI v4: bot pseudo-client + outbound HTTP (#51), network audit (#35)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn plugin_bot_answers_a_mention_through_an_http_round_trip() {
+    use std::collections::HashMap;
+    use tokio::io::AsyncReadExt;
+
+    // A stand-in for an LLM endpoint.
+    let api = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = api.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = api.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let _ = s.read(&mut buf).await;
+            let body = "the answer is 42";
+            let _ = s
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await;
+        }
+    });
+
+    let request =
+        format!(r#"{{"method":"POST","url":"http://127.0.0.1:{port}/v1/chat","body":"{{}}"}}"#);
+    let say = r##"{"target":"#help","text":"the answer is 42"}"##;
+    let esc = |s: &str| s.replace('"', "\\\"");
+    let wat = format!(
+        r##"(module
+          (import "ferrix" "http_request" (func $req (param i32 i32) (result i32)))
+          (import "ferrix" "bot_say" (func $say (param i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0) "{}")
+          (data (i32.const 1024) "{}")
+          (global $next (mut i32) (i32.const 8192))
+          (func (export "alloc") (param i32) (result i32) (global.get $next))
+          (func (export "ferrix_on_bot_message") (param i32 i32) (result i32)
+            (drop (call $req (i32.const 0) (i32.const {})))
+            (i32.const 0))
+          (func (export "ferrix_on_http_response") (param i32 i32) (result i32)
+            (drop (call $say (i32.const 1024) (i32.const {})))
+            (i32.const 0)))"##,
+        esc(&request),
+        esc(say),
+        request.len(),
+        say.len()
+    );
+    let ctx = test_context_with_oper("root", "pw");
+    let mut host = ferrixd::plugin::PluginHost::new(ferrixd::plugin::DEFAULT_FUEL);
+    host.set_grants(&HashMap::from([(
+        "llm".to_owned(),
+        vec!["http".to_owned(), "bot".to_owned()],
+    )]));
+    host.set_http_allow(&HashMap::from([(
+        "llm".to_owned(),
+        vec!["127.0.0.1".to_owned()],
+    )]));
+    host.load_bytes("llm", &wat::parse_str(&wat).unwrap())
+        .unwrap();
+    ctx.server.attach_plugins(host);
+    ferrixd::bot::spawn(
+        &ctx.server,
+        "llm",
+        &ferrixd::config::BotConfig {
+            nick: "helper".to_owned(),
+            realname: "Help bot".to_owned(),
+            channels: vec!["#help".to_owned()],
+        },
+    );
+
+    let mut a = Conn::spawn(ctx.clone(), 9970);
+    a.register("alice").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    a.send("JOIN #help").await;
+    let names = a.expect("366").await;
+    assert!(names.contains("helper"), "bot not in channel: {names}");
+    a.send("WHOIS helper").await;
+    let whois = a.expect("318").await;
+    assert!(whois.contains(" 335 "), "bot-mode missing: {whois}");
+
+    // Unaddressed chatter is ignored; a mention gets an answer.
+    a.send("PRIVMSG #help :anyone around?").await;
+    a.send("PRIVMSG #help :helper: what is the answer?").await;
+    let answer = a.expect("the answer is 42").await;
+    assert!(
+        answer.contains(":helper!~bot@bot.irc.test PRIVMSG #help :the answer is 42"),
+        "{answer}"
+    );
+    let actions = &ctx.server.metrics.plugin_actions;
+    assert_eq!(
+        actions
+            .get(&("llm".to_owned(), "http"))
+            .map(|v| v.load(std::sync::atomic::Ordering::Relaxed)),
+        Some(1)
+    );
+}
+
+#[tokio::test]
+async fn plugin_network_actions_are_audited_to_operators() {
+    let ctx = test_context_with_oper("root", "pw");
+    let mut op = Conn::spawn(ctx.clone(), 9971);
+    op.register("op").await;
+    op.send("OPER root pw").await;
+    op.expect("381").await;
+    ctx.server
+        .apply_plugin_actions(vec![ferrixd::plugin::Action::Gline {
+            mask: "*!*@botnet.example".to_owned(),
+            reason: "drones".to_owned(),
+            set_by: "plugin:netguard".to_owned(),
+        }]);
+    let audit = op.expect("Plugin netguard").await;
+    assert!(audit.contains("gline *!*@botnet.example"), "{audit}");
+    let bans = ferrixd::control::execute(
+        &ctx.server,
+        "bans",
+        &["list".to_owned()],
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bans["klines"][0]["set_by"], "plugin:netguard");
+    // Everything one plugin set can be removed in one go.
+    let purged = ferrixd::control::execute(
+        &ctx.server,
+        "bans",
+        &["purge".to_owned(), "plugin:netguard".to_owned()],
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(purged["removed"], 1);
+}
+
+// ---------------------------------------------------------------------------
+// Multiclient, always-on and rejoin (#40)
+// ---------------------------------------------------------------------------
+
+fn multiclient_context(always_on: bool, rejoin: bool) -> ConnContext {
+    let ctx = test_context_with_account("alice", "pw");
+    ctx.server
+        .set_multiclient_policy(ferrixd::config::MulticlientConfig {
+            enabled: true,
+            always_on,
+            rejoin,
+            ..Default::default()
+        });
+    ctx
+}
+
+#[tokio::test]
+async fn devices_of_one_account_share_one_user() {
+    let ctx = multiclient_context(false, false);
+    let mut a = Conn::spawn(ctx.clone(), 9980);
+    sasl_register(&mut a, "alice", "pw", "alice").await;
+    a.send("JOIN #room").await;
+    a.expect("366").await;
+    let mut bob = Conn::spawn(ctx.clone(), 9981);
+    bob.register("bob").await;
+    bob.send("JOIN #room").await;
+    bob.expect("366").await;
+
+    // A second device logs in to the same account — even asking for the
+    // same nick — and becomes the same user, already in #room.
+    let mut b = Conn::spawn(ctx.clone(), 9982);
+    let welcome = sasl_register(&mut b, "alice", "pw", "alice").await;
+    assert!(welcome.contains(" 001 alice "), "{welcome}");
+    let replay = b.expect("366").await;
+    assert!(
+        replay.contains(":alice!") && replay.contains("JOIN #room"),
+        "{replay}"
+    );
+    assert!(
+        replay.contains("@bob") || replay.contains(" bob") || replay.contains(":bob "),
+        "{replay}"
+    );
+    assert_eq!(ctx.server.client_count(), 2, "one user, not two");
+
+    // Both devices receive the channel; bob sees one alice.
+    bob.send("PRIVMSG #room :hi alice").await;
+    a.expect("hi alice").await;
+    b.expect("hi alice").await;
+    // What one device sends, the other shows (no echo-message needed).
+    a.send("PRIVMSG #room :from the phone").await;
+    b.expect(":alice!").await;
+    bob.expect("from the phone").await;
+    a.send("PRIVMSG bob :psst").await;
+    let mirrored = b.expect("psst").await;
+    assert!(mirrored.contains("PRIVMSG bob :psst"), "{mirrored}");
+
+    // One device leaving changes nothing for the others.
+    b.send("QUIT :laptop closed").await;
+    b.expect("ERROR").await;
+    bob.send("PRIVMSG #room :still there?").await;
+    let seen = bob.sync().await;
+    assert!(!seen.contains("QUIT"), "{seen}");
+    a.expect("still there?").await;
+    // The last one leaving quits the user.
+    a.send("QUIT :bye").await;
+    bob.expect("QUIT :Quit: bye").await;
+}
+
+#[tokio::test]
+async fn always_on_users_stay_away_and_resume() {
+    let ctx = multiclient_context(true, false);
+    let mut a = Conn::spawn(ctx.clone(), 9983);
+    sasl_register(&mut a, "alice", "pw", "alice").await;
+    a.send("JOIN #room").await;
+    a.expect("366").await;
+    let mut bob = Conn::spawn(ctx.clone(), 9984);
+    bob.register_caps("bob", "away-notify").await;
+    bob.send("JOIN #room").await;
+    bob.expect("366").await;
+
+    a.send("QUIT :gone").await;
+    a.expect("ERROR").await;
+    let away = bob.expect("AWAY").await;
+    assert!(
+        away.contains(":alice!") && away.contains("AWAY :Disconnected"),
+        "{away}"
+    );
+    bob.send("NAMES #room").await;
+    let names = bob.expect("366").await;
+    assert!(
+        names.contains("alice"),
+        "always-on user left the channel: {names}"
+    );
+
+    // Logging in again resumes the session, and the auto-away clears.
+    let mut a2 = Conn::spawn(ctx.clone(), 9985);
+    sasl_register(&mut a2, "alice", "pw", "whatever").await;
+    let replay = a2.expect("366").await;
+    assert!(replay.contains("JOIN #room"), "{replay}");
+    let back = bob.expect("AWAY").await;
+    assert!(
+        back.trim_end().ends_with(" AWAY"),
+        "away not cleared: {back}"
+    );
+
+    // Expiry ends a session nobody returns to.
+    a2.send("QUIT").await;
+    a2.expect("ERROR").await;
+    bob.expect("AWAY").await;
+    let mut policy = ctx.server.multiclient_policy();
+    policy.always_on_expiry_secs = 0;
+    ctx.server.set_multiclient_policy(policy);
+    assert_eq!(ctx.server.expire_always_on(), 1);
+    bob.expect("QUIT").await;
+}
+
+#[tokio::test]
+async fn rejoin_restores_an_accounts_channels() {
+    let ctx = multiclient_context(false, true);
+    let mut a = Conn::spawn(ctx.clone(), 9986);
+    sasl_register(&mut a, "alice", "pw", "alice").await;
+    a.send("JOIN #one,#two").await;
+    a.expect("JOIN #two").await;
+    a.send("QUIT").await;
+    a.expect("ERROR").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut again = Conn::spawn(ctx.clone(), 9987);
+    sasl_register(&mut again, "alice", "pw", "alice").await;
+    // The remembered set is unordered: wait until both joins arrived.
+    let mut joins = again.expect("JOIN #").await;
+    while !(joins.contains("JOIN #one") && joins.contains("JOIN #two")) {
+        joins.push_str(&again.expect("JOIN #").await);
+    }
+}
+
+#[tokio::test]
+async fn kill_ends_every_device_and_always_on() {
+    let ctx = multiclient_context(true, false);
+    let hash = ferrixd::account::AccountStore::hash_password("pw", "root").unwrap();
+    ctx.server.opers.upsert_password("root", hash);
+    let mut a = Conn::spawn(ctx.clone(), 9988);
+    sasl_register(&mut a, "alice", "pw", "alice").await;
+    let mut b = Conn::spawn(ctx.clone(), 9989);
+    sasl_register(&mut b, "alice", "pw", "alice").await;
+    // A nick change on one device shows on the other.
+    a.send("NICK alicia").await;
+    b.expect("NICK :alicia").await;
+    let mut op = Conn::spawn(ctx.clone(), 9990);
+    op.register("op").await;
+    op.send("OPER root pw").await;
+    op.expect("381").await;
+    op.send("KILL alicia :enough").await;
+    a.expect("ERROR").await;
+    b.expect("ERROR").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        ctx.server.find_client("alicia").is_none(),
+        "killed user lingers"
+    );
+}
+
+fn calls_context(max_duration_secs: u64) -> ConnContext {
+    let ctx = test_context_with_account("alice", "pw");
+    ctx.server.accounts.set_password("bob", "pw").unwrap();
+    ctx.server.calls.set_config(ferrixd::config::CallsConfig {
+        enabled: true,
+        stun_urls: vec!["stun:stun.test:3478".to_owned()],
+        offers_per_minute: 2,
+        max_duration_secs,
+        ..Default::default()
+    });
+    ctx.server.keys.set_config(ferrixd::config::E2eeConfig {
+        enabled: true,
+        max_devices: 2,
+        max_prekeys: 3,
+        fetches_per_minute: 30,
+    });
+    ctx
+}
+
+async fn tagged_login(c: &mut Conn, account: &str) {
+    c.send("CAP REQ :message-tags standard-replies").await;
+    c.expect("ACK").await;
+    sasl_register(c, account, "pw", account).await;
+}
+
+#[tokio::test]
+async fn call_signalling_is_policed() {
+    let ctx = calls_context(1);
+    let mut a = Conn::spawn(ctx.clone(), 9993);
+    tagged_login(&mut a, "alice").await;
+    let mut b = Conn::spawn(ctx.clone(), 9994);
+    tagged_login(&mut b, "bob").await;
+    let mut anon = Conn::spawn(ctx.clone(), 9995);
+    anon.register_caps("anon", "message-tags standard-replies")
+        .await;
+
+    // The cap is advertised.
+    a.send("CAP LS 302").await;
+    let ls = a.expect("CAP alice LS").await;
+    assert!(
+        ls.contains("ferrix.chat/calls") && ls.contains("ferrix.chat/e2ee"),
+        "{ls}"
+    );
+
+    // ICE configuration.
+    a.send("CALL ICE").await;
+    let ice = a.expect("CALL ICE").await;
+    assert!(ice.contains("stun:stun.test:3478"), "{ice}");
+    anon.send("CALL ICE").await;
+    anon.expect("FAIL CALL ACCOUNT_REQUIRED").await;
+
+    // Channels, missing ids and anonymous callers are refused.
+    a.send("@+ferrix.chat/call=offer;+ferrix.chat/call-id=c1 TAGMSG #room")
+        .await;
+    a.expect("FAIL TAGMSG CALL_NOT_ALLOWED").await;
+    a.send("@+ferrix.chat/call=offer TAGMSG bob").await;
+    a.expect("FAIL TAGMSG INVALID_CALL").await;
+    anon.send("@+ferrix.chat/call=offer;+ferrix.chat/call-id=c0 TAGMSG bob")
+        .await;
+    anon.expect("FAIL TAGMSG ACCOUNT_REQUIRED").await;
+
+    // A valid offer reaches bob; the call is ended by the watchdog.
+    a.send("@+ferrix.chat/call=offer;+ferrix.chat/call-id=c1;+ferrix.chat/sdp=x TAGMSG bob")
+        .await;
+    let offer = b.expect("TAGMSG bob").await;
+    assert!(offer.contains("+ferrix.chat/call-id=c1"), "{offer}");
+    b.send("@+ferrix.chat/call=answer;+ferrix.chat/call-id=c1 TAGMSG alice")
+        .await;
+    a.expect("+ferrix.chat/call=answer").await;
+    let timeout = a.expect("call-reason=timeout").await;
+    assert!(timeout.contains(":irc.test TAGMSG alice"), "{timeout}");
+    b.expect("call-reason=timeout").await;
+    assert_eq!(ctx.server.calls.active_count(), 0);
+
+    // The offer rate limit (2/minute, one already used).
+    a.send("@+ferrix.chat/call=offer;+ferrix.chat/call-id=c2 TAGMSG bob")
+        .await;
+    b.expect("call-id=c2").await;
+    a.send("@+ferrix.chat/call=offer;+ferrix.chat/call-id=c3 TAGMSG bob")
+        .await;
+    a.expect("FAIL TAGMSG RATE_LIMITED").await;
+
+    // Ordinary TAGMSGs are untouched.
+    anon.send("@+typing=active TAGMSG bob").await;
+    b.expect("+typing=active").await;
+}
+
+#[tokio::test]
+async fn key_directory_brokers_prekey_bundles() {
+    let ctx = calls_context(60);
+    let mut a = Conn::spawn(ctx.clone(), 9996);
+    tagged_login(&mut a, "alice").await;
+    let mut b = Conn::spawn(ctx.clone(), 9997);
+    tagged_login(&mut b, "bob").await;
+
+    b.send("KEYS PUBLISH phone :{\"identity_key\":\"x\"}").await;
+    b.expect("FAIL KEYS INVALID_BUNDLE").await;
+    a.send(r#"KEYS PUBLISH phone :{"identity_key":"SWQ=","signed_prekey":"U1BL","signature":"U2ln","prekeys":["pk1"]}"#).await;
+    a.expect("KEYS PUBLISHED phone 1").await;
+    a.send("KEYS PREKEYS phone pk2 pk3").await;
+    a.expect("KEYS PUBLISHED phone 3").await;
+    a.send("KEYS PREKEYS phone pk4").await;
+    a.expect("FAIL KEYS TOO_MANY_PREKEYS").await;
+
+    b.send("KEYS DEVICES ALICE").await;
+    let listed = b.expect("ENDDEVICES").await;
+    assert!(
+        listed.contains("KEYS DEVICE ALICE phone SWQ= 3"),
+        "{listed}"
+    );
+
+    b.send("KEYS FETCH alice phone").await;
+    let bundle = b.expect("KEYS BUNDLE").await;
+    assert!(bundle.contains(r#""prekeys":["pk1"]"#), "{bundle}");
+    b.send("KEYS FETCH alice phone").await;
+    let bundle = b.expect("KEYS BUNDLE").await;
+    assert!(bundle.contains(r#""prekeys":["pk2"]"#), "{bundle}");
+    b.send("KEYS FETCH alice tablet").await;
+    b.expect("FAIL KEYS NO_SUCH_DEVICE").await;
+
+    // Encrypted messages pass through like any message.
+    b.send("PRIVMSG alice :ferrix-e2ee:Y2lwaGVy").await;
+    a.expect("ferrix-e2ee:Y2lwaGVy").await;
+
+    a.send("KEYS REMOVE phone").await;
+    a.expect("KEYS REMOVED phone").await;
+    b.send("KEYS DEVICES alice").await;
+    let listed = b.expect("ENDDEVICES").await;
+    assert!(!listed.contains("KEYS DEVICE "), "{listed}");
+}
+
+#[tokio::test]
+async fn filehost_uploads_over_http() {
+    use base64::Engine as _;
+    use ferrixd::netclient::{Limits, request};
+    let ctx = test_context_with_account("alice", "pw");
+    let dir = std::env::temp_dir().join(format!("ferrixd-it-uploads-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let host = ferrixd::filehost::FileHost::open(
+        &ferrixd::config::FilehostConfig {
+            enabled: true,
+            max_bytes: 1024,
+            storage: ferrixd::config::StorageConfig::Local {
+                path: dir.display().to_string(),
+            },
+            ..Default::default()
+        },
+        &base,
+    )
+    .unwrap();
+    ctx.server.filehost.set(host).unwrap();
+    tokio::spawn(ferrixd::httpd::serve(
+        listener,
+        None,
+        ferrixd::web::WebService::new(
+            ctx.clone(),
+            ferrixd::config::WebConfig {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                tls: false,
+                public_url: None,
+                irc: true,
+                client: false,
+                root: String::new(),
+            },
+        ),
+    ));
+
+    // The upload URL is advertised in ISUPPORT.
+    let mut c = Conn::spawn(ctx.clone(), 9998);
+    let welcome = c.register("carol").await;
+    let isupport = c.expect(" 422 ").await;
+    assert!(
+        format!("{welcome}{isupport}").contains(&format!("soju.im/FILEHOST={base}/upload")),
+        "{isupport}"
+    );
+
+    let auth = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode("alice:pw")
+    );
+    let upload = format!("{base}/upload");
+    let no_auth = request(
+        "POST",
+        &upload,
+        &[("Content-Type", "text/plain")],
+        Some(b"x"),
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(no_auth.status, 401);
+    assert!(no_auth.header("www-authenticate").is_some());
+
+    let bad = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode("alice:nope")
+    );
+    let wrong = request(
+        "POST",
+        &upload,
+        &[("Authorization", &bad), ("Content-Type", "text/plain")],
+        Some(b"x"),
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(wrong.status, 401);
+
+    let html = request(
+        "POST",
+        &upload,
+        &[("Authorization", &auth), ("Content-Type", "text/html")],
+        Some(b"<script>"),
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(html.status, 415);
+    let big = request(
+        "POST",
+        &upload,
+        &[("Authorization", &auth), ("Content-Type", "text/plain")],
+        Some(&[b'x'; 2000]),
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(big.status, 413);
+
+    let created = request(
+        "POST",
+        &upload,
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "image/png"),
+            (
+                "Content-Disposition",
+                "attachment; filename=\"cat pic.png\"",
+            ),
+        ],
+        Some(b"\x89PNG fake"),
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        created.status,
+        201,
+        "{:?}",
+        String::from_utf8_lossy(&created.body)
+    );
+    let location = created.header("location").unwrap().to_owned();
+    assert!(
+        location.starts_with(&format!("{base}/files/")) && location.ends_with("/cat%20pic.png"),
+        "{location}"
+    );
+
+    let got = request("GET", &location, &[], None, Limits::default())
+        .await
+        .unwrap();
+    assert_eq!(got.status, 200);
+    assert_eq!(got.body, b"\x89PNG fake");
+    assert_eq!(got.header("content-type"), Some("image/png"));
+    assert_eq!(got.header("x-content-type-options"), Some("nosniff"));
+    assert!(
+        got.header("content-disposition")
+            .unwrap()
+            .starts_with("inline")
+    );
+
+    let options = request("OPTIONS", &upload, &[], None, Limits::default())
+        .await
+        .unwrap();
+    assert!(options.header("accept-post").unwrap().contains("image/png"));
+
+    let id = location.split('/').nth(4).unwrap().to_owned();
+    let deleted = request(
+        "DELETE",
+        &format!("{base}/files/{id}"),
+        &[("Authorization", &auth)],
+        None,
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(deleted.status, 204);
+    let gone = request("GET", &location, &[], None, Limits::default())
+        .await
+        .unwrap();
+    assert_eq!(gone.status, 404);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn web_port_serves_irc_over_websocket_and_the_client() {
+    use ferrixd::netclient::{Limits, request};
+    let ctx = test_context();
+    let root = std::env::temp_dir().join(format!("ferrixd-it-webroot-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("index.html"),
+        "<!doctype html><title>ferrix</title>",
+    )
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(ferrixd::httpd::serve(
+        listener,
+        None,
+        ferrixd::web::WebService::new(
+            ctx.clone(),
+            ferrixd::config::WebConfig {
+                bind: addr,
+                tls: false,
+                public_url: None,
+                irc: true,
+                client: true,
+                root: root.display().to_string(),
+            },
+        ),
+    ));
+    let base = format!("http://{addr}");
+
+    let page = request(
+        "GET",
+        &format!("{base}/channels/rust"),
+        &[],
+        None,
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(page.status, 200);
+    assert!(String::from_utf8_lossy(&page.body).contains("<title>ferrix"));
+    assert!(
+        page.header("content-security-policy")
+            .unwrap()
+            .contains("frame-ancestors 'none'")
+    );
+    let config = request(
+        "GET",
+        &format!("{base}/config.json"),
+        &[],
+        None,
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    let config: serde_json::Value = serde_json::from_slice(&config.body).unwrap();
+    assert_eq!(config["network"], "TestNet");
+    assert_eq!(config["websocket_path"], "/irc");
+
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut ws = WsTestClient::connect_path(tcp, "/irc", "text.ircv3.net").await;
+    ws.send_line("NICK webby").await;
+    ws.send_line("USER webby 0 * :Web").await;
+    let mut welcomed = false;
+    for _ in 0..50 {
+        let (_, payload) = tokio::time::timeout(Duration::from_secs(3), ws.recv_frame())
+            .await
+            .unwrap();
+        if String::from_utf8_lossy(&payload).contains(" 001 webby ") {
+            welcomed = true;
+            break;
+        }
+    }
+    assert!(welcomed, "IRC over the web port");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn admin_api_requires_an_operator_session() {
+    use ferrixd::netclient::{Limits, request};
+    let ctx = test_context_with_oper("root", "s3cret");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(ferrixd::httpd::serve(
+        listener,
+        None,
+        ferrixd::admin::AdminService::new(ctx.server.clone(), std::env::temp_dir(), false, 3600),
+    ));
+    let csrf = ("X-Ferrixd-Admin", "1");
+    let json = ("Content-Type", "application/json");
+
+    let anon = request(
+        "GET",
+        &format!("{base}/api/overview"),
+        &[],
+        None,
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(anon.status, 401);
+    let no_header = request(
+        "POST",
+        &format!("{base}/api/login"),
+        &[json],
+        Some(br#"{"name":"root","password":"s3cret"}"#),
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(no_header.status, 403, "CSRF header required");
+    let wrong = request(
+        "POST",
+        &format!("{base}/api/login"),
+        &[json, csrf],
+        Some(br#"{"name":"root","password":"nope"}"#),
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(wrong.status, 401);
+
+    let ok = request(
+        "POST",
+        &format!("{base}/api/login"),
+        &[json, csrf],
+        Some(br#"{"name":"root","password":"s3cret"}"#),
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok.status, 200);
+    let set_cookie = ok.header("set-cookie").unwrap().to_owned();
+    assert!(
+        set_cookie.contains("HttpOnly") && set_cookie.contains("SameSite=Strict"),
+        "{set_cookie}"
+    );
+    let cookie = set_cookie.split(';').next().unwrap().to_owned();
+    let cookie = ("Cookie", cookie.as_str());
+
+    let overview = request(
+        "GET",
+        &format!("{base}/api/overview"),
+        &[cookie],
+        None,
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(overview.status, 200);
+    let overview: serde_json::Value = serde_json::from_slice(&overview.body).unwrap();
+    assert_eq!(overview["status"]["network"], "TestNet");
+    assert!(
+        overview["settings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["key"] == "registration")
+    );
+
+    // Close registration through the control API; REGISTER is refused.
+    let set = request(
+        "POST",
+        &format!("{base}/api/control"),
+        &[cookie, csrf, json],
+        Some(br#"{"cmd":"set","args":["registration","off"]}"#),
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    let set: serde_json::Value = serde_json::from_slice(&set.body).unwrap();
+    assert_eq!(set["ok"], true, "{set}");
+    assert!(!ctx.server.registration_open());
+    let mut c = Conn::spawn(ctx.clone(), 9999);
+    c.register_caps("newbie", "standard-replies").await;
+    c.send("REGISTER newbie * hunter2hunter2").await;
+    c.expect("FAIL REGISTER TEMPORARILY_UNAVAILABLE").await;
+
+    let drain = request(
+        "POST",
+        &format!("{base}/api/control"),
+        &[cookie, csrf, json],
+        Some(br#"{"cmd":"drain"}"#),
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(drain.status, 403, "process-level ops stay on the socket");
+
+    let out = request(
+        "POST",
+        &format!("{base}/api/logout"),
+        &[cookie, csrf],
+        None,
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.status, 200);
+    let after = request(
+        "GET",
+        &format!("{base}/api/session"),
+        &[cookie],
+        None,
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(after.status, 401);
+}
+
+#[tokio::test]
+async fn runtime_switches_announce_cap_new_and_del() {
+    let ctx = test_context();
+    let mut c = Conn::spawn(ctx.clone(), 10_001);
+    c.send("CAP LS 302").await;
+    c.expect("CAP * LS").await;
+    c.send("NICK notified").await;
+    c.send("USER n 0 * :n").await;
+    c.send("CAP END").await;
+    c.expect(" 001 ").await;
+
+    ctx.server.set_setting("calls", "on").unwrap();
+    c.expect("CAP notified NEW :ferrix.chat/calls").await;
+    c.send("CAP REQ :ferrix.chat/calls").await;
+    c.expect("ACK :ferrix.chat/calls").await;
+    ctx.server.set_setting("calls", "default").unwrap();
+    c.expect("CAP notified DEL :ferrix.chat/calls").await;
+    c.send("CAP LIST").await;
+    let list = c.expect("LIST").await;
+    assert!(
+        !list.contains("ferrix.chat/calls"),
+        "removed with DEL: {list}"
+    );
+}
+
+#[tokio::test]
+async fn register_outcomes_are_standard_replies() {
+    // REGISTER exists only in draft/account-registration, which defines its
+    // outcomes as FAIL replies: they are FAIL even without standard-replies.
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 9990);
+    a.register_caps("alice", "draft/account-registration").await;
+    a.send("REGISTER b@d * pw").await;
+    a.expect("FAIL REGISTER BAD_ACCOUNT_NAME").await;
+    let mut b = Conn::spawn(ctx.clone(), 9991);
+    b.register("bob").await;
+    b.send("REGISTER b@d * pw").await;
+    b.expect("FAIL REGISTER BAD_ACCOUNT_NAME").await;
+    // Other commands keep the NOTICE fallback without standard-replies.
+    b.send("ACCOUNT").await;
+    b.expect("NOTICE bob :ACCOUNT NEED_MORE_PARAMS").await;
 }

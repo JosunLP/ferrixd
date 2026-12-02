@@ -19,6 +19,7 @@ Legend: **○** available pre-registration · **⚙** requires IRC operator ·
 | `USER <user> 0 * :<realname>` | ○ | complete registration |
 | `PING <token>` / `PONG` | ○ | keepalive (client `PONG` answers the server's idle ping) |
 | `QUIT [:<reason>]` | ○ | disconnect gracefully |
+| `SERVICE <name> * <distribution> <type> * :<info>` | ○ | register as an RFC 2812 **service** instead of `NICK`/`USER`; needs a matching [`[[services]]`](/reference/config#services-optional-repeatable) entry and its password sent with `PASS` first (464 + disconnect otherwise). Replies 383/002/004. See [Services](#services) |
 
 ## Messaging
 
@@ -69,11 +70,17 @@ Status-targeted messages are not recorded in the shared channel history.
 | `LINKS` | | the servers of the network with uplinks and hop counts (364/365) |
 | `STATS u\|o\|k\|d` | | uptime is public; operator/ban reports require the oper flag |
 | `HELP [topic]` | | command index, or usage for one command (704/705/706) |
+| `TRACE [<server\|nick>]` | | this server's connections and links (200–209, 262). IRC operators see every connection (205 users, 203 unregistered); others see only operators (204), services (207) and links (206). A remote target answers with the next hop (200 `RPL_TRACELINK`); unknown → 402 |
+| `SERVLIST [<mask> [<type>]]` | | the services visible from here (234/235) |
+| `SQUERY <service> :<text>` | | message a service (408 if there is none) |
 
 ## History & metadata
 
 | Command | | Description |
 | --- | --- | --- |
+| `SEARCH <attrs>` | | full-text search over your channels and conversations (`soju.im/search`; needs `[persistence]`) — attributes `in`, `from`, `after`, `before`, `text`, `limit`; results in a `soju.im/search` batch — [guide](/guide/history#searching-history) |
+| `CALL ICE` | | STUN/TURN servers (with short-lived TURN credentials) for calls (`ferrix.chat/calls`) — [guide](/guide/calls-e2ee#ice-servers-call-ice) |
+| `KEYS PUBLISH\|PREKEYS\|DEVICES\|FETCH\|REMOVE …` | | the E2EE prekey directory (`ferrix.chat/e2ee`) — [guide](/guide/calls-e2ee#end-to-end-encryption-key-directory) |
 | `CHATHISTORY <sub> …` | | `LATEST` / `BEFORE` / `AFTER` / `AROUND` / `BETWEEN` / `TARGETS` — full grammar in the [CHATHISTORY reference](/reference/chathistory); with `draft/event-playback`, JOIN/PART/QUIT/NICK/KICK/TOPIC/MODE events are replayed too |
 | `METADATA <target> GET\|LIST\|SET\|CLEAR\|SUB\|UNSUB\|SUBS …` | | `draft/metadata-2` key-value store on users and channels; ≤ 20 keys, key ≤ 32 chars, value ≤ 300 chars; channel keys are op-gated (`FAIL METADATA KEY_NO_PERMISSION`). `SUB`/`UNSUB`/`SUBS` (770/771/772) manage key subscriptions — a subscriber gets a `METADATA` event whenever a visible user or channel changes that key |
 | `MARKREAD <target> [timestamp=…]` | | get or set your read marker (`draft/read-marker`); markers only move forward and sync to every connection of the same account |
@@ -84,7 +91,9 @@ Status-targeted messages are not recorded in the shared channel history.
 
 | Command | | Description |
 | --- | --- | --- |
-| `REGISTER <acct\|*> <email> <password>` | | self-register an account (`draft/account-registration`); persisted when `[persistence]` is on — [details](/guide/accounts#self-registration-register) |
+| `REGISTER <acct\|*> <email\|*> <password>` | ○ | self-register an account (`draft/account-registration`, also before registration completes); persisted when `[persistence]` is on, synced network-wide; with e-mail verification on, answers `REGISTER VERIFICATION_REQUIRED` — [details](/guide/accounts#self-registration-register) |
+| `VERIFY <account> <code>` | ○ | complete a registration (and log in) or confirm an `ACCOUNT EMAIL` change — [details](/guide/accounts#e-mail-verification-verify) |
+| `ACCOUNT INFO\|PASSWORD\|CERT\|EMAIL\|DROP …` | | manage your self-registered account; `ACCOUNT SET <account> …` for operators — [details](/guide/accounts#managing-your-account-account) |
 | `OPER <name> <password>` | | authenticate as an IRC operator; the block's optional `hosts` list gates by hostmask/IP (491), then the password is checked (464/381) |
 
 *(Both spellings of `REGISTER` — channel and account — are distinguished by
@@ -108,6 +117,7 @@ All require the oper flag; without it: `481 ERR_NOPRIVILEGES`. Guide:
 | `CONNECT <name>` | bring up a configured S2S link at runtime (one attempt); `402 ERR_NOSUCHSERVER` if the name is not a configured `[[links]]` peer |
 | `SQUIT <server> [:reason]` | disconnect a directly-linked peer (by name or SID); the peer and the subtree behind it split off; `402` if not directly linked |
 | `DIE` | graceful shutdown of this server (announced via WALLOPS) |
+| `RESTART` | graceful shutdown (persistence drained, as for `DIE`), then the server re-executes the same binary with the same arguments — on Unix via `exec`, so the PID and any supervisor tracking stay intact. Listeners are closed before the re-exec |
 
 ## Standard replies (`FAIL`)
 
@@ -126,13 +136,39 @@ cap, the same content falls back to a server `NOTICE`. Codes ferrixd emits:
 | `MARKREAD` | `NEED_MORE_PARAMS`, `INVALID_PARAMS` |
 | `REDACT` | `NEED_MORE_PARAMS`, `INVALID_TARGET`, `UNKNOWN_MSGID`, `REDACT_FORBIDDEN` |
 | `RENAME` | `NEED_MORE_PARAMS`, `CANNOT_RENAME`, `CHANNEL_NAME_IN_USE` |
-| `REGISTER` | `NEED_MORE_PARAMS`, `BAD_ACCOUNT_NAME`, `ACCOUNT_EXISTS`, `TEMPORARILY_UNAVAILABLE`, `ACCOUNT_REQUIRED`, `INVALID_CHANNEL`, `CHANOPRIVSNEEDED`, `ALREADY_REGISTERED` |
+| `REGISTER` | `NEED_MORE_PARAMS`, `BAD_ACCOUNT_NAME`, `ACCOUNT_EXISTS`, `ALREADY_AUTHENTICATED`, `INVALID_EMAIL`, `TEMPORARILY_UNAVAILABLE`, `ACCOUNT_REQUIRED`, `INVALID_CHANNEL`, `CHANOPRIVSNEEDED`, `ALREADY_REGISTERED` |
+| `VERIFY` | `NEED_MORE_PARAMS`, `INVALID_CODE`, `TEMPORARILY_UNAVAILABLE` |
+| `SEARCH` | `NEED_MORE_PARAMS`, `INVALID_PARAMS`, `INTERNAL_ERROR` |
+| `TAGMSG` | `INVALID_CALL`, `CALL_NOT_ALLOWED`, `ACCOUNT_REQUIRED`, `RATE_LIMITED` (call signalling) |
+| `CALL` | `INVALID_PARAMS`, `ACCOUNT_REQUIRED` |
+| `KEYS` | `INVALID_PARAMS`, `ACCOUNT_REQUIRED`, `INVALID_BUNDLE`, `TOO_MANY_DEVICES`, `TOO_MANY_PREKEYS`, `NO_SUCH_DEVICE`, `RATE_LIMITED` |
+| `ACCOUNT` | `NEED_MORE_PARAMS`, `UNKNOWN_SUBCOMMAND`, `ACCOUNT_REQUIRED`, `ACCOUNT_READONLY`, `NO_SUCH_ACCOUNT`, `INVALID_PASSWORD`, `WEAK_PASSWORD`, `NO_CERTIFICATE`, `INVALID_CERT`, `CERT_IN_USE`, `TOO_MANY_CERTS`, `NO_SUCH_CERT`, `INVALID_EMAIL`, `TEMPORARILY_UNAVAILABLE` |
+
+## Services
+
+An RFC 2812 service is a connection that registers with `SERVICE` instead
+of `NICK`/`USER` — the clean way to attach an external helper (a
+NickServ-style bot, a stats responder) without giving it a user identity:
+
+```
+PASS <service password>
+SERVICE stats * * 0 0 :Network statistics
+```
+
+- It claims its name in the nick namespace (nobody can `NICK` to it) but is
+  invisible to `WHO`, joins no channels, and may only use `PRIVMSG`,
+  `NOTICE`, `SQUERY`, `SERVLIST` and the informational queries; anything
+  else answers `481`.
+- Users reach it with `SQUERY stats :<text>`; it receives
+  `:<nick>!<user>@<host> SQUERY stats :<text>` and answers with
+  `PRIVMSG`/`NOTICE`.
+- A distribution of `*` announces the service to the whole network
+  (S2S `SVC`/`SVCQUIT`); a query from another server arrives as a
+  `PRIVMSG`. Any narrower distribution keeps the service on its own server.
 
 ## Not implemented
 
-By design (no legacy surface): `TRACE`, `RESTART` (use your service
-manager). S2S links are still *defined* through `[[links]]` in the
+`SUMMON` and `USERS` answer `445`/`446` (RFC 2812 allows servers to disable
+them). S2S links are still *defined* through `[[links]]` in the
 [configuration](/reference/config#links-optional-repeatable); operators
-bring them up and down at runtime with `CONNECT`/`SQUIT` (above). The
-obsolete RFC verbs `SUMMON`, `USERS`, `SERVICE`, `SERVLIST` and `SQUERY`
-are also absent.
+bring them up and down at runtime with `CONNECT`/`SQUIT` (above).

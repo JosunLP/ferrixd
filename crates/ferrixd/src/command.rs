@@ -33,6 +33,11 @@ use crate::session::{MultilineBatch, Session};
 use crate::state::{self, ChannelEntry, ClientEntry, Member, MemberPrefix, Topic, now_unix};
 use crate::wire::Line;
 
+mod accounts;
+mod calls;
+mod rfc2812;
+mod search;
+
 /// Uppercase a short ASCII command verb into a stack buffer, avoiding a heap
 /// allocation on every inbound message. A verb longer than the buffer is never
 /// a valid IRC command, so `None` falls through to `ERR_UNKNOWNCOMMAND`.
@@ -74,6 +79,11 @@ pub fn metric_label(msg: &Message<'_>) -> &'static str {
         "AWAY" => "AWAY",
         "BATCH" => "BATCH",
         "REGISTER" => "REGISTER",
+        "VERIFY" => "VERIFY",
+        "SEARCH" => "SEARCH",
+        "CALL" => "CALL",
+        "KEYS" => "KEYS",
+        "ACCOUNT" => "ACCOUNT",
         "JOIN" => "JOIN",
         "PART" => "PART",
         "PRIVMSG" => "PRIVMSG",
@@ -126,6 +136,13 @@ pub fn metric_label(msg: &Message<'_>) -> &'static str {
         "STATS" => "STATS",
         "KNOCK" => "KNOCK",
         "DIE" => "DIE",
+        "SERVICE" => "SERVICE",
+        "SERVLIST" => "SERVLIST",
+        "SQUERY" => "SQUERY",
+        "TRACE" => "TRACE",
+        "RESTART" => "RESTART",
+        "SUMMON" => "SUMMON",
+        "USERS" => "USERS",
         _ => "other",
     }
 }
@@ -163,6 +180,12 @@ pub fn dispatch(session: &mut Session, msg: &Message<'_>) {
         // connection's idle timer (see `crate::connection`).
         Some("PONG") => return,
         Some("QUIT") => return session.cmd_quit(params),
+        // RFC 2812 service registration (instead of NICK/USER).
+        Some("SERVICE") => return session.cmd_service(params),
+        // draft/account-registration advertises `before-connect`: account
+        // registration and verification work during the handshake.
+        Some("REGISTER") => return session.cmd_register(params),
+        Some("VERIFY") => return session.cmd_verify(params),
         // draft/pre-away: a client that negotiated the cap may set its AWAY
         // status before registration completes (bouncers/multi-connection).
         Some("AWAY") if session.entry.caps().has(Cap::PreAway) => {
@@ -176,14 +199,27 @@ pub fn dispatch(session: &mut Session, msg: &Message<'_>) {
         return;
     }
 
+    // A service is not a user: only a small command set applies to it.
+    if session.is_service && !upper.is_some_and(rfc2812::service_may_use) {
+        session.numeric(
+            ERR_NOPRIVILEGES,
+            &[name],
+            Some("Services may not use this command"),
+        );
+        return;
+    }
+
     // Absorb messages belonging to an in-progress draft/multiline batch.
     if session.try_multiline_accumulate(msg) {
         return;
     }
 
     match upper {
-        Some("BATCH") => session.cmd_batch(params),
-        Some("REGISTER") => session.cmd_register(params),
+        Some("BATCH") => session.cmd_batch(params, client_tag_string(msg)),
+        Some("ACCOUNT") => session.cmd_account(params),
+        Some("SEARCH") => session.cmd_search(params),
+        Some("CALL") => session.cmd_call(params),
+        Some("KEYS") => session.cmd_keys(params),
         Some("JOIN") => session.cmd_join(params),
         Some("PART") => session.cmd_part(params),
         // Client-only tags ride along with the message across servers, so they
@@ -242,6 +278,12 @@ pub fn dispatch(session: &mut Session, msg: &Message<'_>) {
         Some("STATS") => session.cmd_stats(params),
         Some("KNOCK") => session.cmd_knock(params),
         Some("DIE") => session.cmd_die(),
+        Some("RESTART") => session.cmd_restart(),
+        Some("TRACE") => session.cmd_trace(params),
+        Some("SERVLIST") => session.cmd_servlist(params),
+        Some("SQUERY") => session.cmd_squery(params),
+        Some("SUMMON") => session.cmd_summon(),
+        Some("USERS") => session.cmd_users(),
         _ => session.numeric(ERR_UNKNOWNCOMMAND, &[name], Some("Unknown command")),
     }
 }
@@ -471,6 +513,41 @@ static HELP_TOPICS: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "SEARCH",
+        &[
+            "SEARCH <in=…;from=…;after=…;before=…;text=…;limit=…>",
+            "Search message history (soju.im/search).",
+        ],
+    ),
+    (
+        "CALL",
+        &[
+            "CALL ICE",
+            "Get STUN/TURN servers for calls (ferrix.chat/calls).",
+        ],
+    ),
+    (
+        "KEYS",
+        &[
+            "KEYS PUBLISH|PREKEYS|DEVICES|FETCH|REMOVE ...",
+            "The end-to-end encryption key directory (ferrix.chat/e2ee).",
+        ],
+    ),
+    (
+        "VERIFY",
+        &[
+            "VERIFY <account> <code>",
+            "Confirm a registration or e-mail change with the code you were sent.",
+        ],
+    ),
+    (
+        "ACCOUNT",
+        &[
+            "ACCOUNT INFO|PASSWORD|CERT|EMAIL|DROP …",
+            "Manage your account: PASSWORD <old> <new>, CERT ADD [fp]|DEL <fp>|LIST, EMAIL <addr|*>, DROP <password>. Operators: ACCOUNT SET <account> …",
+        ],
+    ),
+    (
         "CHATHISTORY",
         &[
             "CHATHISTORY <subcmd> <target> ...",
@@ -553,6 +630,35 @@ static HELP_TOPICS: &[(&str, &[&str])] = &[
         ],
     ),
     ("DIE", &["DIE", "Operator: shut the server down."]),
+    (
+        "RESTART",
+        &[
+            "RESTART",
+            "Operator: shut down gracefully and re-execute the server.",
+        ],
+    ),
+    (
+        "TRACE",
+        &[
+            "TRACE [<server|nick>]",
+            "This server's connections and links (details for operators).",
+        ],
+    ),
+    (
+        "SERVICE",
+        &[
+            "SERVICE <name> * <distribution> <type> * :<info>",
+            "Register as an RFC 2812 service (needs a [[services]] entry).",
+        ],
+    ),
+    (
+        "SERVLIST",
+        &["SERVLIST [<mask> [<type>]]", "List the network's services."],
+    ),
+    (
+        "SQUERY",
+        &["SQUERY <service> :<text>", "Send a message to a service."],
+    ),
 ];
 
 /// One `LIST` filter token (advertised as `ELIST=CMNTU`).
@@ -718,6 +824,12 @@ fn render_stored(message: &StoredMessage, caps: CapSet, batch_ref: Option<&str>)
         out.push_str("account=");
         out.push_str(account);
     }
+    // A stored TAGMSG keeps its client-only tags (they are the message).
+    if message.kind == MessageKind::Tagmsg && caps.has(Cap::MessageTags) && !message.text.is_empty()
+    {
+        sep(&mut out, &mut wrote);
+        out.push_str(&message.text);
+    }
     if wrote {
         out.push(' ');
     }
@@ -734,8 +846,8 @@ fn render_stored(message: &StoredMessage, caps: CapSet, batch_ref: Option<&str>)
             out.push_str(" :");
             out.push_str(&message.text);
         }
-        // `:source JOIN <target>`
-        MessageKind::Join => {
+        // `:source JOIN <target>` / `:source TAGMSG <target>`
+        MessageKind::Join | MessageKind::Tagmsg => {
             out.push(' ');
             out.push_str(&message.target);
         }
@@ -844,9 +956,27 @@ fn apply_metadata(map: &mut HashMap<String, String>, key: &str, value: Option<&s
     }
 }
 
+/// Whether `key` may be a channel key (`+k`): 1–23 bytes, no spaces,
+/// commas, colons or control characters (it travels as a middle parameter).
+fn valid_channel_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 23
+        && !key.starts_with(':')
+        && !key
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == ',')
+}
+
+/// Whether RFC 2811 hides a channel's members from each other (`+q` quiet,
+/// `+a` anonymous), so nothing may announce who did what in it.
+fn channel_hides_members(channel: &ChannelEntry) -> bool {
+    let d = channel.data.lock();
+    d.modes.quiet || d.modes.anonymous
+}
+
 /// Normalise a ban/K-Line mask to full `nick!user@host` glob form. Extended
 /// bans (`~a:…`) and IP masks are left untouched.
-pub(crate) fn normalize_ban_mask(mask: &str) -> String {
+pub fn normalize_ban_mask(mask: &str) -> String {
     if mask.starts_with('~') {
         return mask.to_owned();
     }
@@ -876,14 +1006,40 @@ impl Session {
                 self.cap_negotiating = true;
                 if params.get(1) == Some(&"302") {
                     self.cap_version = 302;
+                    // CAP 302 implies cap-notify.
+                    self.conn
+                        .cap_notify
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 let sts = self.sts_token();
+                let mut line = cap::ls_line(
+                    sts.as_deref(),
+                    self.server.registration.email_required(),
+                    |c| self.server.cap_available(c),
+                );
+                if !self.server.registration.config().before_connect {
+                    line = line.replace(
+                        "draft/account-registration=before-connect,",
+                        "draft/account-registration=",
+                    );
+                }
+                if self.cap_version < 302 {
+                    // Capability values are a 302 feature: older clients get
+                    // bare names (and no `sts`, which is meaningless without
+                    // its value).
+                    line = line
+                        .split(' ')
+                        .map(|t| t.split('=').next().unwrap_or(t))
+                        .filter(|t| *t != "sts")
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                }
                 self.send(
                     Line::server(self.server_name())
                         .command("CAP")
                         .param(&target)
                         .param("LS")
-                        .trailing(&cap::ls_line(sts.as_deref())),
+                        .trailing(&line),
                 );
             }
             "LIST" => {
@@ -892,15 +1048,30 @@ impl Session {
                         .command("CAP")
                         .param(&target)
                         .param("LIST")
-                        .trailing(&cap::list_line(self.entry.caps())),
+                        .trailing(&cap::list_line(self.caps())),
                 );
             }
             "REQ" => {
                 self.cap_negotiating = true;
                 let requested = params.get(1).copied().unwrap_or("");
                 match cap::parse_req(requested) {
+                    // A cap this server does not offer is as unknown as a
+                    // misspelt one: the whole request is NAKed.
+                    ReqParse::Ok(changes)
+                        if changes
+                            .iter()
+                            .any(|(c, enable)| *enable && !self.server.cap_available(*c)) =>
+                    {
+                        self.send(
+                            Line::server(self.server_name())
+                                .command("CAP")
+                                .param(&target)
+                                .param("NAK")
+                                .trailing(requested),
+                        );
+                    }
                     ReqParse::Ok(changes) => {
-                        let mut caps = self.entry.caps();
+                        let mut caps = self.caps();
                         for (c, enable) in changes {
                             if enable {
                                 caps.insert(c);
@@ -908,7 +1079,9 @@ impl Session {
                                 caps.remove(c);
                             }
                         }
-                        self.entry.set_caps(caps);
+                        self.conn.set_caps(caps);
+                        // A multiclient user renders for all its connections.
+                        self.entry.recompute_caps();
                         self.send(
                             Line::server(self.server_name())
                                 .command("CAP")
@@ -930,9 +1103,7 @@ impl Session {
                 self.cap_negotiating = false;
                 // draft/extended-isupport: deliver ISUPPORT during negotiation,
                 // before RPL_WELCOME, for clients that asked for it early.
-                if !self.registered
-                    && !self.isupport_sent
-                    && self.entry.caps().has(Cap::ExtendedIsupport)
+                if !self.registered && !self.isupport_sent && self.caps().has(Cap::ExtendedIsupport)
                 {
                     self.send_isupport();
                     self.isupport_sent = true;
@@ -959,7 +1130,7 @@ impl Session {
             );
             return;
         }
-        if !self.entry.caps().has(Cap::Sasl) {
+        if !self.caps().has(Cap::Sasl) {
             self.numeric(ERR_SASLFAIL, &[], Some("SASL authentication failed"));
             return;
         }
@@ -987,9 +1158,13 @@ impl Session {
             },
             Some(mechanism) => match self.sasl.push_chunk(arg) {
                 ChunkResult::NeedMore => {}
-                ChunkResult::Invalid => {
+                ChunkResult::TooLong => {
                     self.sasl.reset();
                     self.numeric(ERR_SASLTOOLONG, &[], Some("SASL message too long"));
+                }
+                ChunkResult::Invalid => {
+                    self.sasl.reset();
+                    self.numeric(ERR_SASLFAIL, &[], Some("SASL authentication failed"));
                 }
                 ChunkResult::Complete(data) => match mechanism {
                     Mechanism::Scram => self.scram_step(&data),
@@ -1099,7 +1274,7 @@ impl Session {
 
     // ---------------------------------------------------- batch / register ---
 
-    fn cmd_batch(&mut self, params: &[&str]) {
+    fn cmd_batch(&mut self, params: &[&str], client_tags: Option<String>) {
         let Some(&reference) = params.first() else {
             return;
         };
@@ -1117,6 +1292,10 @@ impl Session {
                     lines: Vec::new(),
                     bytes: 0,
                     failed: false,
+                    // The labeled response to opening a batch is the echo of
+                    // the whole batch, sent when it closes.
+                    label: self.take_label(),
+                    client_tags,
                 });
             }
         } else if let Some(name) = reference.strip_prefix('-') {
@@ -1134,12 +1313,44 @@ impl Session {
         if batch.failed || batch.lines.is_empty() {
             return;
         }
+        // The concat marker joins a line to the previous one; on a blank
+        // line it is meaningless (spec: refuse the batch).
+        if batch
+            .lines
+            .iter()
+            .any(|(text, concat)| *concat && text.is_empty())
+        {
+            self.fail(
+                "BATCH",
+                "MULTILINE_INVALID",
+                &[],
+                "The concat tag may not be used on a blank line",
+            );
+            return;
+        }
+        // An all-blank batch has nothing to deliver.
+        if batch.lines.iter().all(|(text, _)| text.is_empty()) {
+            self.fail("BATCH", "MULTILINE_INVALID", &[], "The batch is empty");
+            return;
+        }
+        if let Some(label) = batch.label.clone() {
+            self.resume_label(label);
+        }
         let reference = self.server.history.next_msgid();
-        self.multiline_frame(&batch.target, &reference, true);
+        let send = crate::session::MultilineSend {
+            reference: reference.clone(),
+            msgid: self.server.history.next_msgid(),
+            time_ms: state::now_millis(),
+            msgid_pending: true,
+            client_tags: batch.client_tags.clone(),
+        };
+        self.multiline_send = Some(send.clone());
+        self.multiline_frame(&batch.target, &send, true);
         for (line, concat) in &batch.lines {
-            // The concat marker is a client tag, so it reaches capable
-            // recipients (and other servers) unchanged.
-            let tags = concat.then(|| "+draft/multiline-concat".to_owned());
+            // The concat marker (a spec tag, not a client-only one) rides in
+            // the line's tag string, so batch recipients and other servers
+            // get it unchanged; fallback recipients never see it.
+            let tags = concat.then(|| "draft/multiline-concat".to_owned());
             self.cmd_message_inner(
                 &[batch.target.as_str(), line.as_str()],
                 batch.is_notice,
@@ -1147,13 +1358,18 @@ impl Session {
                 Some(&reference),
             );
         }
-        self.multiline_frame(&batch.target, &reference, false);
+        self.multiline_frame(&batch.target, &send, false);
+        self.multiline_send = None;
+        if batch.label.is_some() {
+            self.end_label();
+        }
     }
 
     /// Send the opening/closing `BATCH` frame of a multiline batch to the
     /// recipients that negotiated `draft/multiline` (nobody else may see it).
-    fn multiline_frame(&self, target: &str, reference: &str, open: bool) {
+    fn multiline_frame(&self, target: &str, send: &crate::session::MultilineSend, open: bool) {
         let (nick, user, host) = self.identity();
+        let reference = &send.reference;
         let mut line = Line::user(&nick, &user, &host).command("BATCH");
         line = if open {
             line.param(&format!("+{reference}"))
@@ -1162,8 +1378,18 @@ impl Session {
         } else {
             line.param(&format!("-{reference}"))
         };
-        let event = Event::new(line.body());
-        if casemap::is_valid_channel(target) {
+        let mut event = Event::new(line.body());
+        if open {
+            // The batch start carries the identity of the whole message.
+            event = event
+                .with_msgid(send.msgid.clone())
+                .with_time(state::format_server_time(send.time_ms))
+                .with_account(self.account());
+            if let Some(tags) = &send.client_tags {
+                event = event.with_client_tags(tags.clone());
+            }
+        }
+        if self.server.is_channel(target) {
             if let Some(channel) = self.server.find_channel(&self.server.fold(target)) {
                 deliver::to_channel_capped(&channel, &event, Cap::Multiline, Some(self.entry.id));
             }
@@ -1173,7 +1399,7 @@ impl Session {
             deliver::to_client(&dest, &event);
         }
         // The sender sees its own batch frames only with echo-message.
-        let caps = self.entry.caps();
+        let caps = self.caps();
         if caps.has(Cap::EchoMessage) && caps.has(Cap::Multiline) {
             self.deliver_self(&event);
         }
@@ -1182,64 +1408,13 @@ impl Session {
     fn cmd_register(&mut self, params: &[&str]) {
         // A channel name as the first argument registers a channel instead.
         if let Some(&first) = params.first()
-            && casemap::is_valid_channel(first)
+            && self.server.is_channel(first)
         {
             self.register_channel_cmd(first);
             return;
         }
 
-        // REGISTER <account|*> <email> <password>
-        let Some(&account) = params.first() else {
-            self.fail("REGISTER", "NEED_MORE_PARAMS", &[], "Not enough parameters");
-            return;
-        };
-        let Some(&password) = params.get(2) else {
-            self.fail("REGISTER", "NEED_MORE_PARAMS", &[], "Not enough parameters");
-            return;
-        };
-        let name = if account == "*" {
-            self.entry.nick()
-        } else {
-            account.to_owned()
-        };
-        if !casemap::is_valid_nick(&name) {
-            self.fail(
-                "REGISTER",
-                "BAD_ACCOUNT_NAME",
-                &[&name],
-                "Invalid account name",
-            );
-            return;
-        }
-        if self.server.accounts.exists(&name) {
-            self.fail(
-                "REGISTER",
-                "ACCOUNT_EXISTS",
-                &[&name],
-                "Account already exists",
-            );
-            return;
-        }
-        if self.server.accounts.set_password(&name, password).is_err() {
-            self.fail(
-                "REGISTER",
-                "TEMPORARILY_UNAVAILABLE",
-                &[&name],
-                "Registration failed",
-            );
-            return;
-        }
-        // Persist the new account so it survives a restart and REHASH.
-        self.server.persist_account(&name);
-        self.entry.data.lock().account = Some(name.clone());
-        self.announce_account(Some(&name));
-        self.send(
-            Line::server(self.server_name())
-                .command("REGISTER")
-                .param("SUCCESS")
-                .param(&name)
-                .trailing("Account registered and logged in"),
-        );
+        self.register_account(params);
     }
 
     /// `REGISTER <#channel>` — register the channel to the caller's account.
@@ -1302,11 +1477,82 @@ impl Session {
             self.numeric(ERR_NONICKNAMEGIVEN, &[], Some("No nickname given"));
             return;
         };
-        if !casemap::is_valid_nick(nick) {
+        if !casemap::is_valid_nick(nick) || self.is_reserved_nick(nick) {
             self.numeric(ERR_ERRONEUSNICKNAME, &[nick], Some("Erroneous nickname"));
             return;
         }
+        self.change_nick(nick, true);
+    }
 
+    /// RFC 2811 §4.2.1: `anonymous` is the identity every member of an
+    /// anonymous (`+a`) channel speaks as, so no one may take it as a nick —
+    /// they could otherwise pass for (and redact as) the anonymous author.
+    pub(super) fn is_reserved_nick(&self, nick: &str) -> bool {
+        self.server.fold(nick) == self.server.fold(state::ANONYMOUS.0)
+    }
+
+    /// The client's account, folded — the key nick holds and reservations
+    /// compare against.
+    fn folded_account(&self) -> Option<String> {
+        self.account().map(|a| self.server.fold(&a))
+    }
+
+    /// Whether `folded` is a nick reserved for an account other than the
+    /// client's own (`[nicks] reserve_account_nicks`).
+    fn reserved_for_other(&self, folded: &str) -> bool {
+        self.server.nicks.policy().reserve_account_nicks
+            && self.server.accounts.exists(folded)
+            && self.folded_account().as_deref() != Some(folded)
+    }
+
+    /// Apply a server-forced nick change (see [`state::ForcedNick`]): pick
+    /// the requested nick or a fresh guest nick, rename through the ordinary
+    /// path without plugin veto or hold checks, then hand the freed nick on.
+    pub(crate) fn apply_forced_nick(&mut self, forced: state::ForcedNick) {
+        let old = self.entry.nick();
+        let mut renamed = false;
+        if let Some(nick) = &forced.nick {
+            renamed = self.change_nick(nick, false);
+        } else {
+            let prefix = self.server.nicks.policy().guest_prefix;
+            for _ in 0..8 {
+                let mut digits = [0u8; 4];
+                let _ = getrandom::fill(&mut digits);
+                let guest = format!("{prefix}{:05}", u32::from_le_bytes(digits) % 100_000);
+                if self.change_nick(&guest, false) {
+                    renamed = true;
+                    break;
+                }
+            }
+        }
+        if !renamed {
+            return;
+        }
+        if !forced.reason.is_empty() {
+            self.notice(&forced.reason);
+        }
+        tracing::info!(
+            event = "nick.forced",
+            peer = %self.peer,
+            old = %old,
+            new = %self.entry.nick(),
+            reason = %forced.reason,
+            "server-forced nick change"
+        );
+        if let Some((owner, nick)) = forced.handoff {
+            owner.force_nick(state::ForcedNick {
+                nick: Some(nick),
+                reason: String::new(),
+                handoff: None,
+            });
+        }
+    }
+
+    /// Change this client's nick (pre- or post-registration). `enforce`
+    /// applies the policy a *client* request is subject to — plugin veto,
+    /// nick holds and account reservation — and is off for server-forced
+    /// renames. Returns whether the nick changed (or was already this one).
+    fn change_nick(&mut self, nick: &str, enforce: bool) -> bool {
         let folded = self.server.fold(nick);
         let current = self.entry.nick();
         let current_folded = if current == "*" {
@@ -1315,10 +1561,28 @@ impl Session {
             self.server.fold(&current)
         };
 
+        // RFC 2811 nick delay: a held nick is unavailable to everyone but the
+        // account of the user who lost it.
+        if enforce
+            && folded != current_folded
+            && self
+                .server
+                .nicks
+                .blocks(&folded, self.folded_account().as_deref())
+        {
+            self.numeric(
+                ERR_UNAVAILRESOURCE,
+                &[nick],
+                Some("Nick/channel is temporarily unavailable"),
+            );
+            return false;
+        }
+
         // Let WASM plugins veto a registered client's nick change (fail-open;
         // pre-registration nick selection during the handshake is not a
         // moderation event and is left untouched).
-        if self.registered
+        if enforce
+            && self.registered
             && nick != current
             && let Some(plugin_host) = self.server.plugins()
         {
@@ -1330,7 +1594,7 @@ impl Session {
                     .as_deref()
                     .unwrap_or("Nickname change refused by server policy");
                 self.numeric(ERR_ERRONEUSNICKNAME, &[nick], Some(reason));
-                return;
+                return false;
             }
         }
 
@@ -1343,21 +1607,49 @@ impl Session {
                     self.server.propagate_nick_change(self.entry.id, nick);
                 }
             }
-            return;
+            return true;
         }
 
         if !self.server.claim_nick(&folded, &self.entry) {
+            // Multiclient: during the handshake, a connection logged in to
+            // the account whose user holds this nick is about to attach to
+            // that user — let it name the nick it will share.
+            if !self.registered
+                && let Some(account) = self.account()
+                && self
+                    .server
+                    .multiclient_target(&account, self.conn.id)
+                    .is_some_and(|user| self.server.fold(&user.nick()) == folded)
+            {
+                self.entry.data.lock().nick = nick.to_owned();
+                self.maybe_register();
+                return true;
+            }
+            // The authenticated owner of a reserved nick takes it back: the
+            // occupant is renamed to a guest nick on its own task, then the
+            // nick is handed over to us.
+            if enforce && self.try_reclaim_reserved(nick, &folded) {
+                return false;
+            }
+            if !self.registered {
+                self.attempted_nick = Some(nick.to_owned());
+            }
             self.numeric(
                 ERR_NICKNAMEINUSE,
                 &[nick],
                 Some("Nickname is already in use"),
             );
-            return;
+            return false;
         }
         if !current_folded.is_empty() {
             self.server.release_nick(&current_folded);
         }
+        // The owner is back: its hold has done its job.
+        self.server.nicks.release(&folded);
         self.entry.data.lock().nick = nick.to_owned();
+        if enforce && self.reserved_for_other(&folded) {
+            self.start_reservation_grace(nick, &folded);
+        }
 
         if self.registered {
             // The old identity becomes WHOWAS history.
@@ -1375,6 +1667,68 @@ impl Session {
         } else {
             self.maybe_register();
         }
+        true
+    }
+
+    /// `NICK <reserved>` from the account owner while a non-owner holds it
+    /// locally: ask the occupant's task to move to a guest nick and hand the
+    /// nick over. Returns whether a reclaim was started.
+    fn try_reclaim_reserved(&self, nick: &str, folded: &str) -> bool {
+        if !self.server.nicks.policy().reserve_account_nicks
+            || !self.server.accounts.exists(folded)
+            || self.folded_account().as_deref() != Some(folded)
+        {
+            return false;
+        }
+        let Some(occupant) = self.server.find_client(folded) else {
+            return false;
+        };
+        let occupant_account = occupant.data.lock().account.clone();
+        if occupant.id == self.entry.id
+            || occupant_account.is_some_and(|a| self.server.fold(&a) == folded)
+        {
+            return false;
+        }
+        occupant.force_nick(state::ForcedNick {
+            nick: None,
+            reason: format!("The nick {nick} was reclaimed by its account owner"),
+            handoff: Some((self.entry.clone(), nick.to_owned())),
+        });
+        self.notice(&format!("Reclaiming {nick} from its current user"));
+        true
+    }
+
+    /// Someone took a nick reserved for another account: warn them, and
+    /// rename them to a guest nick if they have not logged in to that account
+    /// when the grace period ends.
+    fn start_reservation_grace(&self, nick: &str, folded: &str) {
+        let grace = self.server.nicks.policy().reservation_grace_secs;
+        self.notice(&format!(
+            "The nick {nick} is reserved for a registered account. Log in to it \
+             within {grace} seconds or you will be renamed."
+        ));
+        let entry = Arc::downgrade(&self.entry);
+        let server = self.server.clone();
+        let folded = folded.to_owned();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(grace)).await;
+            let Some(entry) = entry.upgrade() else {
+                return;
+            };
+            let (nick, account) = {
+                let d = entry.data.lock();
+                (d.nick.clone(), d.account.clone())
+            };
+            let still_squatting = server.fold(&nick) == folded
+                && account.map(|a| server.fold(&a)).as_deref() != Some(folded.as_str());
+            if still_squatting {
+                entry.force_nick(state::ForcedNick {
+                    nick: None,
+                    reason: format!("The nick {nick} is reserved for a registered account"),
+                    handoff: None,
+                });
+            }
+        });
     }
 
     /// Announce a nick change to the client itself and everyone sharing a channel.
@@ -1412,7 +1766,9 @@ impl Session {
             self.numeric(ERR_ALREADYREGISTERED, &[], Some("You may not reregister"));
             return;
         }
-        if params.len() < 4 {
+        // An empty username or realname is as good as a missing one
+        // (modern.ircdocs: "MUST not be empty").
+        if params.len() < 4 || params[0].is_empty() || params[3].is_empty() {
             self.need_more_params("USER");
             return;
         }
@@ -1430,7 +1786,11 @@ impl Session {
     }
 
     fn cmd_ping(&mut self, params: &[&str]) {
-        let token = params.first().copied().unwrap_or("");
+        // `PING` needs a token (`PING :` with an empty one is fine).
+        let Some(&token) = params.first() else {
+            self.need_more_params("PING");
+            return;
+        };
         self.send(
             Line::server(self.server_name())
                 .command("PONG")
@@ -1492,8 +1852,8 @@ impl Session {
         }
     }
 
-    fn join_one(&mut self, name: &str, key: Option<&str>) {
-        if !casemap::is_valid_channel(name) {
+    pub(crate) fn join_one(&mut self, name: &str, key: Option<&str>) {
+        if !self.server.is_channel(name) {
             self.numeric(ERR_NOSUCHCHANNEL, &[name], Some("No such channel"));
             return;
         }
@@ -1572,14 +1932,18 @@ impl Session {
             }
         }
 
-        // The creator, or the registered founder, becomes channel operator.
-        let is_founder = match self.account() {
-            Some(account) => self
-                .server
-                .channel_founder(&folded)
-                .is_some_and(|f| self.server.fold(&f) == self.server.fold(&account)),
-            None => false,
-        };
+        // The creator, or the registered founder, becomes channel operator —
+        // except on a modeless (`+`) channel, which has no operators at all.
+        let modeless = casemap::is_modeless_channel(name);
+        let created = created && !modeless;
+        let is_founder = !modeless
+            && match self.account() {
+                Some(account) => self
+                    .server
+                    .channel_founder(&folded)
+                    .is_some_and(|f| self.server.fold(&f) == self.server.fold(&account)),
+                None => false,
+            };
         let display = {
             let mut data = channel.data.lock();
             data.members.insert(
@@ -1618,8 +1982,28 @@ impl Session {
             .with_suffix(Cap::ExtendedJoin, format!(" {account_token} :{realname}"));
         // The joiner's own echo goes through the session so a labeled JOIN is
         // answered with a labeled echo (labeled-response).
-        deliver::to_channel(&channel, &event, Some(self.entry.id));
+        self.deliver_membership(&channel, &event, || {
+            let (n, u, h) = state::ANONYMOUS;
+            Event::new(Line::user(n, u, h).command("JOIN").param(&display).body())
+                .with_time(self.now_time())
+                .with_suffix(Cap::ExtendedJoin, format!(" * :{n}"))
+        });
         self.deliver_self(&event);
+        // away-notify: "a user joins and has an away message set" — members
+        // learn the status right away (not on +q/+a, which hide members).
+        let away = self.entry.data.lock().away.clone();
+        if let Some(away) = away
+            && !channel_hides_members(&channel)
+        {
+            let away_event = Event::new(
+                Line::user(&nick, &user, &host)
+                    .command("AWAY")
+                    .trailing(&away)
+                    .body(),
+            )
+            .with_time(self.now_time());
+            deliver::to_channel_capped(&channel, &away_event, Cap::AwayNotify, Some(self.entry.id));
+        }
         self.server.record_channel_event(
             &self.server.fold(&display),
             &display,
@@ -1629,9 +2013,10 @@ impl Session {
         );
 
         self.send_topic_on_join(&channel, &display);
+        self.send_read_marker(&display);
         // no-implicit-names: clients that negotiated the cap skip the automatic
         // NAMES burst on JOIN (they still get it from an explicit NAMES).
-        if !self.entry.caps().has(Cap::NoImplicitNames) {
+        if !self.caps().has(Cap::NoImplicitNames) {
             self.send_names(&channel, &display);
         }
 
@@ -1703,7 +2088,14 @@ impl Session {
         }
         let event = self.event(line.body());
         // Broadcast to everyone (including the parting client) before removal.
-        deliver::to_channel(&channel, &event, Some(self.entry.id));
+        self.deliver_membership(&channel, &event, || {
+            let (n, u, h) = state::ANONYMOUS;
+            let mut anon = Line::user(n, u, h).command("PART").param(&display);
+            if let Some(reason) = reason {
+                anon = anon.trailing(reason);
+            }
+            Event::new(anon.body()).with_time(self.now_time())
+        });
         self.deliver_self(&event);
         self.server.record_channel_event(
             &folded,
@@ -1792,7 +2184,13 @@ impl Session {
                     }
                 }
                 let set_at = now_unix();
-                let nick = self.entry.nick();
+                // RFC 2811 `+a`: the topic is set by `anonymous`, everywhere.
+                let anonymous = channel.data.lock().modes.anonymous;
+                let nick = if anonymous {
+                    state::ANONYMOUS.0.to_owned()
+                } else {
+                    self.entry.nick()
+                };
                 {
                     let mut d = channel.data.lock();
                     d.topic = if new_topic.is_empty() {
@@ -1805,21 +2203,34 @@ impl Session {
                         })
                     };
                 }
-                let (nick, user, host) = self.identity();
+                let (nick, user, host) = if anonymous {
+                    let (n, u, h) = state::ANONYMOUS;
+                    (n.to_owned(), u.to_owned(), h.to_owned())
+                } else {
+                    self.identity()
+                };
                 let body = Line::user(&nick, &user, &host)
                     .command("TOPIC")
                     .param(&display)
                     .trailing(new_topic)
                     .body();
-                let event = self.event(body);
+                // The live TOPIC and its history entry share msgid and time.
+                let msgid = self.server.history.next_msgid();
+                let now_ms = state::now_millis();
+                let event = Event::new(body)
+                    .with_time(state::format_server_time(now_ms))
+                    .with_account(self.account())
+                    .with_msgid(msgid.clone());
                 deliver::to_channel(&channel, &event, Some(self.entry.id));
                 self.deliver_self(&event);
-                self.server.record_channel_event(
+                self.server.record_channel_event_as(
                     &folded,
                     &display,
                     &self.entry.hostmask(),
                     MessageKind::Topic,
                     new_topic.to_owned(),
+                    msgid,
+                    now_ms,
                 );
                 self.server.persist_registered(&folded);
                 self.server
@@ -1849,7 +2260,11 @@ impl Session {
             }
             return;
         };
-        let Some(&text) = params.get(1) else {
+        // An empty text is no text (a multiline batch line may be blank).
+        let Some(&text) = params
+            .get(1)
+            .filter(|t| !t.is_empty() || batch_ref.is_some())
+        else {
             if !is_notice {
                 self.numeric(ERR_NOTEXTTOSEND, &[], Some("No text to send"));
             }
@@ -1866,21 +2281,53 @@ impl Session {
         // Compute the sender's hostmask once; it feeds the history record, the
         // channel relay, and the DM relay below.
         let source_mask = format!("{nick}!{user}@{host}");
-        let echo = self.entry.caps().has(Cap::EchoMessage);
+        let echo = self.caps().has(Cap::EchoMessage);
         let is_bot = self.entry.data.lock().bot;
         let msgid = self.server.history.next_msgid();
-        let now_ms = state::now_millis();
+        // A line of a multiline batch being delivered shares the batch's time;
+        // its msgid is on the batch start (fallback recipients see it on the
+        // first non-blank line), and blank lines reach only batch recipients.
+        let (now_ms, shown_msgid, fallback_tags, blank_batch_line) =
+            match (batch_ref, self.multiline_send.as_mut()) {
+                (Some(_), Some(ml)) => {
+                    let blank = text.is_empty();
+                    let shown = (!blank && ml.msgid_pending).then(|| {
+                        ml.msgid_pending = false;
+                        ml.msgid.clone()
+                    });
+                    (ml.time_ms, shown, ml.client_tags.clone(), blank)
+                }
+                _ => (state::now_millis(), Some(msgid.clone()), None, false),
+            };
         let account = self.account();
 
         // STATUSMSG: a leading `@`/`+` on a channel target restricts delivery
         // to members holding at least that prefix (ops, or ops+voiced).
         let (status, target) = match target.split_at_checked(1) {
-            Some(("@", rest)) if casemap::is_valid_channel(rest) => (Some(true), rest),
-            Some(("+", rest)) if casemap::is_valid_channel(rest) => (Some(false), rest),
+            Some(("@", rest)) if self.server.is_channel(rest) => (Some(true), rest),
+            Some(("+", rest)) if self.server.is_channel(rest) => (Some(false), rest),
             _ => (None, target),
         };
+        // The relayed line (`:<mask> PRIVMSG <target> :<text>`) must fit the
+        // 510-byte frame (512 with CRLF): cut the text so it does, for every
+        // recipient and the history alike. On an anonymous channel the source
+        // is the anonymous mask.
+        let anonymous = self.server.is_channel(target)
+            && self
+                .server
+                .find_channel(&self.server.fold(target))
+                .is_some_and(|c| c.data.lock().modes.anonymous);
+        let source_len = if anonymous {
+            let (n, u, h) = state::ANONYMOUS;
+            n.len() + u.len() + h.len() + 2
+        } else {
+            source_mask.len()
+        };
+        let wire_target_len = target.len() + usize::from(status.is_some());
+        let overhead = 1 + source_len + 1 + command.len() + 1 + wire_target_len + 2;
+        let text = truncate_to(text, 510usize.saturating_sub(overhead));
 
-        if casemap::is_valid_channel(target) {
+        if self.server.is_channel(target) {
             let folded = self.server.fold(target);
             let Some(channel) = self.server.find_channel(&folded) else {
                 if !is_notice {
@@ -1915,8 +2362,9 @@ impl Session {
                     }
                     return;
                 }
-                data.name.clone()
+                (data.name.clone(), data.modes.anonymous)
             };
+            let (display, anonymous) = display;
 
             // Let WASM plugins veto or rewrite the message before it is
             // recorded or sent. A rewrite replaces the text everywhere: echo,
@@ -1940,6 +2388,23 @@ impl Session {
                 None => None,
             };
             let text = plugin_replacement.as_deref().unwrap_or(text);
+
+            // RFC 2811 `+a`: everyone — the sender's own echo and the history
+            // included — sees the message as from the anonymous identity, with
+            // no account or bot tag that would unmask the author.
+            let (nick, user, host, source_mask, account, is_bot) = if anonymous {
+                let (n, u, h) = state::ANONYMOUS;
+                (
+                    n.to_owned(),
+                    u.to_owned(),
+                    h.to_owned(),
+                    format!("{n}!{u}@{h}"),
+                    None,
+                    false,
+                )
+            } else {
+                (nick, user, host, source_mask, account, is_bot)
+            };
 
             // Record for chathistory before delivery so the stored msgid matches
             // what recipients see live. STATUSMSG stays out of the shared
@@ -1972,8 +2437,11 @@ impl Session {
             let mut event = Event::new(body)
                 .with_time(state::format_server_time(now_ms))
                 .with_account(account)
-                .with_msgid(msgid.clone())
-                .with_bot(is_bot);
+                .with_bot(is_bot)
+                .with_fallback_tags(fallback_tags.clone());
+            if let Some(shown) = shown_msgid.clone() {
+                event = event.with_msgid(shown);
+            }
             if let Some(tags) = client_tags.clone() {
                 event = event.with_client_tags(tags);
             }
@@ -1981,6 +2449,12 @@ impl Session {
                 event = event.with_batch(Cap::Multiline, reference.to_owned());
             }
             match status {
+                _ if blank_batch_line => deliver::to_channel_capped(
+                    &channel,
+                    &event,
+                    Cap::Multiline,
+                    Some(self.entry.id),
+                ),
                 Some(op_only) => {
                     // Deliver to the prefixed members; echo-message echoes to
                     // the sender regardless of its own prefix.
@@ -1989,9 +2463,14 @@ impl Session {
                 None => deliver::to_channel(&channel, &event, Some(self.entry.id)),
             }
             // The sender's own copy goes through the session, so a labeled
-            // PRIVMSG gets a labeled echo instead of a bare ACK.
-            if echo {
+            // PRIVMSG gets a labeled echo instead of a bare ACK. A multiclient
+            // user's other devices always see what this one sent.
+            if blank_batch_line && !self.caps().has(Cap::Multiline) {
+                // A blank batch line does not exist outside the batch.
+            } else if echo {
                 self.deliver_self(&event);
+            } else {
+                self.deliver_siblings(&event);
             }
             // Fan out to peers that have members in this channel, carrying our
             // msgid/time/tags so every server shows the same message identity.
@@ -2036,7 +2515,7 @@ impl Session {
                     // Record the outbound DM so CHATHISTORY covers cross-server
                     // conversations from this side too.
                     self.server.history.record(
-                        &pair_key(&self.server.fold(&nick), &folded),
+                        &self.server.dm_key(&nick, &folded),
                         Arc::new(StoredMessage {
                             msgid: msgid.clone(),
                             time_ms: now_ms,
@@ -2086,7 +2565,7 @@ impl Session {
             // Record the DM under the private conversation key (both parties can
             // replay it via CHATHISTORY of the other's nick).
             self.server.history.record(
-                &pair_key(&self.server.fold(&nick), &self.server.fold(&dest_nick)),
+                &self.server.dm_key(&nick, &dest_nick),
                 Arc::new(StoredMessage {
                     msgid: msgid.clone(),
                     time_ms: now_ms,
@@ -2105,8 +2584,11 @@ impl Session {
             let mut event = Event::new(body)
                 .with_time(state::format_server_time(now_ms))
                 .with_account(account)
-                .with_msgid(msgid)
-                .with_bot(is_bot);
+                .with_bot(is_bot)
+                .with_fallback_tags(fallback_tags);
+            if let Some(shown) = shown_msgid {
+                event = event.with_msgid(shown);
+            }
             if let Some(tags) = client_tags {
                 event = event.with_client_tags(tags);
             }
@@ -2115,11 +2597,17 @@ impl Session {
             }
             // A SILENCE'd sender is dropped without telling either side (the
             // point of a server-side ignore).
-            if !dest.silences(&source_mask) {
+            if !dest.silences(&source_mask)
+                && !(blank_batch_line && !dest.caps().has(Cap::Multiline))
+            {
                 deliver::to_client(&dest, &event);
             }
-            if echo {
+            if blank_batch_line && !self.caps().has(Cap::Multiline) {
+                // A blank batch line does not exist outside the batch.
+            } else if echo {
                 self.deliver_self(&event);
+            } else if dest.id != self.entry.id {
+                self.deliver_siblings(&event);
             }
             if !is_notice && let Some(away) = dest.data.lock().away.clone() {
                 self.numeric(RPL_AWAY, &[&dest_nick], Some(&away));
@@ -2172,7 +2660,7 @@ impl Session {
     // -------------------------------------------------------------- queries ---
 
     /// `TAGMSG <target>` — relay a client's message tags (e.g. `+typing`,
-    /// `+draft/reply`, `+draft/react`) to a channel or user with no message body.
+    /// `+reply`, `+draft/react`) to a channel or user with no message body.
     /// Only recipients with `message-tags` receive it.
     fn cmd_tagmsg(&mut self, msg: &Message<'_>) {
         let params = msg.params.as_slice();
@@ -2183,21 +2671,35 @@ impl Session {
         let Some(tagstr) = client_tag_string(msg) else {
             return; // no client tags to relay — nothing to do
         };
+        if !self.call_policy(msg, target) {
+            return;
+        }
         let (nick, user, host) = self.identity();
         let source_mask = format!("{nick}!{user}@{host}");
-        let echo = self.entry.caps().has(Cap::EchoMessage);
+        let echo = self.caps().has(Cap::EchoMessage);
         let is_bot = self.entry.data.lock().bot;
+        let msgid = self.server.history.next_msgid();
+        let now_ms = state::now_millis();
+        // TAGMSGs meant to last (`+draft/persist`, reactions) are kept in
+        // history and replayed to event-playback clients.
+        let persist = tagstr
+            .split(';')
+            .any(|t| matches!(t.split('=').next(), Some("+draft/persist" | "+draft/react")));
 
-        if casemap::is_valid_channel(target) {
+        if self.server.is_channel(target) {
             let folded = self.server.fold(target);
             let Some(channel) = self.server.find_channel(&folded) else {
                 self.numeric(ERR_NOSUCHNICK, &[target], Some("No such nick/channel"));
                 return;
             };
-            let (display, blocked) = {
+            let (display, blocked, anonymous) = {
                 let d = channel.data.lock();
                 let member = d.member(self.entry.id);
-                (d.name.clone(), d.modes.no_external && member.is_none())
+                (
+                    d.name.clone(),
+                    d.modes.no_external && member.is_none(),
+                    d.modes.anonymous,
+                )
             };
             if blocked {
                 self.numeric(
@@ -2207,14 +2709,37 @@ impl Session {
                 );
                 return;
             }
-            let event = Event::new(format!(":{source_mask} TAGMSG {display}"))
+            // RFC 2811 `+a`: typing notices and reactions must not unmask the
+            // sender either.
+            let (shown, account, is_bot) = if anonymous {
+                let (n, u, h) = state::ANONYMOUS;
+                (format!("{n}!{u}@{h}"), None, false)
+            } else {
+                (source_mask.clone(), self.account(), is_bot)
+            };
+            let event = Event::new(format!(":{shown} TAGMSG {display}"))
                 .with_client_tags(tagstr.clone())
-                .with_time(self.now_time())
-                .with_account(self.account())
+                .with_time(state::format_server_time(now_ms))
+                .with_msgid(msgid.clone())
+                .with_account(account)
                 .with_bot(is_bot);
             deliver::to_channel_capped(&channel, &event, Cap::MessageTags, Some(self.entry.id));
-            if echo && self.entry.caps().has(Cap::MessageTags) {
+            if echo && self.caps().has(Cap::MessageTags) {
                 self.deliver_self(&event);
+            }
+            if persist && !channel_hides_members(&channel) {
+                self.server.history.record(
+                    &folded,
+                    Arc::new(StoredMessage {
+                        msgid: msgid.clone(),
+                        time_ms: now_ms,
+                        source: shown.clone(),
+                        account: self.account(),
+                        kind: MessageKind::Tagmsg,
+                        target: display.clone(),
+                        text: tagstr.clone(),
+                    }),
+                );
             }
             // Members on linked servers get it too (typing/react/reply are
             // useless if they stop at the server boundary).
@@ -2231,10 +2756,11 @@ impl Session {
                         &remote.nick,
                         &tagstr,
                     );
-                    if echo && self.entry.caps().has(Cap::MessageTags) {
+                    if echo && self.caps().has(Cap::MessageTags) {
                         let event = Event::new(format!(":{source_mask} TAGMSG {}", remote.nick))
                             .with_client_tags(tagstr)
-                            .with_time(self.now_time())
+                            .with_time(state::format_server_time(now_ms))
+                            .with_msgid(msgid.clone())
                             .with_account(self.account())
                             .with_bot(is_bot);
                         self.deliver_self(&event);
@@ -2245,28 +2771,48 @@ impl Session {
                 return;
             };
             let event = Event::new(format!(":{source_mask} TAGMSG {}", dest.nick()))
-                .with_client_tags(tagstr)
-                .with_time(self.now_time())
+                .with_client_tags(tagstr.clone())
+                .with_time(state::format_server_time(now_ms))
+                .with_msgid(msgid.clone())
                 .with_account(self.account())
                 .with_bot(is_bot);
+            if persist {
+                self.server.history.record(
+                    &self.server.dm_key(&nick, &dest.nick()),
+                    Arc::new(StoredMessage {
+                        msgid: msgid.clone(),
+                        time_ms: now_ms,
+                        source: source_mask.clone(),
+                        account: self.account(),
+                        kind: MessageKind::Tagmsg,
+                        target: dest.nick(),
+                        text: tagstr.clone(),
+                    }),
+                );
+            }
+            // To oneself as to anyone: the delivered copy, plus the (labeled)
+            // echo with echo-message — like PRIVMSG to oneself.
             if dest.caps().has(Cap::MessageTags) {
                 deliver::to_client(&dest, &event);
             }
-            if echo && dest.id != self.entry.id && self.entry.caps().has(Cap::MessageTags) {
+            if echo && self.caps().has(Cap::MessageTags) {
                 self.deliver_self(&event);
             }
         }
     }
 
-    /// Whether this client may see `channel`'s membership in a listing
-    /// (NAMES/WHO). A secret (`+s`) channel hides its members from anyone who is
-    /// not a member; operators may always see.
+    /// Whether this client may see `channel`'s membership (NAMES/WHO): a
+    /// secret (`+s`) or private (`+p`) channel discloses it only to members
+    /// and operators.
     fn may_list_channel(&self, channel: &Arc<ChannelEntry>) -> bool {
-        let (secret, is_member) = {
+        let (hidden, is_member) = {
             let d = channel.data.lock();
-            (d.modes.secret, d.members.contains_key(&self.entry.id))
+            (
+                d.modes.secret || d.modes.private,
+                d.members.contains_key(&self.entry.id),
+            )
         };
-        !secret || is_member || self.entry.data.lock().oper
+        !hidden || is_member || self.entry.data.lock().oper
     }
 
     fn cmd_names(&mut self, params: &[&str]) {
@@ -2288,6 +2834,16 @@ impl Session {
         }
     }
 
+    /// A channel's topic and (unless `no-implicit-names`) member list, as
+    /// sent after a JOIN — also how an attached multiclient connection
+    /// learns the channels its user is already in.
+    pub(crate) fn replay_channel(&self, channel: &Arc<ChannelEntry>, display: &str) {
+        self.send_topic_on_join(channel, display);
+        if !self.caps().has(Cap::NoImplicitNames) {
+            self.send_names(channel, display);
+        }
+    }
+
     fn send_topic_on_join(&self, channel: &Arc<ChannelEntry>, display: &str) {
         let topic = channel.data.lock().topic.clone();
         if let Some(t) = topic {
@@ -2301,17 +2857,28 @@ impl Session {
     }
 
     fn send_names(&self, channel: &Arc<ChannelEntry>, display: &str) {
-        let multi = self.entry.caps().has(Cap::MultiPrefix);
-        let userhost = self.entry.caps().has(Cap::UserhostInNames);
-        // Channel status symbol: `@` marks a secret (+s) channel, `=` public.
-        let symbol = if channel.data.lock().modes.secret {
-            "@"
-        } else {
-            "="
+        let multi = self.caps().has(Cap::MultiPrefix);
+        let userhost = self.caps().has(Cap::UserhostInNames);
+        // Channel status symbol: `@` secret (+s), `*` private (+p), `=` public.
+        let (symbol, hide_others) = {
+            let d = channel.data.lock();
+            let symbol = if d.modes.secret {
+                "@"
+            } else if d.modes.private {
+                "*"
+            } else {
+                "="
+            };
+            // RFC 2811: on a quiet or anonymous channel the membership is not
+            // disclosed — each member sees only themselves.
+            (symbol, d.modes.quiet || d.modes.anonymous)
         };
 
         let mut names: Vec<String> = Vec::new();
         for (entry, prefix) in channel.member_snapshot() {
+            if hide_others && entry.id != self.entry.id {
+                continue;
+            }
             let d = entry.data.lock();
             names.push(if userhost {
                 format!("{}{}!{}@{}", prefix.render(multi), d.nick, d.user, d.host)
@@ -2320,6 +2887,9 @@ impl Session {
             });
         }
         for member in channel.remote_member_snapshot() {
+            if hide_others {
+                break;
+            }
             names.push(if userhost {
                 format!("{}{}", member.prefix.render(multi), member.hostmask())
             } else {
@@ -2364,17 +2934,28 @@ impl Session {
             }
         };
 
-        if casemap::is_valid_channel(target) {
+        if self.server.is_channel(target) {
             let folded = self.server.fold(target);
             if let Some(channel) = self.server.find_channel(&folded)
                 && self.may_list_channel(&channel)
             {
-                let display = channel.data.lock().name.clone();
+                let (display, hide_others) = {
+                    let d = channel.data.lock();
+                    (d.name.clone(), d.modes.quiet || d.modes.anonymous)
+                };
                 for (entry, prefix) in channel.member_snapshot() {
+                    // Quiet/anonymous channels disclose only the requester.
+                    if hide_others && entry.id != self.entry.id {
+                        continue;
+                    }
                     reply(self, &display, &self.who_row_local(&entry, prefix));
                 }
                 // Members on linked servers are part of the channel too.
-                for member in channel.remote_member_snapshot() {
+                for member in channel
+                    .remote_member_snapshot()
+                    .into_iter()
+                    .filter(|_| !hide_others)
+                {
                     if let Some(user) = self
                         .server
                         .find_remote_user(&self.server.fold(&member.nick))
@@ -2411,7 +2992,8 @@ impl Session {
             for entry in self.server.clients_snapshot() {
                 let visible = {
                     let d = entry.data.lock();
-                    if !d.registered {
+                    // Services are not users: SERVLIST lists them, WHO doesn't.
+                    if !d.registered || d.service {
                         continue;
                     }
                     if !(crate::mask::matches(mask, &d.nick)
@@ -2494,7 +3076,7 @@ impl Session {
     /// Emit an extended WHOX reply (`RPL_WHOSPCRPL`, 354) with only the requested
     /// fields, in the canonical WHOX order (realname, if requested, is trailing).
     fn who_reply_x(&self, channel: &str, row: &WhoRow, req: &WhoxRequest) {
-        let multi = self.entry.caps().has(Cap::MultiPrefix);
+        let multi = self.caps().has(Cap::MultiPrefix);
         let has = |c: char| req.fields.contains(c);
         let mut fields: Vec<String> = Vec::new();
         if has('t') {
@@ -2543,7 +3125,7 @@ impl Session {
     }
 
     fn who_reply(&self, channel: &str, row: &WhoRow) {
-        let multi = self.entry.caps().has(Cap::MultiPrefix);
+        let multi = self.caps().has(Cap::MultiPrefix);
         let flags = row.flags(multi);
         let hop_real = format!("{} {}", row.hops, row.realname);
         self.numeric(
@@ -2666,14 +3248,27 @@ impl Session {
                 Some("Is actually using host"),
             );
         }
+        // A `mark` DNSBL listing is operator information only.
+        if requester_oper && let Some(zone) = entry.data.lock().dnsbl_mark.clone() {
+            self.numeric(
+                RPL_WHOISSPECIAL,
+                &[&nick],
+                Some(&format!("is listed in DNSBL {zone}")),
+            );
+        }
 
         let mut chanlist = Vec::new();
         for folded in &channels {
             if let Some(channel) = self.server.find_channel(folded) {
                 let data = channel.data.lock();
-                // Secret channels stay hidden from non-members only: the target
-                // themself, a co-member, and operators still see them.
-                if data.modes.secret
+                // Secret (and RFC 2811 private) channels stay hidden from
+                // non-members only: the target themself, a co-member, and
+                // operators still see them. Quiet/anonymous channels never
+                // reveal who is in them.
+                if (data.modes.quiet || data.modes.anonymous) && !is_self && !requester_oper {
+                    continue;
+                }
+                if (data.modes.secret || data.modes.private)
                     && !is_self
                     && !requester_oper
                     && !data.has_member(self.entry.id)
@@ -2692,7 +3287,7 @@ impl Session {
         self.numeric(
             RPL_WHOISSERVER,
             &[&nick, self.server_name()],
-            Some(&self.server.info.version),
+            Some(&self.server.info.description),
         );
         if target_oper {
             self.numeric(RPL_WHOISOPERATOR, &[&nick], Some("is an IRC operator"));
@@ -2730,7 +3325,7 @@ impl Session {
             self.need_more_params("MODE");
             return;
         };
-        if casemap::is_valid_channel(target) {
+        if self.server.is_channel(target) {
             self.channel_mode(target, &params[1..]);
         } else {
             self.user_mode(target, &params[1..]);
@@ -2901,6 +3496,17 @@ impl Session {
             }
         }
 
+        // RFC 2811 §2.2: a modeless channel supports no mode changes at all.
+        if casemap::is_modeless_channel(target) {
+            let display = channel.data.lock().name.clone();
+            self.numeric(
+                ERR_NOCHANMODES,
+                &[&display],
+                Some("Channel doesn't support modes"),
+            );
+            return;
+        }
+
         // Setting modes requires channel-operator privilege.
         let (display, is_member, is_op) = {
             let d = channel.data.lock();
@@ -2947,10 +3553,16 @@ impl Session {
         let mut adding = true;
         let mut accum = state::ModeAccum::default();
         let mut applied_args: Vec<String> = Vec::new();
+        // Positions in `applied_args` that are member nicks (`+o`/`+v`),
+        // masked on an anonymous (`+a`) channel.
+        let mut nick_args: Vec<usize> = Vec::new();
         // Wire form of the applied arguments for S2S: `o`/`v` targets travel as
         // network UIDs (nicks can differ transiently between servers), and a
         // `-k`/`-l` consumes no argument.
         let mut wire_args: Vec<String> = Vec::new();
+        // `+q` is reserved for servers by RFC 2811; IRC operators act for the
+        // server here. Read before taking the channel lock.
+        let is_oper = self.entry.data.lock().oper;
 
         {
             let mut data = channel.data.lock();
@@ -2975,6 +3587,7 @@ impl Session {
                                         member.prefix.voice = adding;
                                     }
                                     accum.push(adding, c);
+                                    nick_args.push(applied_args.len());
                                     applied_args.push(target.nick());
                                     wire_args.push(self.server.local_uid(target.id));
                                 }
@@ -2994,6 +3607,7 @@ impl Session {
                                         member.prefix.voice = adding;
                                     }
                                     accum.push(adding, c);
+                                    nick_args.push(applied_args.len());
                                     applied_args.push(remote.nick.clone());
                                     wire_args.push(remote.uid.clone());
                                 }
@@ -3010,6 +3624,14 @@ impl Session {
                     'k' => {
                         if adding {
                             let Some(key) = rest.next() else { continue };
+                            if !valid_channel_key(key) {
+                                self.numeric(
+                                    ERR_INVALIDMODEPARAM,
+                                    &[display, "k", "*"],
+                                    Some("Invalid key: no spaces, commas or control characters"),
+                                );
+                                continue;
+                            }
                             data.modes.key = Some(key.to_owned());
                             accum.push(true, 'k');
                             applied_args.push(key.to_owned());
@@ -3023,11 +3645,18 @@ impl Session {
                     'l' => {
                         if adding {
                             let Some(raw) = rest.next() else { continue };
-                            if let Ok(limit) = raw.parse::<usize>() {
-                                data.modes.limit = Some(limit);
-                                accum.push(true, 'l');
-                                applied_args.push(limit.to_string());
-                                wire_args.push(limit.to_string());
+                            match raw.parse::<usize>() {
+                                Ok(limit) if limit > 0 => {
+                                    data.modes.limit = Some(limit);
+                                    accum.push(true, 'l');
+                                    applied_args.push(limit.to_string());
+                                    wire_args.push(limit.to_string());
+                                }
+                                _ => self.numeric(
+                                    ERR_INVALIDMODEPARAM,
+                                    &[display, "l", if raw.is_empty() { "*" } else { raw }],
+                                    Some("Invalid limit: a positive number is required"),
+                                ),
                             }
                         } else {
                             data.modes.limit = None;
@@ -3061,6 +3690,22 @@ impl Session {
                     // `BOOL_MODES` table; anything else is unknown.
                     other => {
                         if let Some(bm) = state::BOOL_MODES.iter().find(|m| m.letter == other) {
+                            if !state::bool_mode_allowed(display, other) {
+                                self.numeric(
+                                    ERR_UNKNOWNMODE,
+                                    &[&other.to_string()],
+                                    Some(&format!("is unknown mode char to me for {display}")),
+                                );
+                                continue;
+                            }
+                            if other == 'q' && !is_oper {
+                                self.numeric(
+                                    ERR_CHANOPRIVSNEEDED,
+                                    &[display],
+                                    Some("Only IRC operators may set +q"),
+                                );
+                                continue;
+                            }
                             (bm.set)(&mut data.modes, adding);
                             accum.push(adding, other);
                         } else {
@@ -3087,12 +3732,38 @@ impl Session {
             line = line.param(arg);
         }
         let event = self.event(line.body());
-        deliver::to_channel(channel, &event, Some(self.entry.id));
+        // RFC 2811 `+a`: the other members see neither who changed the modes
+        // nor whom a `+o`/`+v` names.
+        let anonymous = channel.data.lock().modes.anonymous;
+        let shown_args: Vec<String> = applied_args
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                if anonymous && nick_args.contains(&i) {
+                    state::ANONYMOUS.0.to_owned()
+                } else {
+                    a.clone()
+                }
+            })
+            .collect();
+        if anonymous {
+            let (n, u, h) = state::ANONYMOUS;
+            let mut masked = Line::user(n, u, h)
+                .command("MODE")
+                .param(display)
+                .param(&accum.flags);
+            for arg in &shown_args {
+                masked = masked.param(arg);
+            }
+            deliver::to_channel(channel, &self.event(masked.body()), Some(self.entry.id));
+        } else {
+            deliver::to_channel(channel, &event, Some(self.entry.id));
+        }
         self.deliver_self(&event);
-        let mode_text = if applied_args.is_empty() {
+        let mode_text = if shown_args.is_empty() {
             accum.flags.clone()
         } else {
-            format!("{} {}", accum.flags, applied_args.join(" "))
+            format!("{} {}", accum.flags, shown_args.join(" "))
         };
         self.server.record_channel_event(
             &self.server.fold(display),
@@ -3218,7 +3889,29 @@ impl Session {
             .trailing(reason)
             .body();
         let event = self.event(body);
-        deliver::to_channel(&channel, &event, Some(self.entry.id));
+        // On a quiet (`+q`) channel only the victim is told it was kicked;
+        // the rest of the membership learns nothing (RFC 2811).
+        let quiet = channel.data.lock().modes.quiet;
+        if quiet {
+            if let Some(target) = &local_target
+                && target.id != self.entry.id
+            {
+                deliver::to_client(target, &event);
+            }
+        } else {
+            self.deliver_membership(&channel, &event, || {
+                let (n, u, h) = state::ANONYMOUS;
+                Event::new(
+                    Line::user(n, u, h)
+                        .command("KICK")
+                        .param(&display)
+                        .param(n)
+                        .trailing(reason)
+                        .body(),
+                )
+                .with_time(self.now_time())
+            });
+        }
         self.deliver_self(&event);
         self.server.record_channel_event(
             &self.server.fold(chan),
@@ -3360,8 +4053,11 @@ impl Session {
             .body();
         let event = self.event(body);
         deliver::to_client(&target, &event);
-        // invite-notify: let capable channel members see the invitation.
-        deliver::to_channel_capped(&channel, &event, Cap::InviteNotify, Some(self.entry.id));
+        // invite-notify: let capable channel members see the invitation —
+        // except where RFC 2811 hides members from each other (+q, +a).
+        if !channel_hides_members(&channel) {
+            deliver::to_channel_capped(&channel, &event, Cap::InviteNotify, Some(self.entry.id));
+        }
     }
 
     /// The cross-server half of INVITE: run the same permission checks against
@@ -3437,7 +4133,9 @@ impl Session {
             .param(&display)
             .body();
         let event = self.event(body);
-        deliver::to_channel_capped(&channel, &event, Cap::InviteNotify, Some(self.entry.id));
+        if !channel_hides_members(&channel) {
+            deliver::to_channel_capped(&channel, &event, Cap::InviteNotify, Some(self.entry.id));
+        }
     }
 
     fn cmd_oper(&mut self, params: &[&str]) {
@@ -3454,13 +4152,26 @@ impl Session {
             )
         };
         if !self.server.oper_host_allowed(name, &hostmask, &real_ip) {
+            tracing::warn!(
+                event = "oper.failed",
+                oper = %name,
+                mask = %hostmask,
+                "OPER attempt from a host outside the block's allowlist"
+            );
             self.numeric(ERR_NOOPERHOST, &[], Some("No O-lines for your host"));
             return;
         }
         if self.server.opers.verify_password(name, password).is_err() {
+            tracing::warn!(
+                event = "oper.failed",
+                oper = %name,
+                mask = %hostmask,
+                "OPER attempt with a wrong password"
+            );
             self.numeric(ERR_PASSWDMISMATCH, &[], Some("Password incorrect"));
             return;
         }
+        tracing::info!(event = "oper.up", oper = %name, mask = %hostmask, "operator authenticated");
         self.entry.data.lock().oper = true;
         let nick = self.entry.nick();
         self.send(
@@ -3734,18 +4445,19 @@ impl Session {
             self.fail("CHATHISTORY", "NEED_MORE_PARAMS", &[&sub], "Missing target");
             return;
         };
-        // A nick target maps to the private conversation key with that nick.
-        let folded = if casemap::is_valid_channel(target) {
+        // A nick target maps to the private conversation key between the
+        // requester and that user, by identity (account, else nick).
+        let folded = if self.server.is_channel(target) {
             self.server.fold(target)
         } else {
             pair_key(
-                &self.server.fold(&self.entry.nick()),
-                &self.server.fold(target),
+                &self.server.dm_identity(&self.entry.nick()),
+                &self.server.dm_identity_lookup(target),
             )
         };
 
         // Channel history is visible only to members (privacy).
-        if casemap::is_valid_channel(target)
+        if self.server.is_channel(target)
             && !self
                 .server
                 .find_channel(&folded)
@@ -3770,7 +4482,7 @@ impl Session {
         let history = &self.server.history;
         // draft/event-playback: only capable clients get JOIN/PART/… events
         // replayed; everyone else sees pure PRIVMSG/NOTICE history.
-        let events = self.entry.caps().has(Cap::EventPlayback);
+        let events = self.caps().has(Cap::EventPlayback);
         let messages = match sub.as_str() {
             "LATEST" => {
                 let sel = rest
@@ -3822,7 +4534,7 @@ impl Session {
     /// Send history messages wrapped in a `chathistory` batch (if the client has
     /// `batch`), each tagged per its capabilities.
     fn send_history_batch(&self, target: &str, messages: &[Arc<StoredMessage>]) {
-        let caps = self.entry.caps();
+        let caps = self.caps();
         let use_batch = caps.has(Cap::Batch);
         let reference = self.server.history.next_msgid();
         if use_batch {
@@ -3862,20 +4574,19 @@ impl Session {
             .unwrap_or(50)
             .clamp(1, 100);
         let mine = self.entry.data.lock().channels.clone();
-        let me = self.server.fold(&self.entry.nick());
-        for (key, time_ms) in self.server.history.targets(&after, &before, limit) {
+        let me = self.server.dm_identity(&self.entry.nick());
+        let mut found: Vec<(String, u64)> = Vec::new();
+        for (key, time_ms) in self.server.history.targets(&after, &before) {
+            if found.len() >= limit {
+                break;
+            }
             // A DM ring is reported as the *other* party; a channel ring only
             // to a member.
             let target = match crate::history::pair_parties(&key) {
                 Some((a, b)) if a == me || b == me => {
                     let partner = if a == me { b } else { a };
-                    // Prefer the partner's current display nick; fall back to
-                    // the folded form if they are gone.
-                    self.server
-                        .find_client(partner)
-                        .map(|c| c.nick())
-                        .or_else(|| self.server.find_remote_user(partner).map(|u| u.nick))
-                        .unwrap_or_else(|| partner.to_owned())
+                    // The partner's current nick (or account name).
+                    self.server.dm_party_display(partner)
                 }
                 Some(_) => continue, // someone else's conversation
                 None if mine.contains(&key) => self
@@ -3885,12 +4596,36 @@ impl Session {
                     .unwrap_or(key),
                 None => continue, // a channel the requester is not in
             };
+            found.push((target, time_ms));
+        }
+        // The replies come in a `draft/chathistory-targets` batch.
+        let use_batch = self.caps().has(Cap::Batch);
+        let reference = self.server.history.next_msgid();
+        if use_batch {
             self.send(
                 Line::server(self.server_name())
-                    .command("CHATHISTORY")
-                    .param("TARGETS")
-                    .param(&target)
-                    .param(&state::format_server_time(time_ms)),
+                    .command("BATCH")
+                    .param(&format!("+{reference}"))
+                    .param("draft/chathistory-targets"),
+            );
+        }
+        for (target, time_ms) in found {
+            let mut line = Line::server(self.server_name())
+                .command("CHATHISTORY")
+                .param("TARGETS")
+                .param(&target)
+                .param(&state::format_server_time(time_ms))
+                .build();
+            if use_batch {
+                line = crate::session::prepend_tag(&line, &format!("batch={reference}"));
+            }
+            self.send_bytes(line);
+        }
+        if use_batch {
+            self.send(
+                Line::server(self.server_name())
+                    .command("BATCH")
+                    .param(&format!("-{reference}")),
             );
         }
     }
@@ -3912,12 +4647,19 @@ impl Session {
         for channel in self.server.channels_snapshot() {
             let (name, count, secret, is_member, topic, created_at, topic_at) = {
                 let d = channel.data.lock();
+                let is_member = d.has_member(self.entry.id);
                 (
                     d.name.clone(),
                     d.members.len() + d.remote_members.len(),
                     d.modes.secret,
-                    d.has_member(self.entry.id),
-                    d.topic.as_ref().map(|t| t.text.clone()).unwrap_or_default(),
+                    is_member,
+                    // RFC 2811 `+p`: a private channel is listed, but its
+                    // topic is withheld from non-members.
+                    if d.modes.private && !is_member {
+                        String::new()
+                    } else {
+                        d.topic.as_ref().map(|t| t.text.clone()).unwrap_or_default()
+                    },
                     d.created_at,
                     d.topic.as_ref().map(|t| t.set_at),
                 )
@@ -3961,9 +4703,16 @@ impl Session {
             return;
         }
         self.numeric(RPL_REHASHING, &["config"], Some("Rehashing"));
+        let oper = self.entry.nick();
         match self.server.rehash() {
-            Ok(()) => self.notice("Rehash complete"),
-            Err(err) => self.notice(&format!("Rehash failed: {err}")),
+            Ok(()) => {
+                tracing::info!(event = "rehash", %oper, ok = true, "configuration reloaded");
+                self.notice("Rehash complete");
+            }
+            Err(err) => {
+                tracing::warn!(event = "rehash", %oper, ok = false, %err, "configuration reload failed");
+                self.notice(&format!("Rehash failed: {err}"));
+            }
         }
     }
 
@@ -3978,47 +4727,22 @@ impl Session {
             self.need_more_params("CONNECT");
             return;
         };
-        let Some(peer) = self.server.link_config_by_name(name) else {
+        if self.server.link_config_by_name(name).is_none() {
             self.numeric(
                 ERR_NOSUCHSERVER,
                 &[name],
                 Some("No configured link by that name"),
             );
             return;
-        };
-        if peer.connect.is_none() {
-            self.notice(&format!(
-                "CONNECT: {} is accept-only (no address)",
-                peer.name
-            ));
-            return;
         }
-        if self.server.direct_link(&peer.name).is_some() {
-            self.notice(&format!("CONNECT: {} is already linked", peer.name));
-            return;
+        match self.server.connect_link(name) {
+            Ok(peer) => self.notice(&format!("Connecting to {peer}...")),
+            Err(err) => self.notice(&format!("CONNECT: {err}")),
         }
-        let Some(client_config) = self.server.link_client_config() else {
-            self.notice("CONNECT: link TLS is not configured");
-            return;
-        };
-        let server = self.server.clone();
-        let peer_name = peer.name.clone();
-        // A manual CONNECT overrides a prior operator SQUIT.
-        server.clear_link_admin_down(&peer_name);
-        self.notice(&format!("Connecting to {peer_name}..."));
-        // Detached: the handshake and (on success) the link's read loop outlive
-        // this command. Failures surface in the server log.
-        tokio::spawn(async move {
-            match crate::link::connect_now(peer, server, client_config).await {
-                Ok(()) => tracing::info!(peer = %peer_name, "operator CONNECT link closed"),
-                Err(err) => tracing::warn!(peer = %peer_name, %err, "operator CONNECT failed"),
-            }
-        });
     }
 
-    /// `SQUIT <server> [:reason]`: operator-initiated teardown of a directly
-    /// linked peer. The peer (and the subtree behind it) splits off via the
-    /// usual netsplit path.
+    /// `SQUIT <server> [:reason]`: drop a directly-linked peer (and the
+    /// subtree behind it).
     fn cmd_squit(&mut self, params: &[&str]) {
         if !self.require_oper() {
             return;
@@ -4182,7 +4906,7 @@ impl Session {
     /// channel's metadata goes to its members; a user's to everyone sharing a
     /// channel with them, plus the user itself.
     fn announce_metadata(&self, target: &str, key: &str, value: Option<&str>) {
-        let is_channel = casemap::is_valid_channel(target);
+        let is_channel = self.server.is_channel(target);
         let display = if is_channel {
             self.server
                 .find_channel(&self.server.fold(target))
@@ -4249,7 +4973,7 @@ impl Session {
     /// Whether `target` addresses this client's own metadata.
     fn is_self_target(&self, target: &str) -> bool {
         target == "*"
-            || (!casemap::is_valid_channel(target)
+            || (!self.server.is_channel(target)
                 && self.server.fold(target) == self.server.fold(&self.entry.nick()))
     }
 
@@ -4258,7 +4982,7 @@ impl Session {
         if self.is_self_target(target) {
             return Some(self.entry.data.lock().metadata.clone());
         }
-        if casemap::is_valid_channel(target) {
+        if self.server.is_channel(target) {
             return self
                 .server
                 .find_channel(&self.server.fold(target))
@@ -4275,7 +4999,7 @@ impl Session {
             apply_metadata(&mut self.entry.data.lock().metadata, key, value);
             return true;
         }
-        if casemap::is_valid_channel(target) {
+        if self.server.is_channel(target) {
             let Some(channel) = self.server.find_channel(&self.server.fold(target)) else {
                 return false;
             };
@@ -4295,7 +5019,7 @@ impl Session {
             self.entry.data.lock().metadata.clear();
             return true;
         }
-        if casemap::is_valid_channel(target) {
+        if self.server.is_channel(target) {
             let Some(channel) = self.server.find_channel(&self.server.fold(target)) else {
                 return false;
             };
@@ -4472,7 +5196,7 @@ impl Session {
         self.numeric(
             RPL_LINKS,
             &[&our_name, &our_name],
-            Some(&format!("0 {}", self.server.info.network)),
+            Some(&format!("0 {}", self.server.info.description)),
         );
         for link in &links {
             self.numeric(
@@ -4845,7 +5569,7 @@ impl Session {
             return;
         };
         let reason = params.get(2).copied().unwrap_or("");
-        if !casemap::is_valid_channel(new_name) {
+        if !self.server.is_channel(new_name) {
             self.fail(
                 "RENAME",
                 "CANNOT_RENAME",
@@ -4927,27 +5651,27 @@ impl Session {
                 .fold(stored.source.split('!').next().unwrap_or(&stored.source))
         };
 
-        if casemap::is_valid_channel(target) {
+        if self.server.is_channel(target) {
             let folded = self.server.fold(target);
             let Some(channel) = self.server.find_channel(&folded) else {
-                self.fail(
-                    "REDACT",
-                    "INVALID_TARGET",
-                    &[target, msgid],
-                    "No such channel",
-                );
+                self.fail("REDACT", "INVALID_TARGET", &[target], "No such channel");
                 return;
             };
-            let (display, is_member, is_op) = {
+            let (display, is_member, is_op, anonymous) = {
                 let d = channel.data.lock();
                 let m = d.member(self.entry.id);
-                (d.name.clone(), m.is_some(), m.is_some_and(|m| m.prefix.op))
+                (
+                    d.name.clone(),
+                    m.is_some(),
+                    m.is_some_and(|m| m.prefix.op),
+                    d.modes.anonymous,
+                )
             };
             if !is_member {
                 self.fail(
                     "REDACT",
                     "INVALID_TARGET",
-                    &[target, msgid],
+                    &[target],
                     "You are not in that channel",
                 );
                 return;
@@ -4971,7 +5695,13 @@ impl Session {
                 return;
             }
             self.server.history.redact(&folded, msgid);
-            let mut line = Line::user(&nick, &user, &host)
+            // RFC 2811 `+a`: the redaction must not unmask who made it.
+            let (rn, ru, rh) = if anonymous {
+                state::ANONYMOUS
+            } else {
+                (nick.as_str(), user.as_str(), host.as_str())
+            };
+            let mut line = Line::user(rn, ru, rh)
                 .command("REDACT")
                 .param(&display)
                 .param(msgid);
@@ -4985,7 +5715,7 @@ impl Session {
                 Cap::MessageRedaction,
                 Some(self.entry.id),
             );
-            if self.entry.caps().has(Cap::MessageRedaction) {
+            if self.caps().has(Cap::MessageRedaction) {
                 self.deliver_self(&event);
             }
             self.server
@@ -4994,7 +5724,10 @@ impl Session {
             // A direct message: history lives under the symmetric pair key, and
             // only the author may redact.
             let folded_target = self.server.fold(target);
-            let pair = pair_key(&folded_nick, &folded_target);
+            let pair = pair_key(
+                &self.server.dm_identity(&self.entry.nick()),
+                &self.server.dm_identity_lookup(target),
+            );
             let Some(stored) = self.server.history.find(&pair, msgid) else {
                 self.fail(
                     "REDACT",
@@ -5028,7 +5761,7 @@ impl Session {
             {
                 deliver::to_client(&dest, &event);
             }
-            if self.entry.caps().has(Cap::MessageRedaction) {
+            if self.caps().has(Cap::MessageRedaction) {
                 self.deliver_self(&event);
             }
             self.server
@@ -5208,6 +5941,28 @@ impl Session {
     /// `MARKREAD <target> [timestamp=…]` — get or set the caller's read marker
     /// (draft/read-marker). Markers only move forward; setting one syncs it to
     /// every other connection of the same account that negotiated the cap.
+    /// draft/read-marker: after a JOIN (or a multiclient replay of one), the
+    /// client learns the channel's read marker.
+    pub(crate) fn send_read_marker(&self, display: &str) {
+        if !self.caps().has(Cap::ReadMarker) {
+            return;
+        }
+        let owner = self.server.read_marker_owner(&self.entry);
+        let value = self
+            .server
+            .read_marker_get(&owner, &self.server.fold(display))
+            .map_or_else(
+                || "*".to_owned(),
+                |ms| format!("timestamp={}", state::format_server_time(ms)),
+            );
+        self.send(
+            Line::server(self.server_name())
+                .command("MARKREAD")
+                .param(display)
+                .param(&value),
+        );
+    }
+
     fn cmd_markread(&mut self, params: &[&str]) {
         let Some(&target) = params.first() else {
             self.fail("MARKREAD", "NEED_MORE_PARAMS", &["*"], "Missing parameters");
@@ -5246,6 +6001,13 @@ impl Session {
         // answers the requester.
         if params.get(1).is_some() {
             let bytes = line.clone().build();
+            // This user's other devices (multiclient)…
+            for conn in self.entry.connections() {
+                if conn.id != self.conn.id && conn.own_caps().has(Cap::ReadMarker) {
+                    conn.send_direct(bytes.clone());
+                }
+            }
+            // …and other users logged in to the same account.
             for client in self.server.clients_snapshot() {
                 if client.id == self.entry.id || !client.caps().has(Cap::ReadMarker) {
                     continue;
@@ -5293,6 +6055,30 @@ impl Session {
     /// (deduped, excluding self), optionally requiring a capability, and
     /// optionally echoing to the client itself. Returns the ids of everyone the
     /// event reached (including self), so follow-up fan-outs can dedupe.
+    /// Deliver a membership event (JOIN/PART/KICK) on `channel` to the *other*
+    /// members, honouring RFC 2811: on a quiet (`+q`) channel they are not
+    /// told at all, and on an anonymous (`+a`) channel they are told about
+    /// `anonymous` instead — `anon` builds that variant lazily.
+    fn deliver_membership(
+        &self,
+        channel: &Arc<ChannelEntry>,
+        event: &Event,
+        anon: impl FnOnce() -> Event,
+    ) {
+        let (quiet, anonymous) = {
+            let d = channel.data.lock();
+            (d.modes.quiet, d.modes.anonymous)
+        };
+        if quiet {
+            return;
+        }
+        if anonymous {
+            deliver::to_channel(channel, &anon(), Some(self.entry.id));
+        } else {
+            deliver::to_channel(channel, event, Some(self.entry.id));
+        }
+    }
+
     fn propagate(&self, event: &Event, required: Option<Cap>, include_self: bool) -> HashSet<u64> {
         let channels = self.entry.data.lock().channels.clone();
         let mut seen: HashSet<u64> = HashSet::new();
@@ -5300,6 +6086,13 @@ impl Session {
         for folded in &channels {
             if let Some(channel) = self.server.find_channel(folded) {
                 let data = channel.data.lock();
+                // RFC 2811: a quiet (`+q`) channel tells members nothing about
+                // each other, and an anonymous (`+a`) one must not leak who
+                // its members are — so identity changes do not flow through
+                // either (a co-member in another channel still sees them).
+                if data.modes.quiet || data.modes.anonymous {
+                    continue;
+                }
                 for member in data.members.values() {
                     if member.entry.id == self.entry.id {
                         continue;
@@ -5332,4 +6125,16 @@ impl Session {
             &seen,
         );
     }
+}
+
+/// `text` cut to at most `max` bytes on a character boundary.
+fn truncate_to(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut cut = max;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    &text[..cut]
 }

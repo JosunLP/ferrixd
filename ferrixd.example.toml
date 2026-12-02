@@ -16,6 +16,8 @@ name = "irc.example.test"
 
 # Advertised network name (ISUPPORT NETWORK).
 network = "ferrixnet"
+# Server description for LINKS / WHOIS / linked servers (default: the network).
+# description = "Main ferrixnet server"
 
 # Optional network icon URL (IRCv3 draft/network-icon), advertised as the
 # `draft/ICON` ISUPPORT token. Use an HTTPS URL to a (preferably square) image;
@@ -58,6 +60,10 @@ tls_bind = "0.0.0.0:6697"
 # completing registration (rejected with 464 otherwise).
 # password = "change-me"
 
+# Accepted channel types (RFC 2811), advertised as CHANTYPES: "#" network-wide,
+# "&" local to this server (never linked), "+" modeless (no ops, no modes).
+# chantypes = "#&"
+
 # Optional IRCv3 strict transport security (`sts`) policy. Plaintext clients
 # are told the TLS port to reconnect to; TLS clients are told to remember the
 # policy for `duration` seconds (0 clears it).
@@ -74,9 +80,21 @@ tls_bind = "0.0.0.0:6697"
 self_signed_dev = true
 dev_hostnames = ["localhost", "irc.example.test"]
 
+# Renewed certificate files are picked up automatically (0 disables).
+# reload_interval_secs = 60
+
+# Option C — let ferrixd obtain and renew its certificate itself (ACME,
+# HTTP-01). Replaces cert/key; http_bind must be reachable as port 80.
+# [tls.acme]
+# domains = ["irc.example.org"]
+# contact = ["mailto:admin@example.org"]
+# dir = "/var/lib/ferrixd/acme"
+# http_bind = "0.0.0.0:80"
+# accept_terms = true
+
 [limits]
 # Wire-length budgets. Kept separate for tags and body per IRCv3.
-max_tag_bytes = 8191
+max_tag_bytes = 4094
 max_body_bytes = 512
 
 # Fatal frame length before the connection is dropped (DoS guard).
@@ -153,12 +171,125 @@ recv_rate = 10
 # password = "long-random-shared-secret"
 # hosts = ["127.0.0.1", "10.0.0.*"]  # source-address globs the gateway may use
 
+# --- RFC 2812 services (optional) ---
+# Connections allowed to register with SERVICE instead of NICK/USER. The
+# service sends `PASS <password>` first; `hosts` limits where it may connect
+# from (empty = anywhere).
+# [[services]]
+# name = "stats"
+# password = "long-random-secret"
+# hosts = ["127.0.0.1"]
+
+# --- Self-registration policy (optional) ---
+# [account_registration]
+# verification = "none"           # none | smtp | command
+# code_ttl_secs = 86400           # unverified accounts are deleted after this
+# max_per_ip_per_hour = 5
+# REGISTER allowed before connection registration completes:
+# before_connect = true
+# verify_url = "https://irc.example.org/verify?account={account}&code={code}"
+# [account_registration.smtp]
+# host = "smtp.example.org"
+# port = 587
+# security = "starttls"           # starttls | tls | none
+# username = "irc@example.org"
+# password_env = "FERRIXD_SMTP_PASSWORD"
+# from = "irc@example.org"
+
+# --- DNS blocklists (optional) ---
+# Listed addresses are refused (or marked for opers) at connect time.
+# [dnsbl]
+# cache_ttl_secs = 3600
+# max_inflight = 256              # beyond this, connect unchecked (fail open)
+# [[dnsbl.lists]]
+# zone = "dnsbl.dronebl.org"
+# action = "ban"                  # reject | mark | ban
+# ban_secs = 86400
+# reason = "Your address ({ip}) is listed in {zone}"
+# timeout_ms = 1500
+
+# --- Several devices per account (optional) ---
+# [multiclient]
+# enabled = true                  # a SASL login to an online account attaches
+# max_connections = 4
+# always_on = false               # stay present (away) without connections
+# always_on_expiry_secs = 604800
+# rejoin = false                  # rejoin the account's channels on login
+
+# --- Built-in HTTP(S) server: web client, IRC over WebSocket, uploads ---
+# [web]
+# bind = "0.0.0.0:8443"
+# tls = true                      # HTTPS with the [tls] certificate
+# public_url = "https://chat.example.org"   # behind a reverse proxy
+# irc = true                      # IRC over WebSocket at wss://…/irc
+# client = true                   # serve the web client from `root`
+# root = "/usr/share/ferrixd/web" # extracted ferrixd-web.tar.gz
+#
+# Admin dashboard + API; log in with an [[operators]] credential.
+# [admin]
+# bind = "127.0.0.1:8080"         # loopback unless tls = true
+# overrides = "/var/lib/ferrixd/overrides.json"  # persist runtime switches
+#
+# File uploads, advertised as soju.im/FILEHOST (needs [web]).
+# [filehost]
+# enabled = true
+# max_bytes = 26214400            # 25 MiB
+# quota_bytes = 524288000         # per account; 0 = unlimited
+# uploads_per_hour = 60
+# retention_days = 30             # 0 = keep forever
+# voice_max_secs = 300            # Ogg/Opus voice messages
+# [filehost.storage]
+# kind = "local"
+# path = "/var/lib/ferrixd/uploads"
+# # kind = "s3", endpoint = "https://…", region = "…", bucket = "…",
+# # access_key_env = "FERRIXD_S3_ACCESS_KEY", secret_key_env = "FERRIXD_S3_SECRET_KEY"
+# # (S3 also needs [filehost] index = "/var/lib/ferrixd/uploads.db")
+
+# --- 1:1 call signalling, ferrix.chat/calls (optional) ---
+# [calls]
+# enabled = true
+# stun_urls = ["stun:turn.example.org:3478"]
+# turn_urls = ["turn:turn.example.org:3478"]
+# turn_secret_env = "FERRIXD_TURN_SECRET"  # coturn static-auth-secret
+# turn_ttl_secs = 3600
+# require_account = true
+# offers_per_minute = 5
+# max_duration_secs = 14400
+
+# --- E2EE key directory, ferrix.chat/e2ee (optional, experimental) ---
+# [e2ee]
+# enabled = true
+# max_devices = 10
+# max_prekeys = 100
+# fetches_per_minute = 30
+
+# --- Local control endpoint for `ferrixd ctl` (optional) ---
+# [control]
+# socket = "/run/ferrixd/ctl.sock"   # mode 0600; Unix only
+# # bind = "127.0.0.1:6699"          # loopback TCP alternative…
+# # token_env = "FERRIXD_CTL_TOKEN"  # …authenticated by this env var's token
+# shutdown_grace_secs = 30           # how long `ctl drain` waits
+
+# --- Nick protection (optional) ---
+# [nicks]
+# delay_secs = 60                 # hold a nick after netsplit/ping timeout (437)
+# reserve_account_nicks = true    # an account's name is its owner's nick
+# reservation_grace_secs = 30     # time to log in before a forced rename
+# guest_prefix = "Guest"          # forced renames become Guest12345
+
+# --- Log output (optional; --log / --log-format override these) ---
+# [logging]
+# format = "json"                 # full | compact | pretty | json
+# filter = "info"                 # tracing filter, e.g. "info,ferrixd::link=debug"
+
 # --- Durable persistence (SQLite; optional) ---
 # When set, chathistory AND channel registrations survive restarts (they share
 # the same database file). Omit for in-memory-only state.
 # [persistence]
 # path = "/var/lib/ferrixd/ferrixd.db"
 # load_limit = 5000               # recent messages to load into RAM at startup
+# search = true                   # full-text SEARCH (soju.im/search) over history
+# search_max_results = 100
 
 # --- Prometheus metrics endpoint (optional; bind to loopback) ---
 # [metrics]
@@ -184,9 +315,19 @@ recv_rate = 10
 #
 # Per-plugin settings, readable through ferrix.config_get. Lets one .wasm
 # file be deployed with site-specific parameters instead of recompiled.
+# A "$env:NAME" value is read from the server's environment (API keys).
 # [plugins.config."20-modbot"]
 # report_channel = "#ops"
 # threshold = "5"
+#
+# ABI 4: network grants (gline, connect, squit — audited), outbound HTTP to
+# allow-listed hosts, and plugin-owned bot pseudo-clients.
+# (in [plugins]:) on_missing_grants = "refuse"  # or "degrade"
+# [plugins.http]
+# llm-assistant = ["api.openai.com"]
+# [plugins.bots.llm-assistant]
+# nick = "helper"
+# channels = ["#help"]
 
 # --- S2S peer links ---
 # Trust is the pinned TLS certificate fingerprint plus the shared password.

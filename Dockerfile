@@ -21,6 +21,16 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && cp target/release/ferrixd /ferrixd
 
 # ---------------------------------------------------------------------------
+# Web stage — the static web client and admin dashboard (web/).
+# ---------------------------------------------------------------------------
+FROM node:24-alpine AS web
+WORKDIR /web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
+COPY web/ ./
+RUN npm run build
+
+# ---------------------------------------------------------------------------
 # Runtime stage — minimal Alpine, non-root. The binary is static, so Alpine
 # (vs. scratch) only buys busybox for debugging and container healthchecks.
 # ---------------------------------------------------------------------------
@@ -32,10 +42,13 @@ RUN addgroup -g 10001 -S ferrixd \
     && chown ferrixd:ferrixd /etc/ferrixd /var/lib/ferrixd
 
 COPY --from=build /ferrixd /usr/local/bin/ferrixd
+# The web client and admin dashboard (`[web] root` / `[admin] root` default).
+COPY --from=web /web/dist /usr/share/ferrixd/web
 
 # 6697 TLS (primary) · 6667 optional plaintext · 6666 optional S2S links ·
+# 8443 optional web client/uploads ·
 # 9090 optional Prometheus metrics. Which are live is decided by ferrixd.toml.
-EXPOSE 6697 6667 6666 9090
+EXPOSE 6697 6667 6666 8443 9090
 
 USER ferrixd
 # The default config path is ./ferrixd.toml, so the workdir doubles as the

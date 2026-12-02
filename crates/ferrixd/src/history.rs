@@ -32,6 +32,13 @@ pub enum PersistOp {
         /// The new folded target.
         new: String,
     },
+    /// Erase every direct message an account authored (account deletion —
+    /// the right to erasure). Channel history is left alone: other people's
+    /// conversation there is not the departing account's to delete.
+    EraseAccountDms {
+        /// The account name, matched case-insensitively.
+        account: String,
+    },
     /// A shutdown barrier: the writer acknowledges it once every operation
     /// queued *before* it has been committed. The queue is FIFO, so this is a
     /// complete drain of everything accepted so far.
@@ -63,6 +70,9 @@ pub enum MessageKind {
     Kick,
     /// A channel mode change (`text` = `<flags> [args…]`).
     Mode,
+    /// A `TAGMSG` worth keeping (`+draft/persist`, reactions); `text` = its
+    /// client-only tags in wire form.
+    Tagmsg,
 }
 
 impl MessageKind {
@@ -79,6 +89,7 @@ impl MessageKind {
             MessageKind::Topic => "TOPIC",
             MessageKind::Kick => "KICK",
             MessageKind::Mode => "MODE",
+            MessageKind::Tagmsg => "TAGMSG",
         }
     }
 
@@ -296,6 +307,32 @@ impl History {
         }
     }
 
+    /// Erase, in memory and on disk, every direct message `account` authored
+    /// (see [`PersistOp::EraseAccountDms`]). Returns how many in-memory
+    /// messages were removed.
+    pub fn erase_account_dms(&self, account: &str) -> usize {
+        let mut removed = 0;
+        for entry in self.log.iter() {
+            if pair_parties(entry.key()).is_none() {
+                continue;
+            }
+            let mut ring = entry.value().lock();
+            let before = ring.len();
+            ring.retain(|m| {
+                !m.account
+                    .as_deref()
+                    .is_some_and(|a| a.eq_ignore_ascii_case(account))
+            });
+            removed += before - ring.len();
+        }
+        if let Some(sink) = self.persist.get() {
+            let _ = sink.send(PersistOp::EraseAccountDms {
+                account: account.to_owned(),
+            });
+        }
+        removed
+    }
+
     /// Drop a target's ring entirely (e.g. a channel that has been reaped and
     /// whose history is no longer wanted in memory). Persisted rows are
     /// unaffected.
@@ -396,41 +433,57 @@ impl History {
         include_events: bool,
     ) -> Vec<Arc<StoredMessage>> {
         let msgs = self.snapshot(folded_target, include_events);
-        let (Some(ia), Some(ib)) = (resolve_index(&msgs, a), resolve_index(&msgs, b)) else {
+        // Both bounds are exclusive. Going forwards (a before b) the limit
+        // counts from a; backwards (a after b) it counts back from a — the
+        // result is chronological either way.
+        let (Some(pa), Some(pb)) = (bound_index(&msgs, a, false), bound_index(&msgs, b, false))
+        else {
             return Vec::new();
         };
-        let (lo, hi) = (ia.min(ib), ia.max(ib));
-        let start = (lo + 1).min(msgs.len());
-        let end = hi.min(msgs.len());
+        let forwards = pa <= pb;
+        let (from, to) = if forwards { (a, b) } else { (b, a) };
+        let (Some(start), Some(end)) = (
+            bound_index(&msgs, from, true),
+            bound_index(&msgs, to, false),
+        ) else {
+            return Vec::new();
+        };
         if start >= end {
             return Vec::new();
         }
-        take_first(msgs[start..end].to_vec(), limit)
+        let range = msgs[start..end].to_vec();
+        if forwards {
+            take_first(range, limit)
+        } else {
+            take_last(range, limit)
+        }
     }
 
-    /// Targets with activity in `[after, before]`, as `(folded_key, latest_ms)`,
-    /// most-recent first, capped at `limit`. The caller maps each key to what
+    /// Targets whose latest message lies strictly between `after` and
+    /// `before`, as `(folded_key, latest_ms)`, oldest first (the caller filters
+    /// for visibility, then limits). The caller maps each key to what
     /// the requester should see — a channel name, or the *other* party of a DM
     /// conversation (see [`pair_key`]), which the stored `target` alone cannot
     /// give (it names whoever received the last message).
     #[must_use]
-    pub fn targets(&self, after: &Selector, before: &Selector, limit: usize) -> Vec<(String, u64)> {
+    pub fn targets(&self, after: &Selector, before: &Selector) -> Vec<(String, u64)> {
         let lo = selector_time(after).unwrap_or(0);
         let hi = selector_time(before).unwrap_or(u64::MAX);
         let (lo, hi) = (lo.min(hi), lo.max(hi));
         let mut out: Vec<(String, u64)> = Vec::new();
         for entry in self.log.iter() {
             let ring = entry.value().lock();
-            if let Some(last) = ring
-                .iter()
-                .rev()
-                .find(|m| m.time_ms >= lo && m.time_ms <= hi && m.kind.is_message())
+            // A target belongs to the window by its *latest* message (one that
+            // has newer messages after the window is not listed); the bounds
+            // are exclusive.
+            if let Some(last) = ring.iter().rev().find(|m| m.kind.is_message())
+                && last.time_ms > lo
+                && last.time_ms < hi
             {
                 out.push((entry.key().clone(), last.time_ms));
             }
         }
-        out.sort_by_key(|(_, time)| std::cmp::Reverse(*time));
-        out.truncate(limit);
+        out.sort_by_key(|(_, time)| *time);
         out
     }
 }
@@ -448,6 +501,24 @@ fn resolve_index(msgs: &[Arc<StoredMessage>], selector: &Selector) -> Option<usi
         Selector::Latest => Some(msgs.len().saturating_sub(1)),
         Selector::Timestamp(ts) => Some(msgs.partition_point(|m| m.time_ms < *ts)),
         Selector::MsgId(id) => msgs.iter().position(|m| &m.msgid == id),
+    }
+}
+
+/// A position in `msgs` for an exclusive bound at `selector`: with `after`,
+/// the index of the first message strictly after it; otherwise the index of
+/// the first message at or after it (so `[after(a)..at(b)]` excludes both).
+fn bound_index(msgs: &[Arc<StoredMessage>], selector: &Selector, after: bool) -> Option<usize> {
+    match selector {
+        Selector::Latest => Some(msgs.len()),
+        Selector::Timestamp(ts) => Some(if after {
+            msgs.partition_point(|m| m.time_ms <= *ts)
+        } else {
+            msgs.partition_point(|m| m.time_ms < *ts)
+        }),
+        Selector::MsgId(id) => msgs
+            .iter()
+            .position(|m| &m.msgid == id)
+            .map(|i| if after { i + 1 } else { i }),
     }
 }
 

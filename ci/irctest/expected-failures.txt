@@ -1,0 +1,8 @@
+# irctest tests that are known to fail against ferrixd, one test id per line
+# (`<classname>::<name>` as in the JUnit report). The CI job fails on any
+# failure not listed here, and reports listed tests that pass again — remove
+# those lines so the list only shrinks.
+#
+# 1.4.0 passes the whole default selection (`not implementation-specific and
+# not deprecated`, minus ServicesLinksTestCase — see README.md): this list is
+# empty, and any failure fails CI.

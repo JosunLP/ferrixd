@@ -40,10 +40,11 @@ fn kind_to_i64(kind: MessageKind) -> i64 {
         MessageKind::Topic => 6,
         MessageKind::Kick => 7,
         MessageKind::Mode => 8,
+        MessageKind::Tagmsg => 9,
     }
 }
 
-fn kind_from_i64(value: i64) -> MessageKind {
+pub(crate) fn kind_from_i64(value: i64) -> MessageKind {
     match value {
         1 => MessageKind::Notice,
         2 => MessageKind::Join,
@@ -53,6 +54,7 @@ fn kind_from_i64(value: i64) -> MessageKind {
         6 => MessageKind::Topic,
         7 => MessageKind::Kick,
         8 => MessageKind::Mode,
+        9 => MessageKind::Tagmsg,
         _ => MessageKind::PrivMsg,
     }
 }
@@ -78,6 +80,7 @@ pub fn open(path: &str, load_limit: usize) -> Result<(Loaded, mpsc::UnboundedSen
              CREATE INDEX IF NOT EXISTS idx_history_folded ON history(folded, id);",
         )
         .context("initialising schema")?;
+    ensure_search_index(&connection).context("initialising the search index")?;
 
     // Bound the table size.
     connection
@@ -96,6 +99,42 @@ pub fn open(path: &str, load_limit: usize) -> Result<(Loaded, mpsc::UnboundedSen
         .context("spawning persistence thread")?;
 
     Ok((loaded, tx))
+}
+
+/// The full-text index behind `SEARCH` (soju.im/search): an external-content
+/// FTS5 table over `history.body`, kept in step by triggers, so every write
+/// path (store, redaction, pruning, rename) maintains it without extra code.
+/// A database from before 1.4 is indexed once, on first open.
+fn ensure_search_index(connection: &Connection) -> rusqlite::Result<()> {
+    let existed: bool = connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'history_fts')",
+        [],
+        |row| row.get(0),
+    )?;
+    connection.execute_batch(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS history_fts USING fts5(
+            body, content='history', content_rowid='id',
+            tokenize='unicode61 remove_diacritics 2'
+         );
+         CREATE TRIGGER IF NOT EXISTS history_fts_insert AFTER INSERT ON history BEGIN
+            INSERT INTO history_fts(rowid, body) VALUES (new.id, new.body);
+         END;
+         CREATE TRIGGER IF NOT EXISTS history_fts_delete AFTER DELETE ON history BEGIN
+            INSERT INTO history_fts(history_fts, rowid, body) VALUES ('delete', old.id, old.body);
+         END;
+         CREATE TRIGGER IF NOT EXISTS history_fts_update AFTER UPDATE OF body ON history BEGIN
+            INSERT INTO history_fts(history_fts, rowid, body) VALUES ('delete', old.id, old.body);
+            INSERT INTO history_fts(rowid, body) VALUES (new.id, new.body);
+         END;
+         CREATE INDEX IF NOT EXISTS idx_history_time ON history(time_ms);",
+    )?;
+    if !existed {
+        connection.execute(
+            "INSERT INTO history_fts(history_fts) VALUES ('rebuild')",
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 fn load(connection: &Connection, load_limit: usize) -> Result<Loaded> {
@@ -186,6 +225,13 @@ fn write_batch(connection: &Connection, batch: &[PersistItem]) -> rusqlite::Resu
                 PersistOp::Rename { old, new } => {
                     tx.prepare_cached("UPDATE history SET folded = ?2 WHERE folded = ?1")?
                         .execute(params![old, new])?;
+                }
+                PersistOp::EraseAccountDms { account } => {
+                    tx.prepare_cached(
+                        "DELETE FROM history WHERE lower(account) = lower(?1)
+                           AND substr(folded, 1, 4) = '@dm' || char(0)",
+                    )?
+                    .execute(params![account])?;
                 }
                 // Acknowledged by the caller after this transaction commits.
                 PersistOp::Flush(_) => {}

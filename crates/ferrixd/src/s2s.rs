@@ -253,6 +253,44 @@ pub enum LinkMessage {
     },
     /// `KILL <uid> :<reason>` — forcibly remove a user (e.g. nick collision).
     Kill { uid: String, reason: String },
+    /// `SVC <sid> <name> <type> :<info>` — an RFC 2812 service registered on
+    /// server `sid` (only network-wide services, distribution `*`, are
+    /// announced). Added in 1.4; older peers ignore the unknown verb.
+    Service {
+        sid: String,
+        name: String,
+        kind: String,
+        info: String,
+    },
+    /// `SVCQUIT <name>` — the service left the network.
+    ServiceQuit { name: String },
+    /// `SACCT <account> <updated_ms> :<fields>` — a self-managed account was
+    /// created or changed (see [`crate::account::AccountRecord`]); last writer
+    /// wins by `updated_ms`. Added in 1.4.
+    AccountSync {
+        account: String,
+        updated_ms: u64,
+        fields: String,
+    },
+    /// `SKEY <account> <device> <updated_ms> :<record JSON|*>` — an E2EE
+    /// key-directory device was published, consumed or (`*`) removed; last
+    /// writer wins. Added in 1.4.
+    KeySync {
+        account: String,
+        device: String,
+        updated_ms: u64,
+        record: String,
+    },
+    /// `SACCTDEL <account> <updated_ms>` — the account was dropped.
+    AccountDrop { account: String, updated_ms: u64 },
+    /// `SNICKHOLD <nick> <secs> <account|*>` — RFC 2811 nick delay: a user
+    /// left involuntarily (ping timeout), hold the nick network-wide for
+    /// `secs` (capped by each receiver). Added in 1.4; older peers ignore it.
+    NickHold {
+        nick: String,
+        secs: u64,
+        account: String,
+    },
     /// `SQUIT <sid> :<reason>` — a server has split off.
     Squit { sid: String, reason: String },
     /// `ERROR :<reason>` — fatal link error.
@@ -280,9 +318,40 @@ fn prefix_flags(op: bool, voice: bool) -> String {
 }
 
 impl LinkMessage {
-    /// Serialize to a wire line (including CRLF).
+    /// Whether this frame concerns a server-local (`&`) channel. Such
+    /// channels never cross a link (RFC 2811 §2.2): [`LinkMessage::to_line`]
+    /// refuses to serialise these frames, and the link read loop drops them on
+    /// arrival — one chokepoint each way, so no propagation path can leak one.
+    #[must_use]
+    pub fn names_local_channel(&self) -> bool {
+        let local =
+            |name: &str| crate::casemap::is_local_channel(name.trim_start_matches(['@', '+']));
+        match self {
+            LinkMessage::Sjoin { channel, .. }
+            | LinkMessage::Spart { channel, .. }
+            | LinkMessage::ChanMessage { channel, .. }
+            | LinkMessage::Sknock { channel, .. }
+            | LinkMessage::Stopic { channel, .. }
+            | LinkMessage::Smode { channel, .. }
+            | LinkMessage::Skick { channel, .. }
+            | LinkMessage::Sinvite { channel, .. } => local(channel),
+            LinkMessage::UserMessage { target, .. }
+            | LinkMessage::TagMessage { target, .. }
+            | LinkMessage::Sredact { target, .. } => local(target),
+            LinkMessage::Srename { old, new, .. } => local(old) || local(new),
+            _ => false,
+        }
+    }
+
+    /// Serialize to a wire line (including CRLF). A frame naming a
+    /// server-local (`&`) channel serialises to an empty buffer, which
+    /// [`crate::state::LinkHandle::send`] discards (see
+    /// [`LinkMessage::names_local_channel`]).
     #[must_use]
     pub fn to_line(&self) -> Bytes {
+        if self.names_local_channel() {
+            return Bytes::new();
+        }
         match self {
             LinkMessage::Pass { token } => Line::bare().command("PASS").trailing(token).build(),
             LinkMessage::Server {
@@ -511,6 +580,61 @@ impl LinkMessage {
                 .param(uid)
                 .param(host)
                 .build(),
+            LinkMessage::Service {
+                sid,
+                name,
+                kind,
+                info,
+            } => Line::bare()
+                .command("SVC")
+                .param(sid)
+                .param(name)
+                .param(kind)
+                .trailing(info)
+                .build(),
+            LinkMessage::ServiceQuit { name } => {
+                Line::bare().command("SVCQUIT").param(name).build()
+            }
+            LinkMessage::AccountSync {
+                account,
+                updated_ms,
+                fields,
+            } => Line::bare()
+                .command("SACCT")
+                .param(account)
+                .param(&updated_ms.to_string())
+                .trailing(fields)
+                .build(),
+            LinkMessage::KeySync {
+                account,
+                device,
+                updated_ms,
+                record,
+            } => Line::bare()
+                .command("SKEY")
+                .param(account)
+                .param(device)
+                .param(&updated_ms.to_string())
+                .trailing(record)
+                .build(),
+            LinkMessage::AccountDrop {
+                account,
+                updated_ms,
+            } => Line::bare()
+                .command("SACCTDEL")
+                .param(account)
+                .param(&updated_ms.to_string())
+                .build(),
+            LinkMessage::NickHold {
+                nick,
+                secs,
+                account,
+            } => Line::bare()
+                .command("SNICKHOLD")
+                .param(nick)
+                .param(&secs.to_string())
+                .param(account)
+                .build(),
             LinkMessage::Swallops { source, text } => Line::bare()
                 .command("SWALLOPS")
                 .param(source)
@@ -687,6 +811,33 @@ impl LinkMessage {
                 uid: s(0)?,
                 host: s(1)?,
             }),
+            "SVC" => Some(LinkMessage::Service {
+                sid: s(0)?,
+                name: s(1)?,
+                kind: s(2)?,
+                info: s(3)?,
+            }),
+            "SVCQUIT" => Some(LinkMessage::ServiceQuit { name: s(0)? }),
+            "SACCT" => Some(LinkMessage::AccountSync {
+                account: s(0)?,
+                updated_ms: s(1)?.parse().ok()?,
+                fields: s(2)?,
+            }),
+            "SKEY" => Some(LinkMessage::KeySync {
+                account: s(0)?,
+                device: s(1)?,
+                updated_ms: s(2)?.parse().ok()?,
+                record: s(3)?,
+            }),
+            "SACCTDEL" => Some(LinkMessage::AccountDrop {
+                account: s(0)?,
+                updated_ms: s(1)?.parse().ok()?,
+            }),
+            "SNICKHOLD" => Some(LinkMessage::NickHold {
+                nick: s(0)?,
+                secs: s(1)?.parse().ok()?,
+                account: s(2)?,
+            }),
             "SWALLOPS" => Some(LinkMessage::Swallops {
                 source: s(0)?,
                 text: s(1)?,
@@ -853,6 +1004,44 @@ pub trait AsyncNext {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+
+    #[test]
+    fn frames_about_local_channels_never_serialise() {
+        let local = LinkMessage::Sjoin {
+            channel: "&ops".to_owned(),
+            uid: "42TAAAAAB".to_owned(),
+            op: true,
+            voice: false,
+            ts: 1,
+        };
+        assert!(local.names_local_channel());
+        assert!(local.to_line().is_empty());
+        let statusmsg = LinkMessage::ChanMessage {
+            source: "a!b@c".to_owned(),
+            channel: "@&ops".to_owned(),
+            notice: false,
+            msgid: None,
+            time_ms: None,
+            tags: None,
+            text: "hi".to_owned(),
+        };
+        assert!(statusmsg.to_line().is_empty());
+        let rename = LinkMessage::Srename {
+            source: "42TAAAAAB".to_owned(),
+            old: "#pub".to_owned(),
+            new: "&priv".to_owned(),
+            reason: String::new(),
+        };
+        assert!(rename.to_line().is_empty());
+        let network = LinkMessage::Spart {
+            channel: "#pub".to_owned(),
+            uid: "42TAAAAAB".to_owned(),
+            reason: "bye".to_owned(),
+        };
+        assert!(!network.names_local_channel());
+        assert!(!network.to_line().is_empty());
+    }
+
     use super::*;
 
     fn roundtrip(msg: LinkMessage) {
@@ -1020,6 +1209,35 @@ mod tests {
         roundtrip(LinkMessage::Schghost {
             uid: "42BAAAAAA".into(),
             host: "staff.b.net".into(),
+        });
+        roundtrip(LinkMessage::Service {
+            sid: "1AB".to_owned(),
+            name: "stats".to_owned(),
+            kind: "0".to_owned(),
+            info: "Network statistics".to_owned(),
+        });
+        roundtrip(LinkMessage::ServiceQuit {
+            name: "stats".to_owned(),
+        });
+        roundtrip(LinkMessage::AccountSync {
+            account: "Alice".to_owned(),
+            updated_ms: 7,
+            fields: "ph=$argon2id$v=19$m=19456,t=2,p=1$x$y;v=1".to_owned(),
+        });
+        roundtrip(LinkMessage::KeySync {
+            account: "alice".to_owned(),
+            device: "phone".to_owned(),
+            updated_ms: 3,
+            record: "{\"identity_key\":\"x\"}".to_owned(),
+        });
+        roundtrip(LinkMessage::AccountDrop {
+            account: "Alice".to_owned(),
+            updated_ms: 8,
+        });
+        roundtrip(LinkMessage::NickHold {
+            nick: "alice".to_owned(),
+            secs: 60,
+            account: "*".to_owned(),
         });
         roundtrip(LinkMessage::Swallops {
             source: "alice!~a@host".into(),

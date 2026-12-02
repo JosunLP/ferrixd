@@ -65,6 +65,20 @@ impl SharedServerTls {
     /// after every other part of the reload has succeeded.
     pub fn install(&self, config: Arc<ServerConfig>) {
         *self.config.write() = config;
+        tracing::info!(event = "tls.reload", "TLS certificate material reloaded");
+    }
+}
+
+/// The certificate and key files the daemon serves, if they are files: the
+/// configured `cert`/`key`, or the ACME-managed pair in `acme.dir`.
+#[must_use]
+pub fn material_paths(cfg: &TlsConfig) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    if let Some(acme) = &cfg.acme {
+        return Some((acme.dir.join("cert.pem"), acme.dir.join("key.pem")));
+    }
+    match (&cfg.cert, &cfg.key) {
+        (Some(cert), Some(key)) => Some((cert.clone(), key.clone())),
+        _ => None,
     }
 }
 
@@ -72,6 +86,25 @@ impl SharedServerTls {
 fn cert_material(
     cfg: &TlsConfig,
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
+    if let Some(acme) = &cfg.acme {
+        let (cert_path, key_path) = (acme.dir.join("cert.pem"), acme.dir.join("key.pem"));
+        if cert_path.exists() && key_path.exists() {
+            let certs = load_certs(&cert_path).with_context(|| {
+                format!("loading ACME certificate from {}", cert_path.display())
+            })?;
+            let key = load_key(&key_path)
+                .with_context(|| format!("loading ACME key from {}", key_path.display()))?;
+            return Ok((certs, key));
+        }
+        // First start: serve a stand-in until the CA has issued the real one
+        // (the ACME task installs it as soon as it arrives).
+        tracing::warn!(
+            event = "tls.acme_placeholder",
+            "no ACME certificate yet; serving a temporary self-signed one"
+        );
+        return generate_self_signed(&acme.domains)
+            .context("generating the temporary certificate for ACME");
+    }
     match (&cfg.cert, &cfg.key) {
         (Some(cert_path), Some(key_path)) => {
             let certs = load_certs(cert_path).with_context(|| {
@@ -86,6 +119,67 @@ fn cert_material(
         // Validation in `Config::validate` guarantees we never reach here.
         _ => anyhow::bail!("no TLS certificate source configured"),
     }
+}
+
+/// The leaf certificate's `notAfter` (Unix seconds) for `cfg`'s material.
+#[must_use]
+pub fn leaf_not_after(cfg: &TlsConfig) -> Option<u64> {
+    let (certs, _) = cert_material(cfg).ok()?;
+    cert_not_after(certs.first()?.as_ref())
+}
+
+/// Read `notAfter` (Unix seconds) out of a DER X.509 certificate.
+///
+/// A deliberately tiny DER walk — Certificate → tbsCertificate → validity —
+/// rather than a full X.509 parser: it only needs to find one field.
+#[must_use]
+pub fn cert_not_after(der: &[u8]) -> Option<u64> {
+    /// Split one TLV off `input`: (tag, contents, rest).
+    fn tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+        let (&tag, rest) = input.split_first()?;
+        let (&first, rest) = rest.split_first()?;
+        let (len, rest) = if first & 0x80 == 0 {
+            (usize::from(first), rest)
+        } else {
+            let n = usize::from(first & 0x7f);
+            if n == 0 || n > 4 || rest.len() < n {
+                return None;
+            }
+            let len = rest[..n]
+                .iter()
+                .fold(0usize, |acc, b| (acc << 8) | usize::from(*b));
+            (len, &rest[n..])
+        };
+        Some((tag, rest.get(..len)?, rest.get(len..)?))
+    }
+    let (_, cert, _) = tlv(der)?; // Certificate SEQUENCE
+    let (_, tbs, _) = tlv(cert)?; // tbsCertificate SEQUENCE
+    let mut rest = tbs;
+    let (tag, _, after) = tlv(rest)?;
+    if tag == 0xa0 {
+        rest = after; // explicit [0] version
+    }
+    let (_, _, rest) = tlv(rest)?; // serialNumber
+    let (_, _, rest) = tlv(rest)?; // signature AlgorithmIdentifier
+    let (_, _, rest) = tlv(rest)?; // issuer
+    let (_, validity, _) = tlv(rest)?;
+    let (_, _, validity) = tlv(validity)?; // notBefore
+    let (tag, time, _) = tlv(validity)?; // notAfter
+    let text = std::str::from_utf8(time).ok()?;
+    let digits = |s: &str| s.parse::<i64>().ok();
+    let (year, rest) = match tag {
+        0x17 => {
+            // UTCTime YYMMDDHHMMSSZ: 50–99 → 19xx, 00–49 → 20xx.
+            let yy = digits(text.get(..2)?)?;
+            (if yy >= 50 { 1900 + yy } else { 2000 + yy }, text.get(2..)?)
+        }
+        0x18 => (digits(text.get(..4)?)?, text.get(4..)?), // GeneralizedTime
+        _ => return None,
+    };
+    let field = |i: usize| digits(rest.get(i..i + 2)?);
+    let (month, day, hour, min, sec) = (field(0)?, field(2)?, field(4)?, field(6)?, field(8)?);
+    let iso = format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}.000Z");
+    crate::state::parse_server_time(&iso).map(|ms| ms / 1000)
 }
 
 /// Build a shared [`ServerConfig`] from the daemon's TLS configuration.
@@ -345,7 +439,7 @@ fn generate_self_signed(
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::config::TlsConfig;
     use std::path::PathBuf;
@@ -356,7 +450,32 @@ mod tests {
             key: None,
             self_signed_dev: true,
             dev_hostnames: vec!["localhost".to_owned()],
+            reload_interval_secs: 0,
+            acme: None,
         }
+    }
+
+    /// A self-signed certificate (PEM cert, PEM key) expiring at `not_after`.
+    pub(crate) fn cert_expiring(year: i32, month: u8, day: u8) -> (String, String) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["irc.test".to_owned()]).unwrap();
+        params.not_after = rcgen::date_time_ymd(year, month, day);
+        let cert = params.self_signed(&key).unwrap();
+        (cert.pem(), key.serialize_pem())
+    }
+
+    #[test]
+    fn not_after_is_read_from_utc_and_generalized_time() {
+        // 2030 → UTCTime, 2060 → GeneralizedTime (RFC 5280 §4.1.2.5).
+        for (year, expected) in [(2030, 1_893_456_000u64), (2060, 2_840_140_800u64)] {
+            let (pem, _) = cert_expiring(year, 1, 1);
+            let der = CertificateDer::pem_slice_iter(pem.as_bytes())
+                .next()
+                .unwrap()
+                .unwrap();
+            assert_eq!(cert_not_after(der.as_ref()), Some(expected), "{year}");
+        }
+        assert_eq!(cert_not_after(b"not der"), None);
     }
 
     #[test]
@@ -374,6 +493,8 @@ mod tests {
             key: Some(PathBuf::from("/nonexistent/key.pem")),
             self_signed_dev: false,
             dev_hostnames: Vec::new(),
+            reload_interval_secs: 0,
+            acme: None,
         };
         assert!(shared.reload(&bad).is_err());
         // The armed config is unchanged after the failed reload.

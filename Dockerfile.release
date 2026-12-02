@@ -23,10 +23,13 @@ RUN addgroup -g 10001 -S ferrixd \
 # busybox for debugging and container healthchecks.
 COPY ferrixd-${TARGETARCH} /usr/local/bin/ferrixd
 RUN chmod +x /usr/local/bin/ferrixd
+# The web client and admin dashboard (`[web] root` / `[admin] root` default).
+COPY web /usr/share/ferrixd/web
 
 # 6697 TLS (primary) · 6667 optional plaintext · 6666 optional S2S links ·
-# 9090 optional Prometheus metrics. Which are live is decided by ferrixd.toml.
-EXPOSE 6697 6667 6666 9090
+# 8443 optional web client/uploads · 9090 optional Prometheus metrics.
+# Which are live is decided by ferrixd.toml.
+EXPOSE 6697 6667 6666 8443 9090
 
 USER ferrixd
 # The default config path is ./ferrixd.toml, so the workdir doubles as the

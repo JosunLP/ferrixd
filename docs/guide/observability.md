@@ -81,8 +81,63 @@ Format and color:
 ferrixd --log-format pretty     # human-friendly multi-line (development)
 ferrixd --log-format compact    # terse single lines
 ferrixd --log-format full       # default
+ferrixd --log-format json       # one JSON object per line, for log pipelines
 ferrixd --color never           # for log shippers that dislike ANSI
 ```
+
+The same defaults can live in the config file, so a container or unit file
+needs no flags (the flags still win):
+
+```toml
+[logging]
+format = "json"
+filter = "info,ferrixd::link=debug"
+```
+
+### JSON logs
+
+`json` writes exactly one object per line to stdout — the startup banner is
+replaced by a `server.start` event so the stream stays machine-readable.
+Event fields are flattened to the top level next to `timestamp`, `level`,
+`message` and `target`:
+
+```json
+{"timestamp":"2026-12-01T14:15:54.88Z","level":"INFO","message":"S2S link established","event":"link.up","peer":"hub.example","sid":"1AB","protocol":"ferrix","target":"ferrixd::link"}
+```
+
+Key events carry a stable **`event`** field, so a pipeline can match on it
+instead of on the human-readable `message` (which may be reworded):
+
+| `event` | Level | Fields |
+| --- | --- | --- |
+| `server.start` | info | `version`, `server`, `network`, `sid`, `tls_bind`, `dev` |
+| `server.shutdown` | info | `cause` (`sigint`, `sigterm`, `die`, `restart`) |
+| `server.restart` / `server.reexec` | warn / info | `oper` / `exe` |
+| `nick.forced` | info | `peer`, `old`, `new`, `reason` |
+| `control.command` / `control.denied` | info / warn | `cmd`, `args` (passwords redacted) |
+| `server.drain` | warn | `grace_secs` |
+| `multiclient.attach` / `multiclient.detached` / `multiclient.expired` | info | `peer`, `nick`, `connections` / `nick` / `count` |
+| `account.registered` / `account.verified` / `account.dropped` | info | `account` (`peer`, `verified` on registration) |
+| `account.verification_failed` | warn | `account`, `err` |
+| `account.expired` | info | `count` |
+| `account.oper_change` | info | `oper`, `account`, `change` |
+| `service.up` / `service.rejected` | info / warn | `peer`, `service`, `distribution` |
+| `connection.accepted` | debug | `peer` |
+| `connection.rejected` | info/debug | `peer`, `cause` (`dline`, `kline`, `per_ip_limit`, `dnsbl`), `reason` |
+| `connection.closed` | info | `peer`, `elapsed`, `reason` |
+| `oper.up` / `oper.failed` | info / warn | `oper`, `mask` |
+| `rehash` | info / warn | `oper`, `ok`, `err` |
+| `tls.reload` | info | `cause` (`file_change` when the watcher installed it), `cert` |
+| `tls.reload_failed` | warn | `cert`, `err` |
+| `tls.acme_issued` / `tls.acme_failed` / `tls.acme_placeholder` | info / warn / warn | `domains` / `err`, `retry_secs` |
+| `link.up` / `link.down` | info | `peer`, `sid`, `protocol` |
+| `plugin.trap` | warn | `plugin`, `err` |
+| `plugin.action` | warn | `plugin`, `action` (`gline`/`connect`/`squit`), `detail`, `outcome` |
+| `plugin.revoked` / `plugin.refused` | warn / error | `plugin`, `capability` / `err` |
+| `plugin.bot_up` / `plugin.bot_down` | info | `plugin`, `nick` / `reason` |
+
+These names are part of the 1.x stability promise; new events and fields
+may be added.
 
 Under systemd, plain stdout logging lands in the journal:
 

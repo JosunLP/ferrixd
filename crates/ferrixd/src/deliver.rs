@@ -36,6 +36,9 @@ pub struct Event {
     /// `draft/multiline` clients see the lines grouped in a batch, everyone else
     /// gets plain messages (the spec's fallback).
     batch: Option<(Cap, String)>,
+    /// With `batch` set: the client tags shown *instead of* `client_tags` to
+    /// recipients without the batch's capability (multiline fallback).
+    fallback_tags: Option<String>,
     /// IRCv3 bot-mode: when the source is a bot (`+B`), a bare `@bot` tag is
     /// added for recipients with `message-tags`.
     bot: bool,
@@ -53,6 +56,7 @@ impl Event {
             client_tags: None,
             suffix: None,
             batch: None,
+            fallback_tags: None,
             bot: false,
         }
     }
@@ -72,7 +76,14 @@ impl Event {
         self
     }
 
-    /// Attach forwarded client-only tags (shown to `message-tags` recipients).
+    /// With a batch: the client tags recipients outside the batch see.
+    #[must_use]
+    pub fn with_fallback_tags(mut self, tags: Option<String>) -> Self {
+        self.fallback_tags = tags;
+        self
+    }
+
+    /// Attach client-only tags (shown to `message-tags` recipients).
     #[must_use]
     pub fn with_client_tags(mut self, tags: String) -> Self {
         self.client_tags = Some(tags);
@@ -108,7 +119,7 @@ impl Event {
     }
 
     /// The cap bits that affect this event's rendered form.
-    fn variant_mask(&self) -> u32 {
+    fn variant_mask(&self) -> u64 {
         let mut mask = 0;
         if self.time.is_some() {
             mask |= Cap::ServerTime.bit();
@@ -116,7 +127,11 @@ impl Event {
         if self.account.is_some() {
             mask |= Cap::AccountTag.bit();
         }
-        if self.msgid.is_some() || self.client_tags.is_some() || self.bot {
+        if self.msgid.is_some()
+            || self.client_tags.is_some()
+            || self.fallback_tags.is_some()
+            || self.bot
+        {
             mask |= Cap::MessageTags.bit();
         }
         if let Some((cap, _)) = &self.suffix {
@@ -137,14 +152,23 @@ impl Event {
             out.push(if *wrote { ';' } else { '@' });
             *wrote = true;
         };
-        if let Some((cap, reference)) = &self.batch
-            && caps.has(*cap)
+        // A line of a batch: recipients with the batch's capability see the
+        // batch tag and the line's own tags (the msgid is on the batch start);
+        // the others get it as a plain message with the fallback tags.
+        let in_batch = self.batch.as_ref().is_some_and(|(cap, _)| caps.has(*cap));
+        if let Some((_, reference)) = &self.batch
+            && in_batch
         {
             sep(&mut out, &mut wrote_tag);
             out.push_str("batch=");
             out.push_str(reference);
         }
-        if let Some(tags) = &self.client_tags
+        let client_tags = if self.batch.is_some() && !in_batch {
+            &self.fallback_tags
+        } else {
+            &self.client_tags
+        };
+        if let Some(tags) = client_tags
             && caps.has(Cap::MessageTags)
         {
             sep(&mut out, &mut wrote_tag);
@@ -159,6 +183,7 @@ impl Event {
         }
         if let Some(msgid) = &self.msgid
             && caps.has(Cap::MessageTags)
+            && !in_batch
         {
             sep(&mut out, &mut wrote_tag);
             out.push_str("msgid=");
@@ -235,7 +260,7 @@ fn to_channel_filtered(
     // only a handful of distinct profiles, so a small linear-scanned vector
     // beats a HashMap here — no hashing and no heap allocation in the common
     // case (this sits directly on the message fan-out path).
-    let mut cache: SmallVec<[(u32, Bytes); 4]> = SmallVec::new();
+    let mut cache: SmallVec<[(u64, Bytes); 4]> = SmallVec::new();
     for member in data.members.values() {
         if Some(member.entry.id) == except {
             continue;
@@ -260,5 +285,69 @@ fn to_channel_filtered(
             }
         };
         member.entry.send(bytes);
+    }
+}
+
+/// Reduce an already-rendered line's IRCv3 tags to those a connection with
+/// `caps` negotiated (multiclient fan-out: the user's line is rendered once
+/// for the union of its connections' caps, then trimmed per connection).
+#[must_use]
+pub fn filter_tags(line: &Bytes, caps: CapSet) -> Bytes {
+    let Some(rest) = line.strip_prefix(b"@") else {
+        return line.clone();
+    };
+    let Some(space) = rest.iter().position(|b| *b == b' ') else {
+        return line.clone();
+    };
+    let (tags, body) = (&rest[..space], &rest[space + 1..]);
+    let allowed = |key: &[u8]| -> bool {
+        match key {
+            b"time" => caps.has(Cap::ServerTime),
+            b"account" => caps.has(Cap::AccountTag),
+            b"batch" => caps.has(Cap::Batch),
+            b"label" => caps.has(Cap::LabeledResponse),
+            _ => caps.has(Cap::MessageTags),
+        }
+    };
+    let kept: Vec<&[u8]> = tags
+        .split(|b| *b == b';')
+        .filter(|tag| {
+            let key = tag.split(|b| *b == b'=').next().unwrap_or(tag);
+            allowed(key)
+        })
+        .collect();
+    if kept.len() == tags.split(|b| *b == b';').count() {
+        return line.clone();
+    }
+    let mut out = Vec::with_capacity(line.len());
+    if !kept.is_empty() {
+        out.push(b'@');
+        out.extend_from_slice(&kept.join(&b';'));
+        out.push(b' ');
+    }
+    out.extend_from_slice(body);
+    Bytes::from(out)
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+
+    #[test]
+    fn tags_are_trimmed_to_the_connection_caps() {
+        let line = Bytes::from_static(
+            b"@time=2026-01-01T00:00:00.000Z;msgid=1;account=a :n!u@h PRIVMSG #c :hi\r\n",
+        );
+        let none = filter_tags(&line, CapSet::empty());
+        assert_eq!(&none[..], b":n!u@h PRIVMSG #c :hi\r\n");
+        let mut time_only = CapSet::empty();
+        time_only.insert(Cap::ServerTime);
+        let trimmed = filter_tags(&line, time_only);
+        assert_eq!(
+            &trimmed[..],
+            b"@time=2026-01-01T00:00:00.000Z :n!u@h PRIVMSG #c :hi\r\n"
+        );
+        let plain = Bytes::from_static(b":n!u@h PRIVMSG #c :hi\r\n");
+        assert_eq!(filter_tags(&plain, time_only), plain);
     }
 }

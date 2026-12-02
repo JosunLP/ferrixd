@@ -65,7 +65,7 @@ pub const DEFAULT_FUEL: u64 = 5_000_000;
 pub const DEFAULT_MAX_MEMORY: usize = 16 * 1024 * 1024;
 
 /// The ABI level reported to plugins in the `ferrix_on_load` payload.
-pub const ABI_VERSION: u32 = 3;
+pub const ABI_VERSION: u32 = 4;
 
 // --- plugin output bounds (all enforced host-side) -------------------------
 /// Longest replacement/notice text a plugin can produce (bytes, pre-truncated
@@ -91,6 +91,18 @@ const MAX_RANDOM_BYTES: usize = 256;
 const MAX_ACTIONS_PER_CALL: usize = 4;
 /// Actions a plugin may perform per rolling minute (across all hook calls).
 const MAX_ACTIONS_PER_MINUTE: u32 = 120;
+/// Network-layer actions (`gline`, `connect`, `squit`) a plugin may perform
+/// per rolling minute — far fewer than channel actions: each touches the
+/// whole link tree.
+const MAX_NETWORK_ACTIONS_PER_MINUTE: u32 = 10;
+/// Outbound HTTP requests one plugin may have in flight.
+const MAX_HTTP_INFLIGHT: u32 = 4;
+/// Largest outbound HTTP request description (JSON) a plugin may pass.
+const MAX_HTTP_REQUEST_BYTES: usize = 64 * 1024;
+/// Largest HTTP response body handed back to a plugin.
+pub(crate) const MAX_HTTP_RESPONSE_BYTES: usize = 256 * 1024;
+/// Longest text one `bot_say` may carry (split into lines host-side).
+const MAX_BOT_SAY_BYTES: usize = 4000;
 /// Largest response the query host functions will produce (bytes).
 const MAX_QUERY_BYTES: usize = 64 * 1024;
 /// Most member nicks a `channel_members` query returns.
@@ -178,6 +190,76 @@ pub enum Action {
         /// Who the ban is recorded as (`plugin:<name>`).
         set_by: String,
     },
+    /// Add a network-wide G-Line. Requires `gline` (network layer, audited).
+    Gline {
+        /// `nick!user@host` glob to ban.
+        mask: String,
+        /// Ban reason.
+        reason: String,
+        /// Who the ban is recorded as (`plugin:<name>`).
+        set_by: String,
+    },
+    /// Bring up a configured S2S link. Requires `connect` (audited).
+    Connect {
+        /// The plugin acting.
+        plugin: String,
+        /// `[[links]]` name.
+        name: String,
+    },
+    /// Drop a directly-linked server. Requires `squit` (audited).
+    Squit {
+        /// The plugin acting.
+        plugin: String,
+        /// Server name or SID.
+        server: String,
+        /// Reason.
+        reason: String,
+    },
+    /// Perform an outbound HTTP request; the response arrives through
+    /// `ferrix_on_http_response`. Requires `http` and an allow-listed host.
+    Http {
+        /// The plugin acting (the response goes back to it).
+        plugin: String,
+        /// Request id handed to the plugin.
+        id: u32,
+        /// HTTP method.
+        method: String,
+        /// Absolute http(s) URL.
+        url: String,
+        /// Request headers.
+        headers: Vec<(String, String)>,
+        /// Request body.
+        body: Option<String>,
+    },
+    /// Join the plugin's bot pseudo-client to a channel. Requires `bot`.
+    BotJoin {
+        /// The plugin owning the bot.
+        plugin: String,
+        /// Channel to join.
+        channel: String,
+    },
+    /// Part the plugin's bot from a channel. Requires `bot`.
+    BotPart {
+        /// The plugin owning the bot.
+        plugin: String,
+        /// Channel to leave.
+        channel: String,
+        /// Part reason.
+        reason: String,
+    },
+    /// Have the plugin's bot send a message. Requires `bot`.
+    BotSay {
+        /// The plugin owning the bot.
+        plugin: String,
+        /// Channel or nick.
+        target: String,
+        /// Message text (may span lines; split host-side).
+        text: String,
+        /// `msgid` this replies to (`+reply`), if any.
+        reply_to: Option<String>,
+        /// NOTICE instead of PRIVMSG.
+        notice: bool,
+    },
 }
 
 /// The combined result of running one event through every plugin.
@@ -210,6 +292,16 @@ pub enum Capability {
     Topic,
     /// May ban hostmasks via `ferrix.kline`.
     Kline,
+    /// May set network-wide G-Lines via `ferrix.gline` (network layer).
+    Gline,
+    /// May bring up configured links via `ferrix.connect` (network layer).
+    Connect,
+    /// May drop direct links via `ferrix.squit` (network layer).
+    Squit,
+    /// May make outbound HTTP requests to allow-listed hosts.
+    Http,
+    /// May drive a bot pseudo-client (`[plugins.bots.<name>]`).
+    Bot,
 }
 
 /// Grant table: the config spelling of every capability, in doc order.
@@ -220,17 +312,61 @@ const CAPABILITIES: &[(Capability, &str)] = &[
     (Capability::Mode, "mode"),
     (Capability::Topic, "topic"),
     (Capability::Kline, "kline"),
+    (Capability::Gline, "gline"),
+    (Capability::Connect, "connect"),
+    (Capability::Squit, "squit"),
+    (Capability::Http, "http"),
+    (Capability::Bot, "bot"),
 ];
 
 impl Capability {
-    fn parse(s: &str) -> Option<Self> {
+    /// Whether this capability acts on the whole link tree (audited, and
+    /// under the stricter network-action budget).
+    #[must_use]
+    pub fn is_network(self) -> bool {
+        matches!(
+            self,
+            Capability::Gline | Capability::Connect | Capability::Squit
+        )
+    }
+
+    /// Every capability's config name, in grant-table order.
+    #[must_use]
+    pub fn all_names() -> Vec<&'static str> {
+        CAPABILITIES.iter().map(|&(_, name)| name).collect()
+    }
+
+    /// The capability a host import needs, if any (`ferrix.kick` → `kick`).
+    #[must_use]
+    pub fn for_import(import: &str) -> Option<Self> {
+        Some(match import {
+            "send_notice" => Capability::SendNotice,
+            "send_message" => Capability::SendMessage,
+            "kick" => Capability::Kick,
+            "set_mode" => Capability::Mode,
+            "set_topic" => Capability::Topic,
+            "kline" => Capability::Kline,
+            "gline" => Capability::Gline,
+            "connect" => Capability::Connect,
+            "squit" => Capability::Squit,
+            "http_request" => Capability::Http,
+            "bot_join" | "bot_part" | "bot_say" => Capability::Bot,
+            _ => return None,
+        })
+    }
+
+    /// Parse a config capability name.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
         CAPABILITIES
             .iter()
             .find(|(_, name)| *name == s)
             .map(|&(cap, _)| cap)
     }
 
-    fn name(self) -> &'static str {
+    /// The config name.
+    #[must_use]
+    pub fn name(self) -> &'static str {
         CAPABILITIES
             .iter()
             .find(|&&(cap, _)| cap == self)
@@ -281,6 +417,8 @@ enum Hook {
     Account,
     Timer,
     Load,
+    HttpResponse,
+    BotMessage,
 }
 
 impl Hook {
@@ -291,7 +429,14 @@ impl Hook {
     fn is_observe(self) -> bool {
         matches!(
             self,
-            Hook::Connect | Hook::Quit | Hook::Away | Hook::Account | Hook::Timer | Hook::Load
+            Hook::Connect
+                | Hook::Quit
+                | Hook::Away
+                | Hook::Account
+                | Hook::Timer
+                | Hook::Load
+                | Hook::HttpResponse
+                | Hook::BotMessage
         )
     }
 }
@@ -314,6 +459,8 @@ const HOOK_EXPORTS: &[(Hook, &str)] = &[
     (Hook::Account, "ferrix_on_account"),
     (Hook::Timer, "ferrix_on_timer"),
     (Hook::Load, "ferrix_on_load"),
+    (Hook::HttpResponse, "ferrix_on_http_response"),
+    (Hook::BotMessage, "ferrix_on_bot_message"),
 ];
 
 /// Per-hook-call scratch space host functions write into; harvested (and
@@ -451,6 +598,14 @@ struct HostState {
     /// Rolling-minute action rate limiting.
     window_start_ms: u64,
     window_actions: u32,
+    /// Rolling-minute budget for network-layer actions (separate, stricter).
+    net_window_start_ms: u64,
+    net_window_actions: u32,
+    /// Hosts this plugin may reach with `ferrix.http_request`.
+    http_allow: Vec<String>,
+    /// Next HTTP request id, and how many are in flight.
+    next_http_id: u32,
+    http_inflight: u32,
     /// Per-hook-call scratch (reset before, harvested after each call).
     call: CallScratch,
 }
@@ -489,6 +644,25 @@ impl HostState {
             return false;
         }
         self.window_actions += 1;
+        true
+    }
+
+    /// Like [`HostState::take_action_slot`], additionally charging the
+    /// network-layer budget.
+    fn take_network_slot(&mut self) -> bool {
+        let now = wall_ms();
+        if now.saturating_sub(self.net_window_start_ms) >= 60_000 {
+            self.net_window_start_ms = now;
+            self.net_window_actions = 0;
+        }
+        if self.net_window_actions >= MAX_NETWORK_ACTIONS_PER_MINUTE {
+            warn!(plugin = %self.name, "network-layer action refused: per-minute budget exhausted");
+            return false;
+        }
+        if !self.take_action_slot() {
+            return false;
+        }
+        self.net_window_actions += 1;
         true
     }
 }
@@ -657,6 +831,22 @@ pub struct PluginHost {
     state_dir: Option<PathBuf>,
     world: Arc<WorldSlot>,
     plugins: Vec<Mutex<PluginInstance>>,
+    /// Hosts each plugin may reach with `ferrix.http_request`.
+    http_allow: HashMap<String, Vec<String>>,
+    /// What to do when a manifest requests more than is granted.
+    missing_grants: MissingGrants,
+}
+
+/// What the host does with a plugin whose manifest requests capabilities the
+/// operator has not granted (`[plugins] on_missing_grants`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MissingGrants {
+    /// Do not load it (the default): a plugin missing its grants usually
+    /// cannot do its job, and loading it would only fail call by call.
+    #[default]
+    Refuse,
+    /// Load it with the granted subset, logging what is missing.
+    Degrade,
 }
 
 impl PluginHost {
@@ -675,6 +865,8 @@ impl PluginHost {
             state_dir: None,
             world: Arc::new(OnceLock::new()),
             plugins: Vec::new(),
+            http_allow: HashMap::new(),
+            missing_grants: MissingGrants::Refuse,
         }
     }
 
@@ -721,6 +913,124 @@ impl PluginHost {
         for (plugin, settings) in config {
             self.plugin_config.insert(plugin.clone(), settings.clone());
         }
+    }
+
+    /// Hosts each plugin may reach with `ferrix.http_request`
+    /// (`[plugins.http]`, plugin → host names). Applies to plugins loaded
+    /// after this call.
+    pub fn set_http_allow(&mut self, allow: &HashMap<String, Vec<String>>) {
+        self.http_allow = allow
+            .iter()
+            .map(|(plugin, hosts)| {
+                (
+                    plugin.clone(),
+                    hosts.iter().map(|h| h.to_ascii_lowercase()).collect(),
+                )
+            })
+            .collect();
+    }
+
+    /// What to do with a plugin whose manifest requests ungranted
+    /// capabilities.
+    pub fn set_missing_grants(&mut self, policy: MissingGrants) {
+        self.missing_grants = policy;
+    }
+
+    /// Re-apply the grant table to the *running* plugins (`REHASH`): a
+    /// capability removed from `[plugins.grants]` stops working at once.
+    /// Returns `(plugin, capability)` pairs that were revoked.
+    pub fn update_grants(&self, grants: &HashMap<String, Vec<String>>) -> Vec<(String, String)> {
+        let mut parsed: HashMap<String, Vec<Capability>> = HashMap::new();
+        for (plugin, caps) in grants {
+            parsed.insert(
+                plugin.clone(),
+                caps.iter().filter_map(|c| Capability::parse(c)).collect(),
+            );
+        }
+        let mut revoked = Vec::new();
+        for plugin in &self.plugins {
+            let mut plugin = plugin.lock();
+            let name = plugin.name.clone();
+            let new = parsed.get(&name).cloned().unwrap_or_default();
+            let state = plugin.store.data_mut();
+            for cap in &state.caps {
+                if !new.contains(cap) {
+                    revoked.push((name.clone(), cap.name().to_owned()));
+                }
+            }
+            state.caps = new;
+        }
+        revoked
+    }
+
+    /// Revoke one capability from a running plugin until the next REHASH
+    /// re-reads the config. Returns whether it held the capability.
+    pub fn revoke(&self, plugin: &str, capability: &str) -> bool {
+        let Some(cap) = Capability::parse(capability) else {
+            return false;
+        };
+        for instance in &self.plugins {
+            let mut instance = instance.lock();
+            if instance.name == plugin {
+                let state = instance.store.data_mut();
+                let before = state.caps.len();
+                state.caps.retain(|c| *c != cap);
+                return state.caps.len() != before;
+            }
+        }
+        false
+    }
+
+    /// Every loaded plugin with its current grants, in load order.
+    #[must_use]
+    pub fn grants_snapshot(&self) -> Vec<(String, Vec<&'static str>)> {
+        self.plugins
+            .iter()
+            .map(|p| {
+                let mut p = p.lock();
+                let name = p.name.clone();
+                let caps = p.store.data_mut().caps.iter().map(|c| c.name()).collect();
+                (name, caps)
+            })
+            .collect()
+    }
+
+    /// Whether `plugin` currently holds `cap`.
+    #[must_use]
+    pub fn has_capability(&self, plugin: &str, cap: Capability) -> bool {
+        self.plugins.iter().any(|p| {
+            let mut p = p.lock();
+            p.name == plugin && p.store.data_mut().caps.contains(&cap)
+        })
+    }
+
+    /// Deliver an HTTP response (or failure) to the plugin that asked.
+    pub fn on_http_response(&self, plugin: &str, payload: &str) -> Outcome {
+        self.deliver(plugin, Hook::HttpResponse, payload, true)
+    }
+
+    /// Tell a plugin its bot was addressed (mention or private message).
+    pub fn on_bot_message(&self, plugin: &str, payload: &str) -> Outcome {
+        self.deliver(plugin, Hook::BotMessage, payload, false)
+    }
+
+    /// Run one hook on one named plugin. With `http_done`, first release one
+    /// of its in-flight HTTP slots.
+    fn deliver(&self, plugin: &str, hook: Hook, payload: &str, http_done: bool) -> Outcome {
+        let mut out = Outcome::default();
+        for instance in &self.plugins {
+            let mut instance = instance.lock();
+            if instance.name != plugin {
+                continue;
+            }
+            if http_done {
+                let state = instance.store.data_mut();
+                state.http_inflight = state.http_inflight.saturating_sub(1);
+            }
+            let (_, scratch) = instance.call(hook, payload, self.fuel, false);
+            out.actions = scratch.actions;
+        }
+        out
     }
 
     /// Directory for host-managed per-plugin state files (the KV store's
@@ -786,17 +1096,64 @@ impl PluginHost {
                 .unwrap_or("plugin")
                 .to_owned();
             match std::fs::read(&path) {
-                Ok(bytes) => match self.load_bytes(&name, &bytes) {
+                Ok(bytes) => match self.load_package(&path, &name, &bytes) {
                     Ok(()) => {
                         loaded += 1;
                         info!(plugin = %name, "loaded WASM plugin");
                     }
-                    Err(err) => warn!(plugin = %name, %err, "failed to load plugin"),
+                    Err(err) => {
+                        error!(event = "plugin.refused", plugin = %name, err = %format!("{err:#}"), "plugin not loaded")
+                    }
                 },
                 Err(err) => warn!(path = %path.display(), %err, "failed to read plugin"),
             }
         }
         Ok(loaded)
+    }
+
+    /// Load a plugin from `path`, honouring its manifest (sidecar or
+    /// embedded, see [`crate::pluginpkg`]). A bare module loads as before.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the manifest is invalid, demands a newer ABI, does
+    /// not match the module's checksum, or — with `on_missing_grants =
+    /// "refuse"` — requests capabilities the operator has not granted.
+    pub fn load_package(&mut self, path: &Path, name: &str, wasm: &[u8]) -> Result<()> {
+        let (manifest, source) = crate::pluginpkg::load(path, wasm)?;
+        if let Some(manifest) = &manifest {
+            if manifest.name != name {
+                warn!(plugin = %name, manifest_name = %manifest.name, "manifest name differs from the file name; grants and settings use the file name");
+            }
+            let imports = crate::pluginpkg::host_imports(&self.engine, wasm);
+            let granted = self.grants.get(name).cloned().unwrap_or_default();
+            let check = crate::pluginpkg::check(manifest, wasm, &imports, &granted)?;
+            if !check.undeclared.is_empty() {
+                warn!(plugin = %name, capabilities = %check.undeclared.join(","), "the module uses capabilities its manifest does not request");
+            }
+            if !check.missing.is_empty() {
+                let missing = check.missing.join(", ");
+                match self.missing_grants {
+                    MissingGrants::Refuse => anyhow::bail!(
+                        "{name} {} requests capabilities that are not granted: {missing} \
+                         (add them to [plugins.grants], or set on_missing_grants = \"degrade\")",
+                        manifest.version
+                    ),
+                    MissingGrants::Degrade => warn!(
+                        plugin = %name,
+                        missing = %missing,
+                        "loading with fewer capabilities than the manifest requests"
+                    ),
+                }
+            }
+            // Manifest defaults sit under the operator's settings.
+            let settings = self.plugin_config.entry(name.to_owned()).or_default();
+            for (key, value) in &manifest.config {
+                settings.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+            info!(plugin = %name, version = %manifest.version, abi = manifest.abi, source = ?source, "plugin manifest accepted");
+        }
+        self.load_bytes(name, wasm)
     }
 
     /// Compile and instantiate a single plugin from WASM bytes.
@@ -828,6 +1185,11 @@ impl PluginHost {
                     .build(),
                 window_start_ms: wall_ms(),
                 window_actions: 0,
+                net_window_start_ms: wall_ms(),
+                net_window_actions: 0,
+                http_allow: self.http_allow.get(name).cloned().unwrap_or_default(),
+                next_http_id: 1,
+                http_inflight: 0,
                 call: CallScratch::default(),
             },
         );
@@ -1208,11 +1570,23 @@ impl PluginInstance {
                 Verdict::Block
             }
             Err(err) => {
-                warn!(plugin = %self.name, %err, "plugin trapped; allowing event");
+                warn!(event = "plugin.trap", plugin = %self.name, %err, "plugin trapped; allowing event");
                 self.traps += 1;
                 // A trapped call's queued output is dropped: the hook is
                 // treated as if it never ran (fail-open, no side effects).
-                self.store.data_mut().call = CallScratch::default();
+                // HTTP requests it queued will never answer, so their
+                // in-flight slots are released too.
+                let state = self.store.data_mut();
+                let dropped_http = state
+                    .call
+                    .actions
+                    .iter()
+                    .filter(|a| matches!(a, Action::Http { .. }))
+                    .count();
+                state.http_inflight = state
+                    .http_inflight
+                    .saturating_sub(u32::try_from(dropped_http).unwrap_or(u32::MAX));
+                state.call = CallScratch::default();
                 Verdict::Allow
             }
         };
@@ -1421,7 +1795,10 @@ fn register_host_api(linker: &mut Linker<HostState>) -> Result<()> {
                 if !state.require_cap(Capability::Kick, "kick") {
                     return 1;
                 }
-                if !valid_target(&channel) || !channel.starts_with('#') || !valid_target(&nick) {
+                if !valid_target(&channel)
+                    || !crate::casemap::is_valid_channel(&channel)
+                    || !valid_target(&nick)
+                {
                     return 1;
                 }
                 let reason = sanitize_text(&reason, MAX_REASON_BYTES, true);
@@ -1465,7 +1842,7 @@ fn register_host_api(linker: &mut Linker<HostState>) -> Result<()> {
                 if !state.require_cap(Capability::Mode, "set_mode") {
                     return 1;
                 }
-                if !valid_target(&channel) || !channel.starts_with('#') {
+                if !valid_target(&channel) || !crate::casemap::is_valid_channel(&channel) {
                     return 1;
                 }
                 let Some((flags, args)) = parse_mode_string(&modes) else {
@@ -1504,7 +1881,7 @@ fn register_host_api(linker: &mut Linker<HostState>) -> Result<()> {
                 if !state.require_cap(Capability::Topic, "set_topic") {
                     return 1;
                 }
-                if !valid_target(&channel) || !channel.starts_with('#') {
+                if !valid_target(&channel) || !crate::casemap::is_valid_channel(&channel) {
                     return 1;
                 }
                 // TOPICLEN is advertised in characters and enforced that way
@@ -1838,6 +2215,315 @@ fn register_host_api(linker: &mut Linker<HostState>) -> Result<()> {
         )
         .context("host function ferrix.log_at")?;
 
+    register_network_api(linker)?;
+    register_http_api(linker)?;
+    register_bot_api(linker)?;
+    Ok(())
+}
+
+/// ABI v4 network-layer actions: `gline`, `connect`, `squit`. Each needs its
+/// own grant, draws on the stricter network budget, and is audited when the
+/// server applies it.
+fn register_network_api(linker: &mut Linker<HostState>) -> Result<()> {
+    // gline(mptr, mlen, rptr, rlen) -> i32: queue a network-wide G-Line.
+    linker
+        .func_wrap(
+            "ferrix",
+            "gline",
+            |mut caller: Caller<'_, HostState>,
+             mptr: i32,
+             mlen: i32,
+             rptr: i32,
+             rlen: i32|
+             -> i32 {
+                let Some(mask) = read_plugin_string(&caller, mptr, mlen, 512) else {
+                    return 1;
+                };
+                let reason = read_plugin_string(&caller, rptr, rlen, 1024).unwrap_or_default();
+                let state = caller.data_mut();
+                if !state.require_cap(Capability::Gline, "gline") || !valid_mask(&mask) {
+                    return 1;
+                }
+                if !state.take_network_slot() {
+                    return 1;
+                }
+                let reason = sanitize_text(&reason, MAX_REASON_BYTES, true);
+                state.call.actions.push(Action::Gline {
+                    mask,
+                    reason: if reason.is_empty() {
+                        "G-Lined".to_owned()
+                    } else {
+                        reason
+                    },
+                    set_by: format!("plugin:{}", state.name),
+                });
+                0
+            },
+        )
+        .context("host function ferrix.gline")?;
+
+    // connect(nptr, nlen) -> i32: bring up the configured link `name`.
+    linker
+        .func_wrap(
+            "ferrix",
+            "connect",
+            |mut caller: Caller<'_, HostState>, nptr: i32, nlen: i32| -> i32 {
+                let Some(name) = read_plugin_string(&caller, nptr, nlen, MAX_TARGET_BYTES) else {
+                    return 1;
+                };
+                let state = caller.data_mut();
+                if !state.require_cap(Capability::Connect, "connect") || !valid_target(&name) {
+                    return 1;
+                }
+                if !state.take_network_slot() {
+                    return 1;
+                }
+                state.call.actions.push(Action::Connect {
+                    plugin: state.name.clone(),
+                    name,
+                });
+                0
+            },
+        )
+        .context("host function ferrix.connect")?;
+
+    // squit(sptr, slen, rptr, rlen) -> i32: drop a directly-linked server.
+    linker
+        .func_wrap(
+            "ferrix",
+            "squit",
+            |mut caller: Caller<'_, HostState>,
+             sptr: i32,
+             slen: i32,
+             rptr: i32,
+             rlen: i32|
+             -> i32 {
+                let Some(server) = read_plugin_string(&caller, sptr, slen, MAX_TARGET_BYTES) else {
+                    return 1;
+                };
+                let reason = read_plugin_string(&caller, rptr, rlen, 1024).unwrap_or_default();
+                let state = caller.data_mut();
+                if !state.require_cap(Capability::Squit, "squit") || !valid_target(&server) {
+                    return 1;
+                }
+                if !state.take_network_slot() {
+                    return 1;
+                }
+                let reason = sanitize_text(&reason, MAX_REASON_BYTES, true);
+                state.call.actions.push(Action::Squit {
+                    plugin: state.name.clone(),
+                    server,
+                    reason: if reason.is_empty() {
+                        "SQUIT by plugin".to_owned()
+                    } else {
+                        reason
+                    },
+                });
+                0
+            },
+        )
+        .context("host function ferrix.squit")?;
+    Ok(())
+}
+
+/// ABI v4 outbound HTTP. `http_request(ptr, len) -> i32` takes a JSON
+/// description `{"method","url","headers":{…},"body"}` and returns a request
+/// id (> 0) — the response arrives later through `ferrix_on_http_response`
+/// as `{"id","status","headers":{…},"body"}` or `{"id","error"}`. Negative
+/// returns: -1 not granted, -2 malformed or host not allow-listed, -3 too
+/// many requests in flight or the action budget is spent.
+fn register_http_api(linker: &mut Linker<HostState>) -> Result<()> {
+    linker
+        .func_wrap(
+            "ferrix",
+            "http_request",
+            |mut caller: Caller<'_, HostState>, ptr: i32, len: i32| -> i32 {
+                if usize::try_from(len).map_or(true, |l| l > MAX_HTTP_REQUEST_BYTES) {
+                    return -2;
+                }
+                let Some(raw) = read_plugin_string(&caller, ptr, len, MAX_HTTP_REQUEST_BYTES) else {
+                    return -2;
+                };
+                let state = caller.data_mut();
+                if !state.require_cap(Capability::Http, "http_request") {
+                    return -1;
+                }
+                let Some((method, url, headers, body)) = parse_http_request(&raw, &state.http_allow) else {
+                    warn!(plugin = %state.name, "ferrix.http_request refused: malformed or host not allow-listed");
+                    return -2;
+                };
+                if state.http_inflight >= MAX_HTTP_INFLIGHT || !state.take_action_slot() {
+                    return -3;
+                }
+                let id = state.next_http_id;
+                state.next_http_id = state.next_http_id.wrapping_add(1).max(1);
+                state.http_inflight += 1;
+                state.call.actions.push(Action::Http {
+                    plugin: state.name.clone(),
+                    id,
+                    method,
+                    url,
+                    headers,
+                    body,
+                });
+                i32::try_from(id).unwrap_or(i32::MAX)
+            },
+        )
+        .context("host function ferrix.http_request")?;
+    Ok(())
+}
+
+/// Validate a plugin's HTTP request description against its allowlist.
+type HttpParts = (String, String, Vec<(String, String)>, Option<String>);
+
+fn parse_http_request(raw: &str, allow: &[String]) -> Option<HttpParts> {
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let method = value["method"]
+        .as_str()
+        .unwrap_or("GET")
+        .to_ascii_uppercase();
+    if !matches!(method.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE") {
+        return None;
+    }
+    let url = value["url"].as_str()?.to_owned();
+    let parsed = crate::netclient::Url::parse(&url).ok()?;
+    if !allow.iter().any(|h| *h == parsed.host.to_ascii_lowercase()) {
+        return None;
+    }
+    let mut headers = Vec::new();
+    if let Some(map) = value["headers"].as_object() {
+        if map.len() > 32 {
+            return None;
+        }
+        for (k, v) in map {
+            let v = v.as_str()?;
+            let forbidden = ["host", "content-length", "connection", "transfer-encoding"];
+            if k.is_empty()
+                || k.len() > 64
+                || v.len() > 4096
+                || forbidden.contains(&k.to_ascii_lowercase().as_str())
+                || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                || v.contains(['\r', '\n'])
+            {
+                return None;
+            }
+            headers.push((k.clone(), v.to_owned()));
+        }
+    }
+    let body = value["body"].as_str().map(str::to_owned);
+    Some((method, url, headers, body))
+}
+
+/// ABI v4 bot pseudo-client control: `bot_join(cptr, clen)`,
+/// `bot_part(cptr, clen, rptr, rlen)` and `bot_say(ptr, len)` with JSON
+/// `{"target","text","reply_to","notice"}`. 0 = queued, 1 = refused.
+fn register_bot_api(linker: &mut Linker<HostState>) -> Result<()> {
+    linker
+        .func_wrap(
+            "ferrix",
+            "bot_join",
+            |mut caller: Caller<'_, HostState>, cptr: i32, clen: i32| -> i32 {
+                let Some(channel) = read_plugin_string(&caller, cptr, clen, MAX_TARGET_BYTES)
+                else {
+                    return 1;
+                };
+                let state = caller.data_mut();
+                if !state.require_cap(Capability::Bot, "bot_join")
+                    || !crate::casemap::is_valid_channel(&channel)
+                    || !state.take_action_slot()
+                {
+                    return 1;
+                }
+                state.call.actions.push(Action::BotJoin {
+                    plugin: state.name.clone(),
+                    channel,
+                });
+                0
+            },
+        )
+        .context("host function ferrix.bot_join")?;
+    linker
+        .func_wrap(
+            "ferrix",
+            "bot_part",
+            |mut caller: Caller<'_, HostState>,
+             cptr: i32,
+             clen: i32,
+             rptr: i32,
+             rlen: i32|
+             -> i32 {
+                let Some(channel) = read_plugin_string(&caller, cptr, clen, MAX_TARGET_BYTES)
+                else {
+                    return 1;
+                };
+                let reason = read_plugin_string(&caller, rptr, rlen, 1024).unwrap_or_default();
+                let state = caller.data_mut();
+                if !state.require_cap(Capability::Bot, "bot_part")
+                    || !crate::casemap::is_valid_channel(&channel)
+                    || !state.take_action_slot()
+                {
+                    return 1;
+                }
+                state.call.actions.push(Action::BotPart {
+                    plugin: state.name.clone(),
+                    channel,
+                    reason: sanitize_text(&reason, MAX_REASON_BYTES, true),
+                });
+                0
+            },
+        )
+        .context("host function ferrix.bot_part")?;
+    linker
+        .func_wrap(
+            "ferrix",
+            "bot_say",
+            |mut caller: Caller<'_, HostState>, ptr: i32, len: i32| -> i32 {
+                let Some(raw) = read_plugin_string(&caller, ptr, len, MAX_BOT_SAY_BYTES * 2) else {
+                    return 1;
+                };
+                let state = caller.data_mut();
+                if !state.require_cap(Capability::Bot, "bot_say") {
+                    return 1;
+                }
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                    return 1;
+                };
+                let (Some(target), Some(text)) = (value["target"].as_str(), value["text"].as_str())
+                else {
+                    return 1;
+                };
+                let reply_to = value["reply_to"]
+                    .as_str()
+                    .filter(|m| {
+                        !m.is_empty()
+                            && m.len() <= 64
+                            && m.bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                    })
+                    .map(str::to_owned);
+                if !valid_target(target) || !state.take_action_slot() {
+                    return 1;
+                }
+                // Keep line breaks (the bot splits on them); strip the rest.
+                let text: String = text
+                    .chars()
+                    .filter(|c| *c == '\n' || !c.is_control())
+                    .collect();
+                let mut cut = text.len().min(MAX_BOT_SAY_BYTES);
+                while !text.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                state.call.actions.push(Action::BotSay {
+                    plugin: state.name.clone(),
+                    target: target.to_owned(),
+                    text: text[..cut].to_owned(),
+                    reply_to,
+                    notice: value["notice"].as_bool().unwrap_or(false),
+                });
+                0
+            },
+        )
+        .context("host function ferrix.bot_say")?;
     Ok(())
 }
 
@@ -2409,6 +3095,198 @@ mod tests {
                         (i32.const 16) (i32.const 5)
                         (i32.const 32) (i32.const 4))))
     "##;
+
+    // Issues a G-Line for *!*@botnet.example on every message.
+    const GLINER: &str = r##"
+        (module
+          (import "ferrix" "gline" (func $gline (param i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0) "*!*@botnet.example")
+          (data (i32.const 32) "drones")
+          (global $next (mut i32) (i32.const 4096))
+          (func (export "alloc") (param i32) (result i32) (global.get $next))
+          (func (export "ferrix_on_message") (param i32 i32) (result i32)
+            (call $gline (i32.const 0) (i32.const 18) (i32.const 32) (i32.const 6))))
+    "##;
+
+    #[test]
+    fn network_actions_need_grants_and_have_their_own_budget() {
+        let host = host_with("netguard", &[], GLINER);
+        assert!(host.on_message("x").actions.is_empty());
+
+        let host = host_with("netguard", &["gline"], GLINER);
+        assert_eq!(
+            host.on_message("x").actions,
+            vec![Action::Gline {
+                mask: "*!*@botnet.example".to_owned(),
+                reason: "drones".to_owned(),
+                set_by: "plugin:netguard".to_owned(),
+            }]
+        );
+        // The network budget (10/min) runs out long before the channel one.
+        let mut granted = 1;
+        for _ in 0..20 {
+            granted += host.on_message("x").actions.len();
+        }
+        assert_eq!(granted, MAX_NETWORK_ACTIONS_PER_MINUTE as usize);
+    }
+
+    #[test]
+    fn grants_can_be_revoked_from_a_running_plugin() {
+        let host = host_with("netguard", &["gline", "kick"], GLINER);
+        assert_eq!(host.on_message("x").actions.len(), 1);
+        assert!(host.revoke("netguard", "gline"));
+        assert!(!host.revoke("netguard", "gline"));
+        assert!(host.on_message("x").actions.is_empty());
+        // REHASH semantics: the file is the source of truth again.
+        let revoked = host.update_grants(&HashMap::from([(
+            "netguard".to_owned(),
+            vec!["gline".to_owned()],
+        )]));
+        assert_eq!(revoked, vec![("netguard".to_owned(), "kick".to_owned())]);
+        assert_eq!(host.on_message("x").actions.len(), 1);
+        assert_eq!(
+            host.grants_snapshot(),
+            vec![("netguard".to_owned(), vec!["gline"])]
+        );
+    }
+
+    /// A plugin issuing the HTTP request in its data segment on every message.
+    fn http_plugin(request: &str) -> String {
+        format!(
+            r##"
+            (module
+              (import "ferrix" "http_request" (func $req (param i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (data (i32.const 0) "{}")
+              (global $next (mut i32) (i32.const 4096))
+              (func (export "alloc") (param i32) (result i32) (global.get $next))
+              (func (export "ferrix_on_message") (param i32 i32) (result i32)
+                (drop (call $req (i32.const 0) (i32.const {})))
+                (i32.const 0)))
+            "##,
+            request.replace('"', "\\\""),
+            request.len()
+        )
+    }
+
+    #[test]
+    fn a_trapped_call_releases_its_http_slots() {
+        let req = r#"{"url":"https://api.example.com/"}"#;
+        // Queue a request, then trap: the request is dropped with the call.
+        let wat = http_plugin(req).replace("(i32.const 0)))\n", "unreachable))\n");
+        assert!(wat.contains("unreachable"));
+        let wasm = wat::parse_str(&wat).unwrap();
+        let mut host = PluginHost::new(DEFAULT_FUEL);
+        host.set_grants(&HashMap::from([(
+            "llm".to_owned(),
+            vec!["http".to_owned()],
+        )]));
+        host.set_http_allow(&HashMap::from([(
+            "llm".to_owned(),
+            vec!["api.example.com".to_owned()],
+        )]));
+        host.load_bytes("llm", &wasm).unwrap();
+        for _ in 0..(MAX_HTTP_INFLIGHT * 2) {
+            assert!(host.on_message("x").actions.is_empty(), "trapped: dropped");
+        }
+        let instance = host.plugins[0].lock();
+        assert!(instance.traps > 0);
+        assert_eq!(
+            instance.store.data().http_inflight,
+            0,
+            "no slot leaks from trapped calls"
+        );
+    }
+
+    #[test]
+    fn http_requests_are_allow_listed_and_bounded() {
+        let req = r#"{"method":"POST","url":"https://api.example.com/v1/chat","headers":{"Authorization":"Bearer x"},"body":"{}"}"#;
+        let wasm = wat::parse_str(http_plugin(req)).unwrap();
+        let mut host = PluginHost::new(DEFAULT_FUEL);
+        host.set_grants(&HashMap::from([(
+            "llm".to_owned(),
+            vec!["http".to_owned()],
+        )]));
+        host.set_http_allow(&HashMap::from([(
+            "llm".to_owned(),
+            vec!["API.example.com".to_owned()],
+        )]));
+        host.load_bytes("llm", &wasm).unwrap();
+        let actions = host.on_message("x").actions;
+        assert!(
+            matches!(&actions[..], [Action::Http { id: 1, method, url, headers, .. }]
+            if method == "POST" && url == "https://api.example.com/v1/chat" && headers[0].0 == "Authorization")
+        );
+        // At most MAX_HTTP_INFLIGHT outstanding; a response frees a slot.
+        for _ in 0..10 {
+            let _ = host.on_message("x");
+        }
+        assert!(host.on_message("x").actions.is_empty());
+        let _ = host.on_http_response("llm", r#"{"id":1,"status":200}"#);
+        assert_eq!(host.on_message("x").actions.len(), 1);
+
+        // Not on the allowlist: refused.
+        let mut other = PluginHost::new(DEFAULT_FUEL);
+        other.set_grants(&HashMap::from([(
+            "llm".to_owned(),
+            vec!["http".to_owned()],
+        )]));
+        other.load_bytes("llm", &wasm).unwrap();
+        assert!(other.on_message("x").actions.is_empty());
+        assert!(
+            parse_http_request(
+                r#"{"url":"https://a.test/","headers":{"Host":"evil"}}"#,
+                &["a.test".to_owned()]
+            )
+            .is_none()
+        );
+        assert!(
+            parse_http_request(
+                r#"{"method":"TRACE","url":"https://a.test/"}"#,
+                &["a.test".to_owned()]
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn manifests_gate_loading_on_grants() {
+        let dir = std::env::temp_dir().join(format!("ferrixd-pkg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wasm = wat::parse_str(GLINER).unwrap();
+        std::fs::write(dir.join("netguard.wasm"), &wasm).unwrap();
+        std::fs::write(
+            dir.join("netguard.plugin.toml"),
+            "name = \"netguard\"\nversion = \"0.1.0\"\nabi = 4\ncapabilities = [\"gline\"]\n[config]\nzone = \"default\"\n",
+        )
+        .unwrap();
+
+        // Not granted: refused at load, with nothing loaded.
+        let mut host = PluginHost::new(DEFAULT_FUEL);
+        assert_eq!(host.load_dir(&dir).unwrap(), 0);
+        // Degrade: loads, but cannot act.
+        let mut host = PluginHost::new(DEFAULT_FUEL);
+        host.set_missing_grants(MissingGrants::Degrade);
+        assert_eq!(host.load_dir(&dir).unwrap(), 1);
+        assert!(host.on_message("x").actions.is_empty());
+        // Granted: loads and acts; manifest defaults fill the settings.
+        let mut host = PluginHost::new(DEFAULT_FUEL);
+        host.set_grants(&HashMap::from([(
+            "netguard".to_owned(),
+            vec!["gline".to_owned()],
+        )]));
+        host.set_plugin_config(&HashMap::from([(
+            "netguard".to_owned(),
+            HashMap::from([("extra".to_owned(), "1".to_owned())]),
+        )]));
+        assert_eq!(host.load_dir(&dir).unwrap(), 1);
+        assert_eq!(host.on_message("x").actions.len(), 1);
+        assert_eq!(host.plugin_config["netguard"]["zone"], "default");
+        assert_eq!(host.plugin_config["netguard"]["extra"], "1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn kick_action_needs_its_grant() {

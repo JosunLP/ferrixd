@@ -62,7 +62,33 @@ while everything else keeps working.
 increase(ferrixd_plugin_traps_total[15m]) > 0
 ```
 
+`ferrixd_plugin_actions_total{plugin,action}` counts every action the
+server applied for a plugin (`kline`, `gline`, `connect`, `squit`, `http`,
+`bot_join`, `bot_part`, `bot_say`, …).
+
 Label cardinality is bounded by the number of `.wasm` files in `[plugins].dir`.
+
+## TLS
+
+| Metric | Type | Help |
+| --- | --- | --- |
+| `ferrixd_tls_cert_not_after_seconds` | gauge | `notAfter` of the served certificate (Unix time); updated on every reload. Absent when unknown |
+
+## Labelled counters
+
+Feature counters with one label, emitted once the first event happens.
+The label values come from your configuration, never from clients, so the
+series count is bounded.
+
+| Metric | Label | Help |
+| --- | --- | --- |
+| `ferrixd_dnsbl_lookups_total` | `zone` | DNSBL lookups performed |
+| `ferrixd_dnsbl_hits_total` | `zone` | addresses found listed |
+| `ferrixd_dnsbl_timeouts_total` | `zone` | lookups that exceeded `timeout_ms` (counted as not listed) |
+| `ferrixd_dnsbl_skipped_total` | `reason` | checks skipped (`inflight`: the `max_inflight` cap was reached) |
+
+A rising timeout rate means a list is slow or unreachable — connections are
+then admitted unchecked for that list.
 
 ## Endpoint behavior
 

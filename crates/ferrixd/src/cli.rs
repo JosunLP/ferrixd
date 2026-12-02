@@ -24,7 +24,7 @@ use tokio::net::TcpListener;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
-use crate::config::Config;
+use crate::config::{Config, LogFormat, LoggingConfig};
 use crate::connection::ConnContext;
 use crate::state::{self, Server, ServerInfo};
 use crate::{listener, tls};
@@ -63,6 +63,7 @@ EXAMPLES:
   ferrixd gen-cert -H irc.me.test  Mint a self-signed cert + key
   ferrixd hash-password            Hash a password for [[accounts]]/[[operators]]
   ferrixd fingerprint cert.pem     Print a cert fingerprint for links/EXTERNAL
+  ferrixd ctl status               Ask a running server (needs [control])
   ferrixd completions bash         Print a bash completion script
 
 Set RUST_LOG (or --log) to tune logging, e.g. RUST_LOG=ferrixd=debug.";
@@ -101,15 +102,9 @@ struct GlobalOpts {
     #[arg(long, value_name = "FILTER", global = true)]
     log: Option<String>,
 
-    /// Log output format.
-    #[arg(
-        long,
-        value_enum,
-        value_name = "FORMAT",
-        default_value = "full",
-        global = true
-    )]
-    log_format: LogFormat,
+    /// Log output format (overrides `[logging] format`; default `full`).
+    #[arg(long, value_enum, value_name = "FORMAT", global = true)]
+    log_format: Option<LogFormat>,
 
     /// When to colorize output.
     #[arg(
@@ -120,17 +115,6 @@ struct GlobalOpts {
         global = true
     )]
     color: ColorWhen,
-}
-
-/// How log records are rendered.
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum LogFormat {
-    /// One line per event with fields (the default).
-    Full,
-    /// Denser single-line output.
-    Compact,
-    /// Multi-line, human-friendly output.
-    Pretty,
 }
 
 /// When colored output is emitted.
@@ -211,11 +195,56 @@ enum Command {
         path: PathBuf,
     },
 
+    /// Administer a running server through its control endpoint
+    /// (`[control]`). `ferrixd ctl help` lists the commands.
+    Ctl {
+        /// Control socket path (default: `[control] socket` from the config).
+        #[arg(long, value_name = "PATH")]
+        socket: Option<PathBuf>,
+        /// Loopback TCP endpoint instead of the socket; the token comes from
+        /// `$FERRIXD_CTL_TOKEN` (or the variable `[control] token_env` names).
+        #[arg(long, value_name = "ADDR")]
+        addr: Option<std::net::SocketAddr>,
+        /// Print the raw JSON response.
+        #[arg(long)]
+        json: bool,
+        /// The command and its arguments, e.g. `status`, `kill mallory spam`.
+        #[arg(
+            required = true,
+            num_args = 1..,
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "COMMAND"
+        )]
+        command: Vec<String>,
+    },
+
+    /// Work with plugin modules.
+    Plugin {
+        #[command(subcommand)]
+        action: PluginCommand,
+    },
+
     /// Print a shell completion script for the given shell.
     Completions {
         /// Target shell.
         #[arg(value_enum)]
         shell: clap_complete::Shell,
+    },
+}
+
+/// `ferrixd plugin …` subcommands.
+#[derive(Debug, Subcommand)]
+enum PluginCommand {
+    /// Show a plugin's manifest, hooks, host imports and the capabilities
+    /// they need — without loading it into a server.
+    Inspect {
+        /// The `.wasm` module.
+        #[arg(value_name = "PLUGIN.wasm")]
+        path: PathBuf,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -260,6 +289,15 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
         Some(Command::HashPassword { confirm, toml }) => cmd_hash_password(confirm, toml),
         Some(Command::Fingerprint { path }) => cmd_fingerprint(&path),
         Some(Command::Completions { shell }) => cmd_completions(shell),
+        Some(Command::Plugin {
+            action: PluginCommand::Inspect { path, json },
+        }) => cmd_plugin_inspect(&path, json),
+        Some(Command::Ctl {
+            socket,
+            addr,
+            json,
+            command,
+        }) => cmd_ctl(&global, socket, addr, json, &command),
     }
 }
 
@@ -282,18 +320,51 @@ fn cmd_run(global: &GlobalOpts, color: bool, dev: bool) -> Result<ExitCode> {
         )
     };
 
-    init_tracing(global, color);
+    init_tracing(global, &config.logging, color);
     print_banner(&config, global, color, dev);
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("building Tokio runtime")?;
-    runtime.block_on(serve(config, config_path))?;
+    let restart = runtime.block_on(serve(config, config_path))?;
+    // Tear the runtime down — closing every listening socket — before a
+    // RESTART re-executes the binary on the same addresses.
+    runtime.shutdown_timeout(Duration::from_secs(2));
+    if restart {
+        reexec()?;
+    }
     Ok(ExitCode::SUCCESS)
 }
 
-async fn serve(config: Config, config_path: PathBuf) -> Result<()> {
+/// Replace this process with a fresh copy of the same binary and arguments
+/// (`RESTART`). On Unix this is `exec(2)` — same PID, so a supervisor keeps
+/// tracking it; elsewhere a child is spawned and this process exits.
+fn reexec() -> Result<()> {
+    let exe = std::env::current_exe().context("locating the running binary for RESTART")?;
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    info!(event = "server.reexec", exe = %exe.display(), "re-executing for RESTART");
+    let mut command = std::process::Command::new(&exe);
+    command.args(&args);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // `exec` only returns on failure.
+        let err = command.exec();
+        Err(anyhow::Error::new(err).context(format!("re-executing {}", exe.display())))
+    }
+    #[cfg(not(unix))]
+    {
+        command
+            .spawn()
+            .with_context(|| format!("re-executing {}", exe.display()))?;
+        Ok(())
+    }
+}
+
+/// Run the server until it is asked to stop. Returns `true` when the stop was
+/// a `RESTART` (the caller re-executes the binary).
+async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
     let tls_config = tls::build_server_config(&config.tls).context("configuring TLS")?;
     // A hot-swappable holder so `REHASH` can reload the certificate/key without
     // dropping the process; every TLS listener builds its acceptor from this.
@@ -303,10 +374,16 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<()> {
         name: config.server.name.clone(),
         sid: config.server.sid.clone(),
         network: config.server.network.clone(),
+        description: config
+            .server
+            .description
+            .clone()
+            .unwrap_or_else(|| config.server.network.clone()),
         icon: config.server.icon.clone(),
         version: concat!("ferrixd-", env!("CARGO_PKG_VERSION")).to_owned(),
         created: state::format_datetime(state::now_unix()),
         casemapping: config.server.casemapping,
+        chantypes: config.server.chantypes.clone(),
         motd: config.server.motd.clone(),
         history_len: config.limits.history_len,
         history_max_targets: config.limits.history_max_targets,
@@ -320,6 +397,27 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<()> {
         .map_err(|e| anyhow::anyhow!("applying config: {e}"))?;
     // Hand the server the swappable TLS holder so `REHASH` can reload certs.
     server.attach_tls(shared_tls.clone());
+    server.note_tls_material(&config.tls);
+
+    // Certificate file watch: install a renewed certificate (certbot, lego,
+    // or our own ACME client) without a restart or a REHASH.
+    if config.tls.reload_interval_secs > 0
+        && let Some((cert, key)) = tls::material_paths(&config.tls)
+    {
+        let watched = server.clone();
+        let interval = Duration::from_secs(config.tls.reload_interval_secs);
+        tokio::spawn(crate::acme::watch_material(watched, cert, key, interval));
+    }
+
+    // Built-in ACME certificate management.
+    if let Some(acme) = config.tls.acme.clone() {
+        let acme_server = server.clone();
+        tokio::spawn(async move {
+            if let Err(err) = crate::acme::run(acme, acme_server).await {
+                error!(event = "tls.acme_failed", err = %format!("{err:#}"), "ACME manager stopped");
+            }
+        });
+    }
     info!(
         accounts = server.accounts.len(),
         operators = server.opers.len(),
@@ -330,6 +428,7 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<()> {
     // Optional SQLite persistence: load recent history and attach write-behind.
     if let Some(persistence) = &config.persistence {
         let path = persistence.path.display().to_string();
+        server.set_persistence_path(persistence.path.clone());
         let (loaded, sink) = crate::persist::open(&path, persistence.load_limit)
             .context("opening history persistence")?;
         let count = loaded.messages.len();
@@ -339,6 +438,16 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<()> {
         server.history.seed_next_id(loaded.next_id);
         server.history.attach_persistence(sink);
         info!(path = %path, loaded = count, "history persistence enabled");
+
+        // Message search reads the same database through its own read-only
+        // connection (the writer thread created the FTS index above).
+        if persistence.search {
+            let index =
+                crate::search::SearchIndex::open(&persistence.path, persistence.search_max_results)
+                    .context("opening the search index")?;
+            server.attach_search(index);
+            info!(path = %path, "message search enabled");
+        }
 
         // Channel registrations share the database (separate connection/table).
         let (store, records) =
@@ -358,7 +467,12 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<()> {
         host.set_max_memory(plugins_cfg.max_memory);
         host.set_expose_private_messages(plugins_cfg.expose_private_messages);
         host.set_grants(&plugins_cfg.grants);
-        host.set_plugin_config(&plugins_cfg.config);
+        host.set_plugin_config(&resolve_plugin_secrets(&plugins_cfg.config));
+        host.set_http_allow(&plugins_cfg.http);
+        host.set_missing_grants(match plugins_cfg.on_missing_grants {
+            crate::config::MissingGrantsPolicy::Refuse => crate::plugin::MissingGrants::Refuse,
+            crate::config::MissingGrantsPolicy::Degrade => crate::plugin::MissingGrants::Degrade,
+        });
         if let Some(state_dir) = &plugins_cfg.state_dir {
             if let Err(err) = std::fs::create_dir_all(state_dir) {
                 error!(dir = %state_dir.display(), %err, "failed to create plugin state dir");
@@ -375,6 +489,17 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<()> {
         host.set_world(Arc::downgrade(&server) as std::sync::Weak<dyn crate::plugin::WorldView>);
         let ticking = plugins_cfg.tick_secs > 0 && host.wants_timer();
         server.attach_plugins(host);
+        // Bot pseudo-clients for plugins that are loaded and hold `bot`.
+        for (plugin, bot) in &plugins_cfg.bots {
+            let granted = server
+                .plugins()
+                .is_some_and(|h| h.has_capability(plugin, crate::plugin::Capability::Bot));
+            if granted {
+                crate::bot::spawn(&server, plugin, bot);
+            } else {
+                warn!(%plugin, "[plugins.bots] entry ignored: plugin not loaded or lacks the `bot` grant");
+            }
+        }
         // Periodic tick: lets plugins expire cooldowns, flush counters, or post
         // scheduled announcements without an event to ride on. Only spawned
         // when the operator asked for it and a plugin actually exports the hook.
@@ -400,6 +525,37 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<()> {
         }
     }
 
+    // Housekeeping: expire registrations that were never verified, and
+    // forget lapsed nick holds and rate-limit windows.
+    {
+        let housekeeping = server.clone();
+        tokio::spawn(async move {
+            let mut timer = tokio::time::interval(Duration::from_secs(60));
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                timer.tick().await;
+                let expired = housekeeping.expire_unverified_accounts();
+                if expired > 0 {
+                    info!(
+                        event = "account.expired",
+                        count = expired,
+                        "unverified accounts expired"
+                    );
+                }
+                let ended = housekeeping.expire_always_on();
+                if ended > 0 {
+                    info!(
+                        event = "multiclient.expired",
+                        count = ended,
+                        "always-on sessions expired"
+                    );
+                }
+                housekeeping.nicks.purge_expired();
+                housekeeping.registration.purge();
+            }
+        });
+    }
+
     let params = ConnContext {
         server,
         limits: config.limits.parser_limits(),
@@ -413,6 +569,13 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<()> {
     };
     let handshake_timeout = Duration::from_secs(config.limits.handshake_timeout_secs);
 
+    // Optional local control endpoint (`ferrixd ctl`).
+    if let Some(control) = config.control.clone() {
+        crate::control::serve(params.server.clone(), control)
+            .await
+            .context("starting the control endpoint")?;
+    }
+
     // Optional Prometheus metrics endpoint.
     if let Some(metrics_cfg) = &config.metrics {
         let addr = metrics_cfg.bind;
@@ -420,6 +583,64 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<()> {
         tokio::spawn(async move {
             if let Err(err) = crate::metrics::serve(addr, metrics_server).await {
                 error!(%err, "metrics endpoint exited with error");
+            }
+        });
+    }
+
+    // Optional HTTP(S) server: file uploads (and, later, the web client).
+    if let Some(web) = &config.web {
+        if config.filehost.enabled {
+            let host = crate::filehost::FileHost::open(
+                &config.filehost,
+                &web.base_url(&config.server.name),
+            )
+            .context("starting the file host")?;
+            crate::filehost::spawn_retention(host.clone());
+            let _ = params.server.filehost.set(host);
+        }
+        let addr = web.bind;
+        let web_listener = TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("binding web listener on {addr}"))?;
+        let web_tls = web.tls.then(|| shared_tls.clone());
+        let service = crate::web::WebService::new(params.clone(), web.clone());
+        info!(%addr, tls = web.tls, "web endpoint listening");
+        tokio::spawn(async move {
+            if let Err(err) = crate::httpd::serve(web_listener, web_tls, service).await {
+                error!(%err, "web listener exited with error");
+            }
+        });
+    }
+
+    // Optional admin dashboard + API (loopback unless TLS).
+    if let Some(admin) = &config.admin {
+        if let Some(path) = &admin.overrides {
+            params
+                .server
+                .load_overrides(std::path::PathBuf::from(path))
+                .map_err(anyhow::Error::msg)
+                .context("loading runtime overrides")?;
+        }
+        let root = admin
+            .root
+            .clone()
+            .or_else(|| config.web.as_ref().map(|w| w.root.clone()))
+            .unwrap_or_else(|| "/usr/share/ferrixd/web".to_owned());
+        let addr = admin.bind;
+        let admin_listener = TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("binding admin listener on {addr}"))?;
+        let admin_tls = admin.tls.then(|| shared_tls.clone());
+        let service = crate::admin::AdminService::new(
+            params.server.clone(),
+            std::path::PathBuf::from(root),
+            admin.tls,
+            admin.session_secs,
+        );
+        info!(%addr, tls = admin.tls, "admin dashboard listening");
+        tokio::spawn(async move {
+            if let Err(err) = crate::httpd::serve(admin_listener, admin_tls, service).await {
+                error!(%err, "admin listener exited with error");
             }
         });
     }
@@ -527,18 +748,22 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<()> {
         }
         signal = tokio::signal::ctrl_c() => {
             match signal {
-                Ok(()) => info!("received Ctrl-C; shutting down"),
+                Ok(()) => info!(event = "server.shutdown", cause = "sigint", "received Ctrl-C; shutting down"),
                 Err(err) => error!(%err, "failed to listen for Ctrl-C; shutting down"),
             }
         }
         signal = terminate_signal() => {
             match signal {
-                Ok(()) => info!("received SIGTERM; shutting down"),
+                Ok(()) => info!(event = "server.shutdown", cause = "sigterm", "received SIGTERM; shutting down"),
                 Err(err) => error!(%err, "failed to listen for SIGTERM; shutting down"),
             }
         }
         () = params.server.shutdown_requested() => {
-            info!("shutdown requested by an operator (DIE); shutting down");
+            if params.server.restart_requested() {
+                info!(event = "server.shutdown", cause = "restart", "restart requested by an operator (RESTART); shutting down");
+            } else {
+                info!(event = "server.shutdown", cause = "die", "shutdown requested by an operator (DIE); shutting down");
+            }
         }
     }
 
@@ -546,7 +771,7 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<()> {
     // has already accepted a bounded window to reach disk before the process
     // (and with it that thread) goes away.
     drain_persistence(&params.server).await;
-    Ok(())
+    Ok(params.server.restart_requested())
 }
 
 /// How long a graceful shutdown waits for the persistence queue to commit.
@@ -566,6 +791,33 @@ async fn drain_persistence(server: &Arc<state::Server>) {
             "history persistence queue did not drain within the grace period"
         ),
     }
+}
+
+/// Plugin settings may reference secrets in the environment (`"$env:NAME"`),
+/// so API keys need not sit in the config file. An unset variable becomes an
+/// empty value (logged).
+fn resolve_plugin_secrets(
+    config: &std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+) -> std::collections::HashMap<String, std::collections::HashMap<String, String>> {
+    config
+        .iter()
+        .map(|(plugin, settings)| {
+            let resolved = settings
+                .iter()
+                .map(|(key, value)| match value.strip_prefix("$env:") {
+                    Some(var) => {
+                        let secret = std::env::var(var).unwrap_or_else(|_| {
+                            warn!(%plugin, %key, %var, "plugin setting refers to an unset environment variable");
+                            String::new()
+                        });
+                        (key.clone(), secret)
+                    }
+                    None => (key.clone(), value.clone()),
+                })
+                .collect();
+            (plugin.clone(), resolved)
+        })
+        .collect()
 }
 
 /// Resolve when the process receives SIGTERM — what `docker stop`, Kubernetes,
@@ -595,6 +847,137 @@ async fn flatten_optional(task: Option<tokio::task::JoinHandle<Result<()>>>) -> 
         },
         None => std::future::pending().await,
     }
+}
+
+// ---------------------------------------------------------------------------
+// plugin inspect
+// ---------------------------------------------------------------------------
+
+fn cmd_plugin_inspect(path: &Path, json: bool) -> Result<ExitCode> {
+    let report = crate::pluginpkg::inspect(path)?;
+    let source = match &report.source {
+        crate::pluginpkg::Source::Sidecar(p) => format!("sidecar {}", p.display()),
+        crate::pluginpkg::Source::Embedded => "embedded (ferrix.manifest section)".to_owned(),
+        crate::pluginpkg::Source::None => "none (bare module)".to_owned(),
+    };
+    if json {
+        let manifest = report.manifest.as_ref().map(|m| {
+            serde_json::json!({
+                "name": m.name, "version": m.version, "abi": m.abi,
+                "description": m.description, "capabilities": m.capabilities,
+                "config": m.config, "sha256": m.sha256,
+            })
+        });
+        let out = serde_json::json!({
+            "manifest": manifest, "manifest_source": source, "sha256": report.sha256,
+            "hooks": report.hooks, "imports": report.imports, "needs": report.needs,
+            "problems": report.problems,
+        });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+    } else {
+        println!("{}", path.display());
+        println!("  manifest   {source}");
+        if let Some(m) = &report.manifest {
+            println!("  name       {} {}", m.name, m.version);
+            println!(
+                "  abi        {} (server provides {})",
+                m.abi,
+                crate::plugin::ABI_VERSION
+            );
+            if let Some(d) = &m.description {
+                println!("  about      {d}");
+            }
+            println!(
+                "  requests   {}",
+                if m.capabilities.is_empty() {
+                    "-".to_owned()
+                } else {
+                    m.capabilities.join(", ")
+                }
+            );
+            for (k, v) in &m.config {
+                println!("  default    {k} = {v}");
+            }
+        }
+        println!("  sha256     {}", report.sha256);
+        println!("  hooks      {}", report.hooks.join(", "));
+        println!("  imports    {}", report.imports.join(", "));
+        println!(
+            "  needs      {}",
+            if report.needs.is_empty() {
+                "-".to_owned()
+            } else {
+                report.needs.join(", ")
+            }
+        );
+        for problem in &report.problems {
+            println!("  problem    {problem}");
+        }
+    }
+    Ok(if report.problems.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+// ---------------------------------------------------------------------------
+// ctl — talk to a running server
+// ---------------------------------------------------------------------------
+
+fn cmd_ctl(
+    global: &GlobalOpts,
+    socket: Option<PathBuf>,
+    addr: Option<std::net::SocketAddr>,
+    json: bool,
+    command: &[String],
+) -> Result<ExitCode> {
+    use crate::control::Endpoint;
+    let token = |var: &str| {
+        std::env::var(var).with_context(|| format!("the control token is read from ${var}"))
+    };
+    let endpoint = match (socket, addr) {
+        (Some(path), _) => Endpoint::Unix(path),
+        (None, Some(addr)) => Endpoint::Tcp(addr, token("FERRIXD_CTL_TOKEN")?),
+        (None, None) => {
+            let config = Config::load(&global.config).with_context(|| {
+                format!(
+                    "no --socket/--addr given, and the config {} could not be read",
+                    global.config.display()
+                )
+            })?;
+            let control = config
+                .control
+                .context("the configuration has no [control] section")?;
+            match (control.socket, control.bind) {
+                (Some(path), _) => Endpoint::Unix(path),
+                (None, Some(addr)) => {
+                    let var = control
+                        .token_env
+                        .unwrap_or_else(|| "FERRIXD_CTL_TOKEN".to_owned());
+                    Endpoint::Tcp(addr, token(&var)?)
+                }
+                (None, None) => anyhow::bail!("[control] configures no endpoint"),
+            }
+        }
+    };
+    let (cmd, args) = command
+        .split_first()
+        .context("no command given (try `ferrixd ctl help`)")?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("building Tokio runtime")?;
+    let data = runtime.block_on(crate::control::request(&endpoint, cmd, args))?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&data).unwrap_or_default()
+        );
+    } else {
+        println!("{}", crate::control::render_human(&data));
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 // ---------------------------------------------------------------------------
@@ -819,24 +1202,86 @@ fn resolve_color(when: ColorWhen) -> bool {
     }
 }
 
-fn init_tracing(global: &GlobalOpts, color: bool) {
-    let filter = match &global.log {
-        Some(directive) => EnvFilter::try_new(directive).unwrap_or_else(|_| EnvFilter::new("info")),
-        None => EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-    };
+/// The effective log format: the flag wins over `[logging] format`, which wins
+/// over the `full` default.
+fn effective_log_format(global: &GlobalOpts, logging: &LoggingConfig) -> LogFormat {
+    global
+        .log_format
+        .or(logging.format)
+        .unwrap_or(LogFormat::Full)
+}
+
+/// The effective log filter directive: `--log`, then `[logging] filter`, then
+/// `RUST_LOG`, then `info`.
+fn effective_log_filter(global: &GlobalOpts, logging: &LoggingConfig) -> String {
+    global
+        .log
+        .clone()
+        .or_else(|| logging.filter.clone())
+        .or_else(|| std::env::var("RUST_LOG").ok())
+        .unwrap_or_else(|| "info".to_owned())
+}
+
+fn init_tracing(global: &GlobalOpts, logging: &LoggingConfig, color: bool) {
+    let directive = effective_log_filter(global, logging);
+    let filter = EnvFilter::try_new(&directive).unwrap_or_else(|_| EnvFilter::new("info"));
     let builder = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_ansi(color)
         .with_target(false);
-    match global.log_format {
-        LogFormat::Full => builder.init(),
-        LogFormat::Compact => builder.compact().init(),
-        LogFormat::Pretty => builder.pretty().init(),
+    // Every format installs a reloadable filter, so `ferrixd ctl log-level`
+    // can change verbosity at runtime; the handle's type depends on the
+    // format, hence the macro.
+    macro_rules! install {
+        ($builder:expr) => {{
+            let builder = $builder.with_filter_reloading();
+            let handle = builder.reload_handle();
+            builder.init();
+            crate::logctl::install(
+                &directive,
+                Box::new(move |d: &str| {
+                    let filter = EnvFilter::try_new(d).map_err(|e| e.to_string())?;
+                    handle.reload(filter).map_err(|e| e.to_string())
+                }),
+            );
+        }};
+    }
+    match effective_log_format(global, logging) {
+        LogFormat::Full => install!(builder),
+        LogFormat::Compact => install!(builder.compact()),
+        LogFormat::Pretty => install!(builder.pretty()),
+        // JSON is for machines: never ANSI, fields flattened to the top level
+        // (`{"timestamp":…,"level":…,"event":"link.up","peer":…}`), and the
+        // target kept so pipelines can route by module.
+        LogFormat::Json => install!(
+            builder
+                .json()
+                .with_ansi(false)
+                .with_target(true)
+                .flatten_event(true)
+                .with_current_span(false)
+                .with_span_list(false)
+        ),
     }
 }
 
 /// The startup banner: a compact, at-a-glance summary of what is coming up.
 fn print_banner(config: &Config, global: &GlobalOpts, color: bool, dev: bool) {
+    // A log shipper reading JSON lines from stdout must never see the
+    // human banner; emit the same facts as one structured event instead.
+    if effective_log_format(global, &config.logging) == LogFormat::Json {
+        info!(
+            event = "server.start",
+            version = env!("CARGO_PKG_VERSION"),
+            server = %config.server.name,
+            network = %config.server.network,
+            sid = %config.server.sid,
+            tls_bind = %config.server.tls_bind,
+            dev,
+            "ferrixd starting"
+        );
+        return;
+    }
     let style = Style::new(color);
     let version = env!("CARGO_PKG_VERSION");
     println!();
@@ -855,16 +1300,9 @@ fn print_banner(config: &Config, global: &GlobalOpts, color: bool, dev: bool) {
     let rule = "─".repeat(52);
     println!("  {}", style.dim(&rule));
     print_summary(config, &style);
-    let log = global
-        .log
-        .clone()
-        .or_else(|| std::env::var("RUST_LOG").ok())
-        .unwrap_or_else(|| "info".to_owned());
-    banner_row(
-        &style,
-        "log",
-        &format!("{log} ({})", log_format_name(global.log_format)),
-    );
+    let log = effective_log_filter(global, &config.logging);
+    let format = effective_log_format(global, &config.logging);
+    banner_row(&style, "log", &format!("{log} ({})", format.name()));
     println!("  {}", style.dim(&rule));
     println!();
 }
@@ -882,7 +1320,9 @@ fn print_summary(config: &Config, style: &Style) {
         ),
     );
 
-    let tls_source = if config.tls.cert.is_some() {
+    let tls_source = if let Some(acme) = &config.tls.acme {
+        format!("ACME [{}]", acme.domains.join(", "))
+    } else if config.tls.cert.is_some() {
         "certificate files".to_owned()
     } else {
         format!("self-signed [{}]", config.tls.dev_hostnames.join(", "))
@@ -912,6 +1352,21 @@ fn print_summary(config: &Config, style: &Style) {
 
     if let Some(metrics) = &config.metrics {
         banner_row(style, "metrics", &format!("{}/metrics", metrics.bind));
+    }
+    if let Some(web) = &config.web {
+        let mut value = web.base_url(&config.server.name);
+        if config.filehost.enabled {
+            let storage = match &config.filehost.storage {
+                crate::config::StorageConfig::Local { path } => path.clone(),
+                crate::config::StorageConfig::S3 { bucket, .. } => format!("s3://{bucket}"),
+            };
+            value.push_str(&format!(" · uploads → {storage}"));
+        }
+        banner_row(style, "web", &value);
+    }
+    if let Some(admin) = &config.admin {
+        let scheme = if admin.tls { "https" } else { "http" };
+        banner_row(style, "admin", &format!("{scheme}://{}/", admin.bind));
     }
 
     match &config.persistence {
@@ -948,14 +1403,6 @@ fn plural(n: usize, one: &str, many: &str) -> String {
         format!("1 {one}")
     } else {
         format!("{n} {many}")
-    }
-}
-
-fn log_format_name(format: LogFormat) -> &'static str {
-    match format {
-        LogFormat::Full => "full",
-        LogFormat::Compact => "compact",
-        LogFormat::Pretty => "pretty",
     }
 }
 
@@ -1019,6 +1466,53 @@ mod tests {
     }
 
     #[test]
+    fn web_and_filehost_sections_are_validated() {
+        let base = r#"
+            [server]
+            name = "t.example"
+            network = "n"
+            tls_bind = "127.0.0.1:6697"
+            [tls]
+            self_signed_dev = true
+        "#;
+        let parse = |extra: &str| Config::from_toml(&format!("{base}{extra}"));
+        let config = parse(
+            r#"
+            [web]
+            bind = "0.0.0.0:8443"
+            [filehost]
+            enabled = true
+            [filehost.storage]
+            kind = "s3"
+            endpoint = "https://s3.test"
+            region = "us-east-1"
+            bucket = "b"
+            access_key_env = "A"
+            secret_key_env = "S"
+            "#,
+        );
+        assert!(config.is_err(), "S3 without an index must be refused");
+        let config = parse(
+            r#"
+            [web]
+            bind = "0.0.0.0:8443"
+            public_url = "https://chat.example.org/"
+            [filehost]
+            enabled = true
+            "#,
+        )
+        .expect("local filehost parses");
+        let web = config.web.expect("web section");
+        assert_eq!(web.base_url("x"), "https://chat.example.org");
+        assert!(
+            parse("[filehost]\nenabled = true\n").is_err(),
+            "needs [web]"
+        );
+        assert!(parse("[web]\nbind = \"0.0.0.0:80\"\ntls = false\n").is_err());
+        assert!(parse("[web]\nbind = \"127.0.0.1:8080\"\ntls = false\n").is_ok());
+    }
+
+    #[test]
     fn plugin_grants_and_settings_parse() {
         let config = Config::from_toml(
             r##"
@@ -1058,6 +1552,77 @@ mod tests {
             )
         );
         assert_eq!(plugins.config["modbot"]["report_channel"].as_str(), "#ops");
+    }
+
+    #[test]
+    fn logging_section_parses_and_flag_wins() {
+        let config = Config::from_toml(&format!(
+            "{DEV_CONFIG}\n[logging]\nformat = \"json\"\nfilter = \"ferrixd=debug,info\"\n"
+        ))
+        .expect("logging block must parse");
+        assert_eq!(config.logging.format, Some(LogFormat::Json));
+        let cli = Cli::parse_from(["ferrixd"]);
+        assert_eq!(
+            effective_log_format(&cli.global, &config.logging),
+            LogFormat::Json
+        );
+        assert_eq!(
+            effective_log_filter(&cli.global, &config.logging),
+            "ferrixd=debug,info"
+        );
+        let cli = Cli::parse_from(["ferrixd", "--log-format", "compact", "--log", "warn"]);
+        assert_eq!(
+            effective_log_format(&cli.global, &config.logging),
+            LogFormat::Compact
+        );
+        assert_eq!(effective_log_filter(&cli.global, &config.logging), "warn");
+    }
+
+    #[test]
+    fn invalid_logging_filter_is_rejected() {
+        let err = Config::from_toml(&format!(
+            "{DEV_CONFIG}\n[logging]\nfilter = \"ferrixd=[\"\n"
+        ))
+        .expect_err("a malformed filter must fail validation");
+        assert!(err.to_string().contains("logging.filter"));
+    }
+
+    #[test]
+    fn json_format_emits_one_object_per_line_with_flattened_fields() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl Write for Buf {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Buf::default();
+        let sink = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_ansi(false)
+            .with_target(true)
+            .flatten_event(true)
+            .with_current_span(false)
+            .with_span_list(false)
+            .with_writer(move || sink.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            info!(event = "link.up", peer = "hub.test", "S2S link established");
+        });
+        let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let line = out.lines().next().expect("one line");
+        assert!(line.starts_with('{') && line.ends_with('}'), "{line}");
+        assert!(line.contains("\"event\":\"link.up\""), "{line}");
+        assert!(line.contains("\"peer\":\"hub.test\""), "{line}");
+        assert!(line.contains("\"level\":\"INFO\""), "{line}");
     }
 
     #[test]

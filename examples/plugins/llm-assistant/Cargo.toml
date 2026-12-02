@@ -1,0 +1,23 @@
+[package]
+name = "llm-assistant"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Example ferrixd plugin: a bot that answers mentions through an OpenAI-compatible chat API"
+publish = false
+
+# A standalone crate, not part of the ferrixd workspace: build it with
+#   cargo build --release --target wasm32-unknown-unknown
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+panic = "abort"

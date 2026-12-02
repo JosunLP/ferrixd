@@ -1,0 +1,181 @@
+/**
+ * Web client entry point: theme and locale, server discovery, the login
+ * flow (guest / SASL / in-client registration with e-mail verification),
+ * then the chat shell. Registers the service worker for the PWA shell.
+ */
+
+import { effect } from '@bquery/bquery/reactive';
+
+import './styles.css';
+import { loadConfig } from './config';
+import { i18n, t } from './i18n';
+import { IrcClient } from './irc/client';
+import { Chat } from './state';
+import { appView, applyTheme, theme } from './ui/app';
+import { Scope, h } from './ui/dom';
+import { type LoginResult, type SavedLogin, loginView, verifyView } from './ui/login';
+
+const root = document.getElementById('app') ?? document.body;
+let screen = new Scope();
+
+function show(build: (scope: Scope) => HTMLElement): void {
+  screen.dispose();
+  screen = new Scope();
+  root.replaceChildren(build(screen));
+}
+
+function savedLogin(): SavedLogin {
+  try {
+    return JSON.parse(localStorage.getItem('ferrix.login') ?? '{}') as SavedLogin;
+  } catch {
+    return {};
+  }
+}
+
+function saveLogin(login: SavedLogin | null): void {
+  try {
+    if (login) localStorage.setItem('ferrix.login', JSON.stringify(login));
+    else localStorage.removeItem('ferrix.login');
+  } catch {
+    /* no storage */
+  }
+}
+
+/** Keep `--app-height` equal to the visual viewport, so the composer stays
+ * above the on-screen keyboard on mobile. */
+function trackViewport(): void {
+  const vv = window.visualViewport;
+  const update = () => document.documentElement.style.setProperty('--app-height', `${vv?.height ?? window.innerHeight}px`);
+  vv?.addEventListener('resize', update);
+  window.addEventListener('resize', update);
+  update();
+}
+
+async function main(): Promise<void> {
+  applyTheme(theme.peek());
+  document.documentElement.lang = i18n.$locale.peek();
+  trackViewport();
+  const config = await loadConfig();
+  const network = config.network ?? 'IRC';
+  document.title = `${network} · ${t('app.title')}`;
+
+  let loginError: string | null = null;
+  const showLogin = () =>
+    show((scope) => loginView(scope, config, savedLogin(), () => loginError, (result) => start(result)));
+
+  const start = (login: LoginResult) => {
+    const client = new IrcClient();
+    const chat = new Chat(client);
+    let welcomed = false;
+    let pendingRegister = login.register ? { ...login.register } : null;
+    if (login.remember) {
+      saveLogin({ url: login.url, nick: login.nick, ...(login.account ? { account: login.account } : {}), ...(login.password && !login.register ? { password: login.password } : {}) });
+    } else {
+      saveLogin({ url: login.url, nick: login.nick, ...(login.account ? { account: login.account } : {}) });
+    }
+
+    const logout = () => {
+      client.disconnect();
+      saveLogin({ url: login.url, nick: login.nick });
+      location.reload();
+    };
+
+    const showApp = () =>
+      show((scope) =>
+        appView(scope, {
+          chat,
+          network,
+          canUpload: () => Boolean(config.filehost && client.credentials),
+          uploadTarget: () => {
+            const creds = client.credentials;
+            return config.filehost && creds ? { endpoint: config.filehost, account: creds.account, password: creds.password } : null;
+          },
+          logout,
+        }),
+      );
+
+    client.onMessage((msg) => {
+      if (msg.command === '001') {
+        welcomed = true;
+        if (pendingRegister && login.account && login.password) {
+          client.send('REGISTER', [login.account, pendingRegister.email || '*', login.password]);
+        }
+      }
+      if (msg.command === 'REGISTER' && msg.params[0] === 'SUCCESS' && login.account && login.password) {
+        pendingRegister = null;
+        client.setCredentials({ account: login.account, password: login.password });
+        client.account.value = msg.params[1] ?? login.account;
+        if (login.remember) saveLogin({ url: login.url, nick: login.nick, account: login.account, password: login.password });
+        chat.toast(msg.params.at(-1) ?? 'Registered');
+      }
+      if (msg.command === 'REGISTER' && msg.params[0] === 'VERIFICATION_REQUIRED' && login.account) {
+        const account = login.account;
+        show(() =>
+          verifyView(account, (code) => {
+            client.send('VERIFY', [account, code]);
+            showApp();
+          }),
+        );
+      }
+      if (msg.command === 'VERIFY' && msg.params[0] === 'SUCCESS' && login.account && login.password) {
+        client.setCredentials({ account: login.account, password: login.password });
+        if (login.remember) saveLogin({ url: login.url, nick: login.nick, account: login.account, password: login.password });
+        chat.toast(msg.params.at(-1) ?? 'Verified');
+      }
+    });
+
+    // A failure before the first welcome (bad password, unreachable
+    // server) returns to the login screen with the reason.
+    effect(() => {
+      const state = client.state.value;
+      const error = client.lastError.value;
+      if (!welcomed && state === 'disconnected' && error) {
+        client.disconnect();
+        loginError = error;
+        showLogin();
+      }
+    });
+
+    // Unread count in the title; notifications for mentions and DMs.
+    effect(() => {
+      let unread = 0;
+      for (const b of chat.buffers.value) unread += b.kind === 'server' ? 0 : b.highlights.value + (b.kind === 'query' ? b.unread.value : 0);
+      document.title = `${unread ? `(${unread}) ` : ''}${network} · ${t('app.title')}`;
+    });
+    chat.onNotify = (buffer, line) => {
+      if (!('Notification' in window) || Notification.permission !== 'granted' || document.visibilityState === 'visible') return;
+      const n = new Notification(buffer.kind === 'query' ? line.nick : `${line.nick} · ${buffer.name.peek()}`, {
+        body: line.text.slice(0, 200),
+        tag: buffer.name.peek(),
+        icon: '/icon.svg',
+      });
+      n.onclick = () => {
+        window.focus();
+        chat.select(chat.key(buffer.name.peek()));
+        n.close();
+      };
+    };
+
+    const credentials = login.account && login.password && !login.register ? { account: login.account, password: login.password } : undefined;
+    client.connect({ url: login.url, nick: login.nick, ...(credentials ? { credentials } : {}) });
+    loginError = null;
+    showApp();
+  };
+
+  const saved = savedLogin();
+  if (saved.url && saved.nick && saved.password && saved.account) {
+    start({ url: saved.url, nick: saved.nick, account: saved.account, password: saved.password, remember: true });
+  } else {
+    showLogin();
+  }
+}
+
+if ('serviceWorker' in navigator && import.meta.env.PROD) {
+  window.addEventListener('load', () => {
+    void navigator.serviceWorker.register('/sw.js').catch(() => undefined);
+  });
+}
+
+void main().catch((err: unknown) => {
+  root.replaceChildren(h('p', { class: 'error' }, String(err)));
+});

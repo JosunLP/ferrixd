@@ -142,9 +142,35 @@ jobs:
   #   docker run --rm ghcr.io/<owner>/ferrixd --version
   # On manual `workflow_dispatch` the image is built (validating the Dockerfile
   # and the artifacts) but NOT pushed; only a published Release pushes.
+  # The static web client + admin dashboard, attached as ferrixd-web.tar.gz
+  # (extract it and point `[web] root` / `[admin] root` at the directory).
+  web:
+    name: web client bundle
+    needs: sanity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build
+        working-directory: web
+        run: npm ci && npm test && npm run build
+      - name: Package
+        run: |
+          mkdir -p out
+          tar -czf out/ferrixd-web.tar.gz -C web/dist .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ferrixd-web
+          path: out/ferrixd-web.tar.gz
+          if-no-files-found: error
+
   docker:
     name: container image (ghcr.io)
-    needs: build
+    needs: [build, web]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -160,6 +186,12 @@ jobs:
           pattern: ferrixd-*-unknown-linux-musl
           path: artifacts
 
+      - name: Download the web bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: ferrixd-web
+          path: artifacts-web
+
       - name: Assemble build context from the musl tarballs
         run: |
           mkdir -p docker-ctx
@@ -168,6 +200,8 @@ jobs:
           tar -xzf artifacts/ferrixd-aarch64-unknown-linux-musl/ferrixd-aarch64-unknown-linux-musl.tar.gz -C docker-ctx
           mv docker-ctx/ferrixd docker-ctx/ferrixd-arm64
           chmod +x docker-ctx/ferrixd-amd64 docker-ctx/ferrixd-arm64
+          mkdir -p docker-ctx/web
+          tar -xzf artifacts-web/ferrixd-web.tar.gz -C docker-ctx/web
 
       - uses: docker/setup-qemu-action@v4
       - uses: docker/setup-buildx-action@v4
@@ -209,7 +243,7 @@ jobs:
   # it rather than create it.
   release:
     name: attach assets to the release
-    needs: build
+    needs: [build, web]
     if: github.event_name == 'release'
     runs-on: ubuntu-latest
     permissions:

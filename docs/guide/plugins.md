@@ -48,11 +48,26 @@ report_channel = "#ops"
 threshold = "5"
 ```
 
-The grant names are `send_notice`, `send_message`, `kick`, `mode`, `topic`
-and `kline`. Grant the narrowest set that does the job: `kline` bans a
-hostmask and disconnects everyone it matches, which is the one grant that
-can lock users out of the server. An unrecognised name is logged and
-ignored — it never becomes a grant.
+The grant names are `send_notice`, `send_message`, `kick`, `mode`, `topic`,
+`kline`, and since ABI 4 the network-layer `gline`, `connect` and `squit`,
+plus `http` and `bot`. Grant the narrowest set that does the job: `kline`
+and `gline` ban hostmasks and disconnect everyone they match, `squit`
+splits the network. An unrecognised name is logged and ignored — it never
+becomes a grant.
+
+Grants are re-read on `REHASH` and applied to the running plugins at once,
+so removing a line from `[plugins.grants]` revokes it without a restart
+(`ferrixd ctl plugin revoke <plugin> <capability>` does the same on the
+spot).
+
+If a plugin ships a **manifest** (a `name.plugin.toml` sidecar, or an
+embedded `ferrix.manifest` section — see the
+[ABI reference](/reference/plugin-abi#manifests-abi-4)), the server checks
+its requested capabilities against your grants at load and refuses it with
+a clear message when something is missing (`on_missing_grants = "degrade"`
+loads it with what it was granted instead). `ferrixd plugin inspect
+file.wasm` shows what a module is and what it would need before you deploy
+it.
 
 Files load in sorted filename order (which is also hook call order — handy
 for prioritization: `10-antispam.wasm`, `20-links.wasm`). A file that fails
@@ -77,6 +92,8 @@ to load is logged and skipped; the server still starts.
 | `ferrix_on_account` | a client logs in to or out of an account | *(observe-only)* |
 | `ferrix_on_timer` | every `tick_secs` seconds, if you set it | *(observe-only)* |
 | `ferrix_on_load` | once at load, with your granted capabilities | *(observe-only)* |
+| `ferrix_on_http_response` | an `http_request` you made finished (ABI 4) | *(observe-only, may act)* |
+| `ferrix_on_bot_message` | your bot was mentioned or messaged (ABI 4) | *(observe-only, may act)* |
 
 The `message` and `join` hooks run for **local and federated traffic alike**, so policy is uniform
 for everything this node delivers. The moderation hooks (`nick`, `topic`, `part`, `kick`, `mode`,
@@ -130,6 +147,53 @@ mask, kicks the offender, and reports what it did — with the operator
 deciding, grant by grant, how far it may go. Channel-directed notices and
 messages are relayed to linked servers, so the whole channel sees them;
 K-Lines, like the `KLINE` command, apply to the node that ran them.
+
+### Network-wide automation (ABI 4)
+
+`ferrix.gline`, `ferrix.connect` and `ferrix.squit` let a plugin act on the
+whole link tree — an anti-abuse plugin that G-Lines a botnet, a link-health
+plugin that re-dials a peer. Because their reach is the network, every
+such action is **audited**: logged as `plugin.action`, counted in
+`ferrixd_plugin_actions_total{plugin,action}`, and announced to every IRC
+operator on the server. They also draw on a stricter budget (10 per
+minute). G-Lines a plugin sets are recorded as `plugin:<name>`, so
+`ferrixd ctl bans purge plugin:<name>` lifts them all at once.
+
+### Bots and outbound HTTP: an LLM assistant (ABI 4)
+
+Two more grants make "a helper bot in `#help`" possible without a separate
+process — and without giving up the sandbox:
+
+- **`bot`** gives the plugin a pseudo-client. It is a real session on the
+  server (bot-mode `+B`), so it joins channels, gets banned and moderated,
+  and threads its replies (`+reply`) like any user. When someone
+  mentions it by name or messages it privately, the plugin's
+  `ferrix_on_bot_message` hook fires; it answers with `ferrix.bot_say`.
+- **`http`** lets the plugin make outbound HTTP requests — but only to
+  hosts you list for it, asynchronously, with a timeout, a size cap and at
+  most four in flight. The response comes back through
+  `ferrix_on_http_response`.
+
+```toml
+[plugins.grants]
+llm-assistant = ["bot", "http"]
+
+[plugins.http]
+llm-assistant = ["api.openai.com"]      # nothing else is reachable
+
+[plugins.bots.llm-assistant]
+nick = "helper"
+channels = ["#help"]
+
+[plugins.config.llm-assistant]
+model = "<your model>"
+api_key = "$env:OPENAI_API_KEY"          # read from the server's environment
+```
+
+A complete, buildable example lives in
+[`examples/plugins/llm-assistant`](https://github.com/josunlp/ferrixd/tree/main/examples/plugins/llm-assistant):
+it answers mentions through any OpenAI-compatible chat API, with a per-user
+cooldown.
 
 ## Writing a plugin in Rust
 

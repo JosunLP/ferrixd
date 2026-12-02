@@ -1,0 +1,319 @@
+//! Self-registration policy (`[account_registration]`): e-mail verification
+//! codes for `REGISTER`/`VERIFY` (IRCv3 `draft/account-registration`) and the
+//! per-IP registration rate limit.
+//!
+//! A code is random (OS CSPRNG), shown to the user exactly once — in the mail
+//! or handed to the delivery command — and stored only as its SHA-256, so a
+//! database or S2S leak does not reveal pending codes. Comparison is
+//! constant-time.
+
+use std::collections::VecDeque;
+use std::net::IpAddr;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use dashmap::DashMap;
+use parking_lot::RwLock;
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+
+use crate::config::{RegistrationConfig, VerificationMode};
+
+/// Code alphabet: upper-case letters and digits without the look-alikes
+/// `0`/`O`, `1`/`I`/`L` — codes are typed by hand.
+const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+
+/// The live registration policy plus its rate-limit state.
+#[derive(Debug, Default)]
+pub struct Registration {
+    config: RwLock<RegistrationConfig>,
+    /// Recent registration times (epoch secs) per source address.
+    recent: DashMap<IpAddr, VecDeque<u64>>,
+}
+
+impl Registration {
+    /// Replace the policy (config apply / REHASH).
+    pub fn set_config(&self, config: RegistrationConfig) {
+        *self.config.write() = config;
+    }
+
+    /// The current policy.
+    #[must_use]
+    pub fn config(&self) -> RegistrationConfig {
+        self.config.read().clone()
+    }
+
+    /// Whether new accounts must verify an e-mail address.
+    #[must_use]
+    pub fn email_required(&self) -> bool {
+        self.config.read().verification != VerificationMode::None
+    }
+
+    /// Count a registration attempt from `ip`; `false` when it exceeds the
+    /// hourly limit (the attempt is then not counted).
+    pub fn allow(&self, ip: IpAddr) -> bool {
+        let limit = self.config.read().max_per_ip_per_hour;
+        if limit == 0 {
+            return true;
+        }
+        let now = crate::state::now_unix();
+        let mut recent = self.recent.entry(ip).or_default();
+        while recent
+            .front()
+            .is_some_and(|&t| now.saturating_sub(t) >= 3600)
+        {
+            recent.pop_front();
+        }
+        if recent.len() >= limit as usize {
+            return false;
+        }
+        recent.push_back(now);
+        true
+    }
+
+    /// Forget rate-limit windows that have fully elapsed (housekeeping).
+    pub fn purge(&self) {
+        let now = crate::state::now_unix();
+        self.recent
+            .retain(|_, times| times.back().is_some_and(|&t| now.saturating_sub(t) < 3600));
+    }
+}
+
+/// A fresh verification code of `len` characters.
+///
+/// # Errors
+///
+/// Returns an error if the OS CSPRNG is unavailable.
+pub fn new_code(len: usize) -> Result<String> {
+    let mut bytes = vec![0u8; len];
+    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("gathering entropy: {e}"))?;
+    Ok(bytes
+        .iter()
+        .map(|b| char::from(CODE_ALPHABET[usize::from(*b) % CODE_ALPHABET.len()]))
+        .collect())
+}
+
+/// The stored form of a code: SHA-256, hex. Codes are compared case-
+/// insensitively (users retype them).
+#[must_use]
+pub fn hash_code(code: &str) -> String {
+    let digest = Sha256::digest(code.trim().to_ascii_uppercase().as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Whether `code` matches `stored` (a [`hash_code`] value), in constant time.
+#[must_use]
+pub fn code_matches(code: &str, stored: &str) -> bool {
+    hash_code(code).as_bytes().ct_eq(stored.as_bytes()).into()
+}
+
+/// A conservative syntax check for an e-mail address: one `@`, a dotted
+/// domain, no spaces, control characters or angle brackets (it travels in an
+/// SMTP envelope).
+#[must_use]
+pub fn plausible_email(addr: &str) -> bool {
+    let Some((local, domain)) = addr.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && local.len() <= 64
+        && domain.len() <= 253
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && !domain.contains('@')
+        && addr
+            .chars()
+            .all(|c| !c.is_control() && !c.is_whitespace() && !matches!(c, '<' | '>' | ',' | ';'))
+}
+
+/// Percent-encode a value for a URL query component.
+fn url_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// What a delivery needs to say.
+#[derive(Debug, Clone)]
+pub struct CodeMessage {
+    /// Network name.
+    pub network: String,
+    /// Account name.
+    pub account: String,
+    /// Destination address.
+    pub email: String,
+    /// The plaintext code.
+    pub code: String,
+}
+
+impl CodeMessage {
+    fn verify_url(&self, template: Option<&str>) -> Option<String> {
+        template.map(|t| {
+            t.replace("{account}", &url_encode(&self.account))
+                .replace("{code}", &url_encode(&self.code))
+                .replace("{network}", &url_encode(&self.network))
+        })
+    }
+}
+
+/// Hand a verification code to the configured delivery mechanism.
+///
+/// # Errors
+///
+/// Returns an error if delivery fails (SMTP error, command failure, timeout)
+/// or verification is disabled.
+pub async fn deliver(config: &RegistrationConfig, message: &CodeMessage) -> Result<()> {
+    let url = message.verify_url(config.verify_url.as_deref());
+    match config.verification {
+        VerificationMode::None => bail!("e-mail verification is disabled"),
+        VerificationMode::Smtp => {
+            let smtp = config
+                .smtp
+                .as_ref()
+                .context("no [account_registration.smtp]")?;
+            let mut body = format!(
+                "Hello {account},\n\nyour verification code for {network} is:\n\n    {code}\n\n\
+                 Send it from your IRC client with:\n\n    /VERIFY {account} {code}\n",
+                account = message.account,
+                network = message.network,
+                code = message.code,
+            );
+            if let Some(url) = &url {
+                body.push_str(&format!("\nor open: {url}\n"));
+            }
+            body.push_str(&format!(
+                "\nThe code expires in {} hours. If you did not register, ignore this mail.\n",
+                config.code_ttl_secs.div_ceil(3600)
+            ));
+            crate::mail::send(
+                smtp,
+                &crate::mail::Mail {
+                    to: message.email.clone(),
+                    subject: config.subject.replace("{network}", &message.network),
+                    body,
+                },
+            )
+            .await
+        }
+        VerificationMode::Command => {
+            let (program, args) = config.command.split_first().context("empty command")?;
+            let mut command = tokio::process::Command::new(program);
+            command
+                .args(args)
+                .env("FERRIXD_ACCOUNT", &message.account)
+                .env("FERRIXD_EMAIL", &message.email)
+                .env("FERRIXD_CODE", &message.code)
+                .env("FERRIXD_NETWORK", &message.network)
+                .env("FERRIXD_VERIFY_URL", url.unwrap_or_default())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true);
+            let status = tokio::time::timeout(Duration::from_secs(30), command.status())
+                .await
+                .context("verification command timed out")?
+                .with_context(|| format!("running {program}"))?;
+            if !status.success() {
+                bail!("verification command exited with {status}");
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codes_are_random_hashed_and_case_insensitive() {
+        let a = new_code(8).unwrap();
+        let b = new_code(8).unwrap();
+        assert_eq!(a.len(), 8);
+        assert_ne!(a, b);
+        assert!(a.bytes().all(|c| CODE_ALPHABET.contains(&c)));
+        let stored = hash_code(&a);
+        assert!(code_matches(&a.to_ascii_lowercase(), &stored));
+        assert!(!code_matches(&b, &stored));
+        assert_ne!(stored, a, "the code itself is never stored");
+    }
+
+    #[test]
+    fn email_syntax_is_conservative() {
+        for ok in ["alice@example.org", "a.b+tag@mail.example.co.uk"] {
+            assert!(plausible_email(ok), "{ok}");
+        }
+        for bad in [
+            "alice",
+            "@example.org",
+            "alice@localhost",
+            "alice@example.org\r\nRCPT TO:<x@y.z>",
+            "a b@example.org",
+            "<alice@example.org>",
+            "alice@.example.org",
+        ] {
+            assert!(!plausible_email(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn registrations_are_rate_limited_per_ip() {
+        let reg = Registration::default();
+        reg.set_config(RegistrationConfig {
+            max_per_ip_per_hour: 2,
+            ..RegistrationConfig::default()
+        });
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        assert!(reg.allow(ip));
+        assert!(reg.allow(ip));
+        assert!(!reg.allow(ip));
+        assert!(reg.allow("192.0.2.2".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn command_delivery_passes_the_code_in_the_environment() {
+        if !std::path::Path::new("/bin/sh").exists() {
+            return;
+        }
+        let out = std::env::temp_dir().join(format!("ferrixd-verify-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&out);
+        let config = RegistrationConfig {
+            verification: VerificationMode::Command,
+            command: vec![
+                "/bin/sh".to_owned(),
+                "-c".to_owned(),
+                format!(
+                    "printf '%s %s %s %s' \"$FERRIXD_ACCOUNT\" \"$FERRIXD_EMAIL\" \"$FERRIXD_CODE\" \"$FERRIXD_VERIFY_URL\" > {}",
+                    out.display()
+                ),
+            ],
+            verify_url: Some("https://x.test/v?a={account}&c={code}".to_owned()),
+            ..RegistrationConfig::default()
+        };
+        deliver(
+            &config,
+            &CodeMessage {
+                network: "Net".to_owned(),
+                account: "al ice".to_owned(),
+                email: "a@b.test".to_owned(),
+                code: "ABC123".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+        let written = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(
+            written,
+            "al ice a@b.test ABC123 https://x.test/v?a=al%20ice&c=ABC123"
+        );
+        let _ = std::fs::remove_file(&out);
+    }
+}

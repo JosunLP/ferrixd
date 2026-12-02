@@ -167,16 +167,85 @@ REGISTER * your@email.example s3cret
 Outcomes are reported as `standard-replies`, e.g.
 `FAIL REGISTER ACCOUNT_EXISTS …` if the name is taken.
 
+- `REGISTER` works during the handshake too (the cap advertises
+  `before-connect`), so a client can create its account before it finishes
+  registering its connection.
 - With `[persistence]` configured, self-registered accounts are stored in
   SQLite and survive restarts.
 - Without it, they last until the process exits — fine for testing, surprising
   in production, so enable persistence on real servers.
+- Self-registered accounts are **network-wide**: every change is synced to
+  linked servers, so you can log in anywhere on the network.
+- Registrations are rate-limited per source address
+  (`max_per_ip_per_hour`, default 5).
 
-::: warning No email verification
-The email parameter is accepted but not verified — there is no outbound
-mail. Treat self-registration as open enrollment, or disable exposure by
-simply not advertising it to your users and seeding accounts via config.
-:::
+### E-mail verification: `VERIFY`
+
+By default an account is usable the moment it is registered. To require a
+verified address, choose how the code is delivered in
+[`[account_registration]`](/reference/config#account-registration-optional):
+
+```toml
+[account_registration]
+verification = "smtp"           # or "command", or "none" (default)
+code_ttl_secs = 86400           # unverified accounts are deleted after this
+verify_url = "https://irc.example.org/verify?account={account}&code={code}"
+
+[account_registration.smtp]
+host = "smtp.example.org"
+port = 587
+security = "starttls"           # starttls | tls | none
+username = "irc@example.org"
+password_env = "FERRIXD_SMTP_PASSWORD"   # the secret stays out of the file
+from = "irc@example.org"
+```
+
+The capability then advertises `email-required`, and the flow is:
+
+```
+REGISTER alice alice@example.org s3cret
+« REGISTER VERIFICATION_REQUIRED alice :Account created; a verification code was sent to …
+VERIFY alice K7PQ2M9X
+« VERIFY SUCCESS alice :Account verified and logged in
+```
+
+Until it is verified the account cannot log in (SASL refuses it). Codes are
+random, stored only as a SHA-256 hash, compared in constant time, and a
+connection gets five wrong guesses. If the mail cannot be sent the user is
+told and the registration is rolled back.
+
+With `verification = "command"` ferrixd runs your program instead of
+speaking SMTP — a mailer script, a webhook, an SMS gateway. It receives
+`FERRIXD_ACCOUNT`, `FERRIXD_EMAIL`, `FERRIXD_CODE`, `FERRIXD_NETWORK` and
+`FERRIXD_VERIFY_URL` in its environment and must exit `0` within 30 seconds:
+
+```toml
+[account_registration]
+verification = "command"
+command = ["/usr/local/bin/ferrixd-send-code"]
+```
+
+## Managing your account: `ACCOUNT`
+
+Self-registered accounts are managed from IRC. Replies are standard replies
+(`NOTE ACCOUNT …` / `FAIL ACCOUNT …`).
+
+| Command | What it does |
+| --- | --- |
+| `ACCOUNT INFO` | your account's type, registration time, e-mail and certificate fingerprints |
+| `ACCOUNT PASSWORD <old> <new>` | change the password (re-derives both the Argon2id hash and the SCRAM credentials) |
+| `ACCOUNT CERT ADD [fingerprint]` | allow a client certificate for SASL EXTERNAL — without an argument, the one you are connected with. At most 16 per account; a fingerprint belongs to one account |
+| `ACCOUNT CERT DEL <fingerprint>` / `ACCOUNT CERT LIST` | remove / list them |
+| `ACCOUNT EMAIL <address\|*>` | change (or with `*` remove) the address; with verification on, the new address takes effect after `VERIFY` |
+| `ACCOUNT DROP <password>` | delete the account and everything tied to it: channel registrations it founded, its read markers, and the direct messages it wrote (right to erasure). Every session logged in to it is logged out, network-wide |
+
+Operators manage other accounts without the password:
+`ACCOUNT INFO <account>` and
+`ACCOUNT SET <account> PASSWORD <new> | EMAIL <address|*> | CERT ADD|DEL <fp> | DROP | VERIFY`.
+
+Accounts seeded from `[[accounts]]` in the config file are **read-only**
+from IRC (`FAIL ACCOUNT ACCOUNT_READONLY`) — the file stays the source of
+truth for them.
 
 ## What an account changes
 
@@ -191,6 +260,71 @@ Once logged in (any mechanism):
 | Account extbans | `+b ~a:badguy` matches the account, not the mask |
 | Cloak `alice.<network>` | with `cloak_key` set, your host is your identity |
 | Channel registration | `REGISTER #chan` requires a logged-in founder |
+
+## Several devices, one user (multiclient)
+
+With `[multiclient] enabled = true`, a connection that logs in (SASL) to an
+account already online on the same server **attaches** to that user instead
+of becoming a second one — same nick, same channels — the way a bouncer
+would, but built in:
+
+```toml
+[multiclient]
+enabled = true
+max_connections = 4          # devices per account
+always_on = true             # stay present when the last device leaves
+always_on_expiry_secs = 604800
+auto_away_message = "Disconnected"
+rejoin = true                # rejoin the account's channels on next login
+```
+
+- The new device gets the normal welcome burst and then a `JOIN` (with
+  topic and names) for every channel the user is in.
+- Everything sent to the user reaches every device, each with only the
+  IRCv3 tags *it* negotiated. What one device sends, the others show —
+  channel messages and private messages alike, with or without
+  `echo-message`. Nick changes, joins and parts appear everywhere.
+- Linked servers see a single user; nothing changes on the wire.
+- One device leaving changes nothing for the others. With **always-on**,
+  even the last one leaving does not quit the user: it is marked away
+  (`auto_away_message`, announced via `away-notify`) and stays in its
+  channels; logging in again resumes it and clears the away. A session
+  nobody returns to quits after `always_on_expiry_secs`. Missed messages
+  are fetched with `CHATHISTORY` as usual.
+- **Rejoin** remembers an account's channels when its user quits (also
+  across restarts, with `[persistence]`) and joins them again on the next
+  login.
+- `KILL` and server bans end the user on every device, always-on or not.
+
+## Nick protection
+
+Two opt-in policies in [`[nicks]`](/reference/config#nicks-optional) keep
+nicks from being taken over.
+
+**Nick delay** (RFC 2811 §3.2) — `delay_secs = 60`. When a user disappears
+involuntarily (a netsplit, or a ping timeout), their nick is *held*: anyone
+else who tries it gets `437 ERR_UNAVAILRESOURCE` until the hold runs out. A
+hold remembers the departed user's account, so the owner — reconnecting and
+logging in with SASL — gets the nick straight back. Ping-timeout holds are
+announced to the whole network; netsplit holds are taken by every server on
+its own, since each sees the split. A quit the user chose (`QUIT`, `KILL`)
+holds nothing.
+
+**Account nick reservation** — `reserve_account_nicks = true`. Every
+registered account's name is reserved for that account:
+
+- Someone else may still pick it, but is warned and has
+  `reservation_grace_secs` to log in to the account; otherwise they are
+  renamed to a guest nick (`Guest12345`).
+- The authenticated owner can take it back at once: `NICK alice` while
+  someone else holds it renames the squatter and hands the nick over.
+
+```toml
+[nicks]
+delay_secs = 60
+reserve_account_nicks = true
+reservation_grace_secs = 30
+```
 
 ## Troubleshooting
 

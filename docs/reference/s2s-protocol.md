@@ -96,6 +96,27 @@ channel-membership and mode arguments always use UIDs, never nicks.
 | `STAGMSG <source> <target> :<tags>` | tags-only message (`TAGMSG`) — typing/react/reply reach members on other servers |
 | `SREDACT <source> <target> <msgid> :<reason>` | message redaction (draft/message-redaction): flooded; every server deletes the message from its history and tells capable local clients |
 
+### Services
+
+| Frame | Meaning |
+| --- | --- |
+| `SVC <sid> <name> <type> :<info>` | an RFC 2812 service with distribution `*` registered on server `sid`; accepted only from the link routing `sid`, refused (not forwarded) if the name is taken. Burst after users. Added in 1.4 — older peers ignore the verb |
+| `SVCQUIT <name>` | the service left; a netsplit forgets every service behind the split |
+
+### Accounts
+
+| Frame | Meaning |
+| --- | --- |
+| `SACCT <account> <updated_ms> :<fields>` | a self-registered account was created or changed; `fields` is a `key=value;…` list (IRCv3 tag escaping) carrying the Argon2id hash, SCRAM credential, certificate fingerprints, e-mail, verification state and pending code *hash*. Last writer wins by `updated_ms`; config-seeded accounts are never overwritten. Burst to every new peer. Added in 1.4 |
+| `SACCTDEL <account> <updated_ms>` | the account was dropped; ignored if the receiver holds a newer copy. Every server deletes its own channel registrations, read markers and DM history for it and logs out its local sessions |
+| `SKEY <account> <device> <updated_ms> :<record\|*>` | an E2EE key-directory device was published, had a prekey consumed, or (`*`) was removed; `record` is the device's JSON bundle. Last writer wins by `updated_ms`; removals are kept as tombstones so an older record cannot revive a device. Devices and tombstones are burst to every new peer. Added in 1.4 |
+
+### Nick holds
+
+| Frame | Meaning |
+| --- | --- |
+| `SNICKHOLD <nick> <secs> <account\|*>` | RFC 2811 nick delay hint: a user left by ping timeout, hold the nick network-wide (each receiver caps `secs` at its own `nicks.delay_secs`, and ignores it when that is `0`). Netsplit holds need no frame — every server sees the split. Added in 1.4 |
+
 ### Network-wide operator actions
 
 | Frame | Meaning |
@@ -155,6 +176,11 @@ Enforced on every inbound frame:
   without duplicate delivery; channel fan-out is deduplicated per link.
 - **UID collisions** resolve deterministically: the smaller network UID
   wins; the loser's server receives a `KILL` for its user.
+- **Server-local channels stay local.** No frame naming a `&` channel
+  (RFC 2811) is ever serialised for a link — membership, messages, modes,
+  topics, kicks, invites, knocks, renames and redactions alike — and such a
+  frame arriving from a peer is dropped and logged. Two servers may each
+  host an unrelated `&ops`.
 
 ## Netsplit semantics
 

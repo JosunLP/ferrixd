@@ -207,7 +207,7 @@ where
             LinkMessage::Server {
                 name: server.info.name.clone(),
                 sid: server.info.sid.clone(),
-                description: server.info.network.clone(),
+                description: server.info.description.clone(),
             }
             .to_line(),
         )
@@ -254,7 +254,7 @@ where
             .await;
         bail!("link refused: {reason}");
     }
-    info!(peer = %name, sid = %sid, "S2S link established");
+    info!(event = "link.up", peer = %name, %sid, protocol = "ferrix", "S2S link established");
 
     // Full-duplex: a writer task drains the mailbox; announce + burst; read loop.
     let shutdown = handle.shutdown_signal();
@@ -264,7 +264,7 @@ where
 
     let result = read_loop(&mut reader, &sid, server, &shutdown).await;
     server.drop_link(&sid);
-    info!(peer = %name, "S2S link down");
+    info!(event = "link.down", peer = %name, protocol = "ferrix", "S2S link down");
     result
 }
 
@@ -299,6 +299,13 @@ where
             debug!("unhandled link message");
             continue;
         };
+        // `&` channels are server-local (RFC 2811): a peer has no business
+        // telling us about one, and honouring it would merge two unrelated
+        // local channels across the link.
+        if link_msg.names_local_channel() {
+            warn!(%peer_sid, "dropping S2S frame about a server-local & channel");
+            continue;
+        }
         // Serialized copy for multi-hop forwarding: state changes applied from
         // this link are re-announced down every OTHER link (loop-free on a
         // link tree), so servers more than one hop away stay in sync.
@@ -341,6 +348,74 @@ where
                         server.send_to_link(peer_sid, kill.to_line());
                     }
                     None => server.forward_to_links(peer_sid, &raw),
+                }
+            }
+            LinkMessage::Service {
+                sid,
+                name,
+                kind,
+                info,
+            } => {
+                // A peer may announce services only on servers it routes.
+                if !server.route_authorize(peer_sid, &sid) {
+                    warn!(%peer_sid, %sid, %name, "rejecting SVC with unauthorised origin");
+                } else if server.accept_remote_service(&sid, &name, &kind, &info) {
+                    server.forward_to_links(peer_sid, &raw);
+                } else {
+                    warn!(%peer_sid, %name, "rejecting SVC for a name already in use");
+                }
+            }
+            LinkMessage::AccountSync {
+                account,
+                updated_ms,
+                fields,
+            } => {
+                // Account records are network state, trusted like SBAN (all
+                // links are mutually authenticated); last writer wins, so a
+                // stale or looping copy changes nothing and stops here.
+                if server.apply_remote_account(&account, updated_ms, &fields) {
+                    server.forward_to_links(peer_sid, &raw);
+                }
+            }
+            LinkMessage::KeySync {
+                account,
+                device,
+                updated_ms,
+                record,
+            } => {
+                if server.apply_remote_device(&account, &device, updated_ms, &record) {
+                    server.forward_to_links(peer_sid, &raw);
+                }
+            }
+            LinkMessage::AccountDrop {
+                account,
+                updated_ms,
+            } => {
+                if server.drop_account(&account, Some(updated_ms), false) {
+                    server.forward_to_links(peer_sid, &raw);
+                }
+            }
+            LinkMessage::NickHold {
+                nick,
+                secs,
+                account,
+            } => {
+                // A nick-level hint, trusted network-wide like SBAN: every
+                // link is mutually authenticated. Capped by our own policy.
+                let account = (account != "*").then_some(account.as_str());
+                server.apply_remote_nick_hold(&nick, secs, account);
+                server.forward_to_links(peer_sid, &raw);
+            }
+            LinkMessage::ServiceQuit { name } => {
+                let folded = server.fold(&name);
+                let owned = server.services.find(&folded).is_some_and(|svc| {
+                    svc.local_id.is_none() && server.route_authorize(peer_sid, &svc.sid)
+                });
+                if owned {
+                    server.services.remove(&folded);
+                    server.forward_to_links(peer_sid, &raw);
+                } else {
+                    warn!(%peer_sid, %name, "rejecting SVCQUIT with unauthorised origin");
                 }
             }
             LinkMessage::Kill { uid, reason } => {
@@ -770,7 +845,7 @@ where
                 .command("SERVER")
                 .param(&server.info.name)
                 .param("1")
-                .trailing(&server.info.network)
+                .trailing(&server.info.description)
                 .build(),
         )
         .await?;
@@ -851,7 +926,7 @@ where
             .await;
         bail!("link refused: {reason}");
     }
-    info!(peer = %name, sid = %sid, "TS6 link established");
+    info!(event = "link.up", peer = %name, %sid, protocol = "ts6", "TS6 link established");
 
     let ctx = Ts6Ctx {
         mapper: Arc::new(Mutex::new(UidMapper::default())),
@@ -872,7 +947,7 @@ where
     let shutdown = handle.shutdown_signal();
     let result = ts6_read_loop(&mut reader, &sid, server, &ctx, &shutdown).await;
     server.drop_link(&sid);
-    info!(peer = %name, "TS6 link down");
+    info!(event = "link.down", peer = %name, protocol = "ts6", "TS6 link down");
     result
 }
 
@@ -1405,10 +1480,12 @@ mod tests {
             name: "irc.a".to_owned(),
             sid: "1AA".to_owned(),
             network: "n".to_owned(),
+            description: "test server".into(),
             icon: None,
             version: "v".to_owned(),
             created: "c".to_owned(),
             casemapping: CaseMapping::Ascii,
+            chantypes: "#&+".to_owned(),
             motd: Vec::new(),
             history_len: 10,
             history_max_targets: 1000,

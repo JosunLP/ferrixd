@@ -3,8 +3,11 @@
 ferrixd reached **1.0.0** — the first stable release — **1.1.0** extended it
 (IRC over WebSockets, WEBIRC, bot-mode, live link management, TLS reload), and
 **1.2.0** grew the plugin system into a full extension surface (Plugin ABI v2).
-**1.3.0** finishes that arc: plugins can now *act* — kick, mode, topic, K-Line
-and message, each behind its own grant (Plugin ABI v3; see the
+**1.3.0** finished that arc: plugins can *act* — kick, mode, topic, K-Line
+and message, each behind its own grant (Plugin ABI v3). **1.4.0** is the
+platform release: a web client and admin dashboard, uploads, calls, an E2EE
+key directory, multiclient sessions, ACME and Plugin ABI v4 (see
+[below](#since-1-0) and the
 [changelog](https://github.com/josunlp/ferrixd/blob/main/CHANGELOG.md)).
 This page records what the current release contains, what the stability promise
 covers, and what may come next.
@@ -31,7 +34,8 @@ Two deliberate exceptions:
 
 ## What ferrixd contains
 
-- **Protocol surface**: the RFC core plus 29 IRCv3 capabilities
+- **Protocol surface**: the RFC core plus 29 IRCv3 capabilities (32 with
+  search, calls and E2EE enabled)
   ([list](/reference/capabilities)) — what the server advertises, it enforces —
   plus non-capability features (bot-mode, WEBIRC, UTF8ONLY, network-icon) and
   IRC over WebSockets (`ws://`/`wss://`).
@@ -93,22 +97,38 @@ holding the 1.x stability promise:
   armed. Outbound links also pick up the reloaded certificate on their next
   (re)connect — the auto-dial reconnect loop included — so certificate rotation
   no longer needs a manual re-link.
+- **1.4 — the platform release.** Everything on the previous Horizon, and
+  most of the open feature requests, landed together
+  ([changelog](https://github.com/josunlp/ferrixd/blob/main/CHANGELOG.md)):
+  - a first-party **web client** and **admin dashboard**, served with IRC over
+    WebSocket and uploads from one HTTPS port;
+  - **file uploads** (`soju.im/FILEHOST`, local or S3), **message search**
+    (`soju.im/search`), **1:1 call signalling** and an experimental **E2EE
+    key directory**;
+  - **multiclient / always-on** sessions, account **self-service** and
+    **e-mail verification**, **nick protection**;
+  - a **control socket** with `ferrixd ctl` (backup, drain), runtime switches,
+    **automatic TLS** (file-watch reload and built-in ACME), **JSON logs** and
+    **DNSBL** checks;
+  - the remaining **RFC 2811/2812** surface (`&`/`+` channels, `+p/+q/+a`,
+    services, `TRACE`, `RESTART`);
+  - **Plugin ABI v4**: package manifests checked at load, network-layer
+    grants (`gline`, `connect`, `squit`) with an audit trail and revocation,
+    an allowlisted HTTP client and bot pseudo-clients;
+  - **draft-spec tracking** with a ratified-name alias policy and live
+    `CAP NEW`/`CAP DEL`, and the **irctest** suite in CI.
 
 ## Horizon
 
 Direction, not commitment:
 
-- **Draft-spec tracking.** The `draft/*` capabilities follow their specs;
-  ratified names are adopted as they land.
-- **Plugin capabilities beyond the channel.** Kick, mode, topic and kline
-  as actions have landed; what is left of the same grants model is the
-  network layer — a plugin asking for a `GLINE`, or driving `CONNECT` /
-  `SQUIT`. Those touch the whole link tree rather than one channel, so they
-  want an operator story (audit trail, revocation) before an ABI.
-- **A plugin package format.** Plugins are bare `.wasm` files today; a
-  manifest (name, ABI level, requested capabilities) would let the host
-  refuse a plugin whose requests exceed its grants at *load* time instead of
-  refusing each call.
+- **Web Push** for the web client, so mentions reach a closed tab.
+- **Calls in the web client**: the signalling and TURN credentials are in
+  place; a WebRTC UI on top of them is next.
+- **E2EE beyond the directory**: following the IRCv3 end-to-end encryption
+  work as it stabilises, including group sessions for channels.
+- **Ratified IRCv3 names** as drafts graduate, through the alias window
+  described in the [capabilities reference](/reference/capabilities#draft-specifications-and-ratification).
 
 If you want to influence any of this, open an issue —
 [GitHub](https://github.com/josunlp/ferrixd/issues).

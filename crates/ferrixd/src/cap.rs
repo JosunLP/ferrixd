@@ -46,6 +46,13 @@ pub enum Cap {
     NoImplicitNames,
     PreAway,
     ExtendedIsupport,
+    /// `soju.im/search` — server-side message search (`SEARCH`). Offered only
+    /// when the server has a search index (persistence with `search = true`).
+    Search,
+    /// `ferrix.chat/calls` — 1:1 call signalling (`[calls] enabled`).
+    Calls,
+    /// `ferrix.chat/e2ee` — the E2EE key directory (`[e2ee] enabled`).
+    E2ee,
 }
 
 impl Cap {
@@ -80,12 +87,15 @@ impl Cap {
         Cap::NoImplicitNames,
         Cap::PreAway,
         Cap::ExtendedIsupport,
+        Cap::Search,
+        Cap::Calls,
+        Cap::E2ee,
     ];
 
     /// This capability's bit in a [`CapSet`].
     #[must_use]
-    pub const fn bit(self) -> u32 {
-        1 << (self as u32)
+    pub const fn bit(self) -> u64 {
+        1 << (self as u64)
     }
 
     /// The capability's wire name.
@@ -121,13 +131,23 @@ impl Cap {
             Cap::NoImplicitNames => "no-implicit-names",
             Cap::PreAway => "draft/pre-away",
             Cap::ExtendedIsupport => "draft/extended-isupport",
+            Cap::Search => "soju.im/search",
+            Cap::Calls => "ferrix.chat/calls",
+            Cap::E2ee => "ferrix.chat/e2ee",
         }
     }
 
-    /// Resolve a wire name to a capability.
+    /// Resolve a wire name (or a ratified alias) to a capability.
     #[must_use]
     pub fn from_name(name: &str) -> Option<Cap> {
-        Cap::ALL.iter().copied().find(|c| c.name() == name)
+        resolve(name, RATIFIED)
+    }
+
+    /// The ratified name advertised alongside this draft capability during
+    /// its alias window, if any (see [`RATIFIED`]).
+    #[must_use]
+    pub fn ratified_alias(self) -> Option<&'static str> {
+        alias_of(self, RATIFIED)
     }
 
     /// The `CAP LS` advertisement token, e.g. `server-time` or
@@ -153,7 +173,7 @@ impl Cap {
 
 /// A set of capabilities, one bit each.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct CapSet(u32);
+pub struct CapSet(u64);
 
 impl CapSet {
     /// The empty set.
@@ -164,13 +184,13 @@ impl CapSet {
 
     /// Reconstruct from raw bits (as stored in the atomic).
     #[must_use]
-    pub const fn from_bits(bits: u32) -> Self {
+    pub const fn from_bits(bits: u64) -> Self {
         Self(bits)
     }
 
     /// The raw bits (for storing in the atomic).
     #[must_use]
-    pub const fn bits(self) -> u32 {
+    pub const fn bits(self) -> u64 {
         self.0
     }
 
@@ -192,9 +212,71 @@ impl CapSet {
 
     /// Keep only the bits in `mask`.
     #[must_use]
-    pub const fn masked(self, mask: u32) -> Self {
+    pub const fn masked(self, mask: u64) -> Self {
         Self(self.0 & mask)
     }
+}
+
+/// Draft capabilities whose specification has been ratified upstream:
+/// `(capability, ratified name)`. During the alias window the server
+/// advertises **both** names (`CAP LS`), accepts either in `CAP REQ`, and
+/// lists both in `CAP LIST`; the `draft/` name is dropped in a later minor
+/// release, announced in the changelog. Tracked by `ci/ircv3-drafts.toml`.
+pub const RATIFIED: &[(Cap, &str)] = &[];
+
+fn resolve(name: &str, ratified: &[(Cap, &str)]) -> Option<Cap> {
+    Cap::ALL
+        .iter()
+        .copied()
+        .find(|c| c.name() == name)
+        .or_else(|| ratified.iter().find(|(_, n)| *n == name).map(|(c, _)| *c))
+}
+
+fn alias_of(cap: Cap, ratified: &[(Cap, &'static str)]) -> Option<&'static str> {
+    ratified.iter().find(|(c, _)| *c == cap).map(|(_, n)| *n)
+}
+
+/// The `CAP LS` tokens of `cap`: its own, plus its ratified alias (with the
+/// same value) during the alias window.
+fn ls_tokens(cap: Cap, token: String, ratified: &[(Cap, &'static str)]) -> Vec<String> {
+    match alias_of(cap, ratified) {
+        Some(alias) => {
+            let value = token.strip_prefix(cap.name()).unwrap_or("").to_owned();
+            vec![token, format!("{alias}{value}")]
+        }
+        None => vec![token],
+    }
+}
+
+/// `CAP NEW` / `CAP DEL` lines for a change in which capabilities are
+/// offered: `(new tokens, removed names)`, each space-separated, `None`
+/// when empty.
+#[must_use]
+pub fn availability_change(
+    before: &[Cap],
+    after: &[Cap],
+    email_required: bool,
+) -> (Option<String>, Option<String>) {
+    let added: Vec<String> = after
+        .iter()
+        .filter(|c| !before.contains(c))
+        .flat_map(|c| {
+            let mut token = c.ls_token();
+            if email_required && *c == Cap::AccountRegistration {
+                token.push_str(",email-required");
+            }
+            ls_tokens(*c, token, RATIFIED)
+        })
+        .collect();
+    let removed: Vec<&str> = before
+        .iter()
+        .filter(|c| !after.contains(c))
+        .flat_map(|c| std::iter::once(c.name()).chain(c.ratified_alias()))
+        .collect();
+    (
+        (!added.is_empty()).then(|| added.join(" ")),
+        (!removed.is_empty()).then(|| removed.join(" ")),
+    )
 }
 
 /// The full `CAP LS` capability list. `sts` (strict transport security) is a
@@ -202,8 +284,27 @@ impl CapSet {
 /// connections and it is deliberately NOT a [`Cap`] (clients must not `REQ`
 /// it) — so the caller passes the ready-made token, if any.
 #[must_use]
-pub fn ls_line(sts_token: Option<&str>) -> String {
-    let mut tokens: Vec<String> = Cap::ALL.iter().map(|c| c.ls_token()).collect();
+pub fn ls_line(
+    sts_token: Option<&str>,
+    email_required: bool,
+    available: impl Fn(Cap) -> bool,
+) -> String {
+    let mut tokens: Vec<String> = Cap::ALL
+        .iter()
+        .filter(|c| available(**c))
+        .map(|c| {
+            let token = c.ls_token();
+            // With e-mail verification on, REGISTER needs an address — the
+            // draft's `email-required` key says so.
+            if email_required && *c == Cap::AccountRegistration {
+                format!("{token},email-required")
+            } else {
+                token
+            }
+        })
+        .zip(Cap::ALL.iter().filter(|c| available(**c)))
+        .flat_map(|(token, c)| ls_tokens(*c, token, RATIFIED))
+        .collect();
     if let Some(sts) = sts_token {
         tokens.push(sts.to_owned());
     }
@@ -217,7 +318,7 @@ pub fn list_line(caps: CapSet) -> String {
         .iter()
         .copied()
         .filter(|c| caps.has(*c))
-        .map(Cap::name)
+        .flat_map(|c| std::iter::once(c.name()).chain(c.ratified_alias()))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -256,7 +357,7 @@ mod tests {
 
     #[test]
     fn bits_are_unique() {
-        let mut seen = 0u32;
+        let mut seen = 0u64;
         for cap in Cap::ALL {
             assert_eq!(seen & cap.bit(), 0, "duplicate bit for {}", cap.name());
             seen |= cap.bit();
@@ -275,7 +376,7 @@ mod tests {
 
     #[test]
     fn ls_line_includes_sasl_mechanisms() {
-        let line = ls_line(None);
+        let line = ls_line(None, false, |_| true);
         assert!(line.contains("sasl=PLAIN,EXTERNAL"));
         assert!(line.contains("server-time"));
         assert!(line.contains("echo-message"));
@@ -283,11 +384,57 @@ mod tests {
     }
 
     #[test]
+    fn ls_line_flags_email_required_when_verifying() {
+        assert!(!ls_line(None, false, |_| true).contains("email-required"));
+        assert!(ls_line(None, true, |_| true).contains(
+            "draft/account-registration=before-connect,custom-account-name,email-required"
+        ));
+    }
+
+    #[test]
     fn ls_line_appends_sts_token() {
-        let line = ls_line(Some("sts=port=6697"));
+        let line = ls_line(Some("sts=port=6697"), false, |_| true);
         assert!(line.ends_with("sts=port=6697"));
         // sts must not be REQable.
         assert_eq!(parse_req("sts"), ReqParse::Unknown);
+    }
+
+    #[test]
+    fn ratified_aliases_resolve_and_advertise_both_names() {
+        let table: &[(Cap, &str)] = &[(Cap::Multiline, "multiline")];
+        assert_eq!(resolve("multiline", table), Some(Cap::Multiline));
+        assert_eq!(resolve("draft/multiline", table), Some(Cap::Multiline));
+        assert_eq!(resolve("multiline", &[]), None);
+        let tokens = ls_tokens(Cap::Multiline, Cap::Multiline.ls_token(), table);
+        assert_eq!(tokens.len(), 2);
+        assert!(tokens[1].starts_with("multiline=max-bytes="), "{tokens:?}");
+        assert_eq!(ls_tokens(Cap::Batch, "batch".into(), table), ["batch"]);
+    }
+
+    #[test]
+    fn availability_changes_become_new_and_del() {
+        let (new, del) =
+            availability_change(&[Cap::Batch, Cap::Calls], &[Cap::Batch, Cap::E2ee], false);
+        assert_eq!(new.as_deref(), Some("ferrix.chat/e2ee"));
+        assert_eq!(del.as_deref(), Some("ferrix.chat/calls"));
+        assert_eq!(
+            availability_change(&[Cap::Batch], &[Cap::Batch], false),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn every_draft_capability_is_tracked() {
+        let tracked = include_str!("../../../ci/ircv3-drafts.toml");
+        for cap in Cap::ALL {
+            if cap.name().starts_with("draft/") {
+                assert!(
+                    tracked.contains(&format!("name = \"{}\"", cap.name())),
+                    "{} is missing from ci/ircv3-drafts.toml",
+                    cap.name()
+                );
+            }
+        }
     }
 
     #[test]

@@ -1,0 +1,511 @@
+/**
+ * An IRC-over-WebSocket session: CAP 302 negotiation, SASL (PLAIN /
+ * SCRAM-SHA-256), batches (chathistory, draft/multiline) and automatic
+ * reconnection with backoff. UI-independent: consumers subscribe to
+ * messages and state changes.
+ */
+
+import { signal, type Signal } from '@bquery/bquery/reactive';
+
+import { type Message, type Tags, fold, parse, serialize } from './message';
+import { ScramSha256, chunkAuthenticate, plainPayload } from './sasl';
+
+export type ConnectionState = 'disconnected' | 'connecting' | 'registering' | 'connected';
+
+export interface Credentials {
+  account: string;
+  password: string;
+}
+
+export interface ConnectOptions {
+  url: string;
+  nick: string;
+  realname?: string;
+  credentials?: Credentials;
+}
+
+/** A completed batch with its messages (oldest first). */
+export interface Batch {
+  type: string;
+  params: string[];
+  tags: Tags;
+  messages: Message[];
+}
+
+/** Capabilities requested when offered. */
+export const WANTED_CAPS = [
+  'message-tags',
+  'server-time',
+  'echo-message',
+  'batch',
+  'labeled-response',
+  'sasl',
+  'cap-notify',
+  'multi-prefix',
+  'userhost-in-names',
+  'away-notify',
+  'account-notify',
+  'account-tag',
+  'extended-join',
+  'chghost',
+  'setname',
+  'invite-notify',
+  'standard-replies',
+  'draft/chathistory',
+  'draft/read-marker',
+  'draft/multiline',
+  'draft/message-redaction',
+  'draft/account-registration',
+  'draft/channel-rename',
+  'soju.im/search',
+];
+
+type Listener<T> = (value: T) => void;
+
+/** Close codes/reasons that should not be retried automatically. */
+class FatalError extends Error {}
+
+export class IrcClient {
+  readonly state: Signal<ConnectionState> = signal('disconnected');
+  readonly nick: Signal<string> = signal('');
+  readonly account: Signal<string | null> = signal(null);
+  readonly lastError: Signal<string | null> = signal(null);
+  /** Acknowledged capabilities. */
+  readonly caps = new Set<string>();
+  /** Offered capabilities with their values. */
+  readonly available = new Map<string, string>();
+  /** RPL_ISUPPORT tokens. */
+  readonly isupport = new Map<string, string>();
+
+  private ws: WebSocket | null = null;
+  private options: ConnectOptions | null = null;
+  private wantReconnect = false;
+  private attempt = 0;
+  private retryTimer: ReturnType<typeof setTimeout> | undefined;
+  private pingTimer: ReturnType<typeof setInterval> | undefined;
+  private lastSeen = 0;
+  private capListing = false;
+  private scram: ScramSha256 | null = null;
+  /** SCRAM failed once this connection: PLAIN was tried as a fallback. */
+  private triedPlain = false;
+  private saslBuffer = '';
+  private readonly openBatches = new Map<string, Batch & { parent?: string }>();
+  private readonly messageListeners = new Set<Listener<Message>>();
+  private readonly batchListeners = new Set<Listener<Batch>>();
+  private labelSeq = 0;
+  private readonly pendingLabels = new Map<string, (messages: Message[]) => void>();
+
+  constructor() {
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', () => this.kick());
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') this.kick();
+      });
+    }
+  }
+
+  /** Subscribe to every message not inside a batch. */
+  onMessage(fn: Listener<Message>): () => void {
+    this.messageListeners.add(fn);
+    return () => this.messageListeners.delete(fn);
+  }
+
+  /** Subscribe to completed top-level batches. */
+  onBatch(fn: Listener<Batch>): () => void {
+    this.batchListeners.add(fn);
+    return () => this.batchListeners.delete(fn);
+  }
+
+  get casemapping(): string {
+    return this.isupport.get('CASEMAPPING') ?? 'rfc1459';
+  }
+
+  fold(name: string): string {
+    return fold(name, this.casemapping);
+  }
+
+  isChannel(name: string): boolean {
+    const types = this.isupport.get('CHANTYPES') ?? '#&';
+    return name.length > 0 && types.includes(name[0] ?? '');
+  }
+
+  has(cap: string): boolean {
+    return this.caps.has(cap);
+  }
+
+  /** Connect (and keep reconnecting until {@link disconnect}). */
+  connect(options: ConnectOptions): void {
+    this.options = options;
+    this.wantReconnect = true;
+    this.attempt = 0;
+    this.open();
+  }
+
+  /** Use these credentials (SASL) from the next connection on, e.g. after
+   * an in-client `REGISTER`. */
+  setCredentials(credentials: Credentials): void {
+    if (this.options) this.options = { ...this.options, credentials };
+  }
+
+  /** The credentials in use, if any. */
+  get credentials(): Credentials | undefined {
+    return this.options?.credentials;
+  }
+
+  /** Close for good. */
+  disconnect(reason = 'Leaving'): void {
+    this.wantReconnect = false;
+    clearTimeout(this.retryTimer);
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) this.send('QUIT', [reason]);
+    this.ws?.close();
+    this.ws = null;
+    this.state.value = 'disconnected';
+  }
+
+  /** Reconnect now if we should be connected but are not. */
+  kick(): void {
+    if (this.wantReconnect && this.state.value === 'disconnected') {
+      clearTimeout(this.retryTimer);
+      this.open();
+    }
+  }
+
+  send(command: string, params: readonly string[] = [], tags: Tags = {}): void {
+    if (this.ws?.readyState !== WebSocket.OPEN) return;
+    this.ws.send(serialize(command, params, tags));
+  }
+
+  /** Send with a `label` and resolve with the labelled response (or after
+   * a timeout with what arrived). Falls back to an immediate resolve. */
+  request(command: string, params: readonly string[] = [], tags: Tags = {}): Promise<Message[]> {
+    if (!this.has('labeled-response')) {
+      this.send(command, params, tags);
+      return Promise.resolve([]);
+    }
+    const label = `l${++this.labelSeq}`;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingLabels.delete(label);
+        resolve([]);
+      }, 15_000);
+      this.pendingLabels.set(label, (messages) => {
+        clearTimeout(timer);
+        resolve(messages);
+      });
+      this.send(command, params, { ...tags, label });
+    });
+  }
+
+  private open(): void {
+    const options = this.options;
+    if (!options) return;
+    this.caps.clear();
+    this.available.clear();
+    this.isupport.clear();
+    this.openBatches.clear();
+    this.triedPlain = false;
+    this.state.value = 'connecting';
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(options.url, ['text.ircv3.net']);
+    } catch (err) {
+      this.lastError.value = String(err);
+      this.scheduleReconnect();
+      return;
+    }
+    this.ws = ws;
+    ws.onopen = () => {
+      this.state.value = 'registering';
+      this.lastSeen = Date.now();
+      this.capListing = true;
+      this.send('CAP', ['LS', '302']);
+      this.send('NICK', [options.nick]);
+      this.send('USER', [options.nick.toLowerCase().replace(/[^a-z0-9]/g, '') || 'web', '0', '*', options.realname ?? options.nick]);
+      clearInterval(this.pingTimer);
+      this.pingTimer = setInterval(() => this.keepalive(), 30_000);
+    };
+    ws.onmessage = (event: MessageEvent) => {
+      this.lastSeen = Date.now();
+      const text = typeof event.data === 'string' ? event.data : '';
+      for (const line of text.split(/\r?\n/)) {
+        const msg = parse(line);
+        if (msg) {
+          try {
+            this.handle(msg);
+          } catch (err) {
+            if (err instanceof FatalError) {
+              this.lastError.value = err.message;
+              this.wantReconnect = false;
+              ws.close();
+              return;
+            }
+            console.error(err);
+          }
+        }
+      }
+    };
+    ws.onclose = () => {
+      if (this.ws !== ws) return;
+      clearInterval(this.pingTimer);
+      this.ws = null;
+      this.state.value = 'disconnected';
+      this.scheduleReconnect();
+    };
+    ws.onerror = () => {
+      this.lastError.value ??= 'Connection failed';
+    };
+  }
+
+  private keepalive(): void {
+    if (Date.now() - this.lastSeen > 90_000) {
+      this.ws?.close();
+      return;
+    }
+    this.send('PING', [`ferrix-${Date.now()}`]);
+  }
+
+  private scheduleReconnect(): void {
+    if (!this.wantReconnect) return;
+    const delay = Math.min(60_000, 1000 * 2 ** this.attempt) * (0.75 + Math.random() * 0.5);
+    this.attempt = Math.min(this.attempt + 1, 6);
+    clearTimeout(this.retryTimer);
+    this.retryTimer = setTimeout(() => this.open(), delay);
+  }
+
+  private emit(msg: Message): void {
+    for (const fn of this.messageListeners) fn(msg);
+  }
+
+  private handle(msg: Message): void {
+    // Batches: collect members until the batch ends.
+    const batchRef = msg.tags.batch;
+    if (msg.command === 'BATCH') {
+      this.handleBatch(msg);
+      return;
+    }
+    if (batchRef && this.openBatches.has(batchRef)) {
+      this.openBatches.get(batchRef)?.messages.push(msg);
+      return;
+    }
+    const label = msg.tags.label;
+    if (label && this.pendingLabels.has(label)) {
+      this.pendingLabels.get(label)?.([msg]);
+      this.pendingLabels.delete(label);
+    }
+
+    switch (msg.command) {
+      case 'PING':
+        this.send('PONG', msg.params);
+        return;
+      case 'CAP':
+        this.handleCap(msg);
+        return;
+      case 'AUTHENTICATE':
+        void this.handleAuthenticate(msg.params[0] ?? '+');
+        return;
+      case '900':
+        this.account.value = msg.params[2] ?? null;
+        break;
+      case '901':
+        this.account.value = null;
+        break;
+      case '903':
+        this.send('CAP', ['END']);
+        break;
+      case '904':
+        // Accounts without stored SCRAM credentials can only use PLAIN.
+        if (this.scram && !this.triedPlain) {
+          this.triedPlain = true;
+          this.scram = null;
+          this.send('AUTHENTICATE', ['PLAIN']);
+          return;
+        }
+        throw new FatalError(msg.params.at(-1) ?? 'SASL authentication failed');
+      case '902':
+      case '905':
+      case '906':
+        throw new FatalError(msg.params.at(-1) ?? 'SASL authentication failed');
+      case '001':
+        this.nick.value = msg.params[0] ?? this.nick.value;
+        this.state.value = 'connected';
+        this.attempt = 0;
+        this.lastError.value = null;
+        break;
+      case '005':
+        for (const token of msg.params.slice(1, -1)) {
+          const eq = token.indexOf('=');
+          if (token.startsWith('-')) this.isupport.delete(token.slice(1));
+          else if (eq === -1) this.isupport.set(token, '');
+          else this.isupport.set(token.slice(0, eq), token.slice(eq + 1));
+        }
+        break;
+      case '433':
+        if (this.state.value === 'registering') {
+          const next = `${msg.params[1] ?? this.options?.nick ?? 'web'}_`.slice(0, 30);
+          this.send('NICK', [next]);
+        }
+        break;
+      case 'NICK':
+        if (msg.source && this.fold(msg.source.name) === this.fold(this.nick.value)) {
+          this.nick.value = msg.params[0] ?? this.nick.value;
+        }
+        break;
+      case 'ERROR':
+        this.lastError.value = msg.params[0] ?? 'Disconnected';
+        break;
+      case 'FAIL':
+        if (msg.params[0] === 'AUTHENTICATE' || (this.state.value === 'registering' && msg.params[0] === 'NICK')) {
+          throw new FatalError(msg.params.at(-1) ?? 'Login failed');
+        }
+        break;
+    }
+    this.emit(msg);
+  }
+
+  private handleBatch(msg: Message): void {
+    const ref = msg.params[0] ?? '';
+    if (ref.startsWith('+')) {
+      const parent = msg.tags.batch;
+      const batch: Batch & { parent?: string } = {
+        type: msg.params[1] ?? '',
+        params: msg.params.slice(2),
+        tags: msg.tags,
+        messages: [],
+      };
+      if (parent) batch.parent = parent;
+      this.openBatches.set(ref.slice(1), batch);
+      return;
+    }
+    const id = ref.slice(1);
+    const batch = this.openBatches.get(id);
+    this.openBatches.delete(id);
+    if (!batch) return;
+    // A multiline batch is one logical message.
+    const result: Message | Batch =
+      batch.type === 'draft/multiline' ? joinMultiline(batch) : batch;
+    if (batch.parent && this.openBatches.has(batch.parent)) {
+      if ('command' in result) this.openBatches.get(batch.parent)?.messages.push(result);
+      return;
+    }
+    const label = batch.tags.label;
+    if (label && this.pendingLabels.has(label)) {
+      this.pendingLabels.get(label)?.('command' in result ? [result] : batch.messages);
+      this.pendingLabels.delete(label);
+      if (batch.type === 'labeled-response') return;
+    }
+    if ('command' in result) {
+      this.emit(result);
+    } else if (batch.type === 'labeled-response') {
+      for (const m of batch.messages) this.emit(m);
+    } else {
+      for (const fn of this.batchListeners) fn(batch);
+    }
+  }
+
+  private handleCap(msg: Message): void {
+    const sub = msg.params[1]?.toUpperCase();
+    const more = msg.params[2] === '*';
+    const list = msg.params.at(-1) ?? '';
+    switch (sub) {
+      case 'LS':
+      case 'NEW': {
+        for (const item of list.split(' ').filter(Boolean)) {
+          const eq = item.indexOf('=');
+          if (eq === -1) this.available.set(item, '');
+          else this.available.set(item.slice(0, eq), item.slice(eq + 1));
+        }
+        if (more) return;
+        const wanted = WANTED_CAPS.filter((c) => this.available.has(c) && !this.caps.has(c));
+        const request = wanted.filter((c) => c !== 'sasl' || this.options?.credentials);
+        if (request.length) this.send('CAP', ['REQ', request.join(' ')]);
+        else if (sub === 'LS') this.finishCap();
+        break;
+      }
+      case 'ACK': {
+        for (const cap of list.split(' ').filter(Boolean)) {
+          if (cap.startsWith('-')) this.caps.delete(cap.slice(1));
+          else this.caps.add(cap);
+        }
+        if (this.capListing) this.finishCap();
+        break;
+      }
+      case 'NAK':
+        if (this.capListing) this.finishCap();
+        break;
+      case 'DEL':
+        for (const cap of list.split(' ')) {
+          this.caps.delete(cap);
+          this.available.delete(cap);
+        }
+        break;
+    }
+  }
+
+  private finishCap(): void {
+    this.capListing = false;
+    const creds = this.options?.credentials;
+    if (creds && this.caps.has('sasl')) {
+      const mechs = (this.available.get('sasl') ?? '').split(',');
+      if (mechs.includes('SCRAM-SHA-256') && typeof crypto !== 'undefined' && crypto.subtle) {
+        this.scram = new ScramSha256(creds.account, creds.password);
+        this.send('AUTHENTICATE', ['SCRAM-SHA-256']);
+      } else {
+        this.scram = null;
+        this.send('AUTHENTICATE', ['PLAIN']);
+      }
+      return;
+    }
+    this.send('CAP', ['END']);
+  }
+
+  private async handleAuthenticate(chunk: string): Promise<void> {
+    // Server payloads may be split into 400-byte chunks.
+    if (chunk !== '+') this.saslBuffer += chunk;
+    if (chunk.length === 400) return;
+    const payload = this.saslBuffer;
+    this.saslBuffer = '';
+    const creds = this.options?.credentials;
+    if (!creds) return;
+    let reply: string;
+    if (!this.scram) {
+      reply = plainPayload(creds.account, creds.password);
+    } else if (payload === '') {
+      reply = this.scram.first();
+    } else if (payload.startsWith('dj')) {
+      // "v=…": the server's final message.
+      if (!this.scram.verify(payload)) {
+        this.send('AUTHENTICATE', ['*']);
+        this.lastError.value = 'The server failed SCRAM verification';
+        return;
+      }
+      reply = '';
+    } else {
+      try {
+        reply = await this.scram.final(payload);
+      } catch (err) {
+        this.send('AUTHENTICATE', ['*']);
+        this.lastError.value = String(err);
+        return;
+      }
+    }
+    for (const line of chunkAuthenticate(reply)) this.send('AUTHENTICATE', [line]);
+  }
+}
+
+/** Collapse a `draft/multiline` batch into one message. */
+export function joinMultiline(batch: Batch): Message {
+  const first = batch.messages[0];
+  let text = '';
+  batch.messages.forEach((m, i) => {
+    const part = m.params[1] ?? '';
+    if (i > 0 && !('draft/multiline-concat' in m.tags)) text += '\n';
+    text += part;
+  });
+  return {
+    // The batch's own tags (msgid, time) describe the whole message.
+    tags: { ...(first?.tags ?? {}), ...batch.tags },
+    ...(first?.source ? { source: first.source } : {}),
+    command: first?.command ?? 'PRIVMSG',
+    params: [batch.params[0] ?? first?.params[0] ?? '', text],
+  };
+}

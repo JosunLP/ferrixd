@@ -1,0 +1,1014 @@
+//! The local administration endpoint behind `ferrixd ctl` (`[control]`).
+//!
+//! **Transport.** A Unix domain socket (mode `0600` — its file permissions are
+//! the authentication) and/or a loopback TCP port that requires a token. One
+//! JSON request per line, one JSON response per line:
+//!
+//! ```text
+//! → {"cmd":"kill","args":["mallory","flooding"]}
+//! ← {"ok":true,"data":{"killed":"mallory"}}
+//! ```
+//!
+//! **Operations.** [`execute`] is the single implementation of every
+//! administrative operation; the web admin API reuses it, so the two
+//! surfaces cannot drift. Each call is logged (`control.command`) with its
+//! arguments, except secrets (passwords are redacted).
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tracing::{info, warn};
+
+use crate::config::ControlConfig;
+use crate::state::{Server, now_unix};
+
+/// Largest accepted request line.
+const MAX_REQUEST: usize = 64 * 1024;
+
+/// One-line help per command, also the `help` output.
+pub const COMMANDS: &[(&str, &str)] = &[
+    ("status", "server summary"),
+    ("settings", "runtime switches and their values"),
+    (
+        "set <setting> <on|off|default>",
+        "change a runtime switch (persisted with [admin] overrides)",
+    ),
+    ("rehash", "reload the configuration file"),
+    ("reload-certs", "reload the TLS certificate and key"),
+    ("log-level [filter]", "show or change the log filter"),
+    ("clients", "local connections"),
+    (
+        "kill <nick> [reason]",
+        "disconnect a user (local or remote)",
+    ),
+    ("channels", "channels on this server"),
+    ("links", "linked and known servers"),
+    ("connect <name>", "bring up a configured link"),
+    ("squit <server> [reason]", "drop a directly-linked server"),
+    ("accounts", "all accounts"),
+    (
+        "account create <name> <password> [email]",
+        "create a self-managed account",
+    ),
+    (
+        "account delete <name>",
+        "delete a self-managed account and its data",
+    ),
+    (
+        "account set-password <name> <password>",
+        "set a self-managed account's password",
+    ),
+    (
+        "channel register <#chan> <founder>",
+        "register a channel to an account",
+    ),
+    ("channel drop <#chan>", "drop a channel registration"),
+    (
+        "channel set-modes <#chan> <modes> [args…]",
+        "change channel modes as the server",
+    ),
+    ("plugins", "loaded plugins with grants and counters"),
+    (
+        "plugin revoke <plugin> <capability>",
+        "revoke a grant until the next REHASH",
+    ),
+    ("bans list", "K-, G- and D-Lines"),
+    (
+        "bans purge <set-by>",
+        "remove every ban set by e.g. plugin:<name>",
+    ),
+    ("bans add kline|gline|dline <mask> [reason]", "add a ban"),
+    ("bans del kline|gline|dline <mask>", "remove a ban"),
+    (
+        "backup <file>",
+        "consistent online copy of the SQLite database",
+    ),
+    (
+        "drain",
+        "refuse new connections, move clients off, then shut down",
+    ),
+    ("help", "this list"),
+];
+
+/// Settings an operation may need beyond the server itself.
+#[derive(Debug, Clone, Copy)]
+pub struct Options {
+    /// How long `drain` waits for clients to leave.
+    pub shutdown_grace: Duration,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            shutdown_grace: Duration::from_secs(30),
+        }
+    }
+}
+
+fn arg<'a>(args: &'a [String], i: usize, usage: &str) -> Result<&'a str, String> {
+    args.get(i)
+        .map(String::as_str)
+        .ok_or_else(|| format!("usage: {usage}"))
+}
+
+fn rest(args: &[String], from: usize, default: &str) -> String {
+    if args.len() > from {
+        args[from..].join(" ")
+    } else {
+        default.to_owned()
+    }
+}
+
+/// Arguments safe to log (passwords redacted).
+fn loggable(cmd: &str, args: &[String]) -> String {
+    let secret_from = match (cmd, args.first().map(String::as_str)) {
+        ("account", Some("create")) => Some(2),
+        ("account", Some("set-password")) => Some(2),
+        _ => None,
+    };
+    args.iter()
+        .enumerate()
+        .map(|(i, a)| {
+            if secret_from == Some(i) {
+                "<redacted>"
+            } else {
+                a.as_str()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Run one administrative operation.
+///
+/// # Errors
+///
+/// Returns a human-readable message for bad arguments or a failed operation.
+pub async fn execute(
+    server: &Arc<Server>,
+    cmd: &str,
+    args: &[String],
+    options: Options,
+) -> Result<Value, String> {
+    info!(event = "control.command", cmd, args = %loggable(cmd, args), "control command");
+    match cmd {
+        "help" => Ok(json!(COMMANDS
+            .iter()
+            .map(|(usage, what)| json!({"command": usage, "description": what}))
+            .collect::<Vec<_>>())),
+        "status" => Ok(status(server)),
+        "settings" => Ok(server.settings()),
+        "set" => server.set_setting(
+            arg(args, 0, "set <setting> <on|off|default>")?,
+            arg(args, 1, "set <setting> <on|off|default>")?,
+        ),
+        "rehash" => server.rehash().map(|()| json!({"rehashed": true})),
+        "reload-certs" => server
+            .reload_tls_material()
+            .map(|()| json!({"reloaded": true, "not_after": server.metrics.tls_cert_not_after.load(std::sync::atomic::Ordering::Relaxed)})),
+        "log-level" => match args.first() {
+            None => Ok(json!({"filter": crate::logctl::current()})),
+            Some(filter) => crate::logctl::set_filter(filter).map(|()| json!({"filter": filter})),
+        },
+        "clients" => Ok(clients(server)),
+        "kill" => {
+            let nick = arg(args, 0, "kill <nick> [reason]")?;
+            let reason = format!("Killed (server administrator: {})", rest(args, 1, "Killed"));
+            let folded = server.fold(nick);
+            if let Some(client) = server.find_client(&folded) {
+                client.request_kill(&reason);
+            } else if let Some(remote) = server.find_remote_user(&folded) {
+                server.kill_remote(&remote, &reason);
+            } else {
+                return Err(format!("no such nick: {nick}"));
+            }
+            Ok(json!({"killed": nick}))
+        }
+        "channels" => Ok(channels(server)),
+        "links" => Ok(links(server)),
+        "connect" => connect(server, arg(args, 0, "connect <name>")?),
+        "squit" => {
+            let target = arg(args, 0, "squit <server> [reason]")?;
+            let reason = rest(args, 1, "SQUIT by server administrator");
+            server
+                .squit_link(target, &reason)
+                .map(|name| json!({"squit": name}))
+                .ok_or_else(|| format!("{target} is not a directly-linked server"))
+        }
+        "accounts" => Ok(accounts(server)),
+        "plugins" => Ok(plugins(server)),
+        "plugin" => {
+            let usage = "plugin revoke <plugin> <capability>";
+            match arg(args, 0, usage)? {
+                "revoke" => {
+                    let name = arg(args, 1, usage)?;
+                    let capability = arg(args, 2, usage)?;
+                    let host = server.plugins().ok_or_else(|| "no plugins are loaded".to_owned())?;
+                    if host.revoke(name, capability) {
+                        warn!(event = "plugin.revoked", plugin = %name, %capability, "plugin grant revoked by control");
+                        server.notice_opers(&format!("Plugin {name}: grant {capability} revoked by the administrator"));
+                        Ok(json!({"revoked": capability, "plugin": name}))
+                    } else {
+                        Err(format!("{name} does not hold {capability}"))
+                    }
+                }
+                _ => Err(format!("usage: {usage}")),
+            }
+        }
+        "account" => account(server, args),
+        "channel" => channel(server, args),
+        "bans" => bans(server, args),
+        "backup" => backup(server, arg(args, 0, "backup <file>")?).await,
+        "drain" => {
+            if server.start_drain(options.shutdown_grace) {
+                Ok(json!({"draining": true, "grace_secs": options.shutdown_grace.as_secs(), "clients": server.client_count()}))
+            } else {
+                Err("already draining".to_owned())
+            }
+        }
+        other => Err(format!("unknown command {other:?}; try `help`")),
+    }
+}
+
+/// The `status` summary (also the dashboard's header).
+#[must_use]
+pub fn status(server: &Server) -> Value {
+    let m = &server.metrics;
+    let load = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
+    json!({
+        "name": server.info.name,
+        "network": server.info.network,
+        "sid": server.info.sid,
+        "version": server.info.version,
+        "uptime_secs": server.uptime_secs(),
+        "clients": server.client_count(),
+        "remote_users": server.remote_user_count(),
+        "channels": server.channel_count(),
+        "links": server.link_count(),
+        "servers": 1 + server.remote_server_count() + server.link_count(),
+        "opers": server.oper_count(),
+        "accounts": server.accounts.len(),
+        "services": server.services.len(),
+        "draining": server.is_draining(),
+        "log_filter": crate::logctl::current(),
+        "tls_cert_not_after": load(&m.tls_cert_not_after),
+        "connections_total": load(&m.connections_total),
+        "commands_total": load(&m.commands_total),
+        "messages_total": load(&m.messages_total),
+    })
+}
+
+fn clients(server: &Server) -> Value {
+    let now = now_unix();
+    let mut rows: Vec<Value> = server
+        .clients_snapshot()
+        .iter()
+        .map(|entry| {
+            let d = entry.data.lock();
+            json!({
+                "nick": d.nick,
+                "user": d.user,
+                "host": d.host,
+                "ip": d.real_ip,
+                "realname": d.realname,
+                "account": d.account,
+                "oper": d.oper,
+                "secure": d.secure,
+                "service": d.service,
+                "registered": d.registered,
+                "away": d.away.is_some(),
+                "channels": d.channels.len(),
+                "connected_secs": now.saturating_sub(d.connected_at),
+                "idle_secs": now.saturating_sub(d.last_active),
+            })
+        })
+        .collect();
+    rows.sort_by(|a, b| a["nick"].as_str().cmp(&b["nick"].as_str()));
+    Value::Array(rows)
+}
+
+fn channels(server: &Server) -> Value {
+    let mut rows: Vec<Value> = server
+        .channels_snapshot()
+        .iter()
+        .map(|channel| {
+            let d = channel.data.lock();
+            let (modes, _) = d.modes.render(false);
+            json!({
+                "name": d.name,
+                "members": d.members.len(),
+                "remote_members": d.remote_members.len(),
+                "modes": modes,
+                "topic": d.topic.as_ref().map(|t| t.text.clone()),
+                "bans": d.bans.len(),
+                "created_at": d.created_at,
+                "registered": server.is_channel_registered(&server.fold(&d.name)),
+            })
+        })
+        .collect();
+    rows.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    Value::Array(rows)
+}
+
+fn links(server: &Server) -> Value {
+    let mut rows: Vec<Value> = server
+        .links_snapshot()
+        .iter()
+        .map(|l| {
+            let (servers, users) = server.counts_behind_link(&l.sid);
+            json!({"name": l.name, "sid": l.sid, "direct": true, "uplink": server.info.sid, "servers_behind": servers, "users_behind": users})
+        })
+        .collect();
+    rows.extend(
+        server
+            .remote_servers_snapshot()
+            .iter()
+            .map(|s| json!({"name": s.name, "sid": s.sid, "direct": false, "uplink": s.uplink})),
+    );
+    Value::Array(rows)
+}
+
+fn connect(server: &Arc<Server>, name: &str) -> Result<Value, String> {
+    server
+        .connect_link(name)
+        .map(|peer| json!({"connecting": peer}))
+}
+
+fn plugins(server: &Server) -> Value {
+    let Some(host) = server.plugins() else {
+        return json!([]);
+    };
+    let stats = host.stats();
+    Value::Array(
+        host.grants_snapshot()
+            .into_iter()
+            .map(|(name, grants)| {
+                let stat = stats.iter().find(|s| s.name == name);
+                json!({
+                    "name": name,
+                    "grants": grants,
+                    "calls": stat.map_or(0, |s| s.calls),
+                    "blocks": stat.map_or(0, |s| s.blocks),
+                    "traps": stat.map_or(0, |s| s.traps),
+                    "bot": server.bots.owners().contains(&name),
+                })
+            })
+            .collect(),
+    )
+}
+
+fn accounts(server: &Server) -> Value {
+    Value::Array(
+        server
+            .accounts
+            .names()
+            .iter()
+            .filter_map(|name| server.accounts.info(name))
+            .map(|info| {
+                json!({
+                    "name": info.display,
+                    "managed": info.managed,
+                    "email": info.email,
+                    "verified": info.verified,
+                    "certificates": info.fingerprints.len(),
+                })
+            })
+            .collect(),
+    )
+}
+
+fn account(server: &Arc<Server>, args: &[String]) -> Result<Value, String> {
+    match arg(args, 0, "account create|delete|set-password …")? {
+        "create" => {
+            let name = arg(args, 1, "account create <name> <password> [email]")?;
+            let password = arg(args, 2, "account create <name> <password> [email]")?;
+            if !crate::casemap::is_valid_nick(name) {
+                return Err(format!("{name} is not a valid account name"));
+            }
+            let email = args.get(3).cloned();
+            if email
+                .as_deref()
+                .is_some_and(|e| !crate::verify::plausible_email(e))
+            {
+                return Err("invalid e-mail address".to_owned());
+            }
+            server
+                .accounts
+                .register(name, password, email, None)
+                .map_err(|_| format!("account {name} already exists"))?;
+            server.sync_account(name);
+            Ok(json!({"created": name}))
+        }
+        "delete" => {
+            let name = arg(args, 1, "account delete <name>")?;
+            if !server.accounts.is_managed(name) {
+                return Err(format!(
+                    "{name} is not a self-managed account (config accounts are edited in the file)"
+                ));
+            }
+            server.drop_account(name, None, true);
+            Ok(json!({"deleted": name}))
+        }
+        "set-password" => {
+            let name = arg(args, 1, "account set-password <name> <password>")?;
+            let password = arg(args, 2, "account set-password <name> <password>")?;
+            server
+                .accounts
+                .change_password(name, password)
+                .map_err(|_| format!("{name} is not a self-managed account"))?;
+            server.sync_account(name);
+            Ok(json!({"password_changed": name}))
+        }
+        other => Err(format!("unknown account subcommand {other:?}")),
+    }
+}
+
+fn channel(server: &Server, args: &[String]) -> Result<Value, String> {
+    match arg(args, 0, "channel register|drop|set-modes …")? {
+        "register" => {
+            let name = arg(args, 1, "channel register <#chan> <founder>")?;
+            let founder = arg(args, 2, "channel register <#chan> <founder>")?;
+            if !server.is_channel(name) {
+                return Err(format!("{name} is not a channel name"));
+            }
+            if !server.accounts.exists(founder) {
+                return Err(format!("no account named {founder}"));
+            }
+            if server.register_channel(&server.fold(name), founder) {
+                Ok(json!({"registered": name, "founder": founder}))
+            } else {
+                Err(format!("{name} is already registered"))
+            }
+        }
+        "drop" => {
+            let name = arg(args, 1, "channel drop <#chan>")?;
+            let folded = server.fold(name);
+            if !server.is_channel_registered(&folded) {
+                return Err(format!("{name} is not registered"));
+            }
+            server.drop_channel_registration(&folded);
+            Ok(json!({"dropped": name}))
+        }
+        "set-modes" => {
+            let name = arg(args, 1, "channel set-modes <#chan> <modes> [args…]")?;
+            let flags = arg(args, 2, "channel set-modes <#chan> <modes> [args…]")?;
+            if server.find_channel(&server.fold(name)).is_none() {
+                return Err(format!("no such channel: {name}"));
+            }
+            server.server_mode(name, flags, &args[3..]);
+            Ok(json!({"channel": name, "modes": flags}))
+        }
+        "list" => Ok(Value::Array(
+            server
+                .registered_channels_snapshot()
+                .into_iter()
+                .map(|(name, founder)| json!({"name": name, "founder": founder}))
+                .collect(),
+        )),
+        other => Err(format!("unknown channel subcommand {other:?}")),
+    }
+}
+
+fn bans(server: &Server, args: &[String]) -> Result<Value, String> {
+    let list = |bans: Vec<crate::state::ServerBan>| -> Vec<Value> {
+        bans.iter()
+            .map(|b| json!({"mask": b.mask, "reason": b.reason, "set_by": b.set_by, "set_at": b.set_at}))
+            .collect()
+    };
+    let usage = "bans list | bans add|del kline|gline|dline <mask> [reason]";
+    match arg(args, 0, usage)? {
+        "list" => Ok(json!({
+            "klines": list(server.klines_snapshot()),
+            "dlines": list(server.dlines_snapshot()),
+        })),
+        action @ ("add" | "del") => {
+            let kind = arg(args, 1, usage)?;
+            let raw = arg(args, 2, usage)?;
+            let adding = action == "add";
+            let reason = rest(args, 3, "Banned");
+            let by = "server administrator".to_owned();
+            match (kind, adding) {
+                ("kline" | "gline", true) => {
+                    let mask = crate::command::normalize_ban_mask(raw);
+                    server.add_kline(mask.clone(), reason.clone(), by.clone());
+                    let affected = server.kill_matching(&mask, &format!("Banned: {reason}"));
+                    if kind == "gline" {
+                        server.propagate_gline(true, &mask, &by, &reason);
+                    }
+                    Ok(json!({"added": kind, "mask": mask, "affected": affected}))
+                }
+                ("kline" | "gline", false) => {
+                    let mask = crate::command::normalize_ban_mask(raw);
+                    let removed = server.remove_kline(&mask);
+                    if kind == "gline" {
+                        server.propagate_gline(false, &mask, &by, "");
+                    }
+                    Ok(json!({"removed": removed, "mask": mask}))
+                }
+                ("dline", true) => {
+                    server.add_dline(raw.to_owned(), reason.clone(), by);
+                    let affected = server.kill_matching_ip(raw, &format!("Banned: {reason}"));
+                    Ok(json!({"added": "dline", "mask": raw, "affected": affected}))
+                }
+                ("dline", false) => Ok(json!({"removed": server.remove_dline(raw), "mask": raw})),
+                _ => Err(format!("usage: {usage}")),
+            }
+        }
+        "purge" => {
+            let setter = arg(args, 1, "bans purge <set-by>")?;
+            let masks: Vec<String> = server
+                .klines_snapshot()
+                .into_iter()
+                .filter(|b| b.set_by == setter)
+                .map(|b| b.mask)
+                .collect();
+            for mask in &masks {
+                server.remove_kline(mask);
+                // Bulk removal of plugin G-Lines must reach the network too.
+                server.propagate_gline(false, mask, "server administrator", "");
+            }
+            Ok(json!({"removed": masks.len(), "set_by": setter}))
+        }
+        _ => Err(format!("usage: {usage}")),
+    }
+}
+
+/// A consistent online copy of the database (SQLite backup API), taken on a
+/// blocking thread while the server keeps writing.
+async fn backup(server: &Server, file: &str) -> Result<Value, String> {
+    let source = server
+        .persistence_path()
+        .cloned()
+        .ok_or_else(|| "persistence is not enabled".to_owned())?;
+    let target = PathBuf::from(file);
+    if target.exists() {
+        return Err(format!("{file} already exists; refusing to overwrite"));
+    }
+    let started = std::time::Instant::now();
+    let result = tokio::task::spawn_blocking(move || -> rusqlite::Result<u64> {
+        let src = rusqlite::Connection::open_with_flags(
+            &source,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        src.backup(
+            rusqlite::MAIN_DB,
+            &target,
+            None::<fn(rusqlite::backup::Progress)>,
+        )?;
+        Ok(std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0))
+    })
+    .await
+    .map_err(|e| format!("backup task failed: {e}"))?;
+    let bytes = result.map_err(|e| format!("backup failed: {e}"))?;
+    Ok(json!({"backup": file, "bytes": bytes, "millis": started.elapsed().as_millis() as u64}))
+}
+
+// ---------------------------------------------------------------------------
+// Transport
+// ---------------------------------------------------------------------------
+
+/// Serve the control endpoint(s) configured in `config` until the process
+/// exits.
+///
+/// # Errors
+///
+/// Returns an error if a configured endpoint cannot be bound.
+pub async fn serve(server: Arc<Server>, config: ControlConfig) -> Result<()> {
+    let token = match (&config.bind, &config.token_env) {
+        (Some(_), Some(var)) => Some(
+            std::env::var(var).with_context(|| format!("reading the control token from ${var}"))?,
+        ),
+        _ => None,
+    };
+    serve_with_token(server, config, token).await
+}
+
+/// [`serve`] with the TCP token supplied directly.
+///
+/// # Errors
+///
+/// Returns an error if an endpoint cannot be bound, or the TCP endpoint is
+/// configured without a token of at least 16 characters.
+pub async fn serve_with_token(
+    server: Arc<Server>,
+    config: ControlConfig,
+    token: Option<String>,
+) -> Result<()> {
+    let options = Options {
+        shutdown_grace: Duration::from_secs(config.shutdown_grace_secs),
+    };
+    #[cfg(unix)]
+    if let Some(path) = &config.socket {
+        let listener = bind_unix(path)?;
+        info!(socket = %path.display(), "control socket listening");
+        let server = server.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    continue;
+                };
+                tokio::spawn(handle(stream, server.clone(), None, options));
+            }
+        });
+    }
+    if let Some(addr) = config.bind {
+        let token = token.context("the TCP control endpoint needs a token")?;
+        if token.len() < 16 {
+            bail!("the control token must be at least 16 characters");
+        }
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("binding the control endpoint on {addr}"))?;
+        info!(%addr, "control endpoint listening (token required)");
+        let token: Arc<str> = token.into();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, peer)) = listener.accept().await else {
+                    continue;
+                };
+                if !peer.ip().is_loopback() {
+                    continue;
+                }
+                tokio::spawn(handle(stream, server.clone(), Some(token.clone()), options));
+            }
+        });
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn bind_unix(path: &Path) -> Result<tokio::net::UnixListener> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    // A stale socket from a previous run would make bind fail.
+    if path.exists() {
+        std::fs::remove_file(path).with_context(|| format!("removing stale {}", path.display()))?;
+    }
+    let listener = tokio::net::UnixListener::bind(path)
+        .with_context(|| format!("binding {}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("restricting {}", path.display()))?;
+    Ok(listener)
+}
+
+/// One control connection: requests until EOF, idle timeout or an oversized
+/// line.
+async fn handle<S>(stream: S, server: Arc<Server>, token: Option<Arc<str>>, options: Options)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (read, mut write) = tokio::io::split(stream);
+    let mut reader = BufReader::new(read).take(u64::MAX);
+    loop {
+        let mut line = String::new();
+        reader.set_limit(MAX_REQUEST as u64);
+        let read =
+            tokio::time::timeout(Duration::from_secs(300), reader.read_line(&mut line)).await;
+        let Ok(Ok(n)) = read else { return };
+        if n == 0 {
+            return;
+        }
+        if !line.ends_with('\n') && n >= MAX_REQUEST {
+            let _ = write
+                .write_all(b"{\"ok\":false,\"error\":\"request too large\"}\n")
+                .await;
+            return;
+        }
+        let reply = match serde_json::from_str::<Value>(&line) {
+            Err(_) => json!({"ok": false, "error": "malformed JSON request"}),
+            Ok(request) => {
+                let authorised = match &token {
+                    None => true,
+                    Some(expected) => request["token"]
+                        .as_str()
+                        .is_some_and(|t| crate::s2s::tokens_match(expected, t)),
+                };
+                if !authorised {
+                    warn!(event = "control.denied", "control request with a bad token");
+                    json!({"ok": false, "error": "unauthorised"})
+                } else {
+                    let cmd = request["cmd"].as_str().unwrap_or("");
+                    let args: Vec<String> = request["args"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str().map(str::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    match execute(&server, cmd, &args, options).await {
+                        Ok(data) => json!({"ok": true, "data": data}),
+                        Err(error) => json!({"ok": false, "error": error}),
+                    }
+                }
+            }
+        };
+        let mut out = reply.to_string();
+        out.push('\n');
+        if write.write_all(out.as_bytes()).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Where `ferrixd ctl` connects.
+#[derive(Debug, Clone)]
+pub enum Endpoint {
+    /// A Unix domain socket.
+    Unix(PathBuf),
+    /// A loopback TCP endpoint and its token.
+    Tcp(SocketAddr, String),
+}
+
+/// Send one request and return the response's `data`.
+///
+/// # Errors
+///
+/// Returns an error if the endpoint is unreachable or the server reports a
+/// failure.
+pub async fn request(endpoint: &Endpoint, cmd: &str, args: &[String]) -> Result<Value> {
+    let mut body = json!({"cmd": cmd, "args": args});
+    let response = match endpoint {
+        #[cfg(unix)]
+        Endpoint::Unix(path) => {
+            let stream = tokio::net::UnixStream::connect(path)
+                .await
+                .with_context(|| format!("connecting to the control socket {}", path.display()))?;
+            round_trip(stream, &body).await?
+        }
+        #[cfg(not(unix))]
+        Endpoint::Unix(_) => bail!("Unix domain sockets are not available on this platform"),
+        Endpoint::Tcp(addr, token) => {
+            body["token"] = json!(token);
+            let stream = tokio::net::TcpStream::connect(addr)
+                .await
+                .with_context(|| format!("connecting to the control endpoint {addr}"))?;
+            round_trip(stream, &body).await?
+        }
+    };
+    if response["ok"] == true {
+        Ok(response["data"].clone())
+    } else {
+        bail!("{}", response["error"].as_str().unwrap_or("request failed"))
+    }
+}
+
+async fn round_trip<S: AsyncRead + AsyncWrite + Unpin>(stream: S, body: &Value) -> Result<Value> {
+    let (read, mut write) = tokio::io::split(stream);
+    let mut line = body.to_string();
+    line.push('\n');
+    write.write_all(line.as_bytes()).await?;
+    let mut reader = BufReader::new(read);
+    let mut reply = String::new();
+    tokio::time::timeout(Duration::from_secs(120), reader.read_line(&mut reply))
+        .await
+        .context("the server did not answer")??;
+    serde_json::from_str(&reply).context("malformed response")
+}
+
+/// Render a response for humans: objects as `key: value` lines, arrays of
+/// objects as one `key=value …` line per element.
+#[must_use]
+pub fn render_human(data: &Value) -> String {
+    fn scalar(v: &Value) -> String {
+        match v {
+            Value::String(s) => s.clone(),
+            Value::Null => "-".to_owned(),
+            other => other.to_string(),
+        }
+    }
+    match data {
+        Value::Object(map) => map
+            .iter()
+            .map(|(k, v)| match v {
+                Value::Array(items) => format!(
+                    "{k}:\n{}",
+                    indent(&render_human(&Value::Array(items.clone())))
+                ),
+                Value::Object(_) => format!("{k}:\n{}", indent(&render_human(v))),
+                _ => format!("{k}: {}", scalar(v)),
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Value::Array(items) if items.is_empty() => "(none)".to_owned(),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| match item {
+                Value::Object(map) => map
+                    .iter()
+                    .map(|(k, v)| format!("{k}={}", scalar(v)))
+                    .collect::<Vec<_>>()
+                    .join("  "),
+                other => scalar(other),
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => scalar(other),
+    }
+}
+
+fn indent(text: &str) -> String {
+    text.lines()
+        .map(|l| format!("  {l}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn server() -> Arc<Server> {
+        Server::new(crate::state::ServerInfo {
+            name: "ctl.test".into(),
+            sid: "1AA".into(),
+            network: "Net".into(),
+            description: "test server".into(),
+            icon: None,
+            version: "v".into(),
+            created: "c".into(),
+            casemapping: crate::casemap::CaseMapping::Ascii,
+            chantypes: "#&".into(),
+            motd: vec![],
+            history_len: 10,
+            history_max_targets: 10,
+            max_channels: 10,
+            cloak_key: None,
+            sts: None,
+        })
+    }
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[tokio::test]
+    async fn operations_cover_accounts_bans_and_errors() {
+        let server = server();
+        let opts = Options::default();
+        let status = execute(&server, "status", &[], opts).await.unwrap();
+        assert_eq!(status["name"], "ctl.test");
+        assert_eq!(status["draining"], false);
+
+        execute(&server, "account", &args(&["create", "bob", "pw"]), opts)
+            .await
+            .unwrap();
+        assert!(server.accounts.verify_password("bob", "pw").is_ok());
+        let err = execute(&server, "account", &args(&["create", "bob", "pw"]), opts)
+            .await
+            .unwrap_err();
+        assert!(err.contains("exists"), "{err}");
+        execute(
+            &server,
+            "account",
+            &args(&["set-password", "bob", "pw2"]),
+            opts,
+        )
+        .await
+        .unwrap();
+        assert!(server.accounts.verify_password("bob", "pw2").is_ok());
+        server.accounts.set_password("cfg", "seed").unwrap();
+        let err = execute(&server, "account", &args(&["delete", "cfg"]), opts)
+            .await
+            .unwrap_err();
+        assert!(err.contains("config"), "{err}");
+        execute(&server, "account", &args(&["delete", "bob"]), opts)
+            .await
+            .unwrap();
+        assert!(!server.accounts.exists("bob"));
+
+        execute(
+            &server,
+            "bans",
+            &args(&["add", "kline", "*!*@bad.example", "go", "away"]),
+            opts,
+        )
+        .await
+        .unwrap();
+        let list = execute(&server, "bans", &args(&["list"]), opts)
+            .await
+            .unwrap();
+        assert_eq!(list["klines"][0]["mask"], "*!*@bad.example");
+        assert_eq!(list["klines"][0]["reason"], "go away");
+        let removed = execute(
+            &server,
+            "bans",
+            &args(&["del", "kline", "*!*@bad.example"]),
+            opts,
+        )
+        .await
+        .unwrap();
+        assert_eq!(removed["removed"], true);
+
+        assert!(
+            execute(&server, "kill", &args(&["nobody"]), opts)
+                .await
+                .is_err()
+        );
+        assert!(
+            execute(&server, "kill", &[], opts)
+                .await
+                .unwrap_err()
+                .starts_with("usage")
+        );
+        assert!(
+            execute(&server, "backup", &args(&["/tmp/x"]), opts)
+                .await
+                .unwrap_err()
+                .contains("persistence")
+        );
+        assert!(execute(&server, "frobnicate", &[], opts).await.is_err());
+        let help = execute(&server, "help", &[], opts).await.unwrap();
+        assert!(help.as_array().unwrap().len() >= 20);
+    }
+
+    #[test]
+    fn passwords_never_reach_the_audit_log() {
+        assert_eq!(
+            loggable("account", &args(&["create", "bob", "s3cret", "b@x.y"])),
+            "create bob <redacted> b@x.y"
+        );
+        assert_eq!(
+            loggable("account", &args(&["set-password", "bob", "s3cret"])),
+            "set-password bob <redacted>"
+        );
+        assert_eq!(loggable("kill", &args(&["eve", "spam"])), "eve spam");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_socket_round_trip() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ferrixd-ctl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("ctl.sock");
+        serve(
+            server(),
+            ControlConfig {
+                socket: Some(path.clone()),
+                bind: None,
+                token_env: None,
+                shutdown_grace_secs: 1,
+            },
+        )
+        .await
+        .unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let data = request(&Endpoint::Unix(path.clone()), "status", &[])
+            .await
+            .unwrap();
+        assert_eq!(data["network"], "Net");
+        let err = request(&Endpoint::Unix(path), "nope", &[])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("unknown command"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn tcp_endpoint_requires_the_token() {
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let token = "0123456789abcdef-test-token";
+        let config = ControlConfig {
+            socket: None,
+            bind: Some(addr),
+            token_env: Some("UNUSED".to_owned()),
+            shutdown_grace_secs: 1,
+        };
+        assert!(
+            serve_with_token(server(), config.clone(), Some("short".to_owned()))
+                .await
+                .is_err()
+        );
+        serve_with_token(server(), config, Some(token.to_owned()))
+            .await
+            .unwrap();
+        let ok = request(&Endpoint::Tcp(addr, token.to_owned()), "status", &[])
+            .await
+            .unwrap();
+        assert_eq!(ok["name"], "ctl.test");
+        let denied = request(
+            &Endpoint::Tcp(addr, "wrong-token-value!".to_owned()),
+            "status",
+            &[],
+        )
+        .await
+        .unwrap_err();
+        assert!(denied.to_string().contains("unauthorised"));
+    }
+}

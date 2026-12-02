@@ -104,9 +104,20 @@ pub async fn serve<S>(
     let mut reader = FramedRead::new(read_half, IrcCodec::new(ctx.max_line));
     let mut writer = FramedWrite::new(write_half, IrcCodec::new(ctx.max_line));
 
+    // Draining for a rolling restart: no new arrivals.
+    if ctx.server.is_draining() {
+        let bytes = Line::bare()
+            .command("ERROR")
+            .trailing("Closing Link: this server is restarting, please try another")
+            .build();
+        let _ = writer.send(bytes).await;
+        let _ = writer.close().await;
+        return;
+    }
+
     // D-Line: refuse a banned IP before doing any further work.
     if let Some(reason) = ctx.server.matches_dline(&peer.ip().to_string()) {
-        debug!(%peer, "connection rejected: D-Lined");
+        info!(event = "connection.rejected", %peer, cause = "dline", "connection rejected: D-Lined");
         let bytes = Line::bare()
             .command("ERROR")
             .trailing(&format!("Closing Link: D-Lined: {reason}"))
@@ -121,7 +132,7 @@ pub async fn serve<S>(
         .server
         .try_add_connection(peer.ip(), ctx.max_clients_per_ip)
     {
-        debug!(%peer, "connection rejected: per-IP limit reached");
+        debug!(event = "connection.rejected", %peer, cause = "per_ip_limit", "connection rejected: per-IP limit reached");
         let bytes = Line::bare()
             .command("ERROR")
             .trailing("Too many connections from your IP")
@@ -131,12 +142,43 @@ pub async fn serve<S>(
         return;
     }
 
+    // DNS blocklists: refuse (or mark) listed addresses before any session
+    // state exists. Bounded by per-list timeouts; fails open.
+    let dnsbl_mark = match ctx
+        .server
+        .dnsbl
+        .check(
+            peer.ip(),
+            ctx.server.is_webirc_gateway_ip(&peer.ip().to_string()),
+            &ctx.server.metrics,
+        )
+        .await
+    {
+        crate::dnsbl::Verdict::Clean => None,
+        crate::dnsbl::Verdict::Mark { zone } => Some(zone),
+        crate::dnsbl::Verdict::Reject { zone, reason } => {
+            info!(event = "connection.rejected", %peer, cause = "dnsbl", %zone, %reason, "connection rejected: DNSBL listing");
+            ctx.server.remove_connection(peer.ip());
+            let bytes = Line::bare()
+                .command("ERROR")
+                .trailing(&format!("Closing Link: {reason}"))
+                .build();
+            let _ = writer.send(bytes).await;
+            let _ = writer.close().await;
+            return;
+        }
+    };
+
     Metrics::incr(&ctx.server.metrics.connections_total);
 
     // Create the client's registry entry and bounded outbound mailbox.
     let id = ctx.server.alloc_id();
     let (entry, rx) = ClientEntry::new(id, peer.ip().to_string(), ctx.sendq_lines);
-    entry.data.lock().secure = secure;
+    {
+        let mut d = entry.data.lock();
+        d.secure = secure;
+        d.dnsbl_mark = dnsbl_mark;
+    }
     let mut writer_task = tokio::spawn(writer_loop(writer, rx));
 
     let mut session = Session::new(ctx.server.clone(), entry.clone(), peer, cert_fp);
@@ -151,6 +193,9 @@ pub async fn serve<S>(
     let mut awaiting_pong = false;
 
     let reason = loop {
+        // The user this connection acts as — itself, or (multiclient) the
+        // user it attached to. Server-forced changes are addressed to it.
+        let user = session.entry.clone();
         tokio::select! {
             // Slot guard: a connection that never registers is closed.
             () = &mut reg_deadline, if !session.registered => {
@@ -162,13 +207,27 @@ pub async fn serve<S>(
                 break entry.take_kill_reason().unwrap_or_else(|| "Killed".to_owned());
             }
 
+            // A server-forced nick change (nick reservation), applied here so
+            // it runs through this session's ordinary NICK path.
+            () = user.nudge.notified() => {
+                if user.take_forced_logout() {
+                    session.apply_forced_logout();
+                }
+                if let Some(forced) = user.take_forced_nick() {
+                    session.apply_forced_nick(forced);
+                }
+                if let Some(reason) = session.quit.take() {
+                    break reason;
+                }
+            }
+
             // Idle ping / ping-timeout.
             _ = ping.tick() => {
                 if awaiting_pong {
                     break "Ping timeout".to_owned();
                 }
                 if session.registered {
-                    entry.send_line(Line::bare().command("PING").trailing(&ctx.server.info.name));
+                    entry.send_direct(Line::bare().command("PING").trailing(&ctx.server.info.name).build());
                     awaiting_pong = true;
                 }
             }
@@ -189,7 +248,7 @@ pub async fn serve<S>(
                 match Message::parse_with(&line, &ctx.limits) {
                     Ok(message) => {
                         Metrics::incr(&ctx.server.metrics.commands_total);
-                        entry.data.lock().last_active = crate::state::now_unix();
+                        session.entry.data.lock().last_active = crate::state::now_unix();
                         session.begin_label(&message);
                         let label = command::metric_label(&message);
                         let started = Instant::now();
@@ -197,6 +256,46 @@ pub async fn serve<S>(
                         let micros = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
                         ctx.server.metrics.commands.observe(label, micros);
                         session.end_label();
+                    }
+                    Err(
+                        ferrix_protocol::parser::ParseError::TagsTooLong { .. }
+                        | ferrix_protocol::parser::ParseError::BodyTooLong { .. },
+                    ) => {
+                        // Over-long input is refused, never relayed.
+                        session.numeric(
+                            crate::numeric::ERR_INPUTTOOLONG,
+                            &[],
+                            Some("Input line was too long"),
+                        );
+                    }
+                    Err(ferrix_protocol::parser::ParseError::InvalidUtf8 { .. }) => {
+                        // UTF8ONLY: refuse the line visibly (IRCv3 utf8only).
+                        let verb = command_of(&line);
+                        // The utf8only spec mandates this FAIL whatever the
+                        // client negotiated.
+                        session.send(
+                            Line::server(&ctx.server.info.name)
+                                .command("FAIL")
+                                .param(&verb)
+                                .param("INVALID_UTF8")
+                                .trailing("Message rejected: not UTF-8"),
+                        );
+                    }
+                    Err(ferrix_protocol::parser::ParseError::InvalidCommand) => {
+                        // A command token that is not a valid verb (e.g. with
+                        // `_` or digits) is still an unknown command: answer
+                        // 421, labeled when the client asked for a label.
+                        if let Some((verb, stand_in)) = unknown_command_stand_in(&line)
+                            && let Ok(message) = Message::parse_with(&stand_in, &ctx.limits)
+                        {
+                            session.begin_label(&message);
+                            session.numeric(
+                                crate::numeric::ERR_UNKNOWNCOMMAND,
+                                &[&verb],
+                                Some("Unknown command"),
+                            );
+                            session.end_label();
+                        }
                     }
                     Err(err) => debug!(%peer, %err, "ignoring malformed line"),
                 }
@@ -215,14 +314,35 @@ pub async fn serve<S>(
         _ => {}
     }
 
-    // Withdraw this user from linked peers before local teardown clears state.
-    if entry.data.lock().registered {
-        ctx.server.withdraw_local(entry.id, &reason);
+    let user = session.entry.clone();
+    let attached = !Arc::ptr_eq(&user, &entry);
+    if attached {
+        // Another device of a multiclient user left: the user stays unless
+        // this was its last connection.
+        let remaining = user.detach(entry.id);
+        ctx.server.after_connection_left(&user, remaining, &reason);
+    } else if ctx.server.user_outlives_connection(&user) {
+        // The user's own connection left, but other devices (or always-on)
+        // keep it present.
+        let remaining = user.mark_primary_closed();
+        ctx.server.after_connection_left(&user, remaining, &reason);
+    } else {
+        // RFC 2811 nick delay: an involuntary departure holds the nick so
+        // nobody can take it over before its owner reconnects.
+        if reason == "Ping timeout" {
+            let (nick, account, registered) = {
+                let d = entry.data.lock();
+                (d.nick.clone(), d.account.clone(), d.registered)
+            };
+            if registered {
+                ctx.server
+                    .hold_departed_nick(&nick, account.as_deref(), true);
+            }
+        }
+        // Exactly-once cleanup: withdraw from linked peers, leave channels,
+        // broadcast QUIT, release the nick.
+        ctx.server.teardown_user(&entry, &reason);
     }
-
-    // Exactly-once cleanup: leave channels, broadcast QUIT, release the nick,
-    // and drop the per-IP connection count.
-    ctx.server.disconnect(&entry, &reason);
     ctx.server.remove_connection(peer.ip());
 
     // Ask the writer to flush queued messages, emit a final ERROR, and close.
@@ -241,7 +361,7 @@ pub async fn serve<S>(
         writer_task.abort();
     }
 
-    info!(%peer, elapsed = ?started.elapsed(), %reason, "connection finished");
+    info!(event = "connection.closed", %peer, elapsed = ?started.elapsed(), %reason, "connection finished");
 }
 
 /// Drain the mailbox to the socket until it closes or a `Close` is processed.
@@ -264,4 +384,82 @@ where
     }
     // Best-effort graceful shutdown (flush + TLS close_notify).
     let _ = writer.close().await;
+}
+
+/// The (upper-cased) command of a raw line that failed to parse, or `*`:
+/// skips the tag section and the source, then takes the first word if it is
+/// a plausible command name.
+fn command_of(line: &[u8]) -> String {
+    let mut words = line
+        .split(|b| *b == b' ')
+        .filter(|w| !w.is_empty())
+        .skip_while(|w| w.first() == Some(&b'@'));
+    let first = words.next().unwrap_or_default();
+    let verb = if first.first() == Some(&b':') {
+        words.next().unwrap_or_default()
+    } else {
+        first
+    };
+    if !verb.is_empty() && verb.len() <= 32 && verb.iter().all(u8::is_ascii_alphanumeric) {
+        String::from_utf8_lossy(verb).to_ascii_uppercase()
+    } else {
+        "*".to_owned()
+    }
+}
+
+/// For a line whose command token is not a valid verb: that token, and a
+/// copy of the line with the token replaced by a stand-in verb, so the rest
+/// (tags such as `label`) parses normally. `None` if the token is not a
+/// plausible command (printable ASCII, at most 64 bytes).
+fn unknown_command_stand_in(line: &[u8]) -> Option<(String, Vec<u8>)> {
+    let mut pos = 0;
+    let skip_word = |pos: &mut usize| {
+        while line.get(*pos).is_some_and(|b| *b != b' ') {
+            *pos += 1;
+        }
+        while line.get(*pos) == Some(&b' ') {
+            *pos += 1;
+        }
+    };
+    if line.first() == Some(&b'@') {
+        skip_word(&mut pos);
+    }
+    if line.get(pos) == Some(&b':') {
+        skip_word(&mut pos);
+    }
+    let start = pos;
+    let end = line[start..]
+        .iter()
+        .position(|b| *b == b' ')
+        .map_or(line.len(), |i| start + i);
+    let token = &line[start..end];
+    if token.is_empty() || token.len() > 64 || !token.iter().all(u8::is_ascii_graphic) {
+        return None;
+    }
+    let mut stand_in = Vec::with_capacity(line.len());
+    stand_in.extend_from_slice(&line[..start]);
+    stand_in.extend_from_slice(b"UNKNOWN");
+    stand_in.extend_from_slice(&line[end..]);
+    Some((String::from_utf8_lossy(token).into_owned(), stand_in))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod command_of_tests {
+    use super::command_of;
+
+    #[test]
+    fn finds_the_command_of_a_raw_line() {
+        assert_eq!(command_of(b"PRIVMSG bar hi\xaa"), "PRIVMSG");
+        assert_eq!(command_of(b"@a=b :n!u@h privmsg #c :x"), "PRIVMSG");
+        assert_eq!(command_of(b"\xff\xfe"), "*");
+    }
+
+    #[test]
+    fn unknown_command_tokens_get_a_stand_in() {
+        let (verb, line) = super::unknown_command_stand_in(b"@label=x NON_EXISTENT a b").unwrap();
+        assert_eq!(verb, "NON_EXISTENT");
+        assert_eq!(line, b"@label=x UNKNOWN a b");
+        assert!(super::unknown_command_stand_in(b"@label=x").is_none());
+    }
 }

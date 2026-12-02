@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
 
 # Cancel superseded runs on the same ref.
@@ -39,6 +39,131 @@ jobs:
 
       - name: Test
         run: cargo test --workspace --all-features
+
+  # `rust-version` in Cargo.toml is a promise; this job keeps it honest. It
+  # reads the version from the manifest so the two can never disagree.
+  msrv:
+    name: MSRV
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Read rust-version from Cargo.toml
+        id: msrv
+        run: echo "version=$(sed -n 's/^rust-version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1)" >> "$GITHUB_OUTPUT"
+
+      - name: Install the MSRV toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      # RUSTUP_TOOLCHAIN outranks rust-toolchain.toml (which pins stable).
+      - name: Check
+        env:
+          RUSTUP_TOOLCHAIN: ${{ steps.msrv.outputs.version }}
+        run: cargo check --workspace --all-targets --locked
+
+  # The example plugin is a separate crate targeting wasm32; keep it building
+  # against the documented ABI.
+  example-plugin:
+    name: example plugin (wasm32)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: examples/plugins/llm-assistant
+      - name: Build llm-assistant
+        working-directory: examples/plugins/llm-assistant
+        run: cargo build --release --target wasm32-unknown-unknown
+      - name: Inspect it with the daemon
+        run: |
+          cargo build -p ferrixd
+          mkdir -p /tmp/plugin
+          cp examples/plugins/llm-assistant/target/wasm32-unknown-unknown/release/llm_assistant.wasm /tmp/plugin/llm-assistant.wasm
+          cp examples/plugins/llm-assistant/llm-assistant.plugin.toml /tmp/plugin/
+          ./target/debug/ferrixd plugin inspect /tmp/plugin/llm-assistant.wasm
+
+  # The web client and admin dashboard (web/): strict typecheck, unit and
+  # accessibility tests, production build.
+  web:
+    name: web client
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install dependencies
+        working-directory: web
+        run: npm ci
+      - name: Typecheck
+        working-directory: web
+        run: npm run typecheck
+      - name: Unit and accessibility tests
+        working-directory: web
+        run: npm test
+      - name: Build
+        working-directory: web
+        run: npm run build
+
+  # The irctest conformance suite (progval/irctest) against a release build.
+  # Fails on failures not in ci/irctest/expected-failures.txt; see
+  # ci/irctest/README.md.
+  irctest:
+    name: irctest conformance
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: progval/irctest
+          path: irctest
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Build ferrixd
+        run: cargo build --release -p ferrixd
+      - name: Install irctest
+        working-directory: irctest
+        run: |
+          sudo apt-get install -y --no-install-recommends faketime
+          pip install -r requirements.txt
+          cp ../ci/irctest/ferrixd.py irctest/controllers/ferrixd.py
+      - name: Run irctest
+        working-directory: irctest
+        env:
+          FERRIXD_BIN: ${{ github.workspace }}/target/release/ferrixd
+        run: |
+          # ServicesLinksTestCase expects a separate services server linked
+          # as My.Little.Services; ferrixd's services are built in, so that
+          # topology does not exist.
+          pytest --controller irctest.controllers.ferrixd \
+            -m 'not implementation-specific and not deprecated' \
+            -k 'not ServicesLinksTestCase' \
+            --junitxml=irctest.xml -q -p no:cacheprovider || true
+      - name: Compare with the expected failures
+        working-directory: irctest
+        run: python3 ../ci/irctest/compare.py irctest.xml
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: irctest-report
+          path: |
+            irctest/irctest.xml
+            irctest/failures.txt
 
   supply-chain:
     name: cargo-deny

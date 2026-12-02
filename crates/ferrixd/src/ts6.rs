@@ -996,6 +996,14 @@ pub fn encode_outbound(
         }
         // Handshake-only messages never reach an established link's mailbox.
         LinkMessage::Pass { .. } | LinkMessage::Server { .. } => Vec::new(),
+        // RFC 2812 services are a ferrix-protocol extension; a TS6 peer has
+        // no equivalent frame (charybdis services link as servers).
+        LinkMessage::Service { .. }
+        | LinkMessage::ServiceQuit { .. }
+        | LinkMessage::NickHold { .. }
+        | LinkMessage::AccountSync { .. }
+        | LinkMessage::AccountDrop { .. }
+        | LinkMessage::KeySync { .. } => Vec::new(),
     }
 }
 

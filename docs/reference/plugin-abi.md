@@ -72,7 +72,9 @@ value is ignored).
 | `ferrix_on_away` | `{"nick","message"}` (`message` is `null` when the user came back) | a registered client set or cleared its away state |
 | `ferrix_on_account` | `{"nick","account"}` (`account` may be `null`) | a client logged in to or out of an account |
 | `ferrix_on_timer` | `{"tick":<n>,"now_ms":<n>}` | every `[plugins].tick_secs` seconds (see below) |
-| `ferrix_on_load` | `{"api":3,"plugin":"<name>","granted":["…"]}` | once at load time, reporting the granted capabilities |
+| `ferrix_on_load` | `{"api":4,"plugin":"<name>","granted":["…"]}` | once at load time, reporting the granted capabilities |
+| `ferrix_on_http_response` | `{"id","status","headers":{…},"body"}` or `{"id","error"}` | an `http_request` finished (ABI 4); delivered only to the plugin that asked. May act |
+| `ferrix_on_bot_message` | `{"source","account","target","channel","private","text","msgid"}` (`channel`/`account`/`msgid` may be `null`) | the plugin's bot was mentioned by name in a channel, or messaged privately (ABI 4). May act |
 
 Rules:
 
@@ -137,6 +139,47 @@ itself.
 | `set_topic` | `topic` | `(cptr, clen, tptr, tlen) -> i32` | set a channel topic, truncated to the advertised `TOPICLEN` in characters; empty text clears it |
 | `kline` | `kline` | `(mptr, mlen, rptr, rlen) -> i32` | K-Line a `nick!user@host` glob and disconnect whoever it matches |
 
+#### Network layer (ABI 4)
+
+These act on the whole link tree, so each one is **audited** — a
+`plugin.action` log event, the `ferrixd_plugin_actions_total{plugin,action}`
+counter, and a server notice to every local IRC operator — and draws on a
+separate, stricter budget of **10 per rolling minute** (in addition to the
+general one).
+
+| Import | Capability | Signature | Behavior |
+| --- | --- | --- | --- |
+| `gline` | `gline` | `(mptr, mlen, rptr, rlen) -> i32` | network-wide ban, applied like `GLINE`: local K-Line, matching users disconnected, propagated to every linked server. Recorded as set by `plugin:<name>`, so `ferrixd ctl bans purge plugin:<name>` removes everything one plugin set |
+| `connect` | `connect` | `(nptr, nlen) -> i32` | bring up the configured `[[links]]` peer `name` (like `CONNECT`) |
+| `squit` | `squit` | `(sptr, slen, rptr, rlen) -> i32` | drop a directly-linked server (like `SQUIT`) |
+
+#### Outbound HTTP (ABI 4)
+
+| Import | Capability | Signature | Behavior |
+| --- | --- | --- | --- |
+| `http_request` | `http` | `(ptr, len) -> i32` | JSON `{"method","url","headers":{…},"body"}` (method `GET`/`POST`/`PUT`/`PATCH`/`DELETE`, default `GET`). Returns a request id `> 0`; the answer arrives later through `ferrix_on_http_response`. `-1` not granted, `-2` malformed or host not allow-listed, `-3` too many in flight or budget spent |
+
+The URL's host must be listed for the plugin in `[plugins.http]`. The
+server performs the request off the hot path with a 30 s timeout, a 256 KiB
+response cap and at most **4** requests in flight per plugin; `Host`,
+`Content-Length`, `Connection` and `Transfer-Encoding` cannot be set by the
+plugin, and header values may not contain line breaks. `https://` is
+verified against Mozilla's root store.
+
+#### Bot pseudo-client (ABI 4)
+
+With the `bot` grant and a `[plugins.bots.<plugin>]` entry, the server runs
+a pseudo-client for the plugin: a real session (bot-mode `+B`, joined to the
+configured channels) whose commands go through the ordinary dispatcher —
+so channel modes, bans, flood rules and other plugins' policies apply to it
+like to any user.
+
+| Import | Capability | Signature | Behavior |
+| --- | --- | --- | --- |
+| `bot_join` | `bot` | `(cptr, clen) -> i32` | join a channel |
+| `bot_part` | `bot` | `(cptr, clen, rptr, rlen) -> i32` | leave a channel |
+| `bot_say` | `bot` | `(ptr, len) -> i32` | JSON `{"target","text","reply_to","notice"}`: send a message (or notice). `reply_to` is a `msgid` and becomes a thread reply (`+reply`, plus `+draft/reply` for older clients). Text may contain line breaks; it is split into lines of ≤ 400 bytes, at most 8 per call (longer answers end in `[…]`), up to 4000 bytes in total |
+
 Action budget: at most **4** actions per hook call and **120** per rolling
 minute per plugin. Server-originated output does **not** re-enter the
 plugin hooks, so a plugin cannot feed itself an event loop.
@@ -192,6 +235,60 @@ greeter = ["send_notice"]
 The table is read once at load time. It is configuration, not state: a
 plugin cannot write to it (that is what the key-value store is for).
 
+A value of the form `"$env:NAME"` is replaced by the server's environment
+variable `NAME` at load time, so secrets such as API keys stay out of the
+config file:
+
+```toml
+[plugins.config.llm-assistant]
+api_key = "$env:OPENAI_API_KEY"
+```
+
+## Manifests (ABI 4)
+
+A plugin may describe itself with a TOML manifest — either a **sidecar**
+file next to the module (`modbot.wasm` → `modbot.plugin.toml`) or embedded
+in the module as a custom section named **`ferrix.manifest`**. The sidecar
+wins if both exist; a bare `.wasm` with neither loads exactly as before.
+
+```toml
+name = "modbot"
+version = "1.2.0"
+abi = 4                                # the ABI it was written against
+description = "Kicks flooders"
+capabilities = ["send_notice", "kick"] # what it needs
+sha256 = "…"                           # optional, sidecar only: pin the module bytes
+
+[config]                               # defaults under [plugins.config.<name>]
+threshold = "5"
+```
+
+At load the host:
+
+- refuses a manifest that needs a **newer ABI**, whose `sha256` does **not
+  match** the module, or that names an **unknown capability** (an embedded
+  manifest cannot carry `sha256`: the checksum would have to cover itself);
+- compares `capabilities` with `[plugins.grants]` and, when something is
+  missing, **refuses** the plugin with a precise log line
+  (`plugin.refused`) — or, with `[plugins] on_missing_grants = "degrade"`,
+  loads it with the granted subset;
+- warns when the module imports host functions whose capabilities the
+  manifest does not request;
+- merges `[config]` under the operator's settings (the operator wins).
+
+`ferrixd plugin inspect <file.wasm>` prints the manifest, the module's
+hooks and host imports and the capabilities those imports need, without
+loading it into a server.
+
+## Grant revocation
+
+Grants are re-read on **`REHASH`** and applied to the *running* plugins: a
+capability removed from `[plugins.grants]` stops working immediately, and
+each revocation is logged (`plugin.revoked`) and announced to operators.
+`ferrixd ctl plugin revoke <plugin> <capability>` revokes one grant on the
+spot (until the next REHASH re-reads the file); `ferrixd ctl plugins` lists
+every plugin with its live grants and counters.
+
 ## Call sequence
 
 For each event, per plugin, the host:
@@ -218,6 +315,6 @@ Payloads are never null-terminated; always use the `len` you're given.
 - New capabilities arrive as new names in `[plugins.grants]`; an
   unrecognised name is logged and ignored, never granted.
 - The `api` field in the `ferrix_on_load` payload identifies the ABI
-  level (currently `3`). Every ABI 1 and 2 plugin loads and runs unchanged:
-  the v3 hooks are optional exports and the v3 host functions optional
-  imports.
+  level (currently `4`). Every ABI 1–3 plugin loads and runs unchanged:
+  the newer hooks are optional exports, the newer host functions optional
+  imports, and a manifest is optional.

@@ -2,7 +2,7 @@
 
 ## Channel modes
 
-Advertised as `CHANMODES=beI,k,l,imnst` (list, param-when-set-and-unset,
+Advertised as `CHANMODES=beI,k,l,aimnpqst` (list, param-when-set-and-unset,
 param-when-set, flags). Up to **6** mode changes per `MODE` command
 (`MODES=6`).
 
@@ -18,12 +18,29 @@ param-when-set, flags). Up to **6** mode changes per `MODE` command
 | Mode | Default | Meaning |
 | --- | --- | --- |
 | `i` | off | invite-only; join requires `INVITE` or matching `+I` |
+| `a` | off | anonymous (RFC 2811) — **`&` channels only**; other members see every message, typing notice, reaction, redaction, join, part, kick, topic and mode change as from `anonymous!anonymous@anonymous.` (nicks in `+o`/`+v` are masked too, and no invite-notify is sent), and `NAMES`/`WHO` show only yourself. The nick `anonymous` is reserved |
 | `m` | off | moderated; only `+o`/`+v` may speak |
 | `n` | **on** | no external messages (must be a member to send) |
+| `p` | off | private (RFC 2811) — listed in `LIST` but with its topic withheld from non-members; hidden from non-members' `WHOIS`/`NAMES`/`WHO`; `NAMES` symbol `*` |
+| `q` | off | quiet (RFC 2811) — members are not told about each other's `JOIN`/`PART`/`QUIT`/`NICK`/`KICK`, and `NAMES`/`WHO` show only yourself. **IRC operators only** (the RFC reserves it for servers) |
 | `s` | off | secret; hidden from `LIST` for non-members |
 | `t` | **on** | topic changes restricted to channel operators |
 
-New channels start `+nt`.
+New channels start `+nt`; modeless (`+`) channels are fixed at `+t`.
+
+### Channel types (`CHANTYPES`)
+
+Which prefixes a server accepts is `server.chantypes` (default `#&`):
+
+| Prefix | Kind | Behaviour |
+| --- | --- | --- |
+| `#` | network | propagated to every linked server |
+| `&` | server-local | never crosses an S2S link — not in bursts, not relayed, and a peer's frame naming one is dropped. Two servers may each have their own `&ops` |
+| `+` | modeless | no channel operators (the creator is not opped) and no mode changes (`ERR_NOCHANMODES` 477); only the implicit `+t`, so the topic cannot be changed. Opt-in: add `+` to `chantypes` |
+
+RFC 2811 *safe* channels (`!`, with `+r` reop and the `O` creator status)
+are not implemented: they exist to survive netsplits that ferrixd's
+TS-based netjoin already resolves.
 
 ### Parameter modes
 
@@ -68,8 +85,8 @@ What ferrixd advertises at registration, and what each token promises:
 | --- | --- | --- |
 | `NETWORK` | from config | network name |
 | `CASEMAPPING` | `ascii` \| `rfc1459` | how nicks/channels case-fold |
-| `CHANTYPES` | `#` | only `#` channels exist |
-| `CHANMODES` | `beI,k,l,imnst` | mode classes as above |
+| `CHANTYPES` | `server.chantypes` (default `#&`) | accepted channel prefixes — see [Channel types](#channel-types-chantypes) |
+| `CHANMODES` | `beI,k,l,aimnpqst` | mode classes as above |
 | `PREFIX` | `(ov)@+` | member modes and their prefixes |
 | `MODES` | `6` | max mode changes per `MODE` |
 | `EXCEPTS` | `e` | ban exceptions supported |
@@ -81,7 +98,7 @@ What ferrixd advertises at registration, and what each token promises:
 | `TOPICLEN` | `390` | advertised topic length |
 | `KICKLEN` | `300` | advertised kick-reason length |
 | `AWAYLEN` | `200` | advertised away-reason length |
-| `CHANLIMIT` | `#:<max_channels>` | per-client channel cap (config) |
+| `CHANLIMIT` | `<chantypes>:<max_channels>` | per-client channel cap (config) |
 | `MAXCHANNELS` | `<max_channels>` | legacy spelling of the same |
 | `TARGMAX` | `PRIVMSG:1,NOTICE:1` | one target per message command |
 | `MONITOR` | `100` | MONITOR list capacity |

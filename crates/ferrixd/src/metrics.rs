@@ -76,6 +76,23 @@ pub struct CommandMetrics {
 }
 
 impl CommandMetrics {
+    /// Per-command totals for dashboards: `(command, count, mean µs)`,
+    /// busiest first.
+    #[must_use]
+    pub fn summary(&self) -> Vec<(&'static str, u64, u64)> {
+        let mut rows: Vec<(&'static str, u64, u64)> = self
+            .per_command
+            .iter()
+            .map(|e| {
+                let count = e.count.load(Ordering::Relaxed);
+                let sum = e.sum_us.load(Ordering::Relaxed);
+                (*e.key(), count, sum.checked_div(count).unwrap_or(0))
+            })
+            .collect();
+        rows.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        rows
+    }
+
     /// Record that handling `command` took `micros` microseconds.
     pub fn observe(&self, command: &'static str, micros: u64) {
         // The common (warm) path is a shard read lock; only the first sighting
@@ -84,6 +101,83 @@ impl CommandMetrics {
             histogram.observe(micros);
         } else {
             self.per_command.entry(command).or_default().observe(micros);
+        }
+    }
+}
+
+/// Counters with one label, e.g. `ferrixd_dnsbl_hits_total{zone="…"}`.
+///
+/// Callers must only pass label values from a bounded, operator-controlled set
+/// (configured DNSBL zones, loaded plugin names, …) — never client input — so
+/// the series count stays bounded.
+#[derive(Debug, Default)]
+pub struct LabelledCounters {
+    /// `(metric, label value)` → count.
+    values: DashMap<(&'static str, String), AtomicU64>,
+    /// `metric` → `(help, label name)`.
+    meta: DashMap<&'static str, (&'static str, &'static str)>,
+}
+
+impl LabelledCounters {
+    /// Add `by` to `metric{label=value}`.
+    pub fn add(
+        &self,
+        metric: &'static str,
+        help: &'static str,
+        label: &'static str,
+        value: &str,
+        by: u64,
+    ) {
+        if !self.meta.contains_key(metric) {
+            self.meta.insert(metric, (help, label));
+        }
+        if let Some(counter) = self.values.get(&(metric, value.to_owned())) {
+            counter.fetch_add(by, Ordering::Relaxed);
+            return;
+        }
+        self.values
+            .entry((metric, value.to_owned()))
+            .or_default()
+            .fetch_add(by, Ordering::Relaxed);
+    }
+
+    /// Increment `metric{label=value}` by one.
+    pub fn incr(&self, metric: &'static str, help: &'static str, label: &'static str, value: &str) {
+        self.add(metric, help, label, value, 1);
+    }
+
+    /// Current value of `metric{label=value}` (tests, dashboards).
+    #[must_use]
+    pub fn get(&self, metric: &'static str, value: &str) -> u64 {
+        self.values
+            .get(&(metric, value.to_owned()))
+            .map_or(0, |c| c.load(Ordering::Relaxed))
+    }
+
+    fn render(&self, out: &mut String) {
+        let mut metrics: Vec<(&'static str, &'static str, &'static str)> = self
+            .meta
+            .iter()
+            .map(|r| (*r.key(), r.value().0, r.value().1))
+            .collect();
+        metrics.sort_unstable();
+        for (metric, help, label) in metrics {
+            let _ = writeln!(out, "# HELP ferrixd_{metric} {help}");
+            let _ = writeln!(out, "# TYPE ferrixd_{metric} counter");
+            let mut series: Vec<(String, u64)> = self
+                .values
+                .iter()
+                .filter(|r| r.key().0 == metric)
+                .map(|r| (r.key().1.clone(), r.value().load(Ordering::Relaxed)))
+                .collect();
+            series.sort_unstable();
+            for (value, count) in series {
+                let _ = writeln!(
+                    out,
+                    "ferrixd_{metric}{{{label}=\"{}\"}} {count}",
+                    escape_label(&value)
+                );
+            }
         }
     }
 }
@@ -105,6 +199,12 @@ pub struct Metrics {
     pub registration_timeouts_total: AtomicU64,
     /// Per-command handler-latency histograms.
     pub commands: CommandMetrics,
+    /// `notAfter` of the served TLS certificate (Unix seconds; 0 = unknown).
+    pub tls_cert_not_after: AtomicU64,
+    /// Actions applied on behalf of plugins, by (plugin, action).
+    pub plugin_actions: DashMap<(String, &'static str), AtomicU64>,
+    /// Single-label counter families (DNSBL per zone, plugin actions, …).
+    pub labelled: LabelledCounters,
 }
 
 impl Metrics {
@@ -175,8 +275,39 @@ pub fn render(server: &Server) -> String {
         server.channel_count() as u64,
     );
 
+    let not_after = load(&m.tls_cert_not_after);
+    if not_after > 0 {
+        let _ = writeln!(
+            out,
+            "# HELP ferrixd_tls_cert_not_after_seconds Expiry of the served TLS certificate (Unix time)"
+        );
+        let _ = writeln!(out, "# TYPE ferrixd_tls_cert_not_after_seconds gauge");
+        let _ = writeln!(out, "ferrixd_tls_cert_not_after_seconds {not_after}");
+    }
+
     render_command_histogram(&mut out, &m.commands);
     render_plugin_stats(&mut out, server);
+    m.labelled.render(&mut out);
+    let mut actions: Vec<((String, &'static str), u64)> = m
+        .plugin_actions
+        .iter()
+        .map(|r| (r.key().clone(), r.value().load(Ordering::Relaxed)))
+        .collect();
+    if !actions.is_empty() {
+        actions.sort();
+        let _ = writeln!(
+            out,
+            "# HELP ferrixd_plugin_actions_total Actions applied on behalf of plugins"
+        );
+        let _ = writeln!(out, "# TYPE ferrixd_plugin_actions_total counter");
+        for ((plugin, action), count) in actions {
+            let _ = writeln!(
+                out,
+                "ferrixd_plugin_actions_total{{plugin=\"{}\",action=\"{action}\"}} {count}",
+                escape_label(&plugin)
+            );
+        }
+    }
     out
 }
 
@@ -332,10 +463,12 @@ mod tests {
             name: "t".into(),
             sid: "42T".into(),
             network: "n".into(),
+            description: "test server".into(),
             icon: None,
             version: "v".into(),
             created: "c".into(),
             casemapping: CaseMapping::Ascii,
+            chantypes: "#&+".to_owned(),
             motd: Vec::new(),
             history_len: 10,
             history_max_targets: 1000,

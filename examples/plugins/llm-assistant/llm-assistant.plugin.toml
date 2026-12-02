@@ -1,0 +1,12 @@
+# Sidecar manifest: copy next to llm-assistant.wasm in [plugins].dir.
+name = "llm-assistant"
+version = "0.1.0"
+abi = 4
+description = "Answers mentions and private messages through an OpenAI-compatible chat API"
+capabilities = ["bot", "http"]
+
+[config]
+endpoint = "https://api.openai.com/v1/chat/completions"
+system_prompt = "You are a concise, friendly assistant in an IRC channel. Answer in at most four short lines of plain text."
+max_tokens = "300"
+cooldown_secs = "10"

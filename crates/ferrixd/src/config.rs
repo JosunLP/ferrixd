@@ -48,6 +48,86 @@ pub struct Config {
     /// real host and IP). Empty (the default) disables the `WEBIRC` command.
     #[serde(default)]
     pub webirc: Vec<WebircConfig>,
+    /// RFC 2812 services allowed to register with `SERVICE`. Empty (the
+    /// default) refuses every `SERVICE` registration.
+    #[serde(default)]
+    pub services: Vec<ServiceConfig>,
+    /// Self-registration (`REGISTER`) policy: e-mail verification and rate
+    /// limits.
+    #[serde(default)]
+    pub account_registration: RegistrationConfig,
+    /// DNS blocklist checks at connect time.
+    #[serde(default)]
+    pub dnsbl: DnsblConfig,
+    /// The built-in HTTP(S) server (file uploads, web client).
+    #[serde(default)]
+    pub web: Option<WebConfig>,
+    /// The admin dashboard and HTTP API.
+    #[serde(default)]
+    pub admin: Option<AdminConfig>,
+    /// File uploads (`soju.im/FILEHOST`), served by `[web]`.
+    #[serde(default)]
+    pub filehost: FilehostConfig,
+    /// 1:1 call signalling (`ferrix.chat/calls`).
+    #[serde(default)]
+    pub calls: CallsConfig,
+    /// End-to-end encryption key directory (`ferrix.chat/e2ee`).
+    #[serde(default)]
+    pub e2ee: E2eeConfig,
+    /// Multiclient, always-on sessions and channel rejoin per account.
+    #[serde(default)]
+    pub multiclient: MulticlientConfig,
+    /// Local administration endpoint for `ferrixd ctl`.
+    #[serde(default)]
+    pub control: Option<ControlConfig>,
+    /// Nick protection: hold delay and account nick reservation.
+    #[serde(default)]
+    pub nicks: NickConfig,
+    /// Log output settings. The `--log` / `--log-format` flags override these.
+    #[serde(default)]
+    pub logging: LoggingConfig,
+}
+
+/// Log output settings (`[logging]`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoggingConfig {
+    /// Output format. Unset falls back to `--log-format`, then `full`.
+    #[serde(default)]
+    pub format: Option<LogFormat>,
+    /// A tracing filter (`info`, `ferrixd=debug,info`, …). Unset falls back to
+    /// `--log`, then `RUST_LOG`, then `info`.
+    #[serde(default)]
+    pub filter: Option<String>,
+}
+
+/// How log records are rendered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    /// One line per event with fields (the default).
+    Full,
+    /// Denser single-line output.
+    Compact,
+    /// Multi-line, human-friendly output.
+    Pretty,
+    /// One JSON object per line, for log pipelines (Loki, Elasticsearch,
+    /// Vector, CloudWatch). Event fields are flattened into the top level;
+    /// key events carry a stable `event` field (see the observability guide).
+    Json,
+}
+
+impl LogFormat {
+    /// The lowercase name, as accepted by `--log-format` and `[logging]`.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Compact => "compact",
+            Self::Pretty => "pretty",
+            Self::Json => "json",
+        }
+    }
 }
 
 /// A trusted WEBIRC gateway (IRCv3 `WEBIRC`). A gateway authenticates with a
@@ -63,6 +143,645 @@ pub struct WebircConfig {
     pub password: String,
     /// Source-address globs (e.g. `127.0.0.1`, `10.0.0.*`) the gateway is
     /// allowed to connect from. A WEBIRC from any other address is refused.
+    pub hosts: Vec<String>,
+}
+
+/// Self-registration policy (`[account_registration]`), see
+/// [`crate::verify`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistrationConfig {
+    /// How a new account proves its e-mail address. `none` (the default)
+    /// creates accounts immediately, as before.
+    #[serde(default)]
+    pub verification: VerificationMode,
+    /// Seconds a verification code stays valid; an account that is still
+    /// unverified then is deleted.
+    #[serde(default = "default_code_ttl")]
+    pub code_ttl_secs: u64,
+    /// Length of the generated verification code (6–32 characters).
+    #[serde(default = "default_code_length")]
+    pub code_length: usize,
+    /// Optional link included in the message, with `{account}`, `{code}` and
+    /// `{network}` substituted (URL-encoded).
+    #[serde(default)]
+    pub verify_url: Option<String>,
+    /// Subject line of the verification mail (`{network}` substituted).
+    #[serde(default = "default_verify_subject")]
+    pub subject: String,
+    /// Registrations allowed per source IP per hour; `0` disables the limit.
+    #[serde(default = "default_registrations_per_ip")]
+    pub max_per_ip_per_hour: u32,
+    /// Allow `REGISTER` before connection registration completes (advertised
+    /// as the `before-connect` key of `draft/account-registration`).
+    #[serde(default = "default_true")]
+    pub before_connect: bool,
+    /// SMTP delivery settings (`verification = "smtp"`).
+    #[serde(default)]
+    pub smtp: Option<SmtpConfig>,
+    /// External delivery command (`verification = "command"`): argv, run
+    /// with `FERRIXD_ACCOUNT`, `FERRIXD_EMAIL`, `FERRIXD_CODE`,
+    /// `FERRIXD_NETWORK` and `FERRIXD_VERIFY_URL` in its environment.
+    #[serde(default)]
+    pub command: Vec<String>,
+}
+
+impl Default for RegistrationConfig {
+    fn default() -> Self {
+        Self {
+            verification: VerificationMode::None,
+            code_ttl_secs: default_code_ttl(),
+            code_length: default_code_length(),
+            verify_url: None,
+            subject: default_verify_subject(),
+            max_per_ip_per_hour: default_registrations_per_ip(),
+            before_connect: true,
+            smtp: None,
+            command: Vec::new(),
+        }
+    }
+}
+
+/// How a registration's e-mail address is verified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VerificationMode {
+    /// No verification: `REGISTER` creates a usable account at once.
+    #[default]
+    None,
+    /// Send the code by e-mail through an SMTP relay.
+    Smtp,
+    /// Hand the code to an external program (mailer, webhook, SMS gateway).
+    Command,
+}
+
+/// An SMTP relay (`[account_registration.smtp]`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SmtpConfig {
+    /// Relay host name (also the TLS server name).
+    pub host: String,
+    /// Relay port.
+    #[serde(default = "default_smtp_port")]
+    pub port: u16,
+    /// Transport security: `starttls` (default), `tls` (implicit, port 465)
+    /// or `none` (only for a relay on localhost).
+    #[serde(default)]
+    pub security: SmtpSecurity,
+    /// Login name for `AUTH PLAIN`, if the relay requires it.
+    #[serde(default)]
+    pub username: Option<String>,
+    /// Name of the environment variable holding the SMTP password — the
+    /// secret itself never sits in the config file.
+    #[serde(default)]
+    pub password_env: Option<String>,
+    /// Envelope and header sender address.
+    pub from: String,
+    /// Overall timeout for one delivery, in seconds.
+    #[serde(default = "default_smtp_timeout")]
+    pub timeout_secs: u64,
+}
+
+/// SMTP transport security.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SmtpSecurity {
+    /// Plain connection upgraded with `STARTTLS` (required to succeed).
+    #[default]
+    Starttls,
+    /// TLS from the first byte.
+    Tls,
+    /// No TLS at all.
+    None,
+}
+
+fn default_code_ttl() -> u64 {
+    86_400
+}
+fn default_code_length() -> usize {
+    8
+}
+fn default_verify_subject() -> String {
+    "Your {network} verification code".to_owned()
+}
+fn default_registrations_per_ip() -> u32 {
+    5
+}
+fn default_smtp_port() -> u16 {
+    587
+}
+fn default_smtp_timeout() -> u64 {
+    20
+}
+
+/// DNS blocklist settings (`[dnsbl]`), see [`crate::dnsbl`]. No lists (the
+/// default) disables the checks.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsblConfig {
+    /// Seconds a lookup result (listed or not) is cached per address.
+    #[serde(default = "default_dnsbl_cache_ttl")]
+    pub cache_ttl_secs: u64,
+    /// Maximum cached addresses; when full, expired entries are purged and
+    /// new results are not cached.
+    #[serde(default = "default_dnsbl_cache_entries")]
+    pub max_cache_entries: usize,
+    /// Maximum connections being checked at once. Beyond it a connection is
+    /// admitted unchecked (fail open) rather than queued behind DNS.
+    #[serde(default = "default_dnsbl_inflight")]
+    pub max_inflight: usize,
+    /// The blocklists to query.
+    #[serde(default)]
+    pub lists: Vec<DnsblList>,
+}
+
+impl Default for DnsblConfig {
+    fn default() -> Self {
+        Self {
+            cache_ttl_secs: default_dnsbl_cache_ttl(),
+            max_cache_entries: default_dnsbl_cache_entries(),
+            max_inflight: default_dnsbl_inflight(),
+            lists: Vec::new(),
+        }
+    }
+}
+
+/// One DNS blocklist (`[[dnsbl.lists]]`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsblList {
+    /// The blocklist zone, e.g. `dnsbl.dronebl.org`.
+    pub zone: String,
+    /// Which `127.0.0.<code>` answers count as listed. Empty = any.
+    #[serde(default)]
+    pub codes: Vec<u8>,
+    /// What a listing does.
+    #[serde(default)]
+    pub action: DnsblAction,
+    /// For `action = "ban"`: seconds the address stays refused without
+    /// further lookups.
+    #[serde(default = "default_dnsbl_ban_secs")]
+    pub ban_secs: u64,
+    /// Reason shown to refused clients; `{zone}` and `{ip}` are substituted.
+    #[serde(default = "default_dnsbl_reason")]
+    pub reason: String,
+    /// Per-lookup timeout in milliseconds; a slow list counts as "not listed".
+    #[serde(default = "default_dnsbl_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+/// What a DNSBL hit does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DnsblAction {
+    /// Refuse the connection.
+    #[default]
+    Reject,
+    /// Admit the client but mark it (operators see the zone in `WHOIS`).
+    Mark,
+    /// Refuse, and keep refusing the address for `ban_secs` without lookups.
+    Ban,
+}
+
+fn default_dnsbl_cache_ttl() -> u64 {
+    3600
+}
+fn default_dnsbl_cache_entries() -> usize {
+    65_536
+}
+fn default_dnsbl_inflight() -> usize {
+    256
+}
+fn default_dnsbl_ban_secs() -> u64 {
+    86_400
+}
+fn default_dnsbl_reason() -> String {
+    "Your address is listed in {zone}".to_owned()
+}
+fn default_dnsbl_timeout_ms() -> u64 {
+    1500
+}
+
+/// The built-in HTTP(S) server (`[web]`), see [`crate::web`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebConfig {
+    /// Address to listen on.
+    pub bind: SocketAddr,
+    /// Serve HTTPS with the `[tls]` certificate (default). Plain HTTP is
+    /// only allowed on loopback, behind a TLS-terminating reverse proxy.
+    #[serde(default = "default_true_cfg")]
+    pub tls: bool,
+    /// The externally visible base URL (`https://chat.example.org`), used
+    /// for upload links and `FILEHOST`. Defaults to `https://<server name>:<port>`.
+    #[serde(default)]
+    pub public_url: Option<String>,
+    /// Accept IRC over WebSocket at `/irc` on this port.
+    #[serde(default = "default_true_cfg")]
+    pub irc: bool,
+    /// Serve the first-party web client from `root`.
+    #[serde(default)]
+    pub client: bool,
+    /// Directory holding the built web client (and admin dashboard).
+    #[serde(default = "default_web_root")]
+    pub root: String,
+}
+
+fn default_web_root() -> String {
+    "/usr/share/ferrixd/web".to_owned()
+}
+
+/// The admin dashboard and its HTTP API (`[admin]`), see [`crate::admin`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminConfig {
+    /// Address to listen on; must be loopback unless `tls` is on.
+    pub bind: SocketAddr,
+    /// Serve HTTPS with the `[tls]` certificate.
+    #[serde(default)]
+    pub tls: bool,
+    /// Directory holding the built dashboard (`admin.html`); defaults to
+    /// `[web] root`, else `/usr/share/ferrixd/web`.
+    #[serde(default)]
+    pub root: Option<String>,
+    /// Session lifetime.
+    #[serde(default = "default_admin_session")]
+    pub session_secs: u64,
+    /// JSON file persisting settings changed at runtime (survive restarts
+    /// and REHASH); without it changes last until the next restart.
+    #[serde(default)]
+    pub overrides: Option<String>,
+}
+
+fn default_admin_session() -> u64 {
+    8 * 3600
+}
+
+impl WebConfig {
+    /// The base URL clients reach this server at, without a trailing slash.
+    #[must_use]
+    pub fn base_url(&self, server_name: &str) -> String {
+        match &self.public_url {
+            Some(url) => url.trim_end_matches('/').to_owned(),
+            None => {
+                let scheme = if self.tls { "https" } else { "http" };
+                format!("{scheme}://{server_name}:{}", self.bind.port())
+            }
+        }
+    }
+}
+
+/// File uploads (`[filehost]`), see [`crate::filehost`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FilehostConfig {
+    /// Accept uploads and advertise `soju.im/FILEHOST` (needs `[web]`).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Largest accepted upload.
+    #[serde(default = "default_upload_max")]
+    pub max_bytes: usize,
+    /// Accepted MIME types; `type/*` wildcards allowed.
+    #[serde(default = "default_upload_types")]
+    pub allowed_types: Vec<String>,
+    /// Total bytes one account may keep stored (0 = unlimited).
+    #[serde(default = "default_upload_quota")]
+    pub quota_bytes: u64,
+    /// Uploads one account may make per hour.
+    #[serde(default = "default_uploads_per_hour")]
+    pub uploads_per_hour: u32,
+    /// Delete uploads after this many days (0 = keep forever).
+    #[serde(default = "default_retention_days")]
+    pub retention_days: u64,
+    /// Longest accepted Ogg/Opus voice message, in seconds (0 = no limit).
+    #[serde(default = "default_voice_max")]
+    pub voice_max_secs: u64,
+    /// SQLite file indexing the uploads (owner, name, type, size, time).
+    /// Defaults to `index.db` inside a local storage directory; required
+    /// for S3 storage.
+    #[serde(default)]
+    pub index: Option<String>,
+    /// Where the files are kept.
+    #[serde(default)]
+    pub storage: StorageConfig,
+}
+
+impl Default for FilehostConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_bytes: default_upload_max(),
+            allowed_types: default_upload_types(),
+            quota_bytes: default_upload_quota(),
+            uploads_per_hour: default_uploads_per_hour(),
+            retention_days: default_retention_days(),
+            voice_max_secs: default_voice_max(),
+            index: None,
+            storage: StorageConfig::default(),
+        }
+    }
+}
+
+/// Upload storage backend (`[filehost.storage]`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+pub enum StorageConfig {
+    /// A local directory.
+    Local {
+        /// The directory (created if missing).
+        path: String,
+    },
+    /// An S3-compatible object store (AWS S3, MinIO, Garage, R2, …).
+    S3 {
+        /// Endpoint URL, e.g. `https://s3.eu-central-1.amazonaws.com`.
+        endpoint: String,
+        /// Signing region (`us-east-1` for most non-AWS stores).
+        region: String,
+        /// Bucket name.
+        bucket: String,
+        /// Environment variable holding the access key id.
+        access_key_env: String,
+        /// Environment variable holding the secret access key.
+        secret_key_env: String,
+        /// Address the bucket as `<endpoint>/<bucket>` (default, works
+        /// everywhere) instead of `<bucket>.<endpoint host>`.
+        #[serde(default = "default_true_cfg")]
+        path_style: bool,
+        /// Object key prefix.
+        #[serde(default)]
+        prefix: String,
+    },
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self::Local {
+            path: "/var/lib/ferrixd/uploads".to_owned(),
+        }
+    }
+}
+
+fn default_upload_max() -> usize {
+    25 * 1024 * 1024
+}
+fn default_upload_types() -> Vec<String> {
+    [
+        "image/png",
+        "image/jpeg",
+        "image/gif",
+        "image/webp",
+        "image/avif",
+        "audio/ogg",
+        "audio/opus",
+        "audio/mpeg",
+        "audio/webm",
+        "audio/mp4",
+        "video/mp4",
+        "video/webm",
+        "application/pdf",
+        "text/plain",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect()
+}
+fn default_upload_quota() -> u64 {
+    500 * 1024 * 1024
+}
+fn default_uploads_per_hour() -> u32 {
+    60
+}
+fn default_retention_days() -> u64 {
+    30
+}
+fn default_voice_max() -> u64 {
+    300
+}
+
+/// 1:1 call signalling (`[calls]`), see [`crate::calls`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallsConfig {
+    /// Offer the `ferrix.chat/calls` capability.
+    #[serde(default)]
+    pub enabled: bool,
+    /// STUN server URLs handed to clients (`stun:host:port`).
+    #[serde(default)]
+    pub stun_urls: Vec<String>,
+    /// TURN server URLs (`turn:host:port`, `turns:…`).
+    #[serde(default)]
+    pub turn_urls: Vec<String>,
+    /// Environment variable holding the TURN REST shared secret (coturn
+    /// `static-auth-secret`), used to mint short-lived credentials.
+    #[serde(default)]
+    pub turn_secret_env: Option<String>,
+    /// Lifetime of a minted TURN credential.
+    #[serde(default = "default_turn_ttl")]
+    pub turn_ttl_secs: u64,
+    /// Only logged-in users may place calls or get TURN credentials.
+    #[serde(default = "default_true_cfg")]
+    pub require_account: bool,
+    /// Call offers one user may send per minute.
+    #[serde(default = "default_offers_per_minute")]
+    pub offers_per_minute: u32,
+    /// The server ends a call that lasts longer than this.
+    #[serde(default = "default_max_call")]
+    pub max_duration_secs: u64,
+}
+
+impl Default for CallsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            stun_urls: Vec::new(),
+            turn_urls: Vec::new(),
+            turn_secret_env: None,
+            turn_ttl_secs: default_turn_ttl(),
+            require_account: true,
+            offers_per_minute: default_offers_per_minute(),
+            max_duration_secs: default_max_call(),
+        }
+    }
+}
+
+fn default_turn_ttl() -> u64 {
+    3600
+}
+fn default_true_cfg() -> bool {
+    true
+}
+fn default_offers_per_minute() -> u32 {
+    5
+}
+fn default_max_call() -> u64 {
+    4 * 3600
+}
+
+/// End-to-end encryption key directory (`[e2ee]`), see [`crate::e2ee`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct E2eeConfig {
+    /// Offer the experimental `ferrix.chat/e2ee` capability.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Devices one account may publish.
+    #[serde(default = "default_max_devices")]
+    pub max_devices: usize,
+    /// One-time prekeys one device may hold.
+    #[serde(default = "default_max_prekeys")]
+    pub max_prekeys: usize,
+    /// Bundle fetches one user may make per minute.
+    #[serde(default = "default_key_fetches")]
+    pub fetches_per_minute: u32,
+}
+
+impl Default for E2eeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_devices: default_max_devices(),
+            max_prekeys: default_max_prekeys(),
+            fetches_per_minute: default_key_fetches(),
+        }
+    }
+}
+
+fn default_max_devices() -> usize {
+    10
+}
+fn default_max_prekeys() -> usize {
+    100
+}
+fn default_key_fetches() -> u32 {
+    30
+}
+
+/// Several connections per account, bouncer-style (`[multiclient]`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MulticlientConfig {
+    /// Connections that log in (SASL) to an account already online here
+    /// attach to that user — same nick, same channels — instead of becoming
+    /// a second user.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Most connections one account may attach.
+    #[serde(default = "default_max_connections")]
+    pub max_connections: usize,
+    /// Keep a logged-in user present (marked away) after its last
+    /// connection drops; it resumes on the next login.
+    #[serde(default)]
+    pub always_on: bool,
+    /// Seconds an always-on user without connections stays before it quits.
+    #[serde(default = "default_always_on_expiry")]
+    pub always_on_expiry_secs: u64,
+    /// Away message set while an always-on user has no connection.
+    #[serde(default = "default_auto_away")]
+    pub auto_away_message: String,
+    /// Re-join an account's channels when it logs in again (after a quit or
+    /// restart).
+    #[serde(default)]
+    pub rejoin: bool,
+}
+
+impl Default for MulticlientConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_connections: default_max_connections(),
+            always_on: false,
+            always_on_expiry_secs: default_always_on_expiry(),
+            auto_away_message: default_auto_away(),
+            rejoin: false,
+        }
+    }
+}
+
+fn default_max_connections() -> usize {
+    4
+}
+fn default_always_on_expiry() -> u64 {
+    7 * 86_400
+}
+fn default_auto_away() -> String {
+    "Disconnected".to_owned()
+}
+
+/// The local control endpoint (`[control]`), see [`crate::control`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlConfig {
+    /// Unix domain socket path (created mode 0600). Unix only.
+    #[serde(default)]
+    pub socket: Option<PathBuf>,
+    /// Loopback TCP address — the alternative for Windows or containers.
+    /// Requires `token_env`.
+    #[serde(default)]
+    pub bind: Option<SocketAddr>,
+    /// Name of the environment variable holding the TCP endpoint's token
+    /// (every request must carry it). The socket needs none: its file
+    /// permissions are the authentication.
+    #[serde(default)]
+    pub token_env: Option<String>,
+    /// Seconds `drain` waits for clients to leave before shutting down.
+    #[serde(default = "default_shutdown_grace")]
+    pub shutdown_grace_secs: u64,
+}
+
+fn default_shutdown_grace() -> u64 {
+    30
+}
+
+/// Nick protection (`[nicks]`), see [`crate::nickhold`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NickConfig {
+    /// Seconds a nick stays unavailable (`437`) after its user left through a
+    /// netsplit or ping timeout. `0` (the default) disables the delay.
+    #[serde(default)]
+    pub delay_secs: u64,
+    /// Reserve every registered account's name as a nick for that account.
+    #[serde(default)]
+    pub reserve_account_nicks: bool,
+    /// Seconds a client using someone else's reserved nick has to log in
+    /// before it is renamed to a guest nick.
+    #[serde(default = "default_reservation_grace")]
+    pub reservation_grace_secs: u64,
+    /// Prefix of the guest nicks forced renames pick (`Guest12345`).
+    #[serde(default = "default_guest_prefix")]
+    pub guest_prefix: String,
+}
+
+impl Default for NickConfig {
+    fn default() -> Self {
+        Self {
+            delay_secs: 0,
+            reserve_account_nicks: false,
+            reservation_grace_secs: default_reservation_grace(),
+            guest_prefix: default_guest_prefix(),
+        }
+    }
+}
+
+fn default_reservation_grace() -> u64 {
+    30
+}
+
+fn default_guest_prefix() -> String {
+    "Guest".to_owned()
+}
+
+/// An authorised RFC 2812 service (`SERVICE` registration).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceConfig {
+    /// The service name it must register as.
+    pub name: String,
+    /// Password the service presents with `PASS` before `SERVICE`; compared
+    /// in constant time.
+    pub password: String,
+    /// Source-address globs the service may connect from. Empty = any.
+    #[serde(default)]
     pub hosts: Vec<String>,
 }
 
@@ -113,6 +832,21 @@ pub struct PersistenceConfig {
     /// Number of recent messages to load into memory at startup.
     #[serde(default = "default_load_limit")]
     pub load_limit: usize,
+    /// Offer server-side message search (`soju.im/search`) over the stored
+    /// history.
+    #[serde(default = "default_true")]
+    pub search: bool,
+    /// Most results one `SEARCH` returns.
+    #[serde(default = "default_search_max_results")]
+    pub search_max_results: usize,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_search_max_results() -> usize {
+    100
 }
 
 /// WebAssembly plugin host settings.
@@ -151,6 +885,47 @@ pub struct PluginsConfig {
     /// disables the tick; the hook is also skipped when no plugin exports it.
     #[serde(default)]
     pub tick_secs: u64,
+    /// What to do with a plugin whose manifest requests capabilities it was
+    /// not granted: `"refuse"` (default) or `"degrade"` (load with the
+    /// granted subset).
+    #[serde(default)]
+    pub on_missing_grants: MissingGrantsPolicy,
+    /// Hosts each plugin may reach with `ferrix.http_request` (plugin name →
+    /// host names). Needs the `http` grant as well.
+    #[serde(default)]
+    pub http: HashMap<String, Vec<String>>,
+    /// Bot pseudo-clients, plugin name → bot settings. Needs the `bot` grant.
+    #[serde(default)]
+    pub bots: HashMap<String, BotConfig>,
+}
+
+/// `[plugins] on_missing_grants`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MissingGrantsPolicy {
+    /// Do not load the plugin.
+    #[default]
+    Refuse,
+    /// Load it with the granted subset.
+    Degrade,
+}
+
+/// A plugin-owned bot pseudo-client (`[plugins.bots.<plugin>]`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BotConfig {
+    /// The bot's nick (a `_` is appended if it is taken).
+    pub nick: String,
+    /// Real name shown in WHOIS.
+    #[serde(default = "default_bot_realname")]
+    pub realname: String,
+    /// Channels joined at startup.
+    #[serde(default)]
+    pub channels: Vec<String>,
+}
+
+fn default_bot_realname() -> String {
+    "ferrixd plugin bot".to_owned()
 }
 
 fn default_plugin_fuel() -> u64 {
@@ -234,11 +1009,20 @@ pub struct ServerConfig {
     /// Advertised network name (`ISUPPORT NETWORK`).
     #[serde(default = "default_network")]
     pub network: String,
+    /// Free-text server description shown in `LINKS` and `WHOIS` and sent to
+    /// linked servers (default: the network name).
+    #[serde(default)]
+    pub description: Option<String>,
     /// Optional network icon URL (IRCv3 `draft/network-icon`), advertised as the
     /// `draft/ICON` ISUPPORT token. Should be an HTTPS URL to a (square) image;
     /// a literal `{size}` template is passed through for clients to substitute.
     #[serde(default)]
     pub icon: Option<String>,
+    /// Channel types this server accepts (RFC 2811), advertised as
+    /// `CHANTYPES`: any of `#` (network-wide), `&` (server-local, never
+    /// linked) and `+` (modeless). Default `#&`.
+    #[serde(default = "default_chantypes")]
+    pub chantypes: String,
     /// Network-wide case-folding rule for nicks/channels.
     #[serde(default)]
     pub casemapping: crate::casemap::CaseMapping,
@@ -298,6 +1082,10 @@ pub struct StsConfig {
     pub preload: bool,
 }
 
+fn default_chantypes() -> String {
+    "#&".to_owned()
+}
+
 fn default_network() -> String {
     "ferrixnet".to_owned()
 }
@@ -324,6 +1112,52 @@ pub struct TlsConfig {
     /// Subject alternative names for the generated dev certificate.
     #[serde(default = "default_dev_hostnames")]
     pub dev_hostnames: Vec<String>,
+    /// Seconds between checks of the certificate/key files for changes (a
+    /// renewal by certbot/lego, or by the built-in ACME client); a changed,
+    /// valid pair is installed without a restart, a broken one is ignored.
+    /// `0` disables the watch.
+    #[serde(default = "default_tls_reload_interval")]
+    pub reload_interval_secs: u64,
+    /// Built-in certificate management (ACME, RFC 8555). Replaces
+    /// `cert`/`key`: the certificate lives in `acme.dir`.
+    #[serde(default)]
+    pub acme: Option<AcmeConfig>,
+}
+
+/// Built-in ACME certificate management (`[tls.acme]`), see [`crate::acme`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcmeConfig {
+    /// The CA's ACME directory URL. Default: Let's Encrypt production.
+    #[serde(default = "default_acme_directory")]
+    pub directory: String,
+    /// DNS names the certificate covers (the first is its subject).
+    pub domains: Vec<String>,
+    /// Contact URLs for the ACME account, e.g. `mailto:admin@example.org`.
+    #[serde(default)]
+    pub contact: Vec<String>,
+    /// Directory for the account key, certificate and private key.
+    pub dir: PathBuf,
+    /// Where the HTTP-01 challenge responder listens. The CA connects to
+    /// port 80 of every domain, so this must be reachable as such (directly,
+    /// or forwarded).
+    pub http_bind: SocketAddr,
+    /// You must accept the CA's terms of service.
+    #[serde(default)]
+    pub accept_terms: bool,
+    /// Renew when the certificate expires in fewer than this many days.
+    #[serde(default = "default_renew_before_days")]
+    pub renew_before_days: u64,
+}
+
+fn default_tls_reload_interval() -> u64 {
+    60
+}
+fn default_acme_directory() -> String {
+    "https://acme-v02.api.letsencrypt.org/directory".to_owned()
+}
+fn default_renew_before_days() -> u64 {
+    30
 }
 
 /// Wire-length and connection-timing budgets.
@@ -437,7 +1271,9 @@ fn default_dev_hostnames() -> Vec<String> {
     vec!["localhost".to_owned()]
 }
 fn default_max_tag_bytes() -> usize {
-    Limits::IRCV3_TAG_BYTES
+    // IRCv3 message-tags: a client may send at most 4094 bytes of tag data
+    // (4096 with the leading `@` and the separating space).
+    4094
 }
 fn default_max_body_bytes() -> usize {
     Limits::RFC1459_BODY_BYTES
@@ -544,6 +1380,146 @@ impl Config {
             )));
         }
 
+        if let Some(web) = &self.web {
+            if !web.tls && !web.bind.ip().is_loopback() {
+                return Err(ConfigError::Invalid(format!(
+                    "web.bind {} without TLS must be a loopback address (put a TLS-terminating \
+                     reverse proxy in front and set web.public_url)",
+                    web.bind
+                )));
+            }
+            if let Some(url) = &web.public_url
+                && !(url.starts_with("https://") || url.starts_with("http://"))
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "web.public_url {url} must be an http(s) URL"
+                )));
+            }
+        }
+        if let Some(admin) = &self.admin
+            && !admin.tls
+            && !admin.bind.ip().is_loopback()
+        {
+            return Err(ConfigError::Invalid(format!(
+                "admin.bind {} must be a loopback address unless admin.tls = true",
+                admin.bind
+            )));
+        }
+        if self.filehost.enabled {
+            if self.web.is_none() {
+                return Err(ConfigError::Invalid(
+                    "[filehost] enabled needs a [web] listener".to_owned(),
+                ));
+            }
+            if matches!(self.filehost.storage, StorageConfig::S3 { .. })
+                && self.filehost.index.is_none()
+            {
+                return Err(ConfigError::Invalid(
+                    "[filehost] with S3 storage needs an index path".to_owned(),
+                ));
+            }
+        }
+
+        if let Some(control) = &self.control {
+            if control.socket.is_none() && control.bind.is_none() {
+                return Err(ConfigError::Invalid(
+                    "[control] needs a socket path or a loopback bind address".to_owned(),
+                ));
+            }
+            if let Some(addr) = control.bind {
+                if !addr.ip().is_loopback() {
+                    return Err(ConfigError::Invalid(format!(
+                        "control.bind {addr} must be a loopback address"
+                    )));
+                }
+                if control.token_env.is_none() {
+                    return Err(ConfigError::Invalid(
+                        "control.bind requires control.token_env (the TCP endpoint must be authenticated)"
+                            .to_owned(),
+                    ));
+                }
+            }
+            #[cfg(not(unix))]
+            if control.socket.is_some() {
+                return Err(ConfigError::Invalid(
+                    "control.socket needs Unix domain sockets; use control.bind + token_env here"
+                        .to_owned(),
+                ));
+            }
+        }
+
+        let reg = &self.account_registration;
+        if !(6..=32).contains(&reg.code_length) {
+            return Err(ConfigError::Invalid(
+                "account_registration.code_length must be between 6 and 32".to_owned(),
+            ));
+        }
+        match reg.verification {
+            VerificationMode::Smtp if reg.smtp.is_none() => {
+                return Err(ConfigError::Invalid(
+                    "account_registration.verification = \"smtp\" needs an \
+                     [account_registration.smtp] section"
+                        .to_owned(),
+                ));
+            }
+            VerificationMode::Command if reg.command.is_empty() => {
+                return Err(ConfigError::Invalid(
+                    "account_registration.verification = \"command\" needs a command".to_owned(),
+                ));
+            }
+            _ => {}
+        }
+        if let Some(smtp) = &reg.smtp
+            && !crate::verify::plausible_email(&smtp.from)
+        {
+            return Err(ConfigError::Invalid(format!(
+                "account_registration.smtp.from {:?} is not an e-mail address",
+                smtp.from
+            )));
+        }
+
+        for list in &self.dnsbl.lists {
+            if list.zone.trim_end_matches('.').is_empty() || list.zone.contains(' ') {
+                return Err(ConfigError::Invalid(format!(
+                    "dnsbl zone {:?} is not a valid DNS zone",
+                    list.zone
+                )));
+            }
+            if list.timeout_ms == 0 || list.timeout_ms > 30_000 {
+                return Err(ConfigError::Invalid(format!(
+                    "dnsbl zone {}: timeout_ms must be between 1 and 30000",
+                    list.zone
+                )));
+            }
+        }
+
+        // Guest nicks are `<prefix><5 digits>`; the prefix must leave a valid
+        // nick.
+        if !crate::casemap::is_valid_nick(&format!("{}12345", self.nicks.guest_prefix)) {
+            return Err(ConfigError::Invalid(format!(
+                "nicks.guest_prefix {:?} does not form a valid nick",
+                self.nicks.guest_prefix
+            )));
+        }
+
+        // CHANTYPES: a non-empty set of supported prefixes, each once.
+        let types = &self.server.chantypes;
+        let mut seen = String::new();
+        for c in types.chars() {
+            if !crate::casemap::SUPPORTED_CHANTYPES.contains(c) || seen.contains(c) {
+                return Err(ConfigError::Invalid(format!(
+                    "server.chantypes {types:?} must be a non-repeating subset of \"{}\"",
+                    crate::casemap::SUPPORTED_CHANTYPES
+                )));
+            }
+            seen.push(c);
+        }
+        if seen.is_empty() {
+            return Err(ConfigError::Invalid(
+                "server.chantypes must name at least one channel type".to_owned(),
+            ));
+        }
+
         // TLS must have a way to obtain a certificate.
         let has_files = self.tls.cert.is_some() && self.tls.key.is_some();
         let half_files = self.tls.cert.is_some() ^ self.tls.key.is_some();
@@ -552,9 +1528,33 @@ impl Config {
                 "tls.cert and tls.key must be set together".to_owned(),
             ));
         }
-        if !has_files && !self.tls.self_signed_dev {
+        if let Some(acme) = &self.tls.acme {
+            if has_files {
+                return Err(ConfigError::Invalid(
+                    "tls.acme manages the certificate itself; remove tls.cert/tls.key".to_owned(),
+                ));
+            }
+            if !acme.accept_terms {
+                return Err(ConfigError::Invalid(
+                    "tls.acme.accept_terms must be true: the CA requires agreement to its terms of service"
+                        .to_owned(),
+                ));
+            }
+            if acme.domains.is_empty()
+                || acme
+                    .domains
+                    .iter()
+                    .any(|d| d.is_empty() || d.contains(['/', ' ', '*']))
+            {
+                return Err(ConfigError::Invalid(
+                    "tls.acme.domains must list plain DNS names (no wildcards: HTTP-01 cannot validate them)"
+                        .to_owned(),
+                ));
+            }
+        }
+        if !has_files && !self.tls.self_signed_dev && self.tls.acme.is_none() {
             return Err(ConfigError::Invalid(
-                "tls requires either cert+key or self_signed_dev = true".to_owned(),
+                "tls requires cert+key, [tls.acme], or self_signed_dev = true".to_owned(),
             ));
         }
 
@@ -572,6 +1572,14 @@ impl Config {
                     account.name
                 )));
             }
+        }
+
+        if let Some(filter) = &self.logging.filter
+            && tracing_subscriber::EnvFilter::try_new(filter).is_err()
+        {
+            return Err(ConfigError::Invalid(format!(
+                "logging.filter {filter:?} is not a valid tracing filter"
+            )));
         }
 
         // The fatal frame length must be able to hold a maximal legal message.
