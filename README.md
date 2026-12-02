@@ -32,16 +32,18 @@ afternoon. What it never had was a server built like it matters — memory-safe,
 spec-complete, hostile-input-proof, and honest about persistence. **ferrixd**
 is that server: element 26, oxidised into software.
 
-**Version 1.3.1** builds on the stable 1.0 line: a security-hardened, IRCv3
+**Version 1.4.0** builds on the stable 1.0 line: a security-hardened, IRCv3
 server with persistent message history, a federated server-to-server mesh, a
 sandboxed WASM plugin host, and a demonstrated density of ~100k concurrent
-connections per node — reachable over WebSockets, with WEBIRC gateway
-support, bot-mode, live link management, and TLS reload without a restart.
-New in 1.3: **Plugin ABI v3** — plugins that act. Kick, set modes and topics,
-K-Line, and message, each behind its own deny-by-default grant and applied as
-the server (so it propagates across the link tree), plus a timer hook, richer
-world queries and operator-supplied per-plugin settings — all inside the same
-fail-open, fuel-bounded sandbox. The
+connections per node. New in 1.4 — the platform release: a first-party
+**web client** and **admin dashboard** served from one HTTPS port together
+with IRC over WebSocket, **file uploads** (local or S3), **message search**,
+**1:1 call signalling**, an experimental **E2EE key directory**,
+**multiclient / always-on** sessions, account **self-service** with e-mail
+verification, built-in **ACME**, a **control socket** (`ferrixd ctl`, backup,
+drain), **JSON logs**, **DNSBL**, the rest of **RFC 2811/2812**, and
+**Plugin ABI v4** (manifests, network grants, HTTP, bots). Everything new is
+off by default. The
 [documentation](https://josunlp.github.io/ferrixd/) (source in
 [`docs/`](docs/), deployed via GitHub Pages) covers installation, the full
 configuration and command reference, operators, federation, and the plugin API
@@ -64,9 +66,9 @@ constant time.
 </td>
 <td width="33%" valign="top">
 <b>📡 IRCv3-complete</b><br>
-29 negotiable capabilities, from <code>server-time</code> and
-<code>message-tags</code> to <code>draft/chathistory</code> and
-<code>labeled-response</code>.
+32 negotiable capabilities, from <code>server-time</code> and
+<code>message-tags</code> to <code>draft/chathistory</code>,
+<code>soju.im/search</code> and live <code>CAP NEW/DEL</code>.
 </td>
 </tr>
 <tr>
@@ -123,8 +125,12 @@ to 100 targets. Channel modes `+o/+v/+i/+m/+n/+s/+t/+k/+l` plus `+b/+e/+I` lists
 
 SASL `PLAIN`, `EXTERNAL`, and `SCRAM-SHA-256` (challenge/response, stored
 keys); passwords are Argon2id-hashed and verified in constant time. Users can
-self-register with `REGISTER` (`draft/account-registration`); registered
-accounts are persisted in SQLite and survive restarts and `REHASH`.
+self-register with `REGISTER` (`draft/account-registration`), optionally
+confirmed by an e-mail code (`VERIFY`), and manage their account themselves
+(`ACCOUNT PASSWORD|CERT|EMAIL|DROP`); accounts are persisted in SQLite,
+synced across the network, and survive restarts and `REHASH`. With
+**multiclient**, several devices share one user — optionally always-on, like
+a bouncer — and account names can be reserved as nicks.
 
 *Docs: [Accounts & SASL](https://josunlp.github.io/ferrixd/guide/accounts)*
 
@@ -154,7 +160,23 @@ connections.
   topic and modes are persisted and restored on restart, and the founder is
   auto-opped on join.
 
+- **Message search** (`soju.im/search`) over an SQLite full-text index.
+
 *Docs: [Message History](https://josunlp.github.io/ferrixd/guide/history)*
+
+### Web client, uploads & calls
+
+One HTTPS port (`[web]`) serves a mobile-first, installable **web client**
+(TypeScript on bQuery — history, read markers, replies, reactions, uploads,
+voice messages, light/dark, EN/DE), **IRC over WebSocket** at `/irc`, and
+**file uploads** (`soju.im/FILEHOST`) to a local directory or any S3-compatible
+store with quotas and retention. **1:1 calls** are signalled over `TAGMSG`
+with server-minted TURN credentials, and an experimental **E2EE key
+directory** brokers Signal-style prekey bundles.
+
+*Docs: [Web Client & Admin](https://josunlp.github.io/ferrixd/guide/web-client) ·
+[File Uploads](https://josunlp.github.io/ferrixd/guide/uploads) ·
+[Calls & E2EE](https://josunlp.github.io/ferrixd/guide/calls-e2ee)*
 
 ### Federation (S2S)
 
@@ -193,7 +215,10 @@ Sandboxed `.wasm` plugins run in the pure-Rust
 veto channel messages — including ones relayed over S2S — and `ferrix_on_join`
 can veto joins. Each call runs under a bounded *fuel* budget, so a runaway
 plugin traps instead of wedging the server (blocked calls fail open). Plugins
-have no ambient authority — only the host functions we grant.
+have no ambient authority — only the host functions we grant. Plugin ABI v4
+adds package manifests checked at load, audited network grants (`GLINE`,
+`CONNECT`/`SQUIT`), an allowlisted HTTP client and bot pseudo-clients — see
+the [LLM assistant example](examples/plugins/llm-assistant/).
 
 *Docs: [WASM Plugins](https://josunlp.github.io/ferrixd/guide/plugins)*
 
@@ -215,7 +240,10 @@ Load-tested to **~100k concurrent connections** on an 8-core host at
 **~1.38 GB RSS (~13.8 KB/connection)**, scaling linearly with a fixed
 worker-thread count (one async task per connection, not one OS thread) — see
 [`loadtest/`](loadtest/) for the generator and methodology. A Prometheus
-`/metrics` endpoint and per-connection tracing spans cover operations.
+`/metrics` endpoint, per-connection tracing spans and **JSON logs** cover
+operations; `ferrixd ctl` (online backup, graceful drain, runtime switches)
+and the loopback **admin dashboard** cover administration. Certificates
+reload when they change, or come from the built-in **ACME** client.
 
 *Docs: [Observability](https://josunlp.github.io/ferrixd/guide/observability)*
 
@@ -229,17 +257,19 @@ worker-thread count (one async task per connection, not one OS thread) — see
 `no-implicit-names` · `draft/chathistory` · `draft/metadata-2` ·
 `draft/multiline` · `draft/account-registration` · `draft/read-marker` ·
 `draft/event-playback` · `draft/message-redaction` ·
-`draft/channel-rename` · `draft/pre-away` · `draft/extended-isupport`
+`draft/channel-rename` · `draft/pre-away` · `draft/extended-isupport` ·
+`soju.im/search` · `ferrix.chat/calls` · `ferrix.chat/e2ee`
 
 Plus `sts` (strict transport security): advertised per connection when a policy
-is configured, but never `REQ`able — so it is not counted among the 29.
+is configured, but never `REQ`able — so it is not counted among the 32. The
+last three are offered only when their feature is enabled.
 
 Beyond the negotiable set, ferrixd also implements the IRCv3 server features that
 are **not** capabilities: **bot-mode** (`ISUPPORT BOT=B`, umode `+B`, `RPL_WHOISBOT`,
 the WHO `B` flag, and a bare `@bot` message tag), **WEBIRC** (trusted gateways may
 rewrite a client's apparent host/IP), **UTF8ONLY** (the whole wire protocol is
 UTF-8-validated, so non-UTF-8 content is never relayed), **`draft/ICON`**
-(network-icon), and **IRC over WebSockets** (`ws://`/`wss://`, negotiating the
+(network-icon), **`soju.im/FILEHOST`** (uploads), and **IRC over WebSockets** (`ws://`/`wss://`, negotiating the
 `text.ircv3.net` and `binary.ircv3.net` subprotocols).
 
 ## Installing
@@ -278,7 +308,7 @@ irm https://raw.githubusercontent.com/josunlp/ferrixd/main/scripts/install.ps1 |
 Defaults: binaries land in `/usr/local/bin` (as root) or `~/.local/bin`
 (as user) — `$PREFIX/bin` on Termux, `%LOCALAPPDATA%\Programs\ferrixd` on
 Windows (added to the user `PATH`). Pin a version with
-`sh -s -- install --version v1.3.1` (PowerShell: `... install v1.3.1`);
+`sh -s -- install --version v1.4.0` (PowerShell: `... install v1.4.0`);
 override the directory with `--dir`/`-Dir` or `$FERRIXD_INSTALL_DIR`.
 
 Cutting a release: bump `version` in `Cargo.toml`, then publish a GitHub Release
@@ -380,6 +410,9 @@ ferrixd/
 │                          #   account (Argon2), sasl, scram, cloak, mask, history,
 │                          #   persist + chanreg (SQLite), metrics, s2s + link
 │                          #   (federation), plugin (WASM/wasmi), casemap, wire, numeric
+├── web/                   # web client + admin dashboard (TypeScript, bQuery, Vite)
+├── examples/plugins/      # example plugins (LLM assistant)
+├── ci/                    # irctest controller + baseline, IRCv3 draft-spec pins
 ├── docs/                  # documentation site (VitePress → GitHub Pages)
 ├── fuzz/                  # cargo-fuzz harness for the parser (nightly)
 ├── loadtest/              # connection-density load generator (excluded crate)
