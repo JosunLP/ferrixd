@@ -18,7 +18,7 @@ param-when-set, flags). Up to **6** mode changes per `MODE` command
 | Mode | Default | Meaning |
 | --- | --- | --- |
 | `i` | off | invite-only; join requires `INVITE` or matching `+I` |
-| `a` | off | anonymous (RFC 2811) — **`&` channels only**; other members see every message, join, part, kick and topic as from `anonymous!anonymous@anonymous.`, and `NAMES`/`WHO` show only yourself |
+| `a` | off | anonymous (RFC 2811) — **`&` channels only**; other members see every message, typing notice, reaction, redaction, join, part, kick, topic and mode change as from `anonymous!anonymous@anonymous.` (nicks in `+o`/`+v` are masked too, and no invite-notify is sent), and `NAMES`/`WHO` show only yourself. The nick `anonymous` is reserved |
 | `m` | off | moderated; only `+o`/`+v` may speak |
 | `n` | **on** | no external messages (must be a member to send) |
 | `p` | off | private (RFC 2811) — listed in `LIST` but with its topic withheld from non-members; hidden from non-members' `WHOIS`/`NAMES`/`WHO`; `NAMES` symbol `*` |

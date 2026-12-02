@@ -2520,6 +2520,9 @@ async fn anonymous_mode_is_local_only_and_masks_members() {
         mode.contains(":anonymous!anonymous@anonymous. MODE &anon +v anonymous"),
         "MODE leaked: {mode}"
     );
+    // Nobody may pose as the anonymous identity.
+    b.send("NICK Anonymous").await;
+    b.expect("432").await;
     // A nick change does not leak through the anonymous channel.
     b.send("NICK robert").await;
     b.expect("NICK").await;

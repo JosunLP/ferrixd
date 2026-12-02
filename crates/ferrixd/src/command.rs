@@ -1387,11 +1387,18 @@ impl Session {
             self.numeric(ERR_NONICKNAMEGIVEN, &[], Some("No nickname given"));
             return;
         };
-        if !casemap::is_valid_nick(nick) {
+        if !casemap::is_valid_nick(nick) || self.is_reserved_nick(nick) {
             self.numeric(ERR_ERRONEUSNICKNAME, &[nick], Some("Erroneous nickname"));
             return;
         }
         self.change_nick(nick, true);
+    }
+
+    /// RFC 2811 §4.2.1: `anonymous` is the identity every member of an
+    /// anonymous (`+a`) channel speaks as, so no one may take it as a nick —
+    /// they could otherwise pass for (and redact as) the anonymous author.
+    pub(super) fn is_reserved_nick(&self, nick: &str) -> bool {
+        self.server.fold(nick) == self.server.fold(state::ANONYMOUS.0)
     }
 
     /// The client's account, folded — the key nick holds and reservations
@@ -5399,10 +5406,15 @@ impl Session {
                 );
                 return;
             };
-            let (display, is_member, is_op) = {
+            let (display, is_member, is_op, anonymous) = {
                 let d = channel.data.lock();
                 let m = d.member(self.entry.id);
-                (d.name.clone(), m.is_some(), m.is_some_and(|m| m.prefix.op))
+                (
+                    d.name.clone(),
+                    m.is_some(),
+                    m.is_some_and(|m| m.prefix.op),
+                    d.modes.anonymous,
+                )
             };
             if !is_member {
                 self.fail(
@@ -5432,7 +5444,13 @@ impl Session {
                 return;
             }
             self.server.history.redact(&folded, msgid);
-            let mut line = Line::user(&nick, &user, &host)
+            // RFC 2811 `+a`: the redaction must not unmask who made it.
+            let (rn, ru, rh) = if anonymous {
+                state::ANONYMOUS
+            } else {
+                (nick.as_str(), user.as_str(), host.as_str())
+            };
+            let mut line = Line::user(rn, ru, rh)
                 .command("REDACT")
                 .param(&display)
                 .param(msgid);

@@ -36,7 +36,7 @@ impl Session {
             self.need_more_params("SERVICE");
             return;
         };
-        if !casemap::is_valid_nick(name) {
+        if !casemap::is_valid_nick(name) || self.is_reserved_nick(name) {
             self.numeric(ERR_ERRONEUSNICKNAME, &[name], Some("Erroneous nickname"));
             return;
         }
