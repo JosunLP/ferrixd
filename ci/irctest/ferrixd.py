@@ -50,6 +50,12 @@ password = "operpassword"
 [control]
 socket = "{control}"
 
+# Accounts behave like a bouncer: devices of one account share a user, and
+# a returning account re-joins its channels (irctest's read-marker tests).
+[multiclient]
+enabled = true
+rejoin = true
+
 [account_registration]
 max_per_ip_per_hour = 0
 {registration}

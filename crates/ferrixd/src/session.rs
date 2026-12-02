@@ -423,12 +423,24 @@ impl Session {
     /// Send an IRCv3 standard reply (`FAIL`/`WARN`/`NOTE`). If the client did not
     /// negotiate `standard-replies`, fall back to a human-readable `NOTICE` so
     /// the information is not silently lost — except for commands whose spec
-    /// defines its replies *as* standard replies (`REGISTER`/`VERIFY` exist
-    /// only in `draft/account-registration`, client `BATCH`es only in
-    /// `draft/multiline`, so their errors are `FAIL`).
+    /// defines its replies *as* standard replies: commands that exist only
+    /// in IRCv3 specs written around `FAIL` (`REGISTER`/`VERIFY`, client
+    /// `BATCH`, `REDACT`, `MARKREAD`, `CHATHISTORY`, `RENAME`, `METADATA`,
+    /// `SEARCH`) — a client using them understands `FAIL`.
     fn standard_reply(&self, kind: &str, command: &str, code: &str, context: &[&str], text: &str) {
         let caps = self.caps();
-        let spec_mandated = matches!(command, "REGISTER" | "VERIFY" | "BATCH");
+        let spec_mandated = matches!(
+            command,
+            "REGISTER"
+                | "VERIFY"
+                | "BATCH"
+                | "REDACT"
+                | "MARKREAD"
+                | "CHATHISTORY"
+                | "RENAME"
+                | "METADATA"
+                | "SEARCH"
+        );
         if caps.has(Cap::StandardReplies) || spec_mandated {
             let mut line = Line::server(self.server_name())
                 .command(kind)
@@ -625,6 +637,7 @@ impl Session {
                 join
             });
             self.replay_channel(&channel, &display);
+            self.send_read_marker(&display);
         }
         if reattached
             && user

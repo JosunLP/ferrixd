@@ -2007,6 +2007,7 @@ impl Session {
         );
 
         self.send_topic_on_join(&channel, &display);
+        self.send_read_marker(&display);
         // no-implicit-names: clients that negotiated the cap skip the automatic
         // NAMES burst on JOIN (they still get it from an explicit NAMES).
         if !self.caps().has(Cap::NoImplicitNames) {
@@ -2293,6 +2294,24 @@ impl Session {
             Some(("+", rest)) if self.server.is_channel(rest) => (Some(false), rest),
             _ => (None, target),
         };
+        // The relayed line (`:<mask> PRIVMSG <target> :<text>`) must fit the
+        // 510-byte frame (512 with CRLF): cut the text so it does, for every
+        // recipient and the history alike. On an anonymous channel the source
+        // is the anonymous mask.
+        let anonymous = self.server.is_channel(target)
+            && self
+                .server
+                .find_channel(&self.server.fold(target))
+                .is_some_and(|c| c.data.lock().modes.anonymous);
+        let source_len = if anonymous {
+            let (n, u, h) = state::ANONYMOUS;
+            n.len() + u.len() + h.len() + 2
+        } else {
+            source_mask.len()
+        };
+        let wire_target_len = target.len() + usize::from(status.is_some());
+        let overhead = 1 + source_len + 1 + command.len() + 1 + wire_target_len + 2;
+        let text = truncate_to(text, 510usize.saturating_sub(overhead));
 
         if self.server.is_channel(target) {
             let folded = self.server.fold(target);
@@ -5562,12 +5581,7 @@ impl Session {
         if self.server.is_channel(target) {
             let folded = self.server.fold(target);
             let Some(channel) = self.server.find_channel(&folded) else {
-                self.fail(
-                    "REDACT",
-                    "INVALID_TARGET",
-                    &[target, msgid],
-                    "No such channel",
-                );
+                self.fail("REDACT", "INVALID_TARGET", &[target], "No such channel");
                 return;
             };
             let (display, is_member, is_op, anonymous) = {
@@ -5584,7 +5598,7 @@ impl Session {
                 self.fail(
                     "REDACT",
                     "INVALID_TARGET",
-                    &[target, msgid],
+                    &[target],
                     "You are not in that channel",
                 );
                 return;
@@ -5851,6 +5865,28 @@ impl Session {
     /// `MARKREAD <target> [timestamp=…]` — get or set the caller's read marker
     /// (draft/read-marker). Markers only move forward; setting one syncs it to
     /// every other connection of the same account that negotiated the cap.
+    /// draft/read-marker: after a JOIN (or a multiclient replay of one), the
+    /// client learns the channel's read marker.
+    pub(crate) fn send_read_marker(&self, display: &str) {
+        if !self.caps().has(Cap::ReadMarker) {
+            return;
+        }
+        let owner = self.server.read_marker_owner(&self.entry);
+        let value = self
+            .server
+            .read_marker_get(&owner, &self.server.fold(display))
+            .map_or_else(
+                || "*".to_owned(),
+                |ms| format!("timestamp={}", state::format_server_time(ms)),
+            );
+        self.send(
+            Line::server(self.server_name())
+                .command("MARKREAD")
+                .param(display)
+                .param(&value),
+        );
+    }
+
     fn cmd_markread(&mut self, params: &[&str]) {
         let Some(&target) = params.first() else {
             self.fail("MARKREAD", "NEED_MORE_PARAMS", &["*"], "Missing parameters");
@@ -5889,6 +5925,13 @@ impl Session {
         // answers the requester.
         if params.get(1).is_some() {
             let bytes = line.clone().build();
+            // This user's other devices (multiclient)…
+            for conn in self.entry.connections() {
+                if conn.id != self.conn.id && conn.own_caps().has(Cap::ReadMarker) {
+                    conn.send_direct(bytes.clone());
+                }
+            }
+            // …and other users logged in to the same account.
             for client in self.server.clients_snapshot() {
                 if client.id == self.entry.id || !client.caps().has(Cap::ReadMarker) {
                     continue;
@@ -6006,4 +6049,16 @@ impl Session {
             &seen,
         );
     }
+}
+
+/// `text` cut to at most `max` bytes on a character boundary.
+fn truncate_to(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut cut = max;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    &text[..cut]
 }
