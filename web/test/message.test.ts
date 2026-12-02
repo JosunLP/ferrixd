@@ -28,6 +28,7 @@ describe('message', () => {
     expect(serialize('TAGMSG', ['bob'], { '+typing': 'active' })).toBe('@+typing=active TAGMSG bob');
     expect(() => serialize('PRIVMSG', ['#c', 'evil\r\nQUIT'])).toThrow();
     expect(() => serialize('JOIN', ['a b', 'x'])).toThrow();
+    expect(() => serialize('KICK', ['#c', ':nick', 'bye'])).toThrow();
   });
 
   it('folds per casemapping', () => {

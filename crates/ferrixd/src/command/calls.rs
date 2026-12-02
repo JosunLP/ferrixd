@@ -57,6 +57,18 @@ impl Session {
             );
             return false;
         }
+        let me = self.server.fold(&self.entry.nick());
+        // A call id belongs to the two users it was offered between; nobody
+        // else may signal on it (or end the server's tracking of it).
+        if !self.server.calls.is_party(&call_id, &me) {
+            self.fail(
+                "TAGMSG",
+                "CALL_NOT_ALLOWED",
+                &[target],
+                "That call belongs to other users",
+            );
+            return false;
+        }
         match kind.as_str() {
             "offer" => {
                 if !self.server.calls.allow_offer(self.entry.id) {
@@ -68,16 +80,26 @@ impl Session {
                     );
                     return false;
                 }
-                let caller = self.server.fold(&self.entry.nick());
                 let callee = self.server.fold(target);
-                self.server.calls.offered(&call_id, caller, callee);
-                spawn_call_watchdog(self.server.clone(), call_id);
+                match self.server.calls.offered(&call_id, me, callee) {
+                    Some(true) => spawn_call_watchdog(self.server.clone(), call_id),
+                    Some(false) => {} // renegotiation: the watchdog already runs
+                    None => {
+                        self.fail(
+                            "TAGMSG",
+                            "CALL_NOT_ALLOWED",
+                            &[target],
+                            "That call belongs to other users",
+                        );
+                        return false;
+                    }
+                }
             }
             "answer" => {
-                self.server.calls.answered(&call_id);
+                self.server.calls.answered(&call_id, &me);
             }
             "reject" | "hangup" => {
-                self.server.calls.ended(&call_id);
+                self.server.calls.ended_by(&call_id, &me);
             }
             _ => {}
         }
@@ -142,6 +164,23 @@ impl Session {
             return;
         };
         let rest = &params[1..];
+        // Account and device names are echoed back as middle parameters, so
+        // they must be single tokens (no space, no leading ':').
+        let echoed = rest
+            .get(..if sub == "FETCH" { 2 } else { 1 })
+            .unwrap_or(rest);
+        if std::iter::once(&sub.as_str())
+            .chain(echoed)
+            .any(|p| p.is_empty() || p.starts_with(':') || p.contains(' '))
+        {
+            self.fail(
+                "KEYS",
+                "INVALID_PARAMS",
+                &[],
+                "Malformed subcommand, account or device name",
+            );
+            return;
+        }
         match sub.as_str() {
             "PUBLISH" => self.keys_publish(rest),
             "PREKEYS" => self.keys_prekeys(rest),

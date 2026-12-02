@@ -89,6 +89,9 @@ pub struct FileHost {
     index: Mutex<Connection>,
     base_url: String,
     windows: DashMap<String, VecDeque<u64>>,
+    /// Bytes of uploads in flight per account (quota reservations), so
+    /// concurrent uploads cannot overshoot the quota together.
+    reserved: Mutex<std::collections::HashMap<String, u64>>,
 }
 
 impl FileHost {
@@ -167,6 +170,7 @@ impl FileHost {
             index: Mutex::new(index),
             base_url: base_url.trim_end_matches('/').to_owned(),
             windows: DashMap::new(),
+            reserved: Mutex::new(std::collections::HashMap::new()),
         }))
     }
 
@@ -251,9 +255,46 @@ impl FileHost {
         {
             return Err(UploadError::VoiceRejected);
         }
-        if config.quota_bytes > 0 && self.usage(account) + body.len() as u64 > config.quota_bytes {
+        let size = body.len() as u64;
+        if !self.reserve(account, size, config.quota_bytes) {
             return Err(UploadError::QuotaExceeded);
         }
+        let result = self.store(account, filename, mime, body, &config).await;
+        self.release(account, size);
+        result
+    }
+
+    /// Reserve `size` bytes of `account`'s quota (0 = unlimited) for an
+    /// upload in flight; `false` when stored plus in-flight bytes would
+    /// exceed it.
+    fn reserve(&self, account: &str, size: u64, quota: u64) -> bool {
+        let mut reserved = self.reserved.lock();
+        let pending = reserved.get(account).copied().unwrap_or(0);
+        if quota > 0 && self.usage(account) + pending + size > quota {
+            return false;
+        }
+        *reserved.entry(account.to_owned()).or_default() += size;
+        true
+    }
+
+    fn release(&self, account: &str, size: u64) {
+        let mut reserved = self.reserved.lock();
+        if let Some(pending) = reserved.get_mut(account) {
+            *pending = pending.saturating_sub(size);
+            if *pending == 0 {
+                reserved.remove(account);
+            }
+        }
+    }
+
+    async fn store(
+        &self,
+        account: &str,
+        filename: &str,
+        mime: String,
+        body: Vec<u8>,
+        config: &FilehostConfig,
+    ) -> Result<Upload, UploadError> {
         if !self.allow_upload(account, config.uploads_per_hour) {
             return Err(UploadError::RateLimited);
         }

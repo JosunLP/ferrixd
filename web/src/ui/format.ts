@@ -64,8 +64,11 @@ export function styleRuns(text: string): { text: string; style: Style }[] {
         flush();
         const m = /^(\d{1,2})(?:,(\d{1,2}))?/.exec(text.slice(i + 1));
         if (m) {
-          style.fg = Number(m[1]) % 16;
-          if (m[2] !== undefined) style.bg = Number(m[2]) % 16;
+          // 0–15 are the base colours we style; 99 means "default", and the
+          // extended 16–98 palette is shown as default too.
+          const colour = (code: string) => (Number(code) <= 15 ? Number(code) : null);
+          style.fg = colour(m[1] ?? '');
+          if (m[2] !== undefined) style.bg = colour(m[2]);
           i += m[0].length;
         } else {
           style.fg = null;

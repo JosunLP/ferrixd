@@ -96,29 +96,60 @@ impl Calls {
         true
     }
 
-    /// Track a new offer.
-    pub fn offered(&self, call_id: &str, caller: String, callee: String) {
-        self.active.insert(
-            call_id.to_owned(),
-            Call {
-                caller,
-                callee,
-                established: false,
-            },
-        );
+    /// Track an offer from `caller` (folded) to `callee` (folded).
+    /// `Some(true)` for a new call, `Some(false)` for a renegotiation of a
+    /// call between the same two users, `None` when the id belongs to a call
+    /// between other users.
+    pub fn offered(&self, call_id: &str, caller: String, callee: String) -> Option<bool> {
+        match self.active.entry(call_id.to_owned()) {
+            dashmap::mapref::entry::Entry::Occupied(entry) => {
+                let call = entry.get();
+                let same_pair = (call.caller == caller && call.callee == callee)
+                    || (call.caller == callee && call.callee == caller);
+                same_pair.then_some(false)
+            }
+            dashmap::mapref::entry::Entry::Vacant(entry) => {
+                entry.insert(Call {
+                    caller,
+                    callee,
+                    established: false,
+                });
+                Some(true)
+            }
+        }
     }
 
-    /// Mark a call answered; returns whether it was known and now
-    /// established (the caller should start the duration watchdog).
-    pub fn answered(&self, call_id: &str) -> bool {
+    /// Whether `who` (folded) is a party to the tracked call `call_id`;
+    /// `true` for an untracked id (nothing to protect).
+    #[must_use]
+    pub fn is_party(&self, call_id: &str, who: &str) -> bool {
+        self.active
+            .get(call_id)
+            .is_none_or(|c| c.caller == who || c.callee == who)
+    }
+
+    /// Mark a call answered by `who` (folded, must be a party); returns
+    /// whether it was known and now established.
+    pub fn answered(&self, call_id: &str, who: &str) -> bool {
         self.active.get_mut(call_id).is_some_and(|mut c| {
+            if c.caller != who && c.callee != who {
+                return false;
+            }
             let first = !c.established;
             c.established = true;
             first
         })
     }
 
-    /// Forget a call (hangup, reject, watchdog), returning it.
+    /// Forget a call (hangup, reject) ended by `who` (folded, must be a
+    /// party), returning it.
+    pub fn ended_by(&self, call_id: &str, who: &str) -> Option<Call> {
+        self.active
+            .remove_if(call_id, |_, c| c.caller == who || c.callee == who)
+            .map(|(_, c)| c)
+    }
+
+    /// Forget a call (watchdog), returning it.
     pub fn ended(&self, call_id: &str) -> Option<Call> {
         self.active.remove(call_id).map(|(_, c)| c)
     }
@@ -189,10 +220,25 @@ mod tests {
         assert!(calls.allow_offer(1));
         assert!(!calls.allow_offer(1));
         assert!(calls.allow_offer(2));
-        calls.offered("c1", "alice".into(), "bob".into());
-        assert!(calls.answered("c1"));
-        assert!(!calls.answered("c1"), "the watchdog starts once");
-        assert!(calls.ended("c1").is_some());
+        assert_eq!(
+            calls.offered("c1", "alice".into(), "bob".into()),
+            Some(true)
+        );
+        assert_eq!(
+            calls.offered("c1", "bob".into(), "alice".into()),
+            Some(false),
+            "renegotiation between the same pair"
+        );
+        assert_eq!(calls.offered("c1", "mallory".into(), "bob".into()), None);
+        assert!(!calls.answered("c1", "mallory"), "only a party answers");
+        assert!(calls.answered("c1", "bob"));
+        assert!(!calls.answered("c1", "bob"));
+        assert!(!calls.is_party("c1", "mallory"));
+        assert!(
+            calls.ended_by("c1", "mallory").is_none(),
+            "only a party ends"
+        );
+        assert!(calls.ended_by("c1", "alice").is_some());
         assert_eq!(calls.active_count(), 0);
         assert!(valid_call_id("a-B_9"));
         assert!(!valid_call_id("has space") && !valid_call_id(""));

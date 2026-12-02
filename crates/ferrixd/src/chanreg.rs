@@ -277,25 +277,22 @@ impl ChanRegStore {
         }
     }
 
-    /// Store (or with `None`, delete) one E2EE device record.
+    /// Store one E2EE device record (`None`: a removal tombstone).
     pub fn save_device(&self, account: &str, device: &str, record: Option<&str>, updated_ms: u64) {
         let connection = self.connection.lock();
-        let result = match record {
-            Some(json) => connection.execute(
-                "INSERT OR REPLACE INTO e2ee_devices (account, device, record, updated_ms) VALUES (?1, ?2, ?3, ?4)",
-                params![account, device, json, updated_ms as i64],
-            ),
-            None => connection.execute(
-                "DELETE FROM e2ee_devices WHERE account = ?1 AND device = ?2",
-                params![account, device],
-            ),
-        };
+        // A removal is kept as a `*` tombstone so its clock survives a
+        // restart and still outranks stale copies from peers.
+        let result = connection.execute(
+            "INSERT OR REPLACE INTO e2ee_devices (account, device, record, updated_ms) VALUES (?1, ?2, ?3, ?4)",
+            params![account, device, record.unwrap_or("*"), updated_ms as i64],
+        );
         if let Err(err) = result {
             warn!(%err, %account, %device, "saving an E2EE device failed");
         }
     }
 
-    /// Every stored E2EE device: (account, device, record JSON, updated_ms).
+    /// Every stored E2EE device: (account, device, record JSON or `*` for a
+    /// removal, updated_ms).
     #[must_use]
     pub fn load_devices(&self) -> Vec<(String, String, String, u64)> {
         let connection = self.connection.lock();
@@ -478,9 +475,15 @@ mod tests {
             store.save_device("alice", "laptop", None, 9);
         }
         let (store, _) = ChanRegStore::open(&path).unwrap();
+        let mut devices = store.load_devices();
+        devices.sort();
         assert_eq!(
-            store.load_devices(),
-            [("alice".to_owned(), "phone".to_owned(), "{}".to_owned(), 7)]
+            devices,
+            [
+                ("alice".to_owned(), "laptop".to_owned(), "*".to_owned(), 9),
+                ("alice".to_owned(), "phone".to_owned(), "{}".to_owned(), 7),
+            ],
+            "a removal is kept as a tombstone"
         );
         let _ = std::fs::remove_file(&path);
     }

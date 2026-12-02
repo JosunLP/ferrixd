@@ -521,6 +521,10 @@ pub fn percent_decode(s: &str) -> Option<String> {
     while i < bytes.len() {
         if bytes[i] == b'%' {
             let hex = s.get(i + 1..i + 3)?;
+            // `from_str_radix` would also accept a sign (`%+1`).
+            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
             out.push(u8::from_str_radix(hex, 16).ok()?);
             i += 3;
         } else {
@@ -648,5 +652,6 @@ mod tests {
         assert_eq!(percent_encode("a b/ä"), "a%20b%2F%C3%A4");
         assert_eq!(percent_decode("a%20b%2F%C3%A4").as_deref(), Some("a b/ä"));
         assert_eq!(percent_decode("%zz"), None);
+        assert_eq!(percent_decode("%+1"), None, "no sign in an escape");
     }
 }

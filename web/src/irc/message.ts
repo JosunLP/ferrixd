@@ -115,8 +115,8 @@ export function parse(line: string): Message | null {
 }
 
 /** Serialise a message. The last parameter becomes a trailing one when it
- * needs to be (empty, has spaces, or starts with `:`). Line breaks in
- * parameters are refused. */
+ * needs to be (empty, has spaces, or starts with `:`); such a middle
+ * parameter, or a line break anywhere, is refused. */
 export function serialize(command: string, params: readonly string[] = [], tags: Tags = {}): string {
   const out: string[] = [];
   const tagParts = Object.entries(tags).map(([k, v]) => (v === '' ? k : `${k}=${escapeTagValue(v)}`));
@@ -126,7 +126,7 @@ export function serialize(command: string, params: readonly string[] = [], tags:
     if (/[\r\n\0]/.test(p)) throw new Error('line break in an IRC parameter');
     const last = i === params.length - 1;
     if (last && (p === '' || p.includes(' ') || p.startsWith(':'))) out.push(`:${p}`);
-    else if (p.includes(' ') || p === '') throw new Error('space in a middle IRC parameter');
+    else if (p.includes(' ') || p === '' || p.startsWith(':')) throw new Error('space or leading colon in a middle IRC parameter');
     else out.push(p);
   });
   return out.join(' ');

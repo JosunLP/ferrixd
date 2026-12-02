@@ -42,6 +42,9 @@ const MAX_BODY: usize = 64 * 1024;
 #[derive(Debug, Clone)]
 struct AdminSession {
     name: String,
+    /// The operator's password hash at login: a removed operator or a
+    /// changed password (REHASH) ends the session.
+    password_hash: Option<String>,
     expires_ms: u64,
 }
 
@@ -88,7 +91,10 @@ impl AdminService {
         let token = request.cookie(COOKIE)?;
         let now = crate::state::now_millis();
         let session = self.sessions.get(token)?.clone();
-        if session.expires_ms <= now {
+        if session.expires_ms <= now
+            || !self.server.opers.exists(&session.name)
+            || self.server.opers.password_hash(&session.name) != session.password_hash
+        {
             self.sessions.remove(token);
             return None;
         }
@@ -172,6 +178,7 @@ impl AdminService {
             token.clone(),
             AdminSession {
                 name: name.to_owned(),
+                password_hash: self.server.opers.password_hash(name),
                 expires_ms: now + self.session_ms,
             },
         );

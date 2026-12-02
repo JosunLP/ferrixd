@@ -38,7 +38,8 @@ and ignored by older peers).
   scoped in SQL to the caller's channels and DMs. (#48)
 - **1:1 call signalling** (`ferrix.chat/calls`, `[calls]`): WebRTC offers
   and answers over `TAGMSG` client tags, policed by the server (1:1 only,
-  account requirement, offer rate limit, maximum duration), and `CALL ICE`
+  only the two parties may signal on a call id, account requirement, offer
+  rate limit, maximum duration), and `CALL ICE`
   with short-lived coturn REST TURN credentials. (#49)
 - **E2EE key directory** (`ferrix.chat/e2ee`, experimental, `[e2ee]`):
   a blind Signal/OMEMO-style prekey broker (`KEYS PUBLISH|PREKEYS|DEVICES|

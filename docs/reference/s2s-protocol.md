@@ -109,7 +109,7 @@ channel-membership and mode arguments always use UIDs, never nicks.
 | --- | --- |
 | `SACCT <account> <updated_ms> :<fields>` | a self-registered account was created or changed; `fields` is a `key=value;…` list (IRCv3 tag escaping) carrying the Argon2id hash, SCRAM credential, certificate fingerprints, e-mail, verification state and pending code *hash*. Last writer wins by `updated_ms`; config-seeded accounts are never overwritten. Burst to every new peer. Added in 1.4 |
 | `SACCTDEL <account> <updated_ms>` | the account was dropped; ignored if the receiver holds a newer copy. Every server deletes its own channel registrations, read markers and DM history for it and logs out its local sessions |
-| `SKEY <account> <device> <updated_ms> :<record\|*>` | an E2EE key-directory device was published, had a prekey consumed, or (`*`) was removed; `record` is the device's JSON bundle. Last writer wins by `updated_ms`; burst to every new peer. Added in 1.4 |
+| `SKEY <account> <device> <updated_ms> :<record\|*>` | an E2EE key-directory device was published, had a prekey consumed, or (`*`) was removed; `record` is the device's JSON bundle. Last writer wins by `updated_ms`; removals are kept as tombstones so an older record cannot revive a device. Devices and tombstones are burst to every new peer. Added in 1.4 |
 
 ### Nick holds
 

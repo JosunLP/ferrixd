@@ -2571,6 +2571,17 @@ impl Server {
                 );
             }
         }
+        for (account, device, updated_ms) in self.keys.tombstones() {
+            link.send(
+                LinkMessage::KeySync {
+                    account,
+                    device,
+                    updated_ms,
+                    record: "*".to_owned(),
+                }
+                .to_line(),
+            );
+        }
 
         // 1b. Network-wide services we know of (ours and those we route),
         //     except the peer's own.
@@ -3333,9 +3344,9 @@ impl Server {
                 host.purge_account(&account).await;
             });
         }
-        for device in self.keys.forget_account(&folded) {
+        for (device, clock) in self.keys.forget_account(&folded) {
             if let Some(store) = self.chanreg.get() {
-                store.save_device(&folded, &device, None, now_millis());
+                store.save_device(&folded, &device, None, clock);
             }
         }
         self.logout_local_sessions(name);
@@ -4003,7 +4014,9 @@ impl Server {
             self.account_channels.insert(account, channels);
         }
         for (account, device, json, updated_ms) in store.load_devices() {
-            if let Ok(record) = serde_json::from_str(&json) {
+            if json == "*" {
+                self.keys.apply(&account, &device, None, updated_ms);
+            } else if let Ok(record) = serde_json::from_str(&json) {
                 self.keys.apply(&account, &device, Some(record), updated_ms);
             }
         }

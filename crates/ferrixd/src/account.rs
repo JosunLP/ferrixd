@@ -415,6 +415,16 @@ impl AccountStore {
         }
     }
 
+    /// The stored password hash of `name`, if any (binds sessions to the
+    /// credentials they were opened with).
+    #[must_use]
+    pub fn password_hash(&self, name: &str) -> Option<String> {
+        self.accounts
+            .get(&self.casemapping.fold(name))?
+            .password_hash
+            .clone()
+    }
+
     /// The portable record of a self-managed account (`None` for unknown or
     /// config-seeded accounts, which are never persisted or synced).
     #[must_use]

@@ -46,7 +46,7 @@ The server refuses, with `FAIL TAGMSG <code>`:
 | Code | When |
 | --- | --- |
 | `INVALID_CALL` | unknown frame kind or missing/malformed `call-id` |
-| `CALL_NOT_ALLOWED` | the target is a channel |
+| `CALL_NOT_ALLOWED` | the target is a channel, or the call id belongs to a call between other users |
 | `ACCOUNT_REQUIRED` | `require_account` is on and the sender is not logged in |
 | `RATE_LIMITED` | more than `offers_per_minute` offers |
 
@@ -103,7 +103,9 @@ Encrypted messages are ordinary `PRIVMSG`s whose text starts with
 the [search index](/guide/history#searching-history) never returns them.
 
 The directory is persisted with `[persistence]` and synced network-wide over
-S2S (`SKEY`, last writer wins). Dropping an account removes its devices.
+S2S (`SKEY`, last writer wins). A removed device leaves a tombstone, so a
+stale copy from a server that missed the removal (e.g. across a netsplit)
+cannot bring it back. Dropping an account removes its devices.
 
 ::: warning Experimental
 The `ferrix.chat/e2ee` wire format may change to follow the IRCv3 end-to-end

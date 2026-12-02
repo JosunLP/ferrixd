@@ -86,6 +86,9 @@ pub struct KeyDirectory {
     devices: DashMap<(String, String), DeviceRecord>,
     /// Per-client bundle-fetch windows (epoch ms).
     fetches: DashMap<u64, VecDeque<u64>>,
+    /// Removal clocks of withdrawn devices, so a stale copy from a peer
+    /// (netsplit burst, forwarded sync) cannot bring one back.
+    removed: DashMap<(String, String), u64>,
 }
 
 impl KeyDirectory {
@@ -136,8 +139,13 @@ impl KeyDirectory {
         if !self.devices.contains_key(&key) && others >= config.max_devices {
             return Err(PublishError::TooManyDevices);
         }
-        let previous = self.devices.get(&key).map_or(0, |r| r.updated_ms);
+        let previous = self
+            .devices
+            .get(&key)
+            .map_or(0, |r| r.updated_ms)
+            .max(self.removed.get(&key).map_or(0, |t| *t));
         record.updated_ms = crate::state::now_millis().max(previous + 1);
+        self.removed.remove(&key);
         self.devices.insert(key, record.clone());
         Ok(record)
     }
@@ -196,9 +204,11 @@ impl KeyDirectory {
 
     /// Remove a device. Returns its tombstone clock when it existed.
     pub fn remove(&self, account: &str, device: &str) -> Option<u64> {
-        self.devices
-            .remove(&(account.to_owned(), device.to_owned()))
-            .map(|(_, r)| crate::state::now_millis().max(r.updated_ms + 1))
+        let key = (account.to_owned(), device.to_owned());
+        let (_, record) = self.devices.remove(&key)?;
+        let clock = crate::state::now_millis().max(record.updated_ms + 1);
+        self.removed.insert(key, clock);
+        Some(clock)
     }
 
     /// An account's devices: (device id, identity key, one-time prekeys left).
@@ -244,21 +254,37 @@ impl KeyDirectory {
         updated_ms: u64,
     ) -> bool {
         let key = (account.to_owned(), device.to_owned());
-        if self
+        let newest = self
             .devices
             .get(&key)
-            .is_some_and(|r| r.updated_ms >= updated_ms)
-        {
+            .map(|r| r.updated_ms)
+            .into_iter()
+            .chain(self.removed.get(&key).map(|t| *t))
+            .max();
+        if newest.is_some_and(|t| t >= updated_ms) {
             return false;
         }
         match record {
             Some(mut record) => {
                 record.updated_ms = updated_ms;
+                self.removed.remove(&key);
                 self.devices.insert(key, record);
-                true
             }
-            None => self.devices.remove(&key).is_some(),
+            None => {
+                self.devices.remove(&key);
+                self.removed.insert(key, updated_ms);
+            }
         }
+        true
+    }
+
+    /// Every removal tombstone: (account, device, clock) — S2S burst.
+    #[must_use]
+    pub fn tombstones(&self) -> Vec<(String, String, u64)> {
+        self.removed
+            .iter()
+            .map(|r| (r.key().0.clone(), r.key().1.clone(), *r.value()))
+            .collect()
     }
 
     /// Every record (S2S burst, persistence).
@@ -270,18 +296,21 @@ impl KeyDirectory {
             .collect()
     }
 
-    /// Forget every device of an account (account deletion).
-    pub fn forget_account(&self, account: &str) -> Vec<String> {
+    /// Forget every device of an account (account deletion), leaving
+    /// tombstones. Returns the devices with their removal clocks.
+    pub fn forget_account(&self, account: &str) -> Vec<(String, u64)> {
         let gone: Vec<String> = self
             .devices
             .iter()
             .filter(|r| r.key().0 == account)
             .map(|r| r.key().1.clone())
             .collect();
-        for device in &gone {
-            self.devices.remove(&(account.to_owned(), device.clone()));
-        }
-        gone
+        gone.into_iter()
+            .filter_map(|device| {
+                let clock = self.remove(account, &device)?;
+                Some((device, clock))
+            })
+            .collect()
     }
 }
 
@@ -367,5 +396,16 @@ mod tests {
         assert!(!dir.apply("a", "d", Some(bundle(&["old"])), 5));
         assert!(dir.apply("a", "d", None, 11));
         assert!(dir.devices("a").is_empty());
+        // A stale copy (e.g. a peer's burst after a netsplit) cannot bring a
+        // removed device back; a newer publish can.
+        assert!(!dir.apply("a", "d", Some(bundle(&[])), 10));
+        assert!(dir.devices("a").is_empty());
+        assert_eq!(dir.tombstones(), [("a".to_owned(), "d".to_owned(), 11)]);
+        assert!(!dir.apply("a", "d", None, 11), "a repeated removal stops");
+        assert!(dir.apply("a", "d", Some(bundle(&[])), 12));
+        assert!(dir.tombstones().is_empty());
+        // A local removal leaves a tombstone too.
+        let clock = dir.remove("a", "d").unwrap();
+        assert!(!dir.apply("a", "d", Some(bundle(&[])), clock - 1));
     }
 }
