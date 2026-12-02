@@ -257,7 +257,7 @@ version = "1.2.0"
 abi = 4                                # the ABI it was written against
 description = "Kicks flooders"
 capabilities = ["send_notice", "kick"] # what it needs
-sha256 = "…"                           # optional: pin the module bytes
+sha256 = "…"                           # optional, sidecar only: pin the module bytes
 
 [config]                               # defaults under [plugins.config.<name>]
 threshold = "5"
@@ -266,7 +266,8 @@ threshold = "5"
 At load the host:
 
 - refuses a manifest that needs a **newer ABI**, whose `sha256` does **not
-  match** the module, or that names an **unknown capability**;
+  match** the module, or that names an **unknown capability** (an embedded
+  manifest cannot carry `sha256`: the checksum would have to cover itself);
 - compares `capabilities` with `[plugins.grants]` and, when something is
   missing, **refuses** the plugin with a precise log line
   (`plugin.refused`) — or, with `[plugins] on_missing_grants = "degrade"`,

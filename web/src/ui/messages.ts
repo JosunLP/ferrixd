@@ -283,11 +283,16 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
 
   const attach = h('button', { type: 'button', class: 'icon-button', title: t('chat.upload'), 'aria-label': t('chat.upload'), onclick: () => fileInput.click() }, icon('clip'));
   let recorder: VoiceRecorder | null = null;
+  // Set while the microphone permission prompt is open, so a second click
+  // cannot start a second (leaked, still-live) recording.
+  let starting = false;
+  let disposed = false;
   const recording = signal(false);
   const mic = h('button', {
     type: 'button',
     class: 'icon-button',
     onclick: async () => {
+      if (starting) return;
       if (recorder) {
         const r = recorder;
         recorder = null;
@@ -296,11 +301,19 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
         void doUpload(blob, name);
         return;
       }
+      starting = true;
       try {
-        recorder = await VoiceRecorder.start();
+        const started = await VoiceRecorder.start();
+        if (disposed) {
+          started.cancel();
+          return;
+        }
+        recorder = started;
         recording.value = true;
       } catch (err) {
         chat.toast(String(err), 'error');
+      } finally {
+        starting = false;
       }
     },
   });
@@ -311,7 +324,10 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
     mic.setAttribute('aria-label', mic.title);
     mic.classList.toggle('recording', on);
   });
-  scope.onCleanup(() => recorder?.cancel());
+  scope.onCleanup(() => {
+    disposed = true;
+    recorder?.cancel();
+  });
   scope.effect(() => {
     const allowed = ctx.canUpload();
     attach.hidden = !allowed;

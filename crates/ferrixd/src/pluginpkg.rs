@@ -123,7 +123,15 @@ pub fn load(path: &Path, wasm: &[u8]) -> Result<(Option<Manifest>, Source)> {
     }
     if let Some(section) = custom_section(wasm, MANIFEST_SECTION) {
         let text = std::str::from_utf8(section).context("the embedded manifest is not UTF-8")?;
-        let manifest = toml::from_str(text).context("parsing the embedded manifest")?;
+        let manifest: Manifest = toml::from_str(text).context("parsing the embedded manifest")?;
+        if manifest.sha256.is_some() {
+            // The checksum covers the module, section included, so an embedded
+            // pin could never match; only a sidecar can pin the bytes.
+            bail!(
+                "{}: an embedded manifest cannot pin the module's sha256 (use a sidecar manifest)",
+                manifest.name
+            );
+        }
         return Ok((Some(manifest), Source::Embedded));
     }
     Ok((None, Source::None))
@@ -335,6 +343,10 @@ mod tests {
         assert_eq!(manifest.capabilities, ["kick", "send_notice"]);
         assert_eq!(manifest.config["threshold"], "5");
         assert_eq!(custom_section(b"not wasm", MANIFEST_SECTION), None);
+        let pinned = "name = \"p\"\nversion = \"1\"\nabi = 4\nsha256 = \"00\"\n";
+        let wasm = with_section(MANIFEST_SECTION, pinned.as_bytes());
+        let err = load(Path::new("/nonexistent/x.wasm"), &wasm).unwrap_err();
+        assert!(err.to_string().contains("cannot pin"), "{err}");
     }
 
     #[test]

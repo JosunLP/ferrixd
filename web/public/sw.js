@@ -2,7 +2,7 @@
 // assets are cached on first use (they never change); the HTML shell is
 // network-first with a cached fallback; everything else (the IRC socket,
 // uploads, /config.json, the admin API) is never touched.
-const CACHE = 'ferrix-shell-v1';
+const CACHE = 'ferrix-shell-v2';
 const SHELL = ['/', '/manifest.webmanifest', '/icon.svg'];
 
 self.addEventListener('install', (event) => {
@@ -39,12 +39,17 @@ self.addEventListener('fetch', (event) => {
     );
     return;
   }
+  // Opening an uploaded file in a tab is a navigation too: leave those alone.
+  if (url.pathname.startsWith('/files/') || url.pathname === '/upload') return;
   if (request.mode === 'navigate') {
     event.respondWith(
       fetch(request)
         .then((response) => {
-          const copy = response.clone();
-          caches.open(CACHE).then((c) => c.put('/', copy));
+          // Only a successful HTML page may become the offline shell.
+          if (response.ok && (response.headers.get('Content-Type') ?? '').startsWith('text/html')) {
+            const copy = response.clone();
+            caches.open(CACHE).then((c) => c.put('/', copy));
+          }
           return response;
         })
         .catch(() => caches.match('/')),
