@@ -288,6 +288,13 @@ where
         .find(|(k, _)| k == "content-length")
         .and_then(|(_, v)| v.parse::<usize>().ok())
     {
+        // A connection cut short must not pass for a complete body (an
+        // object-store download would otherwise be served truncated).
+        let bodiless =
+            method.eq_ignore_ascii_case("HEAD") || matches!(status, 100..=199 | 204 | 304);
+        if body.len() < len && !bodiless {
+            return Err(invalid("truncated HTTP response body"));
+        }
         body.truncate(len);
     }
     if body.len() > max_body {
@@ -372,6 +379,24 @@ mod tests {
             "{request}"
         );
         assert!(request.contains("Content-Length: 2\r\n\r\nhi"), "{request}");
+    }
+
+    #[tokio::test]
+    async fn a_truncated_body_is_an_error() {
+        let (client, mut server) = tokio::io::duplex(8192);
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            let _ = server.read(&mut buf).await.unwrap();
+            server
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhello")
+                .await
+                .unwrap();
+        });
+        let url = Url::parse("http://h.test/").unwrap();
+        let err = exchange(client, "GET", &url, &[], None, 1024)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 
     #[tokio::test]

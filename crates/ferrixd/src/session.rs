@@ -546,7 +546,7 @@ impl Session {
         );
         self.send_welcome_burst();
 
-        let (nick, uname, host, channels, away) = {
+        let (nick, uname, host, channels, away, account, realname) = {
             let d = user.data.lock();
             (
                 d.nick.clone(),
@@ -554,18 +554,25 @@ impl Session {
                 d.host.clone(),
                 d.channels.clone(),
                 d.away.clone(),
+                d.account.clone(),
+                d.realname.clone(),
             )
         };
+        let extended_join = self.caps().has(Cap::ExtendedJoin);
         for folded in &channels {
             let Some(channel) = self.server.find_channel(folded) else {
                 continue;
             };
             let display = channel.data.lock().name.clone();
-            self.send(
-                Line::user(&nick, &uname, &host)
-                    .command("JOIN")
-                    .param(&display),
-            );
+            let join = Line::user(&nick, &uname, &host)
+                .command("JOIN")
+                .param(&display);
+            self.send(if extended_join {
+                join.param(account.as_deref().unwrap_or("*"))
+                    .trailing(&realname)
+            } else {
+                join
+            });
             self.replay_channel(&channel, &display);
         }
         if reattached

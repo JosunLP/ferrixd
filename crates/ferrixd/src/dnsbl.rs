@@ -72,7 +72,7 @@ struct Cached {
 pub struct Dnsbl {
     config: RwLock<DnsblConfig>,
     cache: DashMap<IpAddr, Cached>,
-    inflight: Semaphore,
+    inflight: Arc<Semaphore>,
     resolver: RwLock<Resolver>,
 }
 
@@ -90,7 +90,7 @@ impl Default for Dnsbl {
         Self {
             config: RwLock::new(DnsblConfig::default()),
             cache: DashMap::new(),
-            inflight: Semaphore::new(DnsblConfig::default().max_inflight),
+            inflight: Arc::new(Semaphore::new(DnsblConfig::default().max_inflight)),
             resolver: RwLock::new(system_resolver()),
         }
     }
@@ -108,7 +108,21 @@ impl Dnsbl {
         if wanted > current {
             self.inflight.add_permits(wanted - current);
         } else if wanted < current {
-            self.inflight.forget_permits(current - wanted);
+            // Permits held by lookups in flight cannot be forgotten now; take
+            // the rest out of circulation as those lookups finish.
+            let excess = current - wanted;
+            let forgotten = self.inflight.forget_permits(excess);
+            if forgotten < excess
+                && let Ok(runtime) = tokio::runtime::Handle::try_current()
+                && let Ok(missing) = u32::try_from(excess - forgotten)
+            {
+                let inflight = self.inflight.clone();
+                runtime.spawn(async move {
+                    if let Ok(permits) = inflight.acquire_many_owned(missing).await {
+                        permits.forget();
+                    }
+                });
+            }
         }
         *self.config.write() = config;
         self.cache.clear();
