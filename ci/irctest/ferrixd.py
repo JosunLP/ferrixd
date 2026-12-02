@@ -73,6 +73,10 @@ class FerrixdController(BaseServerController, DirectoryBasedController):
     supported_sasl_mechanisms: Set[str] = {"PLAIN", "SCRAM-SHA-256"}
     supports_sts = False
     _port_wait_interval = 0.05
+    # Each connection is served by its own task, so a line one client sends
+    # may be processed just after another client's synchronising PING; give
+    # cross-connection deliveries a moment (as irctest does for Sable).
+    sync_sleep_time = 0.02
 
     def _binary(self) -> str:
         return os.environ.get("FERRIXD_BIN") or shutil.which("ferrixd") or "ferrixd"

@@ -21,6 +21,7 @@ Identity and listeners.
 | --- | --- | --- | --- |
 | `name` | string | **required** | advertised server name, used in numerics and message prefixes |
 | `network` | string | `"ferrixnet"` | network name (`ISUPPORT NETWORK=`) |
+| `description` | string | the network name | free-text server description shown in `LINKS` and `WHOIS` and sent to linked servers |
 | `icon` | string | *unset* | network icon URL (IRCv3 `draft/network-icon`), advertised as `ISUPPORT draft/ICON=`; use an HTTPS URL to a (square) image, optionally with a `{size}` template |
 | `chantypes` | string | `"#&"` | accepted channel prefixes (`CHANTYPES`): any non-repeating subset of `#` (network), `&` (server-local, never linked), `+` (modeless) |
 | `casemapping` | `"ascii"` \| `"rfc1459"` | `"ascii"` | nick/channel case folding; must be identical network-wide |
@@ -179,6 +180,7 @@ Self-registration (`REGISTER`) policy. `REHASH`-reloadable. See
 | `verify_url` | string | *unset* | link included in the message; `{account}`, `{code}`, `{network}` are substituted (URL-encoded) |
 | `subject` | string | `"Your {network} verification code"` | mail subject |
 | `max_per_ip_per_hour` | int | `5` | registrations per source address per hour; `0` = unlimited |
+| `before_connect` | bool | `true` | allow `REGISTER` before connection registration completes (the cap's `before-connect` key); `false` answers it with `FAIL REGISTER COMPLETE_CONNECTION_REQUIRED` |
 | `command` | list of strings | `[]` | `verification = "command"`: argv of the delivery program; gets `FERRIXD_ACCOUNT`, `FERRIXD_EMAIL`, `FERRIXD_CODE`, `FERRIXD_NETWORK`, `FERRIXD_VERIFY_URL` in its environment; must exit 0 within 30 s |
 
 `[account_registration.smtp]` (`verification = "smtp"`):

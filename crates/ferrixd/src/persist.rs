@@ -40,6 +40,7 @@ fn kind_to_i64(kind: MessageKind) -> i64 {
         MessageKind::Topic => 6,
         MessageKind::Kick => 7,
         MessageKind::Mode => 8,
+        MessageKind::Tagmsg => 9,
     }
 }
 
@@ -53,6 +54,7 @@ pub(crate) fn kind_from_i64(value: i64) -> MessageKind {
         6 => MessageKind::Topic,
         7 => MessageKind::Kick,
         8 => MessageKind::Mode,
+        9 => MessageKind::Tagmsg,
         _ => MessageKind::PrivMsg,
     }
 }

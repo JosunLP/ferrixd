@@ -1185,6 +1185,44 @@ async fn direct_message_history_is_recorded() {
 }
 
 #[tokio::test]
+async fn dm_history_is_filed_by_identity_not_nick() {
+    // A guest named "carol" chats with alice; later someone logs in to the
+    // account "carol". The account must not see the guest's conversation.
+    let ctx = test_context_with_account("carol", "pw");
+    let mut a = Conn::spawn(ctx.clone(), 9703);
+    let mut guest = Conn::spawn(ctx.clone(), 9704);
+    a.register("alice").await;
+    guest.register("carol").await;
+    guest.send("PRIVMSG alice :guest secret").await;
+    a.expect("guest secret").await;
+    guest.send("QUIT").await;
+    guest.expect("ERROR").await;
+
+    let mut owner = Conn::spawn(ctx.clone(), 9705);
+    sasl_register(&mut owner, "carol", "pw", "carol").await;
+    owner
+        .send("CAP REQ :batch draft/chathistory message-tags server-time")
+        .await;
+    owner.expect("ACK").await;
+    owner.send("CHATHISTORY LATEST alice * 10").await;
+    let hist = owner.expect("BATCH -").await;
+    assert!(
+        !hist.contains("guest secret"),
+        "the account saw a guest's DMs: {hist}"
+    );
+    // alice, who took part, still has the conversation (under the guest).
+    a.send("CAP REQ :batch draft/chathistory message-tags server-time")
+        .await;
+    a.expect("ACK").await;
+    owner.send("PRIVMSG alice :hello as the account").await;
+    a.expect("hello as the account").await;
+    a.send("CHATHISTORY LATEST carol * 10").await;
+    let hist = a.expect("BATCH -").await;
+    assert!(hist.contains("hello as the account"), "{hist}");
+    assert!(!hist.contains("guest secret"), "{hist}");
+}
+
+#[tokio::test]
 async fn multiline_batch_is_delivered() {
     let ctx = test_context();
     let mut a = Conn::spawn(ctx.clone(), 9801);

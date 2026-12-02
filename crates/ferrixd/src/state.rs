@@ -1058,6 +1058,30 @@ impl Server {
         kind: crate::history::MessageKind,
         text: String,
     ) {
+        self.record_channel_event_as(
+            folded,
+            display,
+            source_mask,
+            kind,
+            text,
+            self.history.next_msgid(),
+            now_millis(),
+        );
+    }
+
+    /// [`Server::record_channel_event`] with the msgid and time the live
+    /// event already carried (so history and live delivery agree).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_channel_event_as(
+        &self,
+        folded: &str,
+        display: &str,
+        source_mask: &str,
+        kind: crate::history::MessageKind,
+        text: String,
+        msgid: String,
+        time_ms: u64,
+    ) {
         // RFC 2811: replaying membership through event-playback must not
         // undo `+q` (members learn nothing of each other) or `+a` (nobody is
         // identifiable) — quiet channels record no events, anonymous ones
@@ -1080,8 +1104,8 @@ impl Server {
         self.history.record(
             folded,
             Arc::new(crate::history::StoredMessage {
-                msgid: self.history.next_msgid(),
-                time_ms: now_millis(),
+                msgid,
+                time_ms,
                 source: source_mask.to_owned(),
                 account: None,
                 kind,
@@ -1556,7 +1580,7 @@ impl Server {
                 .with_msgid(msgid.clone());
             crate::deliver::to_client(&entry, &event);
             self.history.record(
-                &crate::history::pair_key(&self.fold(&self.info.name), &folded),
+                &self.dm_key(&self.info.name, &folded),
                 Arc::new(crate::history::StoredMessage {
                     msgid,
                     time_ms: now_ms,
@@ -2398,6 +2422,70 @@ impl Server {
         }
     }
 
+    /// The identity a direct-message conversation is filed under for the
+    /// user `nick`: its account (`a:<folded>`) when logged in, else its folded
+    /// nick. Logging in to an account therefore never reveals what a guest
+    /// with the same nick said before (and vice versa).
+    #[must_use]
+    pub fn dm_identity(&self, nick: &str) -> String {
+        let folded = self.fold(nick);
+        let account = self
+            .find_client(&folded)
+            .and_then(|c| c.data.lock().account.clone())
+            .or_else(|| self.find_remote_user(&folded).and_then(|u| u.account));
+        match account {
+            Some(account) => format!("a:{}", self.fold(&account)),
+            None => folded,
+        }
+    }
+
+    /// [`Server::dm_identity`] for a history *query* about `nick`: an offline
+    /// nick that names an account means that account's conversations.
+    #[must_use]
+    pub fn dm_identity_lookup(&self, nick: &str) -> String {
+        let folded = self.fold(nick);
+        if self.find_client(&folded).is_some() || self.find_remote_user(&folded).is_some() {
+            return self.dm_identity(nick);
+        }
+        if self.accounts.exists(nick) {
+            return format!("a:{folded}");
+        }
+        folded
+    }
+
+    /// The history key of the direct-message conversation between the users
+    /// `a` and `b` as they are now (see [`Server::dm_identity`]).
+    #[must_use]
+    pub fn dm_key(&self, a: &str, b: &str) -> String {
+        crate::history::pair_key(&self.dm_identity(a), &self.dm_identity(b))
+    }
+
+    /// Display name for a party of a direct-message key: the current nick of
+    /// a user logged in to that account, else the account's name, else the
+    /// folded nick itself.
+    #[must_use]
+    pub fn dm_party_display(&self, party: &str) -> String {
+        let Some(account) = party.strip_prefix("a:") else {
+            return self
+                .find_client(party)
+                .map(|c| c.nick())
+                .or_else(|| self.find_remote_user(party).map(|u| u.nick))
+                .unwrap_or_else(|| party.to_owned());
+        };
+        self.clients_snapshot()
+            .into_iter()
+            .find(|c| {
+                c.data
+                    .lock()
+                    .account
+                    .as_deref()
+                    .is_some_and(|a| self.fold(a) == account)
+            })
+            .map(|c| c.nick())
+            .or_else(|| self.accounts.info(account).map(|i| i.display))
+            .unwrap_or_else(|| account.to_owned())
+    }
+
     /// Look up a remote user by (folded) nickname.
     #[must_use]
     pub fn find_remote_user(&self, folded_nick: &str) -> Option<RemoteUser> {
@@ -2889,7 +2977,7 @@ impl Server {
             let now_ms = time_ms.unwrap_or_else(now_millis);
             let target_nick = client.nick();
             self.history.record(
-                &crate::history::pair_key(&self.fold(source_nick), &folded_target),
+                &self.dm_key(source_nick, &folded_target),
                 Arc::new(crate::history::StoredMessage {
                     msgid: msgid.clone(),
                     time_ms: now_ms,
@@ -4421,7 +4509,7 @@ impl Server {
             // A DM redaction: the pair key is symmetric between the author and
             // the local target.
             let source_nick = mask.split('!').next().unwrap_or(&mask);
-            let pair = crate::history::pair_key(&self.fold(source_nick), &self.fold(target));
+            let pair = self.dm_key(source_nick, target);
             self.history.redact(&pair, msgid);
             if let Some(dest) = self.find_client(&self.fold(target))
                 && dest.caps().has(crate::cap::Cap::MessageRedaction)

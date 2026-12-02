@@ -444,6 +444,7 @@ fn unknown_command_stand_in(line: &[u8]) -> Option<(String, Vec<u8>)> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod command_of_tests {
     use super::command_of;
 

@@ -25,10 +25,9 @@ impl Session {
             return;
         };
 
-        let (my_nick, my_channels) = {
-            let d = self.entry.data.lock();
-            (self.server.fold(&d.nick), d.channels.clone())
-        };
+        let my_channels = self.entry.data.lock().channels.clone();
+        // Direct messages are filed by identity (account, else nick).
+        let my_identity = self.server.dm_identity(&self.entry.nick());
         let mut query = Query {
             limit: index.max_results(),
             ..Query::default()
@@ -90,11 +89,14 @@ impl Session {
                 query.targets = vec![folded];
             }
             Some(nick) => {
-                query.targets = vec![crate::history::pair_key(&my_nick, &self.server.fold(&nick))];
+                query.targets = vec![crate::history::pair_key(
+                    &my_identity,
+                    &self.server.dm_identity_lookup(&nick),
+                )];
             }
             None => {
                 query.targets = my_channels.into_iter().collect();
-                query.dm_party = Some(my_nick);
+                query.dm_party = Some(my_identity);
             }
         }
 

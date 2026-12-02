@@ -824,6 +824,12 @@ fn render_stored(message: &StoredMessage, caps: CapSet, batch_ref: Option<&str>)
         out.push_str("account=");
         out.push_str(account);
     }
+    // A stored TAGMSG keeps its client-only tags (they are the message).
+    if message.kind == MessageKind::Tagmsg && caps.has(Cap::MessageTags) && !message.text.is_empty()
+    {
+        sep(&mut out, &mut wrote);
+        out.push_str(&message.text);
+    }
     if wrote {
         out.push(' ');
     }
@@ -840,8 +846,8 @@ fn render_stored(message: &StoredMessage, caps: CapSet, batch_ref: Option<&str>)
             out.push_str(" :");
             out.push_str(&message.text);
         }
-        // `:source JOIN <target>`
-        MessageKind::Join => {
+        // `:source JOIN <target>` / `:source TAGMSG <target>`
+        MessageKind::Join | MessageKind::Tagmsg => {
             out.push(' ');
             out.push_str(&message.target);
         }
@@ -2208,15 +2214,23 @@ impl Session {
                     .param(&display)
                     .trailing(new_topic)
                     .body();
-                let event = self.event(body);
+                // The live TOPIC and its history entry share msgid and time.
+                let msgid = self.server.history.next_msgid();
+                let now_ms = state::now_millis();
+                let event = Event::new(body)
+                    .with_time(state::format_server_time(now_ms))
+                    .with_account(self.account())
+                    .with_msgid(msgid.clone());
                 deliver::to_channel(&channel, &event, Some(self.entry.id));
                 self.deliver_self(&event);
-                self.server.record_channel_event(
+                self.server.record_channel_event_as(
                     &folded,
                     &display,
                     &self.entry.hostmask(),
                     MessageKind::Topic,
                     new_topic.to_owned(),
+                    msgid,
+                    now_ms,
                 );
                 self.server.persist_registered(&folded);
                 self.server
@@ -2501,7 +2515,7 @@ impl Session {
                     // Record the outbound DM so CHATHISTORY covers cross-server
                     // conversations from this side too.
                     self.server.history.record(
-                        &pair_key(&self.server.fold(&nick), &folded),
+                        &self.server.dm_key(&nick, &folded),
                         Arc::new(StoredMessage {
                             msgid: msgid.clone(),
                             time_ms: now_ms,
@@ -2551,7 +2565,7 @@ impl Session {
             // Record the DM under the private conversation key (both parties can
             // replay it via CHATHISTORY of the other's nick).
             self.server.history.record(
-                &pair_key(&self.server.fold(&nick), &self.server.fold(&dest_nick)),
+                &self.server.dm_key(&nick, &dest_nick),
                 Arc::new(StoredMessage {
                     msgid: msgid.clone(),
                     time_ms: now_ms,
@@ -2664,6 +2678,13 @@ impl Session {
         let source_mask = format!("{nick}!{user}@{host}");
         let echo = self.caps().has(Cap::EchoMessage);
         let is_bot = self.entry.data.lock().bot;
+        let msgid = self.server.history.next_msgid();
+        let now_ms = state::now_millis();
+        // TAGMSGs meant to last (`+draft/persist`, reactions) are kept in
+        // history and replayed to event-playback clients.
+        let persist = tagstr
+            .split(';')
+            .any(|t| matches!(t.split('=').next(), Some("+draft/persist" | "+draft/react")));
 
         if self.server.is_channel(target) {
             let folded = self.server.fold(target);
@@ -2698,13 +2719,27 @@ impl Session {
             };
             let event = Event::new(format!(":{shown} TAGMSG {display}"))
                 .with_client_tags(tagstr.clone())
-                .with_time(self.now_time())
-                .with_msgid(self.server.history.next_msgid())
+                .with_time(state::format_server_time(now_ms))
+                .with_msgid(msgid.clone())
                 .with_account(account)
                 .with_bot(is_bot);
             deliver::to_channel_capped(&channel, &event, Cap::MessageTags, Some(self.entry.id));
             if echo && self.caps().has(Cap::MessageTags) {
                 self.deliver_self(&event);
+            }
+            if persist && !channel_hides_members(&channel) {
+                self.server.history.record(
+                    &folded,
+                    Arc::new(StoredMessage {
+                        msgid: msgid.clone(),
+                        time_ms: now_ms,
+                        source: shown.clone(),
+                        account: self.account(),
+                        kind: MessageKind::Tagmsg,
+                        target: display.clone(),
+                        text: tagstr.clone(),
+                    }),
+                );
             }
             // Members on linked servers get it too (typing/react/reply are
             // useless if they stop at the server boundary).
@@ -2724,8 +2759,8 @@ impl Session {
                     if echo && self.caps().has(Cap::MessageTags) {
                         let event = Event::new(format!(":{source_mask} TAGMSG {}", remote.nick))
                             .with_client_tags(tagstr)
-                            .with_time(self.now_time())
-                            .with_msgid(self.server.history.next_msgid())
+                            .with_time(state::format_server_time(now_ms))
+                            .with_msgid(msgid.clone())
                             .with_account(self.account())
                             .with_bot(is_bot);
                         self.deliver_self(&event);
@@ -2736,11 +2771,25 @@ impl Session {
                 return;
             };
             let event = Event::new(format!(":{source_mask} TAGMSG {}", dest.nick()))
-                .with_client_tags(tagstr)
-                .with_time(self.now_time())
-                .with_msgid(self.server.history.next_msgid())
+                .with_client_tags(tagstr.clone())
+                .with_time(state::format_server_time(now_ms))
+                .with_msgid(msgid.clone())
                 .with_account(self.account())
                 .with_bot(is_bot);
+            if persist {
+                self.server.history.record(
+                    &self.server.dm_key(&nick, &dest.nick()),
+                    Arc::new(StoredMessage {
+                        msgid: msgid.clone(),
+                        time_ms: now_ms,
+                        source: source_mask.clone(),
+                        account: self.account(),
+                        kind: MessageKind::Tagmsg,
+                        target: dest.nick(),
+                        text: tagstr.clone(),
+                    }),
+                );
+            }
             // To oneself as to anyone: the delivered copy, plus the (labeled)
             // echo with echo-message — like PRIVMSG to oneself.
             if dest.caps().has(Cap::MessageTags) {
@@ -4396,13 +4445,14 @@ impl Session {
             self.fail("CHATHISTORY", "NEED_MORE_PARAMS", &[&sub], "Missing target");
             return;
         };
-        // A nick target maps to the private conversation key with that nick.
+        // A nick target maps to the private conversation key between the
+        // requester and that user, by identity (account, else nick).
         let folded = if self.server.is_channel(target) {
             self.server.fold(target)
         } else {
             pair_key(
-                &self.server.fold(&self.entry.nick()),
-                &self.server.fold(target),
+                &self.server.dm_identity(&self.entry.nick()),
+                &self.server.dm_identity_lookup(target),
             )
         };
 
@@ -4524,20 +4574,19 @@ impl Session {
             .unwrap_or(50)
             .clamp(1, 100);
         let mine = self.entry.data.lock().channels.clone();
-        let me = self.server.fold(&self.entry.nick());
-        for (key, time_ms) in self.server.history.targets(&after, &before, limit) {
+        let me = self.server.dm_identity(&self.entry.nick());
+        let mut found: Vec<(String, u64)> = Vec::new();
+        for (key, time_ms) in self.server.history.targets(&after, &before) {
+            if found.len() >= limit {
+                break;
+            }
             // A DM ring is reported as the *other* party; a channel ring only
             // to a member.
             let target = match crate::history::pair_parties(&key) {
                 Some((a, b)) if a == me || b == me => {
                     let partner = if a == me { b } else { a };
-                    // Prefer the partner's current display nick; fall back to
-                    // the folded form if they are gone.
-                    self.server
-                        .find_client(partner)
-                        .map(|c| c.nick())
-                        .or_else(|| self.server.find_remote_user(partner).map(|u| u.nick))
-                        .unwrap_or_else(|| partner.to_owned())
+                    // The partner's current nick (or account name).
+                    self.server.dm_party_display(partner)
                 }
                 Some(_) => continue, // someone else's conversation
                 None if mine.contains(&key) => self
@@ -4547,12 +4596,36 @@ impl Session {
                     .unwrap_or(key),
                 None => continue, // a channel the requester is not in
             };
+            found.push((target, time_ms));
+        }
+        // The replies come in a `draft/chathistory-targets` batch.
+        let use_batch = self.caps().has(Cap::Batch);
+        let reference = self.server.history.next_msgid();
+        if use_batch {
             self.send(
                 Line::server(self.server_name())
-                    .command("CHATHISTORY")
-                    .param("TARGETS")
-                    .param(&target)
-                    .param(&state::format_server_time(time_ms)),
+                    .command("BATCH")
+                    .param(&format!("+{reference}"))
+                    .param("draft/chathistory-targets"),
+            );
+        }
+        for (target, time_ms) in found {
+            let mut line = Line::server(self.server_name())
+                .command("CHATHISTORY")
+                .param("TARGETS")
+                .param(&target)
+                .param(&state::format_server_time(time_ms))
+                .build();
+            if use_batch {
+                line = crate::session::prepend_tag(&line, &format!("batch={reference}"));
+            }
+            self.send_bytes(line);
+        }
+        if use_batch {
+            self.send(
+                Line::server(self.server_name())
+                    .command("BATCH")
+                    .param(&format!("-{reference}")),
             );
         }
     }
@@ -5651,7 +5724,10 @@ impl Session {
             // A direct message: history lives under the symmetric pair key, and
             // only the author may redact.
             let folded_target = self.server.fold(target);
-            let pair = pair_key(&folded_nick, &folded_target);
+            let pair = pair_key(
+                &self.server.dm_identity(&self.entry.nick()),
+                &self.server.dm_identity_lookup(target),
+            );
             let Some(stored) = self.server.history.find(&pair, msgid) else {
                 self.fail(
                     "REDACT",

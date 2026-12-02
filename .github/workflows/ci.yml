@@ -147,8 +147,12 @@ jobs:
         env:
           FERRIXD_BIN: ${{ github.workspace }}/target/release/ferrixd
         run: |
+          # ServicesLinksTestCase expects a separate services server linked
+          # as My.Little.Services; ferrixd's services are built in, so that
+          # topology does not exist.
           pytest --controller irctest.controllers.ferrixd \
             -m 'not implementation-specific and not deprecated' \
+            -k 'not ServicesLinksTestCase' \
             --junitxml=irctest.xml -q -p no:cacheprovider || true
       - name: Compare with the expected failures
         working-directory: irctest

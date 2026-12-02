@@ -6,7 +6,9 @@ The `irctest` job in `.github/workflows/ci.yml` runs the
 
 - `ferrixd.py` — the irctest controller (copied into
   `irctest/controllers/` by the job; to be upstreamed).
-- `expected-failures.txt` — the accepted failures; new failures fail CI.
+- `expected-failures.txt` — the accepted failures (none); any failure fails
+  CI. `ServicesLinksTestCase` is deselected: it expects a separate services
+  server linked as `My.Little.Services`, and ferrixd's services are built in.
 - `compare.py` — compares the JUnit report with that list and writes the
   job summary.
 
@@ -23,6 +25,7 @@ pip install -r requirements.txt
 cp ../ferrixd/ci/irctest/ferrixd.py irctest/controllers/ferrixd.py
 FERRIXD_BIN=../ferrixd/target/release/ferrixd \
   pytest --controller irctest.controllers.ferrixd \
-  -m 'not implementation-specific and not deprecated' --junitxml=irctest.xml
+  -m 'not implementation-specific and not deprecated' \
+  -k 'not ServicesLinksTestCase' --junitxml=irctest.xml
 python3 ../ferrixd/ci/irctest/compare.py irctest.xml
 ```

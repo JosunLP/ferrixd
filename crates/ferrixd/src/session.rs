@@ -853,7 +853,7 @@ fn opens_batch(line: &[u8]) -> bool {
 
 /// Prepend a message tag to an already-rendered line, merging with any existing
 /// leading tags.
-fn prepend_tag(line: &[u8], tag: &str) -> Bytes {
+pub(crate) fn prepend_tag(line: &[u8], tag: &str) -> Bytes {
     let mut out = Vec::with_capacity(line.len() + tag.len() + 2);
     out.push(b'@');
     out.extend_from_slice(tag.as_bytes());

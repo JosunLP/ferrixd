@@ -132,19 +132,65 @@ and ignored by older peers).
   configuration (search, calls, E2EE) are only advertised — and only
   grantable — when enabled.
 - Container images expose port 8443 for the optional web listener.
+- `[server] description` (default: the network name) is shown in `LINKS`
+  and `WHOIS` (which showed the version) and sent to linked servers.
 - Replies use the ratified IRCv3 `+reply` client tag (the web client and
   plugin bots send it together with `+draft/reply` for older clients, and
   read either). All tracked IRCv3 drafts are pinned to their current
   upstream revision.
 - The irctest conformance job now actually runs ferrixd (the controller
   bound the cleartext port on `0.0.0.0`, which ferrixd rightly refused) with
-  WebSocket, built-in services and libfaketime support, and enforces a
-  recorded baseline: 439 passing tests, 66 known gaps that may only shrink.
+  WebSocket, built-in services, multiclient and libfaketime support — and
+  ferrixd passes the whole default selection with no expected failures
+  (only `ServicesLinksTestCase`, which needs an external services server,
+  is deselected).
+- **Direct-message history is filed by identity**: a logged-in user's
+  conversations belong to its account, a guest's to its nick. Registering
+  (or logging in to) an account named like a former guest no longer
+  reveals that guest's private messages — and, conversely, DM history from
+  1.3 that was filed under a logged-in user's nick is not shown to that
+  account any more.
+- Client tag data is capped at the IRCv3 client limit of 4094 bytes
+  (`[limits] max_tag_bytes`, was 8191); longer input is refused with
+  `417 ERR_INPUTTOOLONG`.
 
 ### Fixed
 
-- `REGISTER`/`VERIFY` outcomes are always `FAIL` replies (the only spec
-  that defines these commands defines them that way), not `NOTICE`s.
+IRC conformance (found with irctest):
+
+- `LUSERS` counted connections still registering as users and reported the
+  current count as the maximum.
+- `PING` without a token, `USER` with an empty username or realname and an
+  empty `PRIVMSG` were accepted; over-long lines and tags were silently
+  dropped (now `417`); non-UTF-8 input was dropped silently (now
+  `FAIL <cmd> INVALID_UTF8`, as `UTF8ONLY` promises); command tokens with
+  digits or `_` got no `421`.
+- `+k`/`+l` accepted invalid keys and limits (now `696
+  ERR_INVALIDMODEPARAM`); `CAP LS` without `302` listed capability values.
+- Joining while away did not tell `away-notify` members; `TAGMSG` had no
+  `msgid`; relayed messages could exceed the 512-byte frame.
+- SASL: a line over 400 bytes, bad base64 and an oversized payload got the
+  wrong numerics.
+- `draft/multiline`: the msgid, time, label and client tags belong on the
+  batch start; fallback recipients get the batch msgid on their first line
+  and no blank lines; the concat tag is `draft/multiline-concat` (no client
+  prefix) and is refused on a blank line.
+- `draft/read-marker`: every `JOIN` (and a multiclient attach) is followed
+  by the channel's `MARKREAD`; a marker set on one device reaches the
+  user's other devices.
+- `CHATHISTORY BETWEEN` backwards returned the wrong end of the range;
+  `CHATHISTORY TARGETS` was not batched, newest-first, limited before
+  filtering, and listed targets whose latest message was outside the
+  window; `TOPIC` changes in event playback did not match their live
+  msgid; `TAGMSG`s with `+draft/persist` or reactions are now kept in
+  history (replayed with `draft/event-playback`).
+- `REGISTER` could claim a name another user is using as their nick; it is
+  now refused like an existing account. `[account_registration]
+  before_connect` can turn pre-connection registration off.
+- Commands that exist only in `FAIL`-based IRCv3 specs (`REGISTER`,
+  `VERIFY`, client `BATCH`, `REDACT`, `MARKREAD`, `CHATHISTORY`, `RENAME`,
+  `METADATA`, `SEARCH`) always answer errors with `FAIL`.
+
 - `REGISTER` was refused before connection registration even though the
   capability advertised `before-connect`.
 

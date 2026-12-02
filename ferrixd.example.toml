@@ -16,6 +16,8 @@ name = "irc.example.test"
 
 # Advertised network name (ISUPPORT NETWORK).
 network = "ferrixnet"
+# Server description for LINKS / WHOIS / linked servers (default: the network).
+# description = "Main ferrixnet server"
 
 # Optional network icon URL (IRCv3 draft/network-icon), advertised as the
 # `draft/ICON` ISUPPORT token. Use an HTTPS URL to a (preferably square) image;
@@ -183,6 +185,8 @@ recv_rate = 10
 # verification = "none"           # none | smtp | command
 # code_ttl_secs = 86400           # unverified accounts are deleted after this
 # max_per_ip_per_hour = 5
+# REGISTER allowed before connection registration completes:
+# before_connect = true
 # verify_url = "https://irc.example.org/verify?account={account}&code={code}"
 # [account_registration.smtp]
 # host = "smtp.example.org"
