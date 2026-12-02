@@ -132,9 +132,20 @@ and ignored by older peers).
   configuration (search, calls, E2EE) are only advertised — and only
   grantable — when enabled.
 - Container images expose port 8443 for the optional web listener.
+- Replies use the ratified IRCv3 `+reply` client tag (the web client and
+  plugin bots send it together with `+draft/reply` for older clients, and
+  read either). All tracked IRCv3 drafts are pinned to their current
+  upstream revision.
+- The irctest conformance job now actually runs ferrixd (the controller
+  bound the cleartext port on `0.0.0.0`, which ferrixd rightly refused) with
+  WebSocket, built-in services and libfaketime support, and enforces a
+  recorded baseline: 439 passing tests, 66 known gaps that may only shrink.
 
 ### Fixed
 
+- `REGISTER`/`VERIFY` outcomes are `FAIL` replies for every client that
+  negotiated `draft/account-registration` (the spec defines them that way);
+  only clients without it get the `NOTICE` fallback.
 - `REGISTER` was refused before connection registration even though the
   capability advertised `before-connect`.
 

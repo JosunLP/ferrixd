@@ -23,95 +23,96 @@ name = "draft/chathistory"
 kind = "cap"
 path = "extensions/chathistory.md"
 status = "draft"
-pinned = ""
+pinned = "9f65105eda718666dbc6cf4409d2c68f2dd9c73f"
 
 [[spec]]
 name = "draft/event-playback"
 kind = "cap"
 path = "extensions/chathistory.md"
 status = "draft"
-pinned = ""
+pinned = "9f65105eda718666dbc6cf4409d2c68f2dd9c73f"
 
 [[spec]]
 name = "draft/metadata-2"
 kind = "cap"
 path = "extensions/metadata.md"
 status = "draft"
-pinned = ""
+pinned = "ef205ce6bd0759918c61223657e39ea0eac9ba3a"
 
 [[spec]]
 name = "draft/multiline"
 kind = "cap"
 path = "extensions/multiline.md"
 status = "draft"
-pinned = ""
+pinned = "0efc8474e5997a00d452e227c3db0423c9081b20"
 
 [[spec]]
 name = "draft/account-registration"
 kind = "cap"
 path = "extensions/account-registration.md"
 status = "draft"
-pinned = ""
+pinned = "f6c0370d43d3e70d4bdbff186e0bc668b822e8c3"
 
 [[spec]]
 name = "draft/read-marker"
 kind = "cap"
 path = "extensions/read-marker.md"
 status = "draft"
-pinned = ""
+pinned = "20f525e5925fc15e1971d3300f46b5982abab4fe"
 
 [[spec]]
 name = "draft/message-redaction"
 kind = "cap"
 path = "extensions/message-redaction.md"
 status = "draft"
-pinned = ""
+pinned = "1dca2dec12976746a5e74a30243f7c41cce0a9eb"
 
 [[spec]]
 name = "draft/channel-rename"
 kind = "cap"
 path = "extensions/channel-rename.md"
 status = "draft"
-pinned = ""
+pinned = "bd721d933ea9e1b38f6302afe1fece7bca88c1f5"
 
 [[spec]]
 name = "draft/pre-away"
 kind = "cap"
 path = "extensions/pre-away.md"
 status = "draft"
-pinned = ""
+pinned = "ca14dccf2e384740d6791937fafdb37675980589"
 
 [[spec]]
 name = "draft/extended-isupport"
 kind = "cap"
 path = "extensions/extended-isupport.md"
 status = "draft"
-pinned = ""
+pinned = "78c4267c390154d9558448f1068f91d2b73f69b0"
 
 [[spec]]
 name = "draft/ICON"
 kind = "isupport"
 path = "extensions/network-icon.md"
 status = "draft"
-pinned = ""
+pinned = "5eca32ce8cbc0c8f9d123529ef221d8da9516b65"
 
 [[spec]]
 name = "draft/multiline-concat"
 kind = "tag"
 path = "extensions/multiline.md"
 status = "draft"
-pinned = ""
+pinned = "0efc8474e5997a00d452e227c3db0423c9081b20"
 
 [[spec]]
 name = "+draft/reply"
 kind = "tag"
 path = "client-tags/reply.md"
-status = "draft"
-pinned = ""
+status = "ratified"
+ratified_name = "+reply"
+pinned = "a74e3b0407609fbc94685eef3856c1cbfabde3ac"
 
 [[spec]]
 name = "+draft/react"
 kind = "tag"
 path = "client-tags/react.md"
 status = "draft"
-pinned = ""
+pinned = "1dca2dec12976746a5e74a30243f7c41cce0a9eb"

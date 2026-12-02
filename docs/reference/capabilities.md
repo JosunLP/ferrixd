@@ -1,8 +1,9 @@
 # IRCv3 Capabilities
 
-ferrixd advertises **29 capabilities** in `CAP LS 302` (plus `sts` when a
-policy is configured), implemented against the
-[IRCv3 specifications](https://ircv3.net/ircv3.html). Negotiation
+ferrixd advertises **29 capabilities** in `CAP LS 302`, plus `sts` when a
+policy is configured, and `soju.im/search`, `ferrix.chat/calls` and
+`ferrix.chat/e2ee` when those features are enabled. They are implemented
+against the [IRCv3 specifications](https://ircv3.net/ircv3.html). Negotiation
 notes:
 
 - `CAP REQ` is **all-or-nothing**: if any requested token is unknown, the

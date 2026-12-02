@@ -30,7 +30,7 @@ describe('chat model', () => {
       ':srv 353 me = #c :me bob',
       ':srv 366 me #c :End',
       '@msgid=m1 :bob!u@h PRIVMSG #c :hi',
-      '@+draft/react=👍;+draft/reply=m1 :me!u@h TAGMSG #c',
+      '@+draft/react=👍;+reply=m1 :me!u@h TAGMSG #c',
       ':bob!u@h NICK robert',
       ':robert!u@h REDACT #c m1',
     );
@@ -61,7 +61,7 @@ describe('chat model', () => {
     feed(':me!u@h JOIN #c');
     chat.say(chat.find('#c')!, 'one\ntwo', 'parent');
     expect(sent.filter((s) => s.includes('BATCH'))).toHaveLength(2);
-    expect(sent.find((s) => s.startsWith('@+draft/reply=parent BATCH +'))).toBeTruthy();
+    expect(sent.find((s) => s.startsWith('@+reply=parent;+draft/reply=parent BATCH +'))).toBeTruthy();
     expect(sent.filter((s) => s.includes('PRIVMSG #c'))).toHaveLength(2);
   });
 });

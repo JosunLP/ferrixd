@@ -10,6 +10,10 @@ The `irctest` job in `.github/workflows/ci.yml` runs the
 - `compare.py` — compares the JUnit report with that list and writes the
   job summary.
 
+Install `faketime` (libfaketime) so the time-dependent tests run fast; without
+it they wait in real time. Unset `HTTP(S)_PROXY` when running locally behind a
+proxy: the WebSocket tests' client would otherwise send its connections there.
+
 Run it locally:
 
 ```sh

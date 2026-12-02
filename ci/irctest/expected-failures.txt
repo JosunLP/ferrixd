@@ -1,8 +1,112 @@
 # irctest tests that are known to fail against ferrixd, one test id per line
 # (`<classname>::<name>` as in the JUnit report). The CI job fails on any
-# failure not listed here, and reports listed tests that pass again.
+# failure not listed here, and reports listed tests that pass again — remove
+# those lines so the list only shrinks.
 #
-# The first CI run records the current failures (artifact `irctest-report`,
-# failures.txt). Review them, paste the accepted ones here, and remove the
-# next line to start enforcing.
-# baseline: pending
+# Baseline recorded for 1.4.0: 439 passed, 66 failed (irctest default
+# selection, `not implementation-specific and not deprecated`). Each group is
+# a conformance gap to work through after the release.
+
+# account_registration — REGISTER is always allowed before connect (by design); land-grab check expects Ergo-specific codes
+irctest.server_tests.account_registration.RegisterBeforeConnectDisallowedTestCase::testBeforeConnect
+irctest.server_tests.account_registration.RegisterNoLandGrabsTestCase::testBeforeConnect
+
+# away_notify
+irctest.server_tests.away_notify.AwayNotifyTestCase::testAwayNotifyOnJoin
+
+# cap
+irctest.server_tests.cap.CapTestCase::testIrc301CapLs
+
+# chathistory — chathistory/event-playback gaps (TARGETS, DM and TAGMSG playback, BETWEEN)
+irctest.server_tests.chathistory.ChathistoryTestCase::testChathistoryDMs[AFTER]
+irctest.server_tests.chathistory.ChathistoryTestCase::testChathistoryDMs[AROUND]
+irctest.server_tests.chathistory.ChathistoryTestCase::testChathistoryDMs[BEFORE]
+irctest.server_tests.chathistory.ChathistoryTestCase::testChathistoryDMs[BETWEEN]
+irctest.server_tests.chathistory.ChathistoryTestCase::testChathistoryDMs[LATEST]
+irctest.server_tests.chathistory.ChathistoryTestCase::testChathistoryEventPlayback[AFTER]
+irctest.server_tests.chathistory.ChathistoryTestCase::testChathistoryEventPlayback[AROUND]
+irctest.server_tests.chathistory.ChathistoryTestCase::testChathistoryEventPlayback[BEFORE]
+irctest.server_tests.chathistory.ChathistoryTestCase::testChathistoryEventPlayback[BETWEEN]
+irctest.server_tests.chathistory.ChathistoryTestCase::testChathistoryEventPlayback[LATEST]
+irctest.server_tests.chathistory.ChathistoryTestCase::testChathistoryTagmsg
+irctest.server_tests.chathistory.ChathistoryTestCase::testChathistoryTargets
+irctest.server_tests.chathistory.ChathistoryTestCase::testChathistoryTargetsExcludesUpdatedTargets
+irctest.server_tests.chathistory.ChathistoryTestCase::testChathistory[BETWEEN]
+irctest.server_tests.chathistory.ChathistoryTestCase::testInvalidTargets
+
+# chmodes.key
+irctest.server_tests.chmodes.key.KeyTestCase::testKeyValidation[empty]
+irctest.server_tests.chmodes.key.KeyTestCase::testKeyValidation[only-space]
+irctest.server_tests.chmodes.key.KeyTestCase::testKeyValidation[spaces]
+
+# chmodes.limit
+irctest.server_tests.chmodes.limit.LimitTestCase::testLimitInvalidValues[zero]
+
+# connection_registration
+irctest.server_tests.connection_registration.ConnectionRegistrationTestCase::testEmptyRealname
+irctest.server_tests.connection_registration.ConnectionRegistrationTestCase::testNonutf8Realname
+
+# labeled_responses
+irctest.server_tests.labeled_responses.LabeledResponsesTestCase::testLabeledTagMsgResponsesToSelf
+irctest.server_tests.labeled_responses.LabeledResponsesTestCase::testUnknownCommand
+
+# links
+irctest.server_tests.links.LinksTestCase::testLinksSingleServer
+irctest.server_tests.links.ServicesLinksTestCase::testLinksWithServices
+
+# lusers
+irctest.server_tests.lusers.BasicLusersTestCase::testLusersFull
+irctest.server_tests.lusers.LusersUnregisteredDefaultInvisibleTestCase::testLusersFull
+irctest.server_tests.lusers.LusersUnregisteredDefaultInvisibleTestCase::testLusersRfc2812
+irctest.server_tests.lusers.LusersUnregisteredTestCase::testLusersFull
+irctest.server_tests.lusers.LusersUnregisteredTestCase::testLusersRfc2812
+
+# message_tags
+irctest.server_tests.message_tags.MessageTagsTestCase::testBasic
+irctest.server_tests.message_tags.MessageTagsTestCase::testLengthLimits
+
+# messages
+irctest.server_tests.messages.PrivmsgTestCase::testEmptyPrivmsg
+irctest.server_tests.messages.TagsTestCase::testLineTooLong
+
+# multiline — draft/multiline blank-line and concat validation
+irctest.server_tests.multiline.MultilineTestCase::testBasic
+irctest.server_tests.multiline.MultilineTestCase::testBlankLines[client_tag]
+irctest.server_tests.multiline.MultilineTestCase::testBlankLines[no_client_tag]
+irctest.server_tests.multiline.MultilineTestCase::testInvalidBlankConcatTag
+
+# pingpong
+irctest.server_tests.pingpong.PingPongTestCase::testPingNoToken
+
+# read_marker — MARKREAD edge cases (on join, invalid/wildcard timestamps, persistence)
+irctest.server_tests.read_marker.ReadMarkerServiceTestCase::testReadMarkerPersistsAcrossReconnect
+irctest.server_tests.read_marker.ReadMarkerServiceTestCase::testReadMarkerPropagatedToOtherSessions
+irctest.server_tests.read_marker.ReadMarkerTestCase::testInvalidTimestamp
+irctest.server_tests.read_marker.ReadMarkerTestCase::testMissingParams
+irctest.server_tests.read_marker.ReadMarkerTestCase::testReadMarkerOnJoin
+irctest.server_tests.read_marker.ReadMarkerTestCase::testReadMarkerOnJoinWithStoredTimestamp
+irctest.server_tests.read_marker.ReadMarkerTestCase::testWildcardTimestampRejected
+
+# redact — REDACT error codes and TAGMSG redaction
+irctest.server_tests.redact.RedactTestCase::testCantRedactOthersPrivmsg
+irctest.server_tests.redact.RedactTestCase::testRedactInvalidTarget
+irctest.server_tests.redact.RedactTestCase::testRedactTagmsg
+irctest.server_tests.redact.RedactTestCase::testRedactUnknownMsgid
+irctest.server_tests.redact.RedactWithServicesTestCase::testOpInOtherChannelCanRedactOwnButNotOthers
+
+# sasl — SASL input limits and invalid base64 handling
+irctest.server_tests.sasl.SaslTestCase::testInvalidBase64
+irctest.server_tests.sasl.SaslTestCase::testPlainInfiniteMessages
+irctest.server_tests.sasl.SaslTestCase::testRetryAfterInvalidBase64
+irctest.server_tests.sasl.SaslTestCase::testSaslTooLong
+
+# utf8 — UTF8ONLY validation of realname/username and message bodies
+irctest.server_tests.utf8.Utf8TestCase::testNonutf8Realname
+irctest.server_tests.utf8.Utf8TestCase::testNonutf8Username
+irctest.server_tests.utf8.Utf8TestCase::testUtf8Validation
+
+# websocket — non-UTF-8 text frames and truncation handling
+irctest.server_tests.websocket.WebsocketTestCase::testReceiveNonUtf8Text
+irctest.server_tests.websocket.WebsocketTestCase::testReceiveTruncation
+irctest.server_tests.websocket.WebsocketTestCase::testSendNonUtf8Text
+irctest.server_tests.websocket.WebsocketTestCase::testSendTruncation

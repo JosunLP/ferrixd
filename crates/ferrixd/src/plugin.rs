@@ -255,7 +255,7 @@ pub enum Action {
         target: String,
         /// Message text (may span lines; split host-side).
         text: String,
-        /// `msgid` this replies to (`+draft/reply`), if any.
+        /// `msgid` this replies to (`+reply`), if any.
         reply_to: Option<String>,
         /// NOTICE instead of PRIVMSG.
         notice: bool,

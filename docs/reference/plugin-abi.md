@@ -178,7 +178,7 @@ like to any user.
 | --- | --- | --- | --- |
 | `bot_join` | `bot` | `(cptr, clen) -> i32` | join a channel |
 | `bot_part` | `bot` | `(cptr, clen, rptr, rlen) -> i32` | leave a channel |
-| `bot_say` | `bot` | `(ptr, len) -> i32` | JSON `{"target","text","reply_to","notice"}`: send a message (or notice). `reply_to` is a `msgid` and becomes a `+draft/reply` thread reply. Text may contain line breaks; it is split into lines of ≤ 400 bytes, at most 8 per call (longer answers end in `[…]`), up to 4000 bytes in total |
+| `bot_say` | `bot` | `(ptr, len) -> i32` | JSON `{"target","text","reply_to","notice"}`: send a message (or notice). `reply_to` is a `msgid` and becomes a thread reply (`+reply`, plus `+draft/reply` for older clients). Text may contain line breaks; it is split into lines of ≤ 400 bytes, at most 8 per call (longer answers end in `[…]`), up to 4000 bytes in total |
 
 Action budget: at most **4** actions per hook call and **120** per rolling
 minute per plugin. Server-originated output does **not** re-enter the

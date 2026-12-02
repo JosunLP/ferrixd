@@ -236,7 +236,7 @@ export class Chat {
     };
     if (msg.tags.msgid) line.msgid = msg.tags.msgid;
     if (msg.tags.account) line.account = msg.tags.account;
-    const reply = msg.tags['+draft/reply'];
+    const reply = replyTag(msg.tags);
     if (reply) line.replyTo = reply;
     if (isMessage(kind) && !line.self) line.highlight = this.mentions(text);
     return line;
@@ -318,7 +318,7 @@ export class Chat {
         const typing = msg.tags['+typing'];
         if (typing !== undefined && !this.me(nick)) buffer.setTyping(nick, typing === 'active');
         const react = msg.tags['+draft/react'];
-        const target = msg.tags['+draft/reply'];
+        const target = replyTag(msg.tags);
         if (react && target) {
           buffer.update(target, (l) => {
             const who = l.reactions[react] ?? [];
@@ -636,7 +636,7 @@ export class Chat {
   /** Send text to a buffer: one message per line, or a multiline batch. */
   say(buffer: Buffer, text: string, replyTo?: string): void {
     const target = buffer.name.peek();
-    const tags: Record<string, string> = replyTo ? { '+draft/reply': replyTo } : {};
+    const tags: Record<string, string> = replyTo ? replyTags(replyTo) : {};
     const lines = text.replace(/\r/g, '').split('\n');
     const action = lines.length === 1 && text.startsWith('/me ');
     const send = (line: string, extra: Record<string, string> = {}) =>
@@ -667,7 +667,7 @@ export class Chat {
   }
 
   react(buffer: Buffer, msgid: string, emoji: string): void {
-    this.client.send('TAGMSG', [buffer.name.peek()], { '+draft/react': emoji, '+draft/reply': msgid });
+    this.client.send('TAGMSG', [buffer.name.peek()], { '+draft/react': emoji, ...replyTags(msgid) });
   }
 
   redact(buffer: Buffer, msgid: string): void {
@@ -710,4 +710,16 @@ function sortBuffers(buffers: Buffer[]): Buffer[] {
   return buffers.sort(
     (a, b) => rank[a.kind] - rank[b.kind] || a.name.peek().localeCompare(b.name.peek(), undefined, { sensitivity: 'base' }),
   );
+}
+
+/** The message a line replies to: the ratified `+reply`, or the draft name
+ * older clients still send. */
+export function replyTag(tags: Record<string, string>): string | undefined {
+  return tags['+reply'] || tags['+draft/reply'] || undefined;
+}
+
+/** Reply tags to send: the ratified `+reply` plus `+draft/reply` for clients
+ * that only know the draft. */
+export function replyTags(msgid: string): Record<string, string> {
+  return { '+reply': msgid, '+draft/reply': msgid };
 }

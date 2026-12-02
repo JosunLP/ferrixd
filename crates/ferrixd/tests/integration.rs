@@ -3923,3 +3923,19 @@ async fn runtime_switches_announce_cap_new_and_del() {
         "removed with DEL: {list}"
     );
 }
+
+#[tokio::test]
+async fn register_outcomes_are_standard_replies_with_the_registration_cap() {
+    // draft/account-registration defines its outcomes as FAIL replies, so a
+    // client that negotiated it gets FAIL even without standard-replies.
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 9990);
+    a.register_caps("alice", "draft/account-registration").await;
+    a.send("REGISTER b@d * pw").await;
+    a.expect("FAIL REGISTER BAD_ACCOUNT_NAME").await;
+    // Without the capability the human-readable NOTICE fallback stays.
+    let mut b = Conn::spawn(ctx.clone(), 9991);
+    b.register("bob").await;
+    b.send("REGISTER b@d * pw").await;
+    b.expect("NOTICE bob :REGISTER BAD_ACCOUNT_NAME").await;
+}

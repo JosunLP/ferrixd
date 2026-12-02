@@ -2483,7 +2483,7 @@ impl Session {
     // -------------------------------------------------------------- queries ---
 
     /// `TAGMSG <target>` — relay a client's message tags (e.g. `+typing`,
-    /// `+draft/reply`, `+draft/react`) to a channel or user with no message body.
+    /// `+reply`, `+draft/react`) to a channel or user with no message body.
     /// Only recipients with `message-tags` receive it.
     fn cmd_tagmsg(&mut self, msg: &Message<'_>) {
         let params = msg.params.as_slice();

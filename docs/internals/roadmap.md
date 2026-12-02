@@ -3,8 +3,11 @@
 ferrixd reached **1.0.0** — the first stable release — **1.1.0** extended it
 (IRC over WebSockets, WEBIRC, bot-mode, live link management, TLS reload), and
 **1.2.0** grew the plugin system into a full extension surface (Plugin ABI v2).
-**1.3.0** finishes that arc: plugins can now *act* — kick, mode, topic, K-Line
-and message, each behind its own grant (Plugin ABI v3; see the
+**1.3.0** finished that arc: plugins can *act* — kick, mode, topic, K-Line
+and message, each behind its own grant (Plugin ABI v3). **1.4.0** is the
+platform release: a web client and admin dashboard, uploads, calls, an E2EE
+key directory, multiclient sessions, ACME and Plugin ABI v4 (see
+[below](#since-1-0) and the
 [changelog](https://github.com/josunlp/ferrixd/blob/main/CHANGELOG.md)).
 This page records what the current release contains, what the stability promise
 covers, and what may come next.
@@ -31,7 +34,8 @@ Two deliberate exceptions:
 
 ## What ferrixd contains
 
-- **Protocol surface**: the RFC core plus 29 IRCv3 capabilities
+- **Protocol surface**: the RFC core plus 29 IRCv3 capabilities (32 with
+  search, calls and E2EE enabled)
   ([list](/reference/capabilities)) — what the server advertises, it enforces —
   plus non-capability features (bot-mode, WEBIRC, UTF8ONLY, network-icon) and
   IRC over WebSockets (`ws://`/`wss://`).

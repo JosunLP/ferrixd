@@ -1,7 +1,7 @@
 //! Plugin-owned bot pseudo-clients (`[plugins.bots.<plugin>]`, `bot` grant).
 //!
 //! A bot is a real [`Session`] without a socket: its commands go through the
-//! ordinary dispatcher (so JOIN, PRIVMSG, `+draft/reply` threads, bot-mode
+//! ordinary dispatcher (so JOIN, PRIVMSG, `+reply` threads, bot-mode
 //! `+B`, flood and plugin policy all apply exactly as for a user), and the
 //! lines the server would have written to its socket arrive in its mailbox
 //! instead. From that mailbox the bot reports mentions and private messages
@@ -38,7 +38,7 @@ pub enum BotCommand {
         target: String,
         /// Text; line breaks split it into several messages.
         text: String,
-        /// `msgid` replied to (`+draft/reply`).
+        /// `msgid` replied to (`+reply`, plus `+draft/reply` for older clients).
         reply_to: Option<String>,
         /// NOTICE instead of PRIVMSG.
         notice: bool,
@@ -168,7 +168,7 @@ fn execute(session: &mut Session, command: BotCommand) {
         } => {
             let verb = if notice { "NOTICE" } else { "PRIVMSG" };
             let tag = reply_to
-                .map(|id| format!("@+draft/reply={id} "))
+                .map(|id| format!("@+reply={id};+draft/reply={id} "))
                 .unwrap_or_default();
             for line in split_lines(&text) {
                 run(session, &format!("{tag}{verb} {target} :{line}"));

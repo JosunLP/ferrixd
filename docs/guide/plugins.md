@@ -166,7 +166,7 @@ process — and without giving up the sandbox:
 
 - **`bot`** gives the plugin a pseudo-client. It is a real session on the
   server (bot-mode `+B`), so it joins channels, gets banned and moderated,
-  and threads its replies (`+draft/reply`) like any user. When someone
+  and threads its replies (`+reply`) like any user. When someone
   mentions it by name or messages it privately, the plugin's
   `ferrix_on_bot_message` hook fires; it answers with `ferrix.bot_say`.
 - **`http`** lets the plugin make outbound HTTP requests — but only to

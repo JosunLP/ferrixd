@@ -380,9 +380,14 @@ impl Session {
 
     /// Send an IRCv3 standard reply (`FAIL`/`WARN`/`NOTE`). If the client did not
     /// negotiate `standard-replies`, fall back to a human-readable `NOTICE` so
-    /// the information is not silently lost.
+    /// the information is not silently lost — except for specs whose replies
+    /// *are* standard replies (`draft/account-registration`: a client that
+    /// negotiated it gets `REGISTER`/`VERIFY` outcomes as `FAIL`).
     fn standard_reply(&self, kind: &str, command: &str, code: &str, context: &[&str], text: &str) {
-        if self.caps().has(Cap::StandardReplies) {
+        let caps = self.caps();
+        let spec_mandated =
+            matches!(command, "REGISTER" | "VERIFY") && caps.has(Cap::AccountRegistration);
+        if caps.has(Cap::StandardReplies) || spec_mandated {
             let mut line = Line::server(self.server_name())
                 .command(kind)
                 .param(command)
