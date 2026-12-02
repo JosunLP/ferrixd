@@ -13,6 +13,9 @@ use crate::verify::{self, CodeMessage};
 /// Failed `VERIFY` attempts a connection may make before it is refused.
 const MAX_VERIFY_FAILURES: u8 = 5;
 
+/// Wrong current passwords a connection may give `ACCOUNT PASSWORD|DROP`.
+const MAX_PASSWORD_FAILURES: u8 = 5;
+
 impl Session {
     /// `REGISTER <account|*> <email|*> <password>` (draft/account-registration).
     pub(super) fn register_account(&mut self, params: &[&str]) {
@@ -338,8 +341,7 @@ impl Session {
                     );
                     return;
                 };
-                if self.server.accounts.verify_password(&account, old).is_err() {
-                    self.fail("ACCOUNT", "INVALID_PASSWORD", &[&account], "Wrong password");
+                if !self.check_current_password(&account, old) {
                     return;
                 }
                 self.account_set_password(&account, new);
@@ -367,13 +369,7 @@ impl Session {
                     );
                     return;
                 };
-                if self
-                    .server
-                    .accounts
-                    .verify_password(&account, password)
-                    .is_err()
-                {
-                    self.fail("ACCOUNT", "INVALID_PASSWORD", &[&account], "Wrong password");
+                if !self.check_current_password(&account, password) {
                     return;
                 }
                 self.account_drop(&account);
@@ -385,6 +381,32 @@ impl Session {
                 "Unknown subcommand (INFO, PASSWORD, CERT, EMAIL, DROP, SET)",
             ),
         }
+    }
+
+    /// Check the account's current password for a self-service change; a
+    /// connection gets [`MAX_PASSWORD_FAILURES`] wrong guesses (it may be
+    /// logged in by certificate, without knowing the password).
+    fn check_current_password(&mut self, account: &str, password: &str) -> bool {
+        if self.password_failures >= MAX_PASSWORD_FAILURES {
+            self.fail(
+                "ACCOUNT",
+                "TEMPORARILY_UNAVAILABLE",
+                &[account],
+                "Too many failed attempts",
+            );
+            return false;
+        }
+        if self
+            .server
+            .accounts
+            .verify_password(account, password)
+            .is_err()
+        {
+            self.password_failures += 1;
+            self.fail("ACCOUNT", "INVALID_PASSWORD", &[account], "Wrong password");
+            return false;
+        }
+        true
     }
 
     /// `ACCOUNT SET <account> PASSWORD|EMAIL|CERT|DROP|VERIFY …` — the

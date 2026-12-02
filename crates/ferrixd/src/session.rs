@@ -47,6 +47,9 @@ pub struct Session {
     pub registered: bool,
     /// Failed `VERIFY` attempts on this connection (brute-force guard).
     pub verify_failures: u8,
+    /// Wrong current passwords given to `ACCOUNT PASSWORD|DROP` on this
+    /// connection (brute-force guard for a session logged in another way).
+    pub password_failures: u8,
     /// Registered as an RFC 2812 service (`SERVICE`), not a user — dispatch
     /// restricts the commands it may use.
     pub is_service: bool,
@@ -110,6 +113,7 @@ impl Session {
             registered: false,
             is_service: false,
             verify_failures: 0,
+            password_failures: 0,
             isupport_sent: false,
             quit: None,
             first_command_received: false,

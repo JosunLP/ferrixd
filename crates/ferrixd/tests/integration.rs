@@ -2874,6 +2874,16 @@ async fn self_service_password_cert_email_and_drop() {
     b.expect("904").await;
     let mut c = Conn::spawn(ctx.clone(), 9942);
     sasl_register(&mut c, "alice", "pw2", "alice2").await;
+    c.send("CAP REQ :standard-replies").await;
+    c.expect("ACK").await;
+    // Guessing the current password is bounded per connection.
+    for _ in 0..5 {
+        c.send("ACCOUNT DROP guess").await;
+        c.expect("INVALID_PASSWORD").await;
+    }
+    c.send("ACCOUNT DROP pw2").await;
+    c.expect("Too many failed attempts").await;
+    assert!(ctx.server.accounts.exists("alice"));
 
     let fp = "ab".repeat(32);
     a.send(&format!("ACCOUNT CERT ADD {fp}")).await;
