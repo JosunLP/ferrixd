@@ -172,6 +172,10 @@ pub struct RegistrationConfig {
     /// Registrations allowed per source IP per hour; `0` disables the limit.
     #[serde(default = "default_registrations_per_ip")]
     pub max_per_ip_per_hour: u32,
+    /// Allow `REGISTER` before connection registration completes (advertised
+    /// as the `before-connect` key of `draft/account-registration`).
+    #[serde(default = "default_true")]
+    pub before_connect: bool,
     /// SMTP delivery settings (`verification = "smtp"`).
     #[serde(default)]
     pub smtp: Option<SmtpConfig>,
@@ -191,6 +195,7 @@ impl Default for RegistrationConfig {
             verify_url: None,
             subject: default_verify_subject(),
             max_per_ip_per_hour: default_registrations_per_ip(),
+            before_connect: true,
             smtp: None,
             command: Vec::new(),
         }
@@ -1004,6 +1009,10 @@ pub struct ServerConfig {
     /// Advertised network name (`ISUPPORT NETWORK`).
     #[serde(default = "default_network")]
     pub network: String,
+    /// Free-text server description shown in `LINKS` and `WHOIS` and sent to
+    /// linked servers (default: the network name).
+    #[serde(default)]
+    pub description: Option<String>,
     /// Optional network icon URL (IRCv3 `draft/network-icon`), advertised as the
     /// `draft/ICON` ISUPPORT token. Should be an HTTPS URL to a (square) image;
     /// a literal `{size}` template is passed through for clients to substitute.
@@ -1262,7 +1271,9 @@ fn default_dev_hostnames() -> Vec<String> {
     vec!["localhost".to_owned()]
 }
 fn default_max_tag_bytes() -> usize {
-    Limits::IRCV3_TAG_BYTES
+    // IRCv3 message-tags: a client may send at most 4094 bytes of tag data
+    // (4096 with the leading `@` and the separating space).
+    4094
 }
 fn default_max_body_bytes() -> usize {
     Limits::RFC1459_BODY_BYTES

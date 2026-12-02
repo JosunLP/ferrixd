@@ -257,6 +257,46 @@ pub async fn serve<S>(
                         ctx.server.metrics.commands.observe(label, micros);
                         session.end_label();
                     }
+                    Err(
+                        ferrix_protocol::parser::ParseError::TagsTooLong { .. }
+                        | ferrix_protocol::parser::ParseError::BodyTooLong { .. },
+                    ) => {
+                        // Over-long input is refused, never relayed.
+                        session.numeric(
+                            crate::numeric::ERR_INPUTTOOLONG,
+                            &[],
+                            Some("Input line was too long"),
+                        );
+                    }
+                    Err(ferrix_protocol::parser::ParseError::InvalidUtf8 { .. }) => {
+                        // UTF8ONLY: refuse the line visibly (IRCv3 utf8only).
+                        let verb = command_of(&line);
+                        // The utf8only spec mandates this FAIL whatever the
+                        // client negotiated.
+                        session.send(
+                            Line::server(&ctx.server.info.name)
+                                .command("FAIL")
+                                .param(&verb)
+                                .param("INVALID_UTF8")
+                                .trailing("Message rejected: not UTF-8"),
+                        );
+                    }
+                    Err(ferrix_protocol::parser::ParseError::InvalidCommand) => {
+                        // A command token that is not a valid verb (e.g. with
+                        // `_` or digits) is still an unknown command: answer
+                        // 421, labeled when the client asked for a label.
+                        if let Some((verb, stand_in)) = unknown_command_stand_in(&line)
+                            && let Ok(message) = Message::parse_with(&stand_in, &ctx.limits)
+                        {
+                            session.begin_label(&message);
+                            session.numeric(
+                                crate::numeric::ERR_UNKNOWNCOMMAND,
+                                &[&verb],
+                                Some("Unknown command"),
+                            );
+                            session.end_label();
+                        }
+                    }
                     Err(err) => debug!(%peer, %err, "ignoring malformed line"),
                 }
                 if let Some(reason) = session.quit.take() {
@@ -344,4 +384,81 @@ where
     }
     // Best-effort graceful shutdown (flush + TLS close_notify).
     let _ = writer.close().await;
+}
+
+/// The (upper-cased) command of a raw line that failed to parse, or `*`:
+/// skips the tag section and the source, then takes the first word if it is
+/// a plausible command name.
+fn command_of(line: &[u8]) -> String {
+    let mut words = line
+        .split(|b| *b == b' ')
+        .filter(|w| !w.is_empty())
+        .skip_while(|w| w.first() == Some(&b'@'));
+    let first = words.next().unwrap_or_default();
+    let verb = if first.first() == Some(&b':') {
+        words.next().unwrap_or_default()
+    } else {
+        first
+    };
+    if !verb.is_empty() && verb.len() <= 32 && verb.iter().all(u8::is_ascii_alphanumeric) {
+        String::from_utf8_lossy(verb).to_ascii_uppercase()
+    } else {
+        "*".to_owned()
+    }
+}
+
+/// For a line whose command token is not a valid verb: that token, and a
+/// copy of the line with the token replaced by a stand-in verb, so the rest
+/// (tags such as `label`) parses normally. `None` if the token is not a
+/// plausible command (printable ASCII, at most 64 bytes).
+fn unknown_command_stand_in(line: &[u8]) -> Option<(String, Vec<u8>)> {
+    let mut pos = 0;
+    let skip_word = |pos: &mut usize| {
+        while line.get(*pos).is_some_and(|b| *b != b' ') {
+            *pos += 1;
+        }
+        while line.get(*pos) == Some(&b' ') {
+            *pos += 1;
+        }
+    };
+    if line.first() == Some(&b'@') {
+        skip_word(&mut pos);
+    }
+    if line.get(pos) == Some(&b':') {
+        skip_word(&mut pos);
+    }
+    let start = pos;
+    let end = line[start..]
+        .iter()
+        .position(|b| *b == b' ')
+        .map_or(line.len(), |i| start + i);
+    let token = &line[start..end];
+    if token.is_empty() || token.len() > 64 || !token.iter().all(u8::is_ascii_graphic) {
+        return None;
+    }
+    let mut stand_in = Vec::with_capacity(line.len());
+    stand_in.extend_from_slice(&line[..start]);
+    stand_in.extend_from_slice(b"UNKNOWN");
+    stand_in.extend_from_slice(&line[end..]);
+    Some((String::from_utf8_lossy(token).into_owned(), stand_in))
+}
+
+#[cfg(test)]
+mod command_of_tests {
+    use super::command_of;
+
+    #[test]
+    fn finds_the_command_of_a_raw_line() {
+        assert_eq!(command_of(b"PRIVMSG bar hi\xaa"), "PRIVMSG");
+        assert_eq!(command_of(b"@a=b :n!u@h privmsg #c :x"), "PRIVMSG");
+        assert_eq!(command_of(b"\xff\xfe"), "*");
+    }
+
+    #[test]
+    fn unknown_command_tokens_get_a_stand_in() {
+        let (verb, line) = super::unknown_command_stand_in(b"@label=x NON_EXISTENT a b").unwrap();
+        assert_eq!(verb, "NON_EXISTENT");
+        assert_eq!(line, b"@label=x UNKNOWN a b");
+        assert!(super::unknown_command_stand_in(b"@label=x").is_none());
+    }
 }

@@ -92,7 +92,7 @@ dev_hostnames = ["localhost", "irc.example.test"]
 
 [limits]
 # Wire-length budgets. Kept separate for tags and body per IRCv3.
-max_tag_bytes = 8191
+max_tag_bytes = 4094
 max_body_bytes = 512
 
 # Fatal frame length before the connection is dropped (DoS guard).

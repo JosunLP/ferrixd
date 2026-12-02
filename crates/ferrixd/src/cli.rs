@@ -374,6 +374,11 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
         name: config.server.name.clone(),
         sid: config.server.sid.clone(),
         network: config.server.network.clone(),
+        description: config
+            .server
+            .description
+            .clone()
+            .unwrap_or_else(|| config.server.network.clone()),
         icon: config.server.icon.clone(),
         version: concat!("ferrixd-", env!("CARGO_PKG_VERSION")).to_owned(),
         created: state::format_datetime(state::now_unix()),

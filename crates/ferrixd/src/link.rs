@@ -207,7 +207,7 @@ where
             LinkMessage::Server {
                 name: server.info.name.clone(),
                 sid: server.info.sid.clone(),
-                description: server.info.network.clone(),
+                description: server.info.description.clone(),
             }
             .to_line(),
         )
@@ -845,7 +845,7 @@ where
                 .command("SERVER")
                 .param(&server.info.name)
                 .param("1")
-                .trailing(&server.info.network)
+                .trailing(&server.info.description)
                 .build(),
         )
         .await?;
@@ -1480,6 +1480,7 @@ mod tests {
             name: "irc.a".to_owned(),
             sid: "1AA".to_owned(),
             network: "n".to_owned(),
+            description: "test server".into(),
             icon: None,
             version: "v".to_owned(),
             created: "c".to_owned(),

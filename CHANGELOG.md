@@ -143,9 +143,8 @@ and ignored by older peers).
 
 ### Fixed
 
-- `REGISTER`/`VERIFY` outcomes are `FAIL` replies for every client that
-  negotiated `draft/account-registration` (the spec defines them that way);
-  only clients without it get the `NOTICE` fallback.
+- `REGISTER`/`VERIFY` outcomes are always `FAIL` replies (the only spec
+  that defines these commands defines them that way), not `NOTICE`s.
 - `REGISTER` was refused before connection registration even though the
   capability advertised `before-connect`.
 

@@ -74,8 +74,11 @@ pub enum ChunkResult {
     NeedMore,
     /// Decoding completed; here are the raw credential bytes.
     Complete(Vec<u8>),
-    /// The payload was malformed or too large.
+    /// The payload was malformed (bad base64) or its total exceeded
+    /// [`MAX_SASL_LEN`] (`904 ERR_SASLFAIL`).
     Invalid,
+    /// A single line carried more than 400 bytes (`905 ERR_SASLTOOLONG`).
+    TooLong,
 }
 
 impl SaslSession {
@@ -90,6 +93,10 @@ impl SaslSession {
     /// response. Returns whether more is needed, the decoded bytes, or an error.
     pub fn push_chunk(&mut self, chunk: &str) -> ChunkResult {
         let empty_marker = chunk == "+";
+        if chunk.len() > CHUNK_LEN {
+            self.buffer.clear();
+            return ChunkResult::TooLong;
+        }
         if !empty_marker {
             if self.buffer.len() + chunk.len() > MAX_SASL_LEN {
                 return ChunkResult::Invalid;
@@ -164,8 +171,21 @@ mod tests {
     #[test]
     fn oversized_is_invalid() {
         let mut s = SaslSession::default();
-        let big = "A".repeat(MAX_SASL_LEN + 1);
-        assert_eq!(s.push_chunk(&big), ChunkResult::Invalid);
+        // One line over 400 bytes is "too long" (905)…
+        assert_eq!(s.push_chunk(&"A".repeat(401)), ChunkResult::TooLong);
+        // …a total over the cap, sent in proper chunks, is a failure (904).
+        let chunk = "A".repeat(400);
+        let mut last = ChunkResult::NeedMore;
+        for _ in 0..=(MAX_SASL_LEN / 400) {
+            last = s.push_chunk(&chunk);
+            if last != ChunkResult::NeedMore {
+                break;
+            }
+        }
+        assert_eq!(last, ChunkResult::Invalid);
+        // Bad base64 is a failure too.
+        let mut s = SaslSession::default();
+        assert_eq!(s.push_chunk("!!!"), ChunkResult::Invalid);
     }
 
     #[test]

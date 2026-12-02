@@ -36,6 +36,9 @@ pub struct Event {
     /// `draft/multiline` clients see the lines grouped in a batch, everyone else
     /// gets plain messages (the spec's fallback).
     batch: Option<(Cap, String)>,
+    /// With `batch` set: the client tags shown *instead of* `client_tags` to
+    /// recipients without the batch's capability (multiline fallback).
+    fallback_tags: Option<String>,
     /// IRCv3 bot-mode: when the source is a bot (`+B`), a bare `@bot` tag is
     /// added for recipients with `message-tags`.
     bot: bool,
@@ -53,6 +56,7 @@ impl Event {
             client_tags: None,
             suffix: None,
             batch: None,
+            fallback_tags: None,
             bot: false,
         }
     }
@@ -72,7 +76,14 @@ impl Event {
         self
     }
 
-    /// Attach forwarded client-only tags (shown to `message-tags` recipients).
+    /// With a batch: the client tags recipients outside the batch see.
+    #[must_use]
+    pub fn with_fallback_tags(mut self, tags: Option<String>) -> Self {
+        self.fallback_tags = tags;
+        self
+    }
+
+    /// Attach client-only tags (shown to `message-tags` recipients).
     #[must_use]
     pub fn with_client_tags(mut self, tags: String) -> Self {
         self.client_tags = Some(tags);
@@ -116,7 +127,11 @@ impl Event {
         if self.account.is_some() {
             mask |= Cap::AccountTag.bit();
         }
-        if self.msgid.is_some() || self.client_tags.is_some() || self.bot {
+        if self.msgid.is_some()
+            || self.client_tags.is_some()
+            || self.fallback_tags.is_some()
+            || self.bot
+        {
             mask |= Cap::MessageTags.bit();
         }
         if let Some((cap, _)) = &self.suffix {
@@ -137,14 +152,23 @@ impl Event {
             out.push(if *wrote { ';' } else { '@' });
             *wrote = true;
         };
-        if let Some((cap, reference)) = &self.batch
-            && caps.has(*cap)
+        // A line of a batch: recipients with the batch's capability see the
+        // batch tag and the line's own tags (the msgid is on the batch start);
+        // the others get it as a plain message with the fallback tags.
+        let in_batch = self.batch.as_ref().is_some_and(|(cap, _)| caps.has(*cap));
+        if let Some((_, reference)) = &self.batch
+            && in_batch
         {
             sep(&mut out, &mut wrote_tag);
             out.push_str("batch=");
             out.push_str(reference);
         }
-        if let Some(tags) = &self.client_tags
+        let client_tags = if self.batch.is_some() && !in_batch {
+            &self.fallback_tags
+        } else {
+            &self.client_tags
+        };
+        if let Some(tags) = client_tags
             && caps.has(Cap::MessageTags)
         {
             sep(&mut out, &mut wrote_tag);
@@ -159,6 +183,7 @@ impl Event {
         }
         if let Some(msgid) = &self.msgid
             && caps.has(Cap::MessageTags)
+            && !in_batch
         {
             sep(&mut out, &mut wrote_tag);
             out.push_str("msgid=");

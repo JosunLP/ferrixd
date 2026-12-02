@@ -750,6 +750,7 @@ mod tests {
             name: "t".into(),
             sid: "1AA".into(),
             network: "n".into(),
+            description: "test server".into(),
             icon: None,
             version: "v".into(),
             created: "c".into(),

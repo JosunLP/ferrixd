@@ -47,6 +47,9 @@ pub struct Session {
     pub registered: bool,
     /// Failed `VERIFY` attempts on this connection (brute-force guard).
     pub verify_failures: u8,
+    /// The last nick refused as in use before registration: `REGISTER *`
+    /// then means that name (and is refused, since someone holds it).
+    pub attempted_nick: Option<String>,
     /// Wrong current passwords given to `ACCOUNT PASSWORD|DROP` on this
     /// connection (brute-force guard for a session logged in another way).
     pub password_failures: u8,
@@ -64,6 +67,8 @@ pub struct Session {
     pub first_command_received: bool,
     /// An in-progress inbound `draft/multiline` batch, if any.
     pub multiline: Option<MultilineBatch>,
+    /// The multiline batch currently being delivered, if any.
+    pub multiline_send: Option<MultilineSend>,
     /// When a labeled command is in progress, its label and a buffer capturing
     /// the direct replies so they can be tagged/batched (labeled-response).
     label: RefCell<Option<String>>,
@@ -88,6 +93,28 @@ pub struct MultilineBatch {
     /// Set once a limit was exceeded: the batch is dead and its close is
     /// ignored (the client has already been told with a `FAIL`).
     pub failed: bool,
+    /// The `label` the opening `BATCH` carried: the echo of the whole batch
+    /// is its labeled response.
+    pub label: Option<String>,
+    /// Client-only tags on the opening `BATCH`: they belong to the whole
+    /// message (on the relayed batch start, and on every fallback line).
+    pub client_tags: Option<String>,
+}
+
+/// A multiline batch being delivered (see `Session::flush_multiline`).
+#[derive(Debug, Clone)]
+pub struct MultilineSend {
+    /// The batch's server-chosen reference.
+    pub reference: String,
+    /// The message id of the whole batch (on its `BATCH` start; fallback
+    /// recipients see it on the first line they get).
+    pub msgid: String,
+    /// The batch's time, shared by all its lines.
+    pub time_ms: u64,
+    /// The batch msgid is still to be put on a fallback line.
+    pub msgid_pending: bool,
+    /// The batch's client-only tags, repeated on every fallback line.
+    pub client_tags: Option<String>,
 }
 
 impl Session {
@@ -113,11 +140,13 @@ impl Session {
             registered: false,
             is_service: false,
             verify_failures: 0,
+            attempted_nick: None,
             password_failures: 0,
             isupport_sent: false,
             quit: None,
             first_command_received: false,
             multiline: None,
+            multiline_send: None,
             label: RefCell::new(None),
             label_buffer: RefCell::new(None),
         }
@@ -173,6 +202,19 @@ impl Session {
         multiline.bytes += text.len();
         multiline.lines.push(((*text).to_owned(), concat));
         true
+    }
+
+    /// Take the active label away from the current command (its response is
+    /// produced later, e.g. by a multiline batch's close).
+    pub fn take_label(&self) -> Option<String> {
+        self.label_buffer.borrow_mut().take();
+        self.label.borrow_mut().take()
+    }
+
+    /// Start buffering replies under `label` (see [`Session::end_label`]).
+    pub fn resume_label(&self, label: String) {
+        *self.label.borrow_mut() = Some(label);
+        *self.label_buffer.borrow_mut() = Some(Vec::new());
     }
 
     /// If `msg` carries a `@label` and the client negotiated labeled-response,
@@ -380,13 +422,13 @@ impl Session {
 
     /// Send an IRCv3 standard reply (`FAIL`/`WARN`/`NOTE`). If the client did not
     /// negotiate `standard-replies`, fall back to a human-readable `NOTICE` so
-    /// the information is not silently lost — except for specs whose replies
-    /// *are* standard replies (`draft/account-registration`: a client that
-    /// negotiated it gets `REGISTER`/`VERIFY` outcomes as `FAIL`).
+    /// the information is not silently lost — except for commands whose spec
+    /// defines its replies *as* standard replies (`REGISTER`/`VERIFY` exist
+    /// only in `draft/account-registration`, client `BATCH`es only in
+    /// `draft/multiline`, so their errors are `FAIL`).
     fn standard_reply(&self, kind: &str, command: &str, code: &str, context: &[&str], text: &str) {
         let caps = self.caps();
-        let spec_mandated =
-            matches!(command, "REGISTER" | "VERIFY") && caps.has(Cap::AccountRegistration);
+        let spec_mandated = matches!(command, "REGISTER" | "VERIFY" | "BATCH");
         if caps.has(Cap::StandardReplies) || spec_mandated {
             let mut line = Line::server(self.server_name())
                 .command(kind)
@@ -706,7 +748,7 @@ impl Session {
 
     /// Send the LUSERS burst.
     pub fn send_lusers(&self) {
-        let users = self.server.client_count();
+        let users = self.server.registered_count();
         let channels = self.server.channel_count();
         let invisible = self.server.invisible_count();
         let visible = users.saturating_sub(invisible);
@@ -743,17 +785,16 @@ impl Session {
             &[],
             Some(&format!("I have {users} clients and {links} servers")),
         );
-        let count = users.to_string();
+        let (max_local, max_global) = self.server.user_peaks(users, global);
         self.numeric(
             RPL_LOCALUSERS,
-            &[&count, &count],
-            Some(&format!("Current local users {users}, max {users}")),
+            &[&users.to_string(), &max_local.to_string()],
+            Some(&format!("Current local users {users}, max {max_local}")),
         );
-        let global_str = global.to_string();
         self.numeric(
             RPL_GLOBALUSERS,
-            &[&global_str, &global_str],
-            Some(&format!("Current global users {global}, max {global}")),
+            &[&global.to_string(), &max_global.to_string()],
+            Some(&format!("Current global users {global}, max {max_global}")),
         );
     }
 

@@ -159,6 +159,8 @@ pub struct ServerInfo {
     pub sid: String,
     /// Advertised network name (`ISUPPORT NETWORK`).
     pub network: String,
+    /// Server description (`LINKS`, `WHOIS`, S2S `SERVER` line).
+    pub description: String,
     /// Optional network icon URL (`draft/network-icon`), advertised as the
     /// `draft/ICON` ISUPPORT token when set.
     pub icon: Option<String>,
@@ -373,6 +375,11 @@ pub struct Server {
     toggle_base: RwLock<crate::overrides::Base>,
     /// Whether self-registration (`REGISTER`) is open.
     registration_open: AtomicBool,
+    /// Highest local / global user counts seen (LUSERS `max`).
+    user_peaks: (
+        std::sync::atomic::AtomicUsize,
+        std::sync::atomic::AtomicUsize,
+    ),
     /// `[multiclient] rejoin`: folded account → channels it was in.
     account_channels: DashMap<String, Vec<String>>,
     /// Nick holds and account nick reservation (`[nicks]`).
@@ -523,6 +530,7 @@ impl Server {
             overrides_path: RwLock::new(None),
             toggle_base: RwLock::new(crate::overrides::Base::default()),
             registration_open: AtomicBool::new(true),
+            user_peaks: Default::default(),
             account_channels: DashMap::new(),
             nicks: crate::nickhold::NickGuard::default(),
             services: crate::service::ServiceRegistry::default(),
@@ -2953,6 +2961,7 @@ impl Server {
             let event = crate::deliver::Event::new(format!(":{source} TAGMSG {display}"))
                 .with_client_tags(tags.to_owned())
                 .with_time(format_server_time(now_millis()))
+                .with_msgid(self.history.next_msgid())
                 .with_account(account)
                 .with_bot(bot);
             crate::deliver::to_channel_capped(&channel, &event, crate::cap::Cap::MessageTags, None);
@@ -2963,6 +2972,7 @@ impl Server {
                     crate::deliver::Event::new(format!(":{source} TAGMSG {}", client.nick()))
                         .with_client_tags(tags.to_owned())
                         .with_time(format_server_time(now_millis()))
+                        .with_msgid(self.history.next_msgid())
                         .with_account(account)
                         .with_bot(bot);
                 crate::deliver::to_client(&client, &event);
@@ -3523,6 +3533,26 @@ impl Server {
             .filter(|c| c.data.lock().registered)
             .count();
         conns.saturating_sub(registered)
+    }
+
+    /// Number of registered local users (connections still registering are
+    /// "unknown", not users).
+    #[must_use]
+    pub fn registered_count(&self) -> usize {
+        self.clients
+            .iter()
+            .filter(|c| c.data.lock().registered)
+            .count()
+    }
+
+    /// Record the current local and global user counts and return the
+    /// highest of each seen so far (LUSERS `max`).
+    pub fn user_peaks(&self, local: usize, global: usize) -> (usize, usize) {
+        let (l, g) = &self.user_peaks;
+        (
+            l.fetch_max(local, Ordering::Relaxed).max(local),
+            g.fetch_max(global, Ordering::Relaxed).max(global),
+        )
     }
 
     /// Number of users on linked servers, for LUSERS global counts.
@@ -6542,6 +6572,7 @@ mod tests {
             name: "irc.a".to_owned(),
             sid: "1AA".to_owned(),
             network: "n".to_owned(),
+            description: "test server".into(),
             icon: None,
             version: "v".to_owned(),
             created: "c".to_owned(),

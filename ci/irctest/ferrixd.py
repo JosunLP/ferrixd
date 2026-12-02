@@ -22,6 +22,7 @@ TEMPLATE = """
 [server]
 name = "My.Little.Server"
 network = "ferrixtest"
+description = "test server"
 sid = "42X"
 tls_bind = "{hostname}:{tls_port}"
 {plain}
@@ -118,10 +119,14 @@ class FerrixdController(BaseServerController, DirectoryBasedController):
 
     def _registration_config(self) -> str:
         test_config = getattr(self, "test_config", None)
-        if test_config is not None and test_config.account_registration_requires_email:
-            # E-mail required: verification codes go to a no-op command.
-            return 'verification = "command"\ncommand = ["true"]'
-        return ""
+        lines = []
+        if test_config is not None:
+            if test_config.account_registration_requires_email:
+                # E-mail required: verification codes go to a no-op command.
+                lines += ['verification = "command"', 'command = ["true"]']
+            if not test_config.account_registration_before_connect:
+                lines.append("before_connect = false")
+        return "\n".join(lines)
 
     def wait_for_services(self) -> None:
         # Accounts are built in (no separate services process): ready as soon

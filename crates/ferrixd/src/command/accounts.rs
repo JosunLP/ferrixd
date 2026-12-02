@@ -25,6 +25,15 @@ impl Session {
             self.fail("REGISTER", "NEED_MORE_PARAMS", &[], "Not enough parameters");
             return;
         };
+        if !self.registered && !self.server.registration.config().before_connect {
+            self.fail(
+                "REGISTER",
+                "COMPLETE_CONNECTION_REQUIRED",
+                &[account],
+                "Finish connecting before registering an account",
+            );
+            return;
+        }
         if !self.server.registration_open() {
             self.fail(
                 "REGISTER",
@@ -44,7 +53,11 @@ impl Session {
             return;
         }
         let name = if account == "*" {
-            self.entry.nick()
+            let nick = self.entry.nick();
+            match &self.attempted_nick {
+                Some(attempted) if nick.is_empty() || nick == "*" => attempted.clone(),
+                _ => nick,
+            }
         } else {
             account.to_owned()
         };
@@ -81,7 +94,13 @@ impl Session {
             }
             _ => {}
         }
-        if self.server.accounts.exists(&name) {
+        // No land grabs: a name someone else is using as their nick right now
+        // is taken, account or not.
+        let held_by_other = self
+            .server
+            .find_client(&self.server.fold(&name))
+            .is_some_and(|holder| holder.id != self.entry.id);
+        if self.server.accounts.exists(&name) || held_by_other {
             self.fail(
                 "REGISTER",
                 "ACCOUNT_EXISTS",

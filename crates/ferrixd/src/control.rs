@@ -834,6 +834,7 @@ mod tests {
             name: "ctl.test".into(),
             sid: "1AA".into(),
             network: "Net".into(),
+            description: "test server".into(),
             icon: None,
             version: "v".into(),
             created: "c".into(),

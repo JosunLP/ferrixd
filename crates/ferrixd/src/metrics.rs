@@ -463,6 +463,7 @@ mod tests {
             name: "t".into(),
             sid: "42T".into(),
             network: "n".into(),
+            description: "test server".into(),
             icon: None,
             version: "v".into(),
             created: "c".into(),

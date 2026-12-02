@@ -44,6 +44,7 @@ fn test_context() -> ConnContext {
         name: "irc.test".to_owned(),
         sid: "42T".to_owned(),
         network: "TestNet".to_owned(),
+        description: "test server".into(),
         icon: None,
         version: "ferrixd-test".to_owned(),
         created: "2026-07-08 00:00:00 UTC".to_owned(),
@@ -877,6 +878,7 @@ async fn channel_limit_is_enforced() {
         name: "irc.test".to_owned(),
         sid: "42T".to_owned(),
         network: "TestNet".to_owned(),
+        description: "test server".into(),
         icon: None,
         version: "ferrixd-test".to_owned(),
         created: "c".to_owned(),
@@ -1958,6 +1960,7 @@ fn test_context_with_icon(icon: &str) -> ConnContext {
         name: "irc.test".to_owned(),
         sid: "42T".to_owned(),
         network: "TestNet".to_owned(),
+        description: "test server".into(),
         icon: Some(icon.to_owned()),
         version: "ferrixd-test".to_owned(),
         created: "2026-07-08 00:00:00 UTC".to_owned(),
@@ -3925,17 +3928,19 @@ async fn runtime_switches_announce_cap_new_and_del() {
 }
 
 #[tokio::test]
-async fn register_outcomes_are_standard_replies_with_the_registration_cap() {
-    // draft/account-registration defines its outcomes as FAIL replies, so a
-    // client that negotiated it gets FAIL even without standard-replies.
+async fn register_outcomes_are_standard_replies() {
+    // REGISTER exists only in draft/account-registration, which defines its
+    // outcomes as FAIL replies: they are FAIL even without standard-replies.
     let ctx = test_context();
     let mut a = Conn::spawn(ctx.clone(), 9990);
     a.register_caps("alice", "draft/account-registration").await;
     a.send("REGISTER b@d * pw").await;
     a.expect("FAIL REGISTER BAD_ACCOUNT_NAME").await;
-    // Without the capability the human-readable NOTICE fallback stays.
     let mut b = Conn::spawn(ctx.clone(), 9991);
     b.register("bob").await;
     b.send("REGISTER b@d * pw").await;
-    b.expect("NOTICE bob :REGISTER BAD_ACCOUNT_NAME").await;
+    b.expect("FAIL REGISTER BAD_ACCOUNT_NAME").await;
+    // Other commands keep the NOTICE fallback without standard-replies.
+    b.send("ACCOUNT").await;
+    b.expect("NOTICE bob :ACCOUNT NEED_MORE_PARAMS").await;
 }

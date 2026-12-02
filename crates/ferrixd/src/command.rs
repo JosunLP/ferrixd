@@ -215,7 +215,7 @@ pub fn dispatch(session: &mut Session, msg: &Message<'_>) {
     }
 
     match upper {
-        Some("BATCH") => session.cmd_batch(params),
+        Some("BATCH") => session.cmd_batch(params, client_tag_string(msg)),
         Some("ACCOUNT") => session.cmd_account(params),
         Some("SEARCH") => session.cmd_search(params),
         Some("CALL") => session.cmd_call(params),
@@ -950,6 +950,17 @@ fn apply_metadata(map: &mut HashMap<String, String>, key: &str, value: Option<&s
     }
 }
 
+/// Whether `key` may be a channel key (`+k`): 1–23 bytes, no spaces,
+/// commas, colons or control characters (it travels as a middle parameter).
+fn valid_channel_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 23
+        && !key.starts_with(':')
+        && !key
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == ',')
+}
+
 /// Whether RFC 2811 hides a channel's members from each other (`+q` quiet,
 /// `+a` anonymous), so nothing may announce who did what in it.
 fn channel_hides_members(channel: &ChannelEntry) -> bool {
@@ -995,16 +1006,34 @@ impl Session {
                         .store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 let sts = self.sts_token();
+                let mut line = cap::ls_line(
+                    sts.as_deref(),
+                    self.server.registration.email_required(),
+                    |c| self.server.cap_available(c),
+                );
+                if !self.server.registration.config().before_connect {
+                    line = line.replace(
+                        "draft/account-registration=before-connect,",
+                        "draft/account-registration=",
+                    );
+                }
+                if self.cap_version < 302 {
+                    // Capability values are a 302 feature: older clients get
+                    // bare names (and no `sts`, which is meaningless without
+                    // its value).
+                    line = line
+                        .split(' ')
+                        .map(|t| t.split('=').next().unwrap_or(t))
+                        .filter(|t| *t != "sts")
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                }
                 self.send(
                     Line::server(self.server_name())
                         .command("CAP")
                         .param(&target)
                         .param("LS")
-                        .trailing(&cap::ls_line(
-                            sts.as_deref(),
-                            self.server.registration.email_required(),
-                            |c| self.server.cap_available(c),
-                        )),
+                        .trailing(&line),
                 );
             }
             "LIST" => {
@@ -1123,9 +1152,13 @@ impl Session {
             },
             Some(mechanism) => match self.sasl.push_chunk(arg) {
                 ChunkResult::NeedMore => {}
-                ChunkResult::Invalid => {
+                ChunkResult::TooLong => {
                     self.sasl.reset();
                     self.numeric(ERR_SASLTOOLONG, &[], Some("SASL message too long"));
+                }
+                ChunkResult::Invalid => {
+                    self.sasl.reset();
+                    self.numeric(ERR_SASLFAIL, &[], Some("SASL authentication failed"));
                 }
                 ChunkResult::Complete(data) => match mechanism {
                     Mechanism::Scram => self.scram_step(&data),
@@ -1235,7 +1268,7 @@ impl Session {
 
     // ---------------------------------------------------- batch / register ---
 
-    fn cmd_batch(&mut self, params: &[&str]) {
+    fn cmd_batch(&mut self, params: &[&str], client_tags: Option<String>) {
         let Some(&reference) = params.first() else {
             return;
         };
@@ -1253,6 +1286,10 @@ impl Session {
                     lines: Vec::new(),
                     bytes: 0,
                     failed: false,
+                    // The labeled response to opening a batch is the echo of
+                    // the whole batch, sent when it closes.
+                    label: self.take_label(),
+                    client_tags,
                 });
             }
         } else if let Some(name) = reference.strip_prefix('-') {
@@ -1270,12 +1307,44 @@ impl Session {
         if batch.failed || batch.lines.is_empty() {
             return;
         }
+        // The concat marker joins a line to the previous one; on a blank
+        // line it is meaningless (spec: refuse the batch).
+        if batch
+            .lines
+            .iter()
+            .any(|(text, concat)| *concat && text.is_empty())
+        {
+            self.fail(
+                "BATCH",
+                "MULTILINE_INVALID",
+                &[],
+                "The concat tag may not be used on a blank line",
+            );
+            return;
+        }
+        // An all-blank batch has nothing to deliver.
+        if batch.lines.iter().all(|(text, _)| text.is_empty()) {
+            self.fail("BATCH", "MULTILINE_INVALID", &[], "The batch is empty");
+            return;
+        }
+        if let Some(label) = batch.label.clone() {
+            self.resume_label(label);
+        }
         let reference = self.server.history.next_msgid();
-        self.multiline_frame(&batch.target, &reference, true);
+        let send = crate::session::MultilineSend {
+            reference: reference.clone(),
+            msgid: self.server.history.next_msgid(),
+            time_ms: state::now_millis(),
+            msgid_pending: true,
+            client_tags: batch.client_tags.clone(),
+        };
+        self.multiline_send = Some(send.clone());
+        self.multiline_frame(&batch.target, &send, true);
         for (line, concat) in &batch.lines {
-            // The concat marker is a client tag, so it reaches capable
-            // recipients (and other servers) unchanged.
-            let tags = concat.then(|| "+draft/multiline-concat".to_owned());
+            // The concat marker (a spec tag, not a client-only one) rides in
+            // the line's tag string, so batch recipients and other servers
+            // get it unchanged; fallback recipients never see it.
+            let tags = concat.then(|| "draft/multiline-concat".to_owned());
             self.cmd_message_inner(
                 &[batch.target.as_str(), line.as_str()],
                 batch.is_notice,
@@ -1283,13 +1352,18 @@ impl Session {
                 Some(&reference),
             );
         }
-        self.multiline_frame(&batch.target, &reference, false);
+        self.multiline_frame(&batch.target, &send, false);
+        self.multiline_send = None;
+        if batch.label.is_some() {
+            self.end_label();
+        }
     }
 
     /// Send the opening/closing `BATCH` frame of a multiline batch to the
     /// recipients that negotiated `draft/multiline` (nobody else may see it).
-    fn multiline_frame(&self, target: &str, reference: &str, open: bool) {
+    fn multiline_frame(&self, target: &str, send: &crate::session::MultilineSend, open: bool) {
         let (nick, user, host) = self.identity();
+        let reference = &send.reference;
         let mut line = Line::user(&nick, &user, &host).command("BATCH");
         line = if open {
             line.param(&format!("+{reference}"))
@@ -1298,7 +1372,17 @@ impl Session {
         } else {
             line.param(&format!("-{reference}"))
         };
-        let event = Event::new(line.body());
+        let mut event = Event::new(line.body());
+        if open {
+            // The batch start carries the identity of the whole message.
+            event = event
+                .with_msgid(send.msgid.clone())
+                .with_time(state::format_server_time(send.time_ms))
+                .with_account(self.account());
+            if let Some(tags) = &send.client_tags {
+                event = event.with_client_tags(tags.clone());
+            }
+        }
         if self.server.is_channel(target) {
             if let Some(channel) = self.server.find_channel(&self.server.fold(target)) {
                 deliver::to_channel_capped(&channel, &event, Cap::Multiline, Some(self.entry.id));
@@ -1541,6 +1625,9 @@ impl Session {
             if enforce && self.try_reclaim_reserved(nick, &folded) {
                 return false;
             }
+            if !self.registered {
+                self.attempted_nick = Some(nick.to_owned());
+            }
             self.numeric(
                 ERR_NICKNAMEINUSE,
                 &[nick],
@@ -1673,7 +1760,9 @@ impl Session {
             self.numeric(ERR_ALREADYREGISTERED, &[], Some("You may not reregister"));
             return;
         }
-        if params.len() < 4 {
+        // An empty username or realname is as good as a missing one
+        // (modern.ircdocs: "MUST not be empty").
+        if params.len() < 4 || params[0].is_empty() || params[3].is_empty() {
             self.need_more_params("USER");
             return;
         }
@@ -1691,7 +1780,11 @@ impl Session {
     }
 
     fn cmd_ping(&mut self, params: &[&str]) {
-        let token = params.first().copied().unwrap_or("");
+        // `PING` needs a token (`PING :` with an empty one is fine).
+        let Some(&token) = params.first() else {
+            self.need_more_params("PING");
+            return;
+        };
         self.send(
             Line::server(self.server_name())
                 .command("PONG")
@@ -1890,6 +1983,21 @@ impl Session {
                 .with_suffix(Cap::ExtendedJoin, format!(" * :{n}"))
         });
         self.deliver_self(&event);
+        // away-notify: "a user joins and has an away message set" — members
+        // learn the status right away (not on +q/+a, which hide members).
+        let away = self.entry.data.lock().away.clone();
+        if let Some(away) = away
+            && !channel_hides_members(&channel)
+        {
+            let away_event = Event::new(
+                Line::user(&nick, &user, &host)
+                    .command("AWAY")
+                    .trailing(&away)
+                    .body(),
+            )
+            .with_time(self.now_time());
+            deliver::to_channel_capped(&channel, &away_event, Cap::AwayNotify, Some(self.entry.id));
+        }
         self.server.record_channel_event(
             &self.server.fold(&display),
             &display,
@@ -2137,7 +2245,11 @@ impl Session {
             }
             return;
         };
-        let Some(&text) = params.get(1) else {
+        // An empty text is no text (a multiline batch line may be blank).
+        let Some(&text) = params
+            .get(1)
+            .filter(|t| !t.is_empty() || batch_ref.is_some())
+        else {
             if !is_notice {
                 self.numeric(ERR_NOTEXTTOSEND, &[], Some("No text to send"));
             }
@@ -2157,7 +2269,21 @@ impl Session {
         let echo = self.caps().has(Cap::EchoMessage);
         let is_bot = self.entry.data.lock().bot;
         let msgid = self.server.history.next_msgid();
-        let now_ms = state::now_millis();
+        // A line of a multiline batch being delivered shares the batch's time;
+        // its msgid is on the batch start (fallback recipients see it on the
+        // first non-blank line), and blank lines reach only batch recipients.
+        let (now_ms, shown_msgid, fallback_tags, blank_batch_line) =
+            match (batch_ref, self.multiline_send.as_mut()) {
+                (Some(_), Some(ml)) => {
+                    let blank = text.is_empty();
+                    let shown = (!blank && ml.msgid_pending).then(|| {
+                        ml.msgid_pending = false;
+                        ml.msgid.clone()
+                    });
+                    (ml.time_ms, shown, ml.client_tags.clone(), blank)
+                }
+                _ => (state::now_millis(), Some(msgid.clone()), None, false),
+            };
         let account = self.account();
 
         // STATUSMSG: a leading `@`/`+` on a channel target restricts delivery
@@ -2278,8 +2404,11 @@ impl Session {
             let mut event = Event::new(body)
                 .with_time(state::format_server_time(now_ms))
                 .with_account(account)
-                .with_msgid(msgid.clone())
-                .with_bot(is_bot);
+                .with_bot(is_bot)
+                .with_fallback_tags(fallback_tags.clone());
+            if let Some(shown) = shown_msgid.clone() {
+                event = event.with_msgid(shown);
+            }
             if let Some(tags) = client_tags.clone() {
                 event = event.with_client_tags(tags);
             }
@@ -2287,6 +2416,12 @@ impl Session {
                 event = event.with_batch(Cap::Multiline, reference.to_owned());
             }
             match status {
+                _ if blank_batch_line => deliver::to_channel_capped(
+                    &channel,
+                    &event,
+                    Cap::Multiline,
+                    Some(self.entry.id),
+                ),
                 Some(op_only) => {
                     // Deliver to the prefixed members; echo-message echoes to
                     // the sender regardless of its own prefix.
@@ -2297,7 +2432,9 @@ impl Session {
             // The sender's own copy goes through the session, so a labeled
             // PRIVMSG gets a labeled echo instead of a bare ACK. A multiclient
             // user's other devices always see what this one sent.
-            if echo {
+            if blank_batch_line && !self.caps().has(Cap::Multiline) {
+                // A blank batch line does not exist outside the batch.
+            } else if echo {
                 self.deliver_self(&event);
             } else {
                 self.deliver_siblings(&event);
@@ -2414,8 +2551,11 @@ impl Session {
             let mut event = Event::new(body)
                 .with_time(state::format_server_time(now_ms))
                 .with_account(account)
-                .with_msgid(msgid)
-                .with_bot(is_bot);
+                .with_bot(is_bot)
+                .with_fallback_tags(fallback_tags);
+            if let Some(shown) = shown_msgid {
+                event = event.with_msgid(shown);
+            }
             if let Some(tags) = client_tags {
                 event = event.with_client_tags(tags);
             }
@@ -2424,10 +2564,14 @@ impl Session {
             }
             // A SILENCE'd sender is dropped without telling either side (the
             // point of a server-side ignore).
-            if !dest.silences(&source_mask) {
+            if !dest.silences(&source_mask)
+                && !(blank_batch_line && !dest.caps().has(Cap::Multiline))
+            {
                 deliver::to_client(&dest, &event);
             }
-            if echo {
+            if blank_batch_line && !self.caps().has(Cap::Multiline) {
+                // A blank batch line does not exist outside the batch.
+            } else if echo {
                 self.deliver_self(&event);
             } else if dest.id != self.entry.id {
                 self.deliver_siblings(&event);
@@ -2536,6 +2680,7 @@ impl Session {
             let event = Event::new(format!(":{shown} TAGMSG {display}"))
                 .with_client_tags(tagstr.clone())
                 .with_time(self.now_time())
+                .with_msgid(self.server.history.next_msgid())
                 .with_account(account)
                 .with_bot(is_bot);
             deliver::to_channel_capped(&channel, &event, Cap::MessageTags, Some(self.entry.id));
@@ -2561,6 +2706,7 @@ impl Session {
                         let event = Event::new(format!(":{source_mask} TAGMSG {}", remote.nick))
                             .with_client_tags(tagstr)
                             .with_time(self.now_time())
+                            .with_msgid(self.server.history.next_msgid())
                             .with_account(self.account())
                             .with_bot(is_bot);
                         self.deliver_self(&event);
@@ -2573,12 +2719,15 @@ impl Session {
             let event = Event::new(format!(":{source_mask} TAGMSG {}", dest.nick()))
                 .with_client_tags(tagstr)
                 .with_time(self.now_time())
+                .with_msgid(self.server.history.next_msgid())
                 .with_account(self.account())
                 .with_bot(is_bot);
+            // To oneself as to anyone: the delivered copy, plus the (labeled)
+            // echo with echo-message — like PRIVMSG to oneself.
             if dest.caps().has(Cap::MessageTags) {
                 deliver::to_client(&dest, &event);
             }
-            if echo && dest.id != self.entry.id && self.caps().has(Cap::MessageTags) {
+            if echo && self.caps().has(Cap::MessageTags) {
                 self.deliver_self(&event);
             }
         }
@@ -3070,7 +3219,7 @@ impl Session {
         self.numeric(
             RPL_WHOISSERVER,
             &[&nick, self.server_name()],
-            Some(&self.server.info.version),
+            Some(&self.server.info.description),
         );
         if target_oper {
             self.numeric(RPL_WHOISOPERATOR, &[&nick], Some("is an IRC operator"));
@@ -3407,6 +3556,14 @@ impl Session {
                     'k' => {
                         if adding {
                             let Some(key) = rest.next() else { continue };
+                            if !valid_channel_key(key) {
+                                self.numeric(
+                                    ERR_INVALIDMODEPARAM,
+                                    &[display, "k", "*"],
+                                    Some("Invalid key: no spaces, commas or control characters"),
+                                );
+                                continue;
+                            }
                             data.modes.key = Some(key.to_owned());
                             accum.push(true, 'k');
                             applied_args.push(key.to_owned());
@@ -3420,11 +3577,18 @@ impl Session {
                     'l' => {
                         if adding {
                             let Some(raw) = rest.next() else { continue };
-                            if let Ok(limit) = raw.parse::<usize>() {
-                                data.modes.limit = Some(limit);
-                                accum.push(true, 'l');
-                                applied_args.push(limit.to_string());
-                                wire_args.push(limit.to_string());
+                            match raw.parse::<usize>() {
+                                Ok(limit) if limit > 0 => {
+                                    data.modes.limit = Some(limit);
+                                    accum.push(true, 'l');
+                                    applied_args.push(limit.to_string());
+                                    wire_args.push(limit.to_string());
+                                }
+                                _ => self.numeric(
+                                    ERR_INVALIDMODEPARAM,
+                                    &[display, "l", if raw.is_empty() { "*" } else { raw }],
+                                    Some("Invalid limit: a positive number is required"),
+                                ),
                             }
                         } else {
                             data.modes.limit = None;
@@ -4940,7 +5104,7 @@ impl Session {
         self.numeric(
             RPL_LINKS,
             &[&our_name, &our_name],
-            Some(&format!("0 {}", self.server.info.network)),
+            Some(&format!("0 {}", self.server.info.description)),
         );
         for link in &links {
             self.numeric(
