@@ -2475,7 +2475,7 @@ async fn quiet_channels_hide_membership_and_need_an_oper() {
 async fn anonymous_mode_is_local_only_and_masks_members() {
     let ctx = test_context();
     let mut a = Conn::spawn(ctx.clone(), 9904);
-    a.register("alice").await;
+    a.register_caps("alice", "message-tags").await;
     a.send("JOIN #net").await;
     a.expect("366").await;
     a.send("MODE #net +a").await;
@@ -2503,6 +2503,23 @@ async fn anonymous_mode_is_local_only_and_masks_members() {
         "{msg}"
     );
     assert!(!msg.contains("bob"), "{msg}");
+    // Typing notices and reactions are anonymous too.
+    b.send("CAP REQ :message-tags").await;
+    b.expect("ACK").await;
+    b.send("@+typing=active TAGMSG &anon").await;
+    let typing = a.expect("TAGMSG &anon").await;
+    assert!(
+        typing.contains(":anonymous!anonymous@anonymous. TAGMSG &anon"),
+        "TAGMSG leaked the sender: {typing}"
+    );
+    // A mode change names neither the operator nor the member.
+    a.send("MODE &anon +v bob").await;
+    a.expect("MODE &anon +v").await;
+    let mode = b.expect("MODE &anon").await;
+    assert!(
+        mode.contains(":anonymous!anonymous@anonymous. MODE &anon +v anonymous"),
+        "MODE leaked: {mode}"
+    );
     // A nick change does not leak through the anonymous channel.
     b.send("NICK robert").await;
     b.expect("NICK").await;

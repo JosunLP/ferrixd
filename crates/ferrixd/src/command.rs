@@ -950,6 +950,13 @@ fn apply_metadata(map: &mut HashMap<String, String>, key: &str, value: Option<&s
     }
 }
 
+/// Whether RFC 2811 hides a channel's members from each other (`+q` quiet,
+/// `+a` anonymous), so nothing may announce who did what in it.
+fn channel_hides_members(channel: &ChannelEntry) -> bool {
+    let d = channel.data.lock();
+    d.modes.quiet || d.modes.anonymous
+}
+
 /// Normalise a ban/K-Line mask to full `nick!user@host` glob form. Extended
 /// bans (`~a:…`) and IP masks are left untouched.
 pub fn normalize_ban_mask(mask: &str) -> String {
@@ -2494,10 +2501,14 @@ impl Session {
                 self.numeric(ERR_NOSUCHNICK, &[target], Some("No such nick/channel"));
                 return;
             };
-            let (display, blocked) = {
+            let (display, blocked, anonymous) = {
                 let d = channel.data.lock();
                 let member = d.member(self.entry.id);
-                (d.name.clone(), d.modes.no_external && member.is_none())
+                (
+                    d.name.clone(),
+                    d.modes.no_external && member.is_none(),
+                    d.modes.anonymous,
+                )
             };
             if blocked {
                 self.numeric(
@@ -2507,10 +2518,18 @@ impl Session {
                 );
                 return;
             }
-            let event = Event::new(format!(":{source_mask} TAGMSG {display}"))
+            // RFC 2811 `+a`: typing notices and reactions must not unmask the
+            // sender either.
+            let (shown, account, is_bot) = if anonymous {
+                let (n, u, h) = state::ANONYMOUS;
+                (format!("{n}!{u}@{h}"), None, false)
+            } else {
+                (source_mask.clone(), self.account(), is_bot)
+            };
+            let event = Event::new(format!(":{shown} TAGMSG {display}"))
                 .with_client_tags(tagstr.clone())
                 .with_time(self.now_time())
-                .with_account(self.account())
+                .with_account(account)
                 .with_bot(is_bot);
             deliver::to_channel_capped(&channel, &event, Cap::MessageTags, Some(self.entry.id));
             if echo && self.caps().has(Cap::MessageTags) {
@@ -3310,6 +3329,9 @@ impl Session {
         let mut adding = true;
         let mut accum = state::ModeAccum::default();
         let mut applied_args: Vec<String> = Vec::new();
+        // Positions in `applied_args` that are member nicks (`+o`/`+v`),
+        // masked on an anonymous (`+a`) channel.
+        let mut nick_args: Vec<usize> = Vec::new();
         // Wire form of the applied arguments for S2S: `o`/`v` targets travel as
         // network UIDs (nicks can differ transiently between servers), and a
         // `-k`/`-l` consumes no argument.
@@ -3341,6 +3363,7 @@ impl Session {
                                         member.prefix.voice = adding;
                                     }
                                     accum.push(adding, c);
+                                    nick_args.push(applied_args.len());
                                     applied_args.push(target.nick());
                                     wire_args.push(self.server.local_uid(target.id));
                                 }
@@ -3360,6 +3383,7 @@ impl Session {
                                         member.prefix.voice = adding;
                                     }
                                     accum.push(adding, c);
+                                    nick_args.push(applied_args.len());
                                     applied_args.push(remote.nick.clone());
                                     wire_args.push(remote.uid.clone());
                                 }
@@ -3469,12 +3493,38 @@ impl Session {
             line = line.param(arg);
         }
         let event = self.event(line.body());
-        deliver::to_channel(channel, &event, Some(self.entry.id));
+        // RFC 2811 `+a`: the other members see neither who changed the modes
+        // nor whom a `+o`/`+v` names.
+        let anonymous = channel.data.lock().modes.anonymous;
+        let shown_args: Vec<String> = applied_args
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                if anonymous && nick_args.contains(&i) {
+                    state::ANONYMOUS.0.to_owned()
+                } else {
+                    a.clone()
+                }
+            })
+            .collect();
+        if anonymous {
+            let (n, u, h) = state::ANONYMOUS;
+            let mut masked = Line::user(n, u, h)
+                .command("MODE")
+                .param(display)
+                .param(&accum.flags);
+            for arg in &shown_args {
+                masked = masked.param(arg);
+            }
+            deliver::to_channel(channel, &self.event(masked.body()), Some(self.entry.id));
+        } else {
+            deliver::to_channel(channel, &event, Some(self.entry.id));
+        }
         self.deliver_self(&event);
-        let mode_text = if applied_args.is_empty() {
+        let mode_text = if shown_args.is_empty() {
             accum.flags.clone()
         } else {
-            format!("{} {}", accum.flags, applied_args.join(" "))
+            format!("{} {}", accum.flags, shown_args.join(" "))
         };
         self.server.record_channel_event(
             &self.server.fold(display),
@@ -3764,8 +3814,11 @@ impl Session {
             .body();
         let event = self.event(body);
         deliver::to_client(&target, &event);
-        // invite-notify: let capable channel members see the invitation.
-        deliver::to_channel_capped(&channel, &event, Cap::InviteNotify, Some(self.entry.id));
+        // invite-notify: let capable channel members see the invitation —
+        // except where RFC 2811 hides members from each other (+q, +a).
+        if !channel_hides_members(&channel) {
+            deliver::to_channel_capped(&channel, &event, Cap::InviteNotify, Some(self.entry.id));
+        }
     }
 
     /// The cross-server half of INVITE: run the same permission checks against
@@ -3841,7 +3894,9 @@ impl Session {
             .param(&display)
             .body();
         let event = self.event(body);
-        deliver::to_channel_capped(&channel, &event, Cap::InviteNotify, Some(self.entry.id));
+        if !channel_hides_members(&channel) {
+            deliver::to_channel_capped(&channel, &event, Cap::InviteNotify, Some(self.entry.id));
+        }
     }
 
     fn cmd_oper(&mut self, params: &[&str]) {
