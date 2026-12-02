@@ -899,7 +899,11 @@ impl Server {
         self.apply_toggles();
         self.announce_cap_changes(&before);
         if let Some(path) = self.overrides_path.read().clone() {
-            self.overrides.read().save(&path)?;
+            // The change is already live; say so rather than suggest it failed.
+            self.overrides
+                .read()
+                .save(&path)
+                .map_err(|e| format!("{key} is now {value}, but not persisted: {e}"))?;
         }
         tracing::info!(event = "settings.changed", %key, %value, "runtime setting changed");
         Ok(self.settings())

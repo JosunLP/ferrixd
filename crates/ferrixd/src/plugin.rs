@@ -1574,7 +1574,19 @@ impl PluginInstance {
                 self.traps += 1;
                 // A trapped call's queued output is dropped: the hook is
                 // treated as if it never ran (fail-open, no side effects).
-                self.store.data_mut().call = CallScratch::default();
+                // HTTP requests it queued will never answer, so their
+                // in-flight slots are released too.
+                let state = self.store.data_mut();
+                let dropped_http = state
+                    .call
+                    .actions
+                    .iter()
+                    .filter(|a| matches!(a, Action::Http { .. }))
+                    .count();
+                state.http_inflight = state
+                    .http_inflight
+                    .saturating_sub(u32::try_from(dropped_http).unwrap_or(u32::MAX));
+                state.call = CallScratch::default();
                 Verdict::Allow
             }
         };
@@ -3156,6 +3168,35 @@ mod tests {
             request.replace('"', "\\\""),
             request.len()
         )
+    }
+
+    #[test]
+    fn a_trapped_call_releases_its_http_slots() {
+        let req = r#"{"url":"https://api.example.com/"}"#;
+        // Queue a request, then trap: the request is dropped with the call.
+        let wat = http_plugin(req).replace("(i32.const 0)))\n", "unreachable))\n");
+        assert!(wat.contains("unreachable"));
+        let wasm = wat::parse_str(&wat).unwrap();
+        let mut host = PluginHost::new(DEFAULT_FUEL);
+        host.set_grants(&HashMap::from([(
+            "llm".to_owned(),
+            vec!["http".to_owned()],
+        )]));
+        host.set_http_allow(&HashMap::from([(
+            "llm".to_owned(),
+            vec!["api.example.com".to_owned()],
+        )]));
+        host.load_bytes("llm", &wasm).unwrap();
+        for _ in 0..(MAX_HTTP_INFLIGHT * 2) {
+            assert!(host.on_message("x").actions.is_empty(), "trapped: dropped");
+        }
+        let instance = host.plugins[0].lock();
+        assert!(instance.traps > 0);
+        assert_eq!(
+            instance.store.data().http_inflight,
+            0,
+            "no slot leaks from trapped calls"
+        );
     }
 
     #[test]
