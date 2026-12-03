@@ -4001,3 +4001,164 @@ async fn register_outcomes_are_standard_replies() {
     b.send("ACCOUNT").await;
     b.expect("NOTICE bob :ACCOUNT NEED_MORE_PARAMS").await;
 }
+
+/// A server identity for S2S link tests: a [`Server`] plus a self-signed
+/// certificate written to disk (so a config file can point at it and its
+/// fingerprint can be pinned by the peer).
+struct LinkNode {
+    server: Arc<Server>,
+    dir: std::path::PathBuf,
+    cert: std::path::PathBuf,
+    key: std::path::PathBuf,
+    fingerprint: String,
+}
+
+impl LinkNode {
+    fn new(name: &str, sid: &str, tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrixd-link-{tag}-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let generated = ferrixd::tls::generate_self_signed_pem(&["localhost".to_owned()]).unwrap();
+        let cert = dir.join("cert.pem");
+        let key = dir.join("key.pem");
+        std::fs::write(&cert, &generated.cert_pem).unwrap();
+        std::fs::write(&key, &generated.key_pem).unwrap();
+        let server = Server::new(ServerInfo {
+            name: name.to_owned(),
+            sid: sid.to_owned(),
+            network: "TestNet".to_owned(),
+            description: "link test server".into(),
+            icon: None,
+            version: "ferrixd-test".to_owned(),
+            created: "2026-07-08 00:00:00 UTC".to_owned(),
+            casemapping: CaseMapping::Ascii,
+            chantypes: "#&+".to_owned(),
+            motd: Vec::new(),
+            history_len: 50,
+            history_max_targets: 1000,
+            max_channels: 50,
+            cloak_key: None,
+            sts: None,
+        });
+        Self {
+            server,
+            dir,
+            cert,
+            key,
+            fingerprint: generated.fingerprint,
+        }
+    }
+
+    fn tls_config(&self) -> ferrixd::config::TlsConfig {
+        ferrixd::config::TlsConfig {
+            cert: Some(self.cert.clone()),
+            key: Some(self.key.clone()),
+            self_signed_dev: false,
+            dev_hostnames: Vec::new(),
+            reload_interval_secs: 0,
+            acme: None,
+        }
+    }
+
+    /// Write this node's config file with `links_toml` appended and `REHASH`.
+    fn write_config_and_rehash(&self, links_toml: &str) {
+        let path = self.dir.join("ferrixd.toml");
+        let text = format!(
+            "[server]\nname = \"{name}\"\nnetwork = \"TestNet\"\ntls_bind = \"127.0.0.1:0\"\n\
+             [tls]\ncert = {cert:?}\nkey = {key:?}\n{links_toml}",
+            name = self.server.info.name,
+            cert = self.cert.display().to_string(),
+            key = self.key.display().to_string(),
+        );
+        std::fs::write(&path, text).unwrap();
+        self.server.set_config_path(path);
+        self.server.rehash().expect("REHASH");
+    }
+}
+
+impl Drop for LinkNode {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Poll `cond` until it holds (or fail after a few seconds).
+async fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
+    for _ in 0..300 {
+        if cond() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+#[tokio::test]
+async fn inbound_links_follow_rehashed_link_config() {
+    use tokio::net::TcpListener;
+
+    // `hub` accepts inbound links; `leaf` dials it.
+    let hub = LinkNode::new("hub.test", "1HB", "rehash");
+    let leaf = LinkNode::new("leaf.test", "2LF", "rehash");
+    hub.write_config_and_rehash("");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hub_addr = listener.local_addr().unwrap();
+    let hub_tls = ferrixd::tls::SharedServerTls::new(
+        ferrixd::tls::build_server_config(&hub.tls_config()).unwrap(),
+    );
+    tokio::spawn(ferrixd::link::run_link_listener(
+        listener,
+        hub_tls,
+        hub.server.clone(),
+    ));
+
+    let leaf_client = ferrixd::tls::build_link_client_config(&leaf.tls_config()).unwrap();
+    let to_hub = ferrixd::config::LinkConfig {
+        name: "hub.test".to_owned(),
+        connect: Some(hub_addr),
+        fingerprint: hub.fingerprint.clone(),
+        password: "s3cret".to_owned(),
+        protocol: ferrixd::config::LinkProtocol::Ferrix,
+    };
+    let dial =
+        || ferrixd::link::connect_now(to_hub.clone(), leaf.server.clone(), leaf_client.clone());
+    let leaf_block = format!(
+        "[[links]]\nname = \"leaf.test\"\nfingerprint = \"{}\"\npassword = \"s3cret\"\n",
+        leaf.fingerprint
+    );
+
+    // Not configured on the hub yet: refused.
+    let refused = tokio::time::timeout(Duration::from_secs(5), dial())
+        .await
+        .expect("refused dial should end promptly");
+    assert!(refused.is_err(), "an unconfigured peer must be refused");
+    assert!(hub.server.direct_link("leaf.test").is_none());
+
+    // Add the peer and REHASH: the running listener now accepts it.
+    hub.write_config_and_rehash(&leaf_block);
+    let link = tokio::spawn(dial());
+    wait_for("leaf to link in after REHASH", || {
+        hub.server.direct_link("leaf.test").is_some()
+    })
+    .await;
+
+    // Drop the link, remove the peer, and REHASH: the next attempt is refused.
+    link.abort();
+    wait_for("hub to notice the dropped link", || {
+        hub.server.direct_link("leaf.test").is_none()
+    })
+    .await;
+    hub.write_config_and_rehash("");
+    let refused = tokio::time::timeout(Duration::from_secs(5), dial())
+        .await
+        .expect("refused dial should end promptly");
+    assert!(refused.is_err(), "a peer removed by REHASH must be refused");
+    assert!(hub.server.direct_link("leaf.test").is_none());
+}

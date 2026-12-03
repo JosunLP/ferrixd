@@ -124,18 +124,19 @@ async fn connect_once(
 
 /// Accept inbound links, matching each by its client-certificate fingerprint.
 /// The acceptor is rebuilt per connection from `tls`, so a `REHASH` certificate
-/// swap applies to new links too.
+/// swap applies to new links too. The peer is looked up in the server's
+/// *current* link configuration on every connection, so a `REHASH` that adds,
+/// removes, or re-keys a `[[links]]` block governs the next inbound attempt
+/// without a restart.
 pub async fn run_link_listener(
     listener: TcpListener,
     tls: Arc<crate::tls::SharedServerTls>,
     server: Arc<Server>,
-    links: Vec<LinkConfig>,
 ) -> Result<()> {
     let addr = listener
         .local_addr()
         .context("reading link listener address")?;
     info!(%addr, "S2S link listener accepting");
-    let links = Arc::new(links);
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(pair) => pair,
@@ -146,7 +147,6 @@ pub async fn run_link_listener(
         };
         let acceptor = tls.acceptor();
         let server = server.clone();
-        let links = links.clone();
         tokio::spawn(async move {
             let tls = match acceptor.accept(stream).await {
                 Ok(tls) => tls,
@@ -165,7 +165,7 @@ pub async fn run_link_listener(
                 warn!(%peer, "inbound link presented no certificate");
                 return;
             };
-            let Some(link) = links.iter().find(|l| l.fingerprint == fingerprint) else {
+            let Some(link) = server.link_config_by_fingerprint(&fingerprint) else {
                 warn!(%peer, "inbound link certificate is not a configured peer");
                 return;
             };

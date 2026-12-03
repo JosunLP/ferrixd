@@ -119,14 +119,12 @@ next reconnect attempt, and stop for links removed from the config;
 `REHASH` does not start a loop for a newly added link — use `CONNECT` to
 dial it.
 
-::: warning Accepting a new peer needs a restart
-The inbound link listener matches connecting peers against the `[[links]]`
-list it was **started** with; `REHASH` does not refresh it. To add a peer
-to a running network without restarting the accepting side, add the block
-on both servers, `REHASH` both, and let the server that already runs
-`CONNECT` to the new one (whose fresh start loaded the block). Otherwise,
-restart the accepting server.
-:::
+The inbound link listener (`link_bind`) looks each connecting peer up in
+the **current** `[[links]]` definitions, so `REHASH` governs who may link
+in, too: a peer added to the file and `REHASH`ed can connect in straight
+away, and one removed — or whose fingerprint or password changed — is
+matched against the new settings on its next attempt. A `REHASH` does not
+drop links that are already up; `SQUIT` a removed peer to disconnect it.
 
 ## What happens at link-up
 
