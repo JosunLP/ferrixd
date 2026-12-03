@@ -115,6 +115,14 @@ curl -fsSL https://github.com/josunlp/ferrixd/releases/latest/download/ferrixd-w
   | tar -xz -C /usr/share/ferrixd/web
 ```
 
+If you pinned the server to a version, fetch the bundle of the same
+release instead:
+
+```sh
+curl -fsSL https://github.com/josunlp/ferrixd/releases/download/v1.4.1/ferrixd-web.tar.gz \
+  | tar -xz -C /usr/share/ferrixd/web
+```
+
 Re-extract it after an update so the client matches the server. Then
 enable `[web]` — see [Web Client & Admin](/guide/web-client).
 

@@ -282,7 +282,12 @@ See [Federation](/guide/federation) for the full linking walkthrough.
 
 ## Platform features
 
-Everything in this section is optional and off by default.
+Everything in this section is optional. All of it is off until configured,
+with one exception: account self-registration (`REGISTER`) is **open** by
+default, without verification — see
+[`[account_registration]`](#account-registration-who-may-register) to
+require e-mail verification, or close it with
+`ferrixd ctl set registration off`.
 
 ### `[control]` — `ferrixd ctl` {#control-ferrixd-ctl}
 

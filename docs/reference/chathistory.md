@@ -57,8 +57,10 @@ original `time=`. `account=` tags are replayed for clients with
 Clients that negotiated `draft/event-playback` additionally receive the
 stored channel events (`JOIN`, `PART`, `QUIT`, `NICK`, `KICK`, `TOPIC`,
 `MODE`) and kept `TAGMSG`s in their original position; everyone else gets
-only `PRIVMSG` and `NOTICE`. A `TOPIC` replayed this way carries the same
-msgid it had live.
+only `PRIVMSG` and `NOTICE`. A `TOPIC` set on this server is replayed with
+the same msgid it had live; a topic change that arrived from a linked
+server was delivered live without a msgid, so its replayed msgid has no
+live counterpart.
 
 ## Errors (`standard-replies`)
 
@@ -82,6 +84,8 @@ msgid it had live.
   `TAGMSG`s meant to last — those carrying `+draft/persist` or a
   `+draft/react` reaction. Other `TAGMSG`s (typing notifications, call
   signalling) are never recorded, and neither are plugin-vetoed messages.
+  Kept `TAGMSG`s are recorded only on the sender's server; those relayed
+  from a linked server are delivered but not stored.
 - **Redaction** — `REDACT` removes a message from memory and from the
   database (and so from the search index).
 - **DM identity** — a direct conversation is filed under its participants'

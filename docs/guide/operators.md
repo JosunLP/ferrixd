@@ -185,7 +185,7 @@ dropping connections**, and answers `382 RPL_REHASHING`. What it reloads:
 | `[tls]` certificate/key | `[web]`, `[admin]`, `[control]`, `[filehost.storage]` |
 | `[account_registration]`, `[nicks]`, `[dnsbl]`, `[multiclient]` | `[plugins]` — except `grants`, which are re-applied to the running plugins |
 | `[calls]`, `[e2ee]`, `[filehost]` limits | `sid`, `cloak_key`, `casemapping` |
-| `[[links]]` definitions (for `CONNECT`, the dial loops and the peers the inbound link listener accepts) | |
+| `[[links]]` definitions (for `CONNECT`, the existing dial loops and the peers the inbound link listener accepts — a newly added outbound peer gets no dial loop: `CONNECT` it, or restart) | |
 
 Runtime switches set with `ferrixd ctl set` or the dashboard
 (`registration`, `calls`, `e2ee`, `multiclient`) win over the file across a

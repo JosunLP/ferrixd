@@ -237,10 +237,19 @@ ferrixd ctl backup /backup/ferrixd-$(date +%F).db
 server keeps running; without a [`[control]`](/reference/config#control-optional)
 endpoint, `sqlite3 … ".backup …"` does the same from outside.)
 
-The config directory (`/etc/ferrixd`) completes the picture — plus the
-uploads directory if you host files locally (copy it with any file-level
-backup tool; its `index.db` is SQLite too). Restore = stop, put everything
-back, start.
+The config directory (`/etc/ferrixd`) completes the picture, plus:
+
+- the **`[admin] overrides`** file (e.g. `/var/lib/ferrixd/overrides.json`)
+  if you use runtime switches — without it, a restored server falls back
+  to the config file's values;
+- the **uploads directory** if you host files locally. Its `index.db` is a
+  live SQLite database in WAL mode, so don't copy it with a plain file
+  copy while the server runs: either stop the server and copy the whole
+  directory, or take an online backup of the index
+  (`sqlite3 /var/lib/ferrixd/uploads/index.db ".backup /backup/uploads-index.db"`)
+  and then copy the upload files.
+
+Restore = stop, put everything back, start.
 
 ## Upgrades
 

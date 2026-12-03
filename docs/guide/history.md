@@ -11,8 +11,10 @@ Every `PRIVMSG`/`NOTICE` to a channel or user is recorded in an in-memory
 ring buffer per *target* (a channel, or a normalized DM pair). Channel
 events (joins, parts, quits, nick and topic changes, kicks, mode changes)
 and lasting `TAGMSG`s (reactions, `+draft/persist`) are recorded too, and
-replayed to clients that negotiate `draft/event-playback`. Each message
-gets:
+replayed to clients that negotiate `draft/event-playback`. Kept `TAGMSG`s
+are recorded only on the server where they were sent: a reaction from a
+user on another linked server is delivered live but is missing from this
+server's playback. Each message gets:
 
 - a **`msgid`** — a monotonically increasing, server-assigned ID, attached
   as a message tag to clients with `message-tags`, identical live and in
