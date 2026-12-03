@@ -4144,14 +4144,22 @@ async fn inbound_links_follow_rehashed_link_config() {
     // Add the peer and REHASH: the running listener now accepts it.
     hub.write_config_and_rehash(&leaf_block);
     let link = tokio::spawn(dial());
-    wait_for("leaf to link in after REHASH", || {
+    wait_for("both sides to register the link after REHASH", || {
         hub.server.direct_link("leaf.test").is_some()
+            && leaf.server.direct_link("hub.test").is_some()
     })
     .await;
 
-    // Drop the link, remove the peer, and REHASH: the next attempt is refused.
-    link.abort();
-    wait_for("hub to notice the dropped link", || {
+    // Take the link down the way an operator `SQUIT` does, so both sides run
+    // their normal netsplit cleanup, then remove the peer and REHASH: the next
+    // attempt is refused.
+    assert!(leaf.server.squit_link("hub.test", "test").is_some());
+    tokio::time::timeout(Duration::from_secs(5), link)
+        .await
+        .expect("SQUIT should end the leaf's link")
+        .unwrap()
+        .expect("a SQUIT is a clean link close");
+    wait_for("hub to drop the SQUIT link", || {
         hub.server.direct_link("leaf.test").is_none()
     })
     .await;
