@@ -81,10 +81,29 @@ async fn read_until<R: AsyncBufReadExt + Unpin>(reader: &mut R, needle: &str) ->
             .expect("read error");
         assert!(n != 0, "EOF before finding {needle:?}; got:\n{acc}");
         acc.push_str(&line);
-        if line.contains(needle) {
+        if line_matches(&line, needle) {
             return acc;
         }
     }
+}
+
+/// Whether `line` is what `needle` waits for. A bare three-digit needle is a
+/// numeric and must be the line's command — a substring match would also hit
+/// timestamps (`317 RPL_WHOISIDLE` carries a Unix signon time, which contains
+/// e.g. "318" for ~17 minutes at a time). Anything else is a substring match.
+fn line_matches(line: &str, needle: &str) -> bool {
+    if needle.len() == 3 && needle.bytes().all(|b| b.is_ascii_digit()) {
+        let mut words = line.split_ascii_whitespace();
+        let mut word = words.next();
+        if word.is_some_and(|w| w.starts_with('@')) {
+            word = words.next();
+        }
+        if word.is_some_and(|w| w.starts_with(':')) {
+            word = words.next();
+        }
+        return word == Some(needle);
+    }
+    line.contains(needle)
 }
 
 /// A test client connected to the server over a duplex stream.

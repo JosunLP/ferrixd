@@ -1,8 +1,10 @@
 # Observability
 
 ferrixd exposes three windows into a running server: **Prometheus metrics**,
-**structured tracing logs**, and the **`ferrixd check`** validator for
-catching problems before they're running problems.
+**structured tracing logs** (human-readable or JSON), and the
+**`ferrixd check`** validator for catching problems before they're running
+problems. For a live look without any of that, there is
+`ferrixd ctl status` and the [admin dashboard](/guide/web-client#admin-dashboard).
 
 ## Prometheus metrics
 
@@ -37,6 +39,9 @@ What you get (full catalogue with types: [Metrics reference](/reference/metrics)
 | `ferrixd_flood_disconnects_total` | rate-limit kills — abuse or a broken bot |
 | `ferrixd_registration_timeouts_total` | connect-and-stall behavior, port scans |
 | `ferrixd_command_duration_seconds` | per-command handler latency (histogram, `command` label) |
+| `ferrixd_tls_cert_not_after_seconds` | certificate expiry — alert well before it (renewal broken?) |
+| `ferrixd_plugin_traps_total` | a plugin that traps has stopped enforcing its policy (fail-open) |
+| `ferrixd_dnsbl_*_total` | blocklist lookups, hits, timeouts and skips per zone |
 
 The three `…_total` disconnect counters map one-to-one to the
 [DoS controls](/internals/security#dos-controls): SendQ overflow, token
@@ -56,6 +61,14 @@ is absorbing it.
 - alert: FerrixdFloodKills
   expr: rate(ferrixd_flood_disconnects_total[5m]) > 1
   for: 10m
+
+# Certificate expires within 14 days (renewal failing)
+- alert: FerrixdCertExpiring
+  expr: ferrixd_tls_cert_not_after_seconds - time() < 14 * 86400
+
+# A plugin is trapping (and therefore no longer enforcing anything)
+- alert: FerrixdPluginTraps
+  expr: increase(ferrixd_plugin_traps_total[10m]) > 0
 ```
 
 ## Logging & tracing
@@ -67,7 +80,8 @@ registered), so one misbehaving client can be followed through the log
 without grepping for guesses.
 
 Control verbosity with the standard `RUST_LOG` grammar, either via the
-environment or the CLI (the flag wins):
+environment or the CLI (the flag wins) — or change it on a running server
+without a restart: `ferrixd ctl log-level "info,ferrixd::link=debug"`.
 
 ```sh
 ferrixd --log info
@@ -149,7 +163,7 @@ Notable events at `info` and above include listener startup, S2S link
 establishment/loss (with peer names), plugin loads and traps, `OPER`
 attempts, K/D-line hits, and every disconnect with its reason.
 
-## `ferrixd check` — the third pillar
+## `ferrixd check` — the third pillar {#ferrixd-check-the-third-pillar}
 
 Observability starts before startup. `check` loads the config **and**
 builds the TLS material, then prints a colorized summary of exactly what a

@@ -13,7 +13,7 @@ prevents startup instead of being silently ignored. Validate with
 Conventions below: **required** fields have no default; everything else may
 be omitted. Durations are integer seconds; sizes are bytes.
 
-## `[server]` — required
+## `[server]` — required {#server-required}
 
 Identity and listeners.
 
@@ -40,7 +40,7 @@ Identity and listeners.
 **Validation:** a non-loopback `plain_bind` or `ws_bind` with
 `allow_plain_nonlocal = false` is a configuration error.
 
-## `[tls]` — required
+## `[tls]` — required {#tls-required}
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -53,10 +53,10 @@ Identity and listeners.
 **Validation:** `cert` and `key` must be set together; if neither is set,
 `[tls.acme]` must be configured or `self_signed_dev` must be `true`.
 
-### `[tls.acme]` — optional
+### `[tls.acme]` — optional {#tls-acme-optional}
 
 Built-in certificate management (RFC 8555, HTTP-01). Replaces `cert`/`key`.
-See [TLS → built-in ACME](/guide/tls#option-d-built-in-acme-automatic-certificates).
+See [TLS → built-in ACME](/guide/tls#option-b-built-in-acme-automatic-certificates).
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -68,7 +68,7 @@ See [TLS → built-in ACME](/guide/tls#option-d-built-in-acme-automatic-certific
 | `directory` | string | Let's Encrypt production | the CA's ACME directory URL |
 | `renew_before_days` | int | `30` | renew when the certificate expires within this many days |
 
-## `[limits]` — optional
+## `[limits]` — optional {#limits-optional}
 
 All fields optional; defaults shown. See also
 [Limits & Defaults](/reference/limits) for the hardcoded constants.
@@ -89,7 +89,7 @@ All fields optional; defaults shown. See also
 | `history_len` | int | `500` | retained messages per chathistory target; `0` = current-run only |
 | `history_max_targets` | int | `50000` | cap on distinct in-memory history targets; LRU-evicted beyond |
 
-## `[[accounts]]` — optional, repeatable
+## `[[accounts]]` — optional, repeatable {#accounts-optional-repeatable}
 
 SASL seed accounts. See [Accounts & SASL](/guide/accounts).
 
@@ -104,7 +104,7 @@ SASL seed accounts. See [Accounts & SASL](/guide/accounts).
 `REHASH`-reloadable. Self-registered accounts (via `REGISTER`) are stored
 in `[persistence]` and merged on top.
 
-## `[[operators]]` — optional, repeatable
+## `[[operators]]` — optional, repeatable {#operators-optional-repeatable}
 
 IRC operator credentials for `OPER`. See
 [Operators & Moderation](/guide/operators).
@@ -119,7 +119,7 @@ IRC operator credentials for `OPER`. See
 **Validation:** each operator needs `password` or `password_hash`.
 `REHASH`-reloadable.
 
-## `[[bans]]` — optional, repeatable
+## `[[bans]]` — optional, repeatable {#bans-optional-repeatable}
 
 Startup K-lines, enforced at registration.
 
@@ -131,7 +131,7 @@ Startup K-lines, enforced at registration.
 `REHASH`-reloadable. Runtime additions: `KLINE`/`DLINE`
 ([moderation guide](/guide/operators#the-moderation-toolbox)).
 
-## `[[webirc]]` — optional, repeatable
+## `[[webirc]]` — optional, repeatable {#webirc-optional-repeatable}
 
 Trusted WEBIRC gateways (IRCv3 `WEBIRC`). A web/IRC gateway may rewrite a
 client's apparent host and IP so users behind it are seen — and moderated — by
@@ -148,7 +148,7 @@ A `WEBIRC` is accepted only when it is the connection's **first** command
 `hosts`, **and** the password matches; the rewritten IP is then re-checked
 against D-lines. Any failure closes the connection. `REHASH`-reloadable.
 
-## `[[services]]` — optional, repeatable
+## `[[services]]` — optional, repeatable {#services-optional-repeatable}
 
 RFC 2812 services allowed to register with `SERVICE`
 ([commands](/reference/commands#services)). Empty refuses every `SERVICE`.
@@ -167,7 +167,7 @@ password = "long-random-secret"
 hosts = ["127.0.0.1"]
 ```
 
-## `[account_registration]` — optional
+## `[account_registration]` — optional {#account-registration-optional}
 
 Self-registration (`REGISTER`) policy. `REHASH`-reloadable. See
 [Accounts → E-mail verification](/guide/accounts#e-mail-verification-verify).
@@ -195,7 +195,7 @@ Self-registration (`REGISTER`) policy. `REHASH`-reloadable. See
 | `from` | string | **required** | sender address |
 | `timeout_secs` | int | `20` | per-delivery timeout |
 
-## `[dnsbl]` — optional
+## `[dnsbl]` — optional {#dnsbl-optional}
 
 DNS blocklist checks at connect time. No `lists` = disabled.
 `REHASH`-reloadable (a reload clears the result cache). See
@@ -219,7 +219,7 @@ DNS blocklist checks at connect time. No `lists` = disabled.
 | `reason` | string | `"Your address is listed in {zone}"` | shown to refused clients; `{zone}` and `{ip}` are substituted |
 | `timeout_ms` | int | `1500` | per-lookup timeout (1–30000); a timeout counts as not listed |
 
-## `[multiclient]` — optional
+## `[multiclient]` — optional {#multiclient-optional}
 
 Several connections per account. `REHASH`-reloadable. See
 [Accounts → multiclient](/guide/accounts#several-devices-one-user-multiclient).
@@ -233,7 +233,7 @@ Several connections per account. `REHASH`-reloadable. See
 | `auto_away_message` | string | `"Disconnected"` | away message while no device is connected |
 | `rejoin` | bool | `false` | rejoin an account's previous channels on login (persisted with `[persistence]`) |
 
-## `[web]` — optional
+## `[web]` — optional {#web-optional}
 
 The built-in HTTP(S) server: the web client, IRC over WebSocket and file
 uploads on one port. See [Web Client](/guide/web-client) and
@@ -248,7 +248,7 @@ uploads on one port. See [Web Client](/guide/web-client) and
 | `client` | bool | `false` | serve the [web client](/guide/web-client) from `root` |
 | `root` | path | `/usr/share/ferrixd/web` | directory holding the built web client (`ferrixd-web.tar.gz` from a release) |
 
-## `[admin]` — optional
+## `[admin]` — optional {#admin-optional}
 
 The [admin dashboard](/guide/web-client#admin-dashboard) and its HTTP API.
 
@@ -260,7 +260,7 @@ The [admin dashboard](/guide/web-client#admin-dashboard) and its HTTP API.
 | `session_secs` | int | `28800` | admin session lifetime |
 | `overrides` | path | — | JSON file persisting runtime switches changed with `ferrixd ctl set` or the dashboard |
 
-## `[filehost]` — optional
+## `[filehost]` — optional {#filehost-optional}
 
 File uploads (`soju.im/FILEHOST`); needs `[web]`. Limits are
 `REHASH`-reloadable, the storage backend is fixed at startup. See
@@ -283,7 +283,7 @@ File uploads (`soju.im/FILEHOST`); needs `[web]`. Limits are
 | `storage.path_style` | bool | `true` | S3: `<endpoint>/<bucket>` instead of `<bucket>.<host>` |
 | `storage.prefix` | string | `""` | S3: object key prefix |
 
-## `[calls]` — optional
+## `[calls]` — optional {#calls-optional}
 
 1:1 call signalling (`ferrix.chat/calls`). `REHASH`-reloadable. See
 [Calls & E2EE](/guide/calls-e2ee#calls).
@@ -299,7 +299,7 @@ File uploads (`soju.im/FILEHOST`); needs `[web]`. Limits are
 | `offers_per_minute` | int | `5` | call offers per user per minute |
 | `max_duration_secs` | int | `14400` | the server hangs up calls older than this |
 
-## `[e2ee]` — optional
+## `[e2ee]` — optional {#e2ee-optional}
 
 The experimental end-to-end encryption key directory (`ferrix.chat/e2ee`).
 `REHASH`-reloadable. See [Calls & E2EE](/guide/calls-e2ee#end-to-end-encryption-key-directory).
@@ -311,7 +311,7 @@ The experimental end-to-end encryption key directory (`ferrix.chat/e2ee`).
 | `max_prekeys` | int | `100` | one-time prekeys per device |
 | `fetches_per_minute` | int | `30` | bundle fetches per user per minute |
 
-## `[control]` — optional
+## `[control]` — optional {#control-optional}
 
 The local administration endpoint for [`ferrixd ctl`](/reference/cli#ferrixd-ctl)
 (and the web admin API). Disabled unless configured.
@@ -328,7 +328,7 @@ The local administration endpoint for [`ferrixd ctl`](/reference/cli#ferrixd-ctl
 socket = "/run/ferrixd/ctl.sock"
 ```
 
-## `[nicks]` — optional
+## `[nicks]` — optional {#nicks-optional}
 
 Nick protection. `REHASH`-reloadable. See
 [Accounts → Nick protection](/guide/accounts#nick-protection).
@@ -340,7 +340,7 @@ Nick protection. `REHASH`-reloadable. See
 | `reservation_grace_secs` | int | `30` | how long someone using another account's reserved nick has to log in before being renamed |
 | `guest_prefix` | string | `"Guest"` | forced renames pick `<prefix><5 digits>` |
 
-## `[logging]` — optional
+## `[logging]` — optional {#logging-optional}
 
 Log output defaults, so a service unit or container needs no extra flags.
 The CLI flags win over these.
@@ -350,7 +350,7 @@ The CLI flags win over these.
 | `format` | string | `"full"` | `"full"`, `"compact"`, `"pretty"` or `"json"` (one JSON object per line); `--log-format` overrides |
 | `filter` | string | *unset* | tracing filter (`info`, `ferrixd=debug,info`, …); `--log` overrides, and an unset filter falls back to `RUST_LOG`, then `info`. Validated at load |
 
-## `[persistence]` — optional
+## `[persistence]` — optional {#persistence-optional}
 
 SQLite durability for history, registered channels, and self-registered
 accounts. Omit for in-memory-only operation. See
@@ -363,7 +363,7 @@ accounts. Omit for in-memory-only operation. See
 | `search` | bool | `true` | offer full-text message search (`soju.im/search`) over the stored history |
 | `search_max_results` | int | `100` | most results one `SEARCH` returns |
 
-## `[metrics]` — optional
+## `[metrics]` — optional {#metrics-optional}
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -371,7 +371,7 @@ accounts. Omit for in-memory-only operation. See
 
 Catalogue: [Metrics reference](/reference/metrics).
 
-## `[plugins]` — optional
+## `[plugins]` — optional {#plugins-optional}
 
 WASM plugin host. See [WASM Plugins](/guide/plugins).
 
@@ -405,7 +405,7 @@ report_channel = "#ops"
 threshold = "5"
 ```
 
-## `[[links]]` — optional, repeatable
+## `[[links]]` — optional, repeatable {#links-optional-repeatable}
 
 S2S peer definitions. See [Federation](/guide/federation).
 
@@ -421,13 +421,25 @@ S2S peer definitions. See [Federation](/guide/federation).
 
 | Reloadable at runtime | Restart required |
 | --- | --- |
-| `[[accounts]]`, `[[operators]]`, `[[bans]]`, `[[webirc]]`, `[[services]]`, `[nicks]`, `[dnsbl]`, `[account_registration]`, `[multiclient]`, `[calls]`, `[e2ee]`, `[filehost]` limits, `server.motd`, `server.password`, `[tls]` certificate/key, `[[links]]` definitions | listener bind addresses, `[limits]`, `[persistence]`, `[metrics]`, `[web]`, `[admin]`, `[filehost.storage]`, `[plugins]`, `sid`, `cloak_key`, `casemapping` |
+| `[[accounts]]`, `[[operators]]`, `[[bans]]`, `[[webirc]]`, `[[services]]`, `[nicks]`, `[dnsbl]`, `[account_registration]`, `[multiclient]`, `[calls]`, `[e2ee]`, `[filehost]` limits, `[plugins.grants]`, `server.motd`, `server.password`, `[tls]` certificate/key, `[[links]]` definitions (outbound) | listener bind addresses, `[limits]`, `[persistence]`, `[metrics]`, `[web]`, `[admin]`, `[control]`, `[filehost.storage]`, the rest of `[plugins]` (plugins are loaded at startup), `sid`, `cloak_key`, `casemapping`, the peers the inbound link listener accepts |
 
 `[tls]` certificate/key reload is live for every TLS listener (no dropped
-connections; a bad PEM leaves the previous material armed). `REHASH`
-refreshes the `[[links]]` definitions so operator `CONNECT` sees edits, but
-it does not start or stop the boot-time auto-dial loops — use
-`CONNECT`/`SQUIT` to bring newly added or removed links up or down.
+connections; a bad PEM leaves the previous material armed).
+
+`[[links]]` after a `REHASH`:
+
+- operator `CONNECT` (and `ferrixd ctl connect`) uses the refreshed
+  definitions immediately, so a newly added link can be dialled at once;
+- the boot-time auto-dial loops pick up an edited address, fingerprint or
+  certificate on their next attempt, and stop for links removed from the
+  file — but `REHASH` never *starts* a loop for a newly added link;
+- the **inbound** link listener (`link_bind`) keeps matching peers against
+  the `[[links]]` it was started with. A newly added accept-only peer is
+  therefore only accepted after a restart — or let the new side be the one
+  that dials (`connect` on the existing server, then `CONNECT`).
+
+Runtime switches (`ferrixd ctl set …`, the admin dashboard) override the
+file across `REHASH` until reset with `default`.
 
 ## Complete annotated example
 

@@ -31,10 +31,14 @@ ferrixd run --dev
 | --- | --- |
 | `--dev` | ignore the config file; start a zero-config local server: TLS on `127.0.0.1:6697` (ephemeral self-signed cert) plus plaintext on `127.0.0.1:6667` |
 
-Starts, in order: the TLS listener, the plaintext listener (if configured),
-the metrics endpoint (if configured), S2S outbound connectors and the link
-listener (if configured). Runs until `Ctrl-C` or `SIGTERM` — both trigger
-the same graceful shutdown (persistence queue drained, connections closed).
+Starts the TLS listener and whatever else the configuration enables: the
+plaintext and WebSocket listeners, the `[web]` and `[admin]` HTTP(S)
+servers, the `[control]` endpoint, the metrics endpoint, the ACME
+challenge responder, the plugin host, and the S2S link listener and
+outbound connectors. Runs until `Ctrl-C` or `SIGTERM` — both trigger the
+same graceful shutdown (persistence queue drained, connections closed) —
+or until an operator's `DIE`, `RESTART` (re-executes the binary) or
+`ferrixd ctl drain`.
 
 ## `ferrixd check`
 
@@ -47,6 +51,10 @@ certificate/key errors surface here rather than at startup. Prints a
 colorized summary of what a `run` would start (listeners, limits, counts of
 accounts/operators/bans, persistence, metrics, links, plugins). Exits
 non-zero on any problem; designed as a CI/deploy gate.
+
+With `[tls.acme]`, `check` validates the certificate in the ACME `dir`
+if one has been issued, and otherwise the temporary self-signed placeholder
+the server starts with until the CA delivers.
 
 ## `ferrixd gen-config`
 
@@ -131,7 +139,7 @@ ferrixd ctl drain
 | Flag | Description |
 | --- | --- |
 | `--socket <PATH>` | control socket to use (default: `[control] socket` from `-c`'s config) |
-| `--addr <ADDR>` | use the loopback TCP endpoint instead; the token is read from `$FERRIXD_CTL_TOKEN` |
+| `--addr <ADDR>` | use the loopback TCP endpoint instead; the token is read from `$FERRIXD_CTL_TOKEN` (or the variable `[control] token_env` names) |
 | `--json` | print the raw JSON response |
 
 | Command | What it does |

@@ -119,6 +119,15 @@ next reconnect attempt, and stop for links removed from the config;
 `REHASH` does not start a loop for a newly added link — use `CONNECT` to
 dial it.
 
+::: warning Accepting a new peer needs a restart
+The inbound link listener matches connecting peers against the `[[links]]`
+list it was **started** with; `REHASH` does not refresh it. To add a peer
+to a running network without restarting the accepting side, add the block
+on both servers, `REHASH` both, and let the server that already runs
+`CONNECT` to the new one (whose fresh start loaded the block). Otherwise,
+restart the accepting server.
+:::
+
 ## What happens at link-up
 
 On a successful handshake, each side bursts its state to the other:

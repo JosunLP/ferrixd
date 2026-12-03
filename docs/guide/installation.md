@@ -22,6 +22,14 @@ Asset names are version-less (`ferrixd-<target>.tar.gz` / `.zip`), so
 `releases/latest/download/…` URLs are stable. Every download is verified
 against its published SHA-256 checksum by the installer.
 
+Each release also ships:
+
+- **`ferrixd-web.tar.gz`** — the static [web client and admin
+  dashboard](/guide/web-client), the same for every platform (see
+  [below](#the-web-client-bundle));
+- a **container image** for `linux/amd64` and `linux/arm64` on the GitHub
+  Container Registry, with the web client inside (see [Docker](#docker)).
+
 ## One-line install
 
 **Linux · macOS · FreeBSD · Android (Termux):**
@@ -85,19 +93,47 @@ stay where they are.
 ## Pinning a version
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/josunlp/ferrixd/main/scripts/install.sh | sh -s -- install --version v1.0.0
+curl -fsSL https://raw.githubusercontent.com/josunlp/ferrixd/main/scripts/install.sh | sh -s -- install --version v1.4.0
 ```
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/josunlp/ferrixd/main/scripts/install.ps1))) install v1.0.0
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/josunlp/ferrixd/main/scripts/install.ps1))) install v1.4.0
 ```
 
 Other installer flags: `--dry-run` prints what would happen without touching
 anything.
 
+## The web client bundle
+
+The installer puts only the `ferrixd` binary in place. To serve the
+browser client, unpack the release's web bundle where `[web] root` points
+(default `/usr/share/ferrixd/web`):
+
+```sh
+mkdir -p /usr/share/ferrixd/web
+curl -fsSL https://github.com/josunlp/ferrixd/releases/latest/download/ferrixd-web.tar.gz \
+  | tar -xz -C /usr/share/ferrixd/web
+```
+
+Re-extract it after an update so the client matches the server. Then
+enable `[web]` — see [Web Client & Admin](/guide/web-client).
+
 ## Docker
 
-The repository ships a multi-stage `Dockerfile` (static musl build in
+Prebuilt images are published for every release:
+
+```sh
+docker pull ghcr.io/josunlp/ferrixd:latest   # or :1.4.0, :1.4, :1
+docker run --rm ghcr.io/josunlp/ferrixd --version
+```
+
+They contain the static binary and the web client
+(`/usr/share/ferrixd/web`) on Alpine, run as a non-root user (uid 10001),
+and expose `6697` (TLS), `6667` (plaintext, if enabled), `6666` (S2S),
+`8443` (web) and `9090` (metrics). Everything below works the same with
+`ghcr.io/josunlp/ferrixd` in place of a locally built `ferrixd`.
+
+To build the image yourself, the repository ships a multi-stage `Dockerfile` (static musl build in
 `rust:alpine`, dropped into a small Alpine runtime, running as a non-root
 user) and a `docker-compose.yml` with ports, volumes, and a healthcheck.
 
@@ -142,8 +178,8 @@ walkthrough.
 
 ## Building from source
 
-You need a Rust toolchain (the workspace pins its version via
-`rust-toolchain.toml`; `rustup` picks it up automatically):
+You need a Rust toolchain, **1.95 or newer** (`rust-toolchain.toml`
+selects current stable, and `rustup` installs it automatically):
 
 ```sh
 git clone https://github.com/josunlp/ferrixd
@@ -154,7 +190,9 @@ cargo build --release -p ferrixd
 
 No C toolchain gymnastics required in the default configuration — SQLite is
 bundled (`rusqlite` with the `bundled` feature) and the WASM interpreter is
-pure Rust. Details, tests, fuzzing, and cross-compilation notes:
+pure Rust. The web client is built separately with Node 24
+(`cd web && npm ci && npm run build` → `web/dist`). Details, tests,
+fuzzing, and cross-compilation notes:
 [Building & Testing](/internals/development).
 
 ## Shell completions

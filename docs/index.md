@@ -39,28 +39,34 @@ features:
   - icon: 📡
     title: IRCv3-complete
     details: >-
-      29 capabilities including server-time, message-tags, batch,
-      labeled-response, draft/chathistory, draft/multiline, and
-      draft/metadata-2 — implemented against the spec text and covered by
-      the integration suite.
+      32 negotiable capabilities including server-time, message-tags,
+      batch, labeled-response, draft/chathistory, draft/multiline,
+      draft/read-marker and soju.im/search — implemented against the spec
+      text and checked by the irctest conformance suite in CI.
   - icon: 🕸️
     title: Federated, without the folklore
     details: >-
       A modern S2S mesh — mutual-TLS certificate pinning, Lamport clocks
       instead of synchronized wall time, deterministic nick-collision
       resolution, and clean netsplit handling across multi-hop link trees.
+  - icon: 💬
+    title: Web client included
+    details: >-
+      One HTTPS port serves an installable, mobile-first web client, IRC
+      over WebSocket and file uploads (local or S3) — plus a loopback admin
+      dashboard. 1:1 call signalling and an E2EE key directory are opt-in.
   - icon: 🧱
     title: History that survives restarts
     details: >-
-      Server-side chathistory with msgid continuity, backed by SQLite
-      write-behind persistence. Channels can be registered; their topic,
-      modes, and founder come back after a restart.
+      Server-side chathistory with msgid continuity and full-text search,
+      backed by SQLite write-behind persistence. Channels can be
+      registered; their topic, modes, and founder come back after a restart.
   - icon: 🧩
     title: Sandboxed WASM plugins
     details: >-
-      Extend moderation with .wasm plugins run by a pure-Rust interpreter
-      under a per-call fuel budget — a runaway plugin traps, it never wedges
-      the server. No ambient authority.
+      Moderation, bots and automation as .wasm plugins run by a pure-Rust
+      interpreter under fuel and memory budgets — a runaway plugin traps, it
+      never wedges the server. No ambient authority: every action is a grant.
   - icon: 🛡️
     title: Built to be attacked
     details: >-
@@ -77,8 +83,9 @@ features:
     title: One static binary
     details: >-
       Prebuilt for Linux (static musl), macOS, Windows, FreeBSD, and
-      Android/Termux, with a checksum-verifying one-line installer. Config
-      generation, cert minting, and password hashing are built in.
+      Android/Termux, plus a multi-arch container image, with a
+      checksum-verifying one-line installer. Config generation, cert
+      minting, ACME, password hashing and a control CLI are built in.
 ---
 
 <IrcTerminal />

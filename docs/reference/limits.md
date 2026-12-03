@@ -8,11 +8,11 @@ in `[limits]` (see the [configuration reference](/reference/config));
 
 | Limit | Value | Adjustable | Notes |
 | --- | --- | --- | --- |
-| Message-tags budget | 8,191 B | `max_tag_bytes` | IRCv3 tag-section budget, separate from the body |
+| Client message-tags budget | 4,094 B | `max_tag_bytes` | the IRCv3 client limit, separate from the body; longer input gets `417 ERR_INPUTTOOLONG` |
 | Message-body budget | 512 B | `max_body_bytes` | classic RFC 1459 line |
 | Fatal frame length | 8,704 B | `max_line_bytes` | longer frames drop the connection; must be ≥ tags + body |
 | S2S link frame | 16,384 B | fixed | separate budget for server links |
-| UTF-8 | expected | — | `UTF8ONLY` advertised |
+| UTF-8 | required | — | `UTF8ONLY` advertised; non-UTF-8 input is refused with `FAIL <cmd> INVALID_UTF8` and never relayed |
 
 ## Connection lifecycle
 
@@ -84,8 +84,31 @@ in `[limits]` (see the [configuration reference](/reference/config));
 | Limit | Default | Adjustable | Notes |
 | --- | --- | --- | --- |
 | Plugin fuel per call | 5,000,000 instructions | `[plugins].fuel` | trap on exhaustion (fail-open) |
+| Plugin linear memory | 16 MiB | `[plugins].max_memory` | `memory.grow` beyond it fails |
+| Plugin key-value store | 256 keys / 64 KiB per plugin | fixed | optionally persisted to `state_dir` |
+| Plugin actions | 4 per hook call, 120 per minute | fixed | granted actions beyond the budget are refused and logged |
 | Plugin log line | 4,096 B | fixed | truncated |
 | Link reconnect delay | 30 s | fixed | dial-side retry |
+
+## Web, uploads, calls & E2EE
+
+All of these are off by default; values are the defaults when enabled.
+
+| Limit | Default | Adjustable | Notes |
+| --- | --- | --- | --- |
+| Upload size | 25 MiB | `[filehost] max_bytes` | larger uploads are refused (413) |
+| Upload quota | 500 MiB per account | `[filehost] quota_bytes` | `0` = unlimited |
+| Upload rate | 60 per account per hour | `[filehost] uploads_per_hour` | |
+| Upload retention | 30 days | `[filehost] retention_days` | `0` = keep forever |
+| Voice message length | 300 s | `[filehost] voice_max_secs` | Ogg/Opus only |
+| Call offers | 5 per user per minute | `[calls] offers_per_minute` | `FAIL TAGMSG RATE_LIMITED` |
+| Call duration | 4 h | `[calls] max_duration_secs` | the server hangs up |
+| E2EE devices | 10 per account | `[e2ee] max_devices` | `FAIL KEYS TOO_MANY_DEVICES` |
+| One-time prekeys | 100 per device | `[e2ee] max_prekeys` | `FAIL KEYS TOO_MANY_PREKEYS` |
+| Key-bundle fetches | 30 per user per minute | `[e2ee] fetches_per_minute` | `FAIL KEYS RATE_LIMITED` |
+| Devices per account | 4 | `[multiclient] max_connections` | multiclient only |
+| Self-registrations | 5 per IP per hour | `[account_registration] max_per_ip_per_hour` | `0` = unlimited |
+| Admin login failures | 5 per IP per 15 min | fixed | the IP is locked out for the rest of the window |
 
 ## Disconnect reasons → metrics
 

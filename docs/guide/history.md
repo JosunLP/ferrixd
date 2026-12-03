@@ -8,7 +8,10 @@ restarts.
 ## How it works
 
 Every `PRIVMSG`/`NOTICE` to a channel or user is recorded in an in-memory
-ring buffer per *target* (a channel, or a normalized DM pair). Each message
+ring buffer per *target* (a channel, or a normalized DM pair). Channel
+events (joins, parts, quits, nick and topic changes, kicks, mode changes)
+and lasting `TAGMSG`s (reactions, `+draft/persist`) are recorded too, and
+replayed to clients that negotiate `draft/event-playback`. Each message
 gets:
 
 - a **`msgid`** — a monotonically increasing, server-assigned ID, attached
@@ -35,7 +38,16 @@ ISUPPORT, default 50 when no limit is given). The full grammar:
 
 **Access control:** channel history requires **current membership** —
 non-members get `FAIL CHATHISTORY INVALID_TARGET`. DM history is only
-visible to the two participants (the target is the symmetric pair).
+visible to the two participants (the target is the symmetric pair), and it
+is filed by identity: a logged-in user's conversations belong to the
+**account** (so every device sees them, see
+[multiclient](/guide/accounts#several-devices-one-user-multiclient)), a
+guest's to its nick.
+
+**Read markers:** with `draft/read-marker`, a client records how far the
+user has read (`MARKREAD`); the marker is kept per account (in memory —
+it starts over after a restart) and pushed to the user's other
+connections, so unread counts agree across devices. The [web client](/guide/web-client) uses it.
 
 ## Sizing the in-memory store
 
@@ -131,6 +143,8 @@ moments of being sent rather than instantly. Disable search with
 | --- | --- |
 | `echo-message` | your own messages come back with their `msgid`, so your client can correlate |
 | `draft/multiline` | multiline batches are recorded and replayed as their parts |
+| `draft/message-redaction` | `REDACT` removes the message from memory, disk and the search index |
+| `draft/channel-rename` | a renamed channel keeps its history (and search results) |
 | Plugins | a message [vetoed by a plugin](/guide/plugins) is never recorded |
 | Federation | messages relayed from linked servers are recorded on each server hosting members, so history works network-wide |
 | `TARGETS` | lists the targets (channels + DM partners) with activity in a time window — lets clients discover missed conversations |
@@ -141,6 +155,10 @@ moments of being sent rather than instantly. Disable search with
   (`/var/lib/ferrixd`) — see [Installation](/guide/installation#docker).
 - The write queue is unbounded by design (history must not drop under
   burst); if the disk is dramatically slower than traffic, memory holds the
-  difference. Watch process RSS via the [metrics endpoint](/guide/observability).
+  difference. ferrixd exports no memory metric itself: watch the
+  process's RSS with your usual host monitoring (node_exporter, cAdvisor,
+  `systemctl status`).
+- Back the database up online with `ferrixd ctl backup <file>` — see
+  [Deployment → Backup](/guide/deployment#backup).
 - Deleting the file while stopped resets history and registrations;
   ferrixd recreates the schema on next start.
