@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **`REHASH` now governs inbound S2S links.** The link listener
+  (`link_bind`) looks each connecting peer's certificate fingerprint up in
+  the current `[[links]]` definitions instead of the list captured at
+  startup. A peer added to the config can link in after a `REHASH` without
+  restarting the accepting server, and a removed peer — or one whose
+  fingerprint or password changed — can no longer connect in with its old
+  settings. Links that are already up are not dropped by a `REHASH`.
+
 ## [1.4.0] — 2026-12-02
 
 The biggest release since 1.0: a first-party web client and admin
@@ -443,6 +455,7 @@ daemon is the product, the crates are its implementation.
 - Bounded SendQ, token-bucket rate limits, per-IP connection throttling, ping
   timeouts, K/D/G-lines, and HMAC host cloaking.
 
+[Unreleased]: https://github.com/josunlp/ferrixd/compare/v1.4.0...HEAD
 [1.4.0]: https://github.com/josunlp/ferrixd/releases/tag/v1.4.0
 [1.3.1]: https://github.com/josunlp/ferrixd/releases/tag/v1.3.1
 [1.3.0]: https://github.com/josunlp/ferrixd/releases/tag/v1.3.0

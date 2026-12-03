@@ -421,7 +421,7 @@ S2S peer definitions. See [Federation](/guide/federation).
 
 | Reloadable at runtime | Restart required |
 | --- | --- |
-| `[[accounts]]`, `[[operators]]`, `[[bans]]`, `[[webirc]]`, `[[services]]`, `[nicks]`, `[dnsbl]`, `[account_registration]`, `[multiclient]`, `[calls]`, `[e2ee]`, `[filehost]` limits, `[plugins.grants]`, `server.motd`, `server.password`, `[tls]` certificate/key, `[[links]]` definitions (outbound) | listener bind addresses, `[limits]`, `[persistence]`, `[metrics]`, `[web]`, `[admin]`, `[control]`, `[filehost.storage]`, the rest of `[plugins]` (plugins are loaded at startup), `sid`, `cloak_key`, `casemapping`, the peers the inbound link listener accepts |
+| `[[accounts]]`, `[[operators]]`, `[[bans]]`, `[[webirc]]`, `[[services]]`, `[nicks]`, `[dnsbl]`, `[account_registration]`, `[multiclient]`, `[calls]`, `[e2ee]`, `[filehost]` limits, `[plugins.grants]`, `server.motd`, `server.password`, `[tls]` certificate/key, `[[links]]` definitions | listener bind addresses, `[limits]`, `[persistence]`, `[metrics]`, `[web]`, `[admin]`, `[control]`, `[filehost.storage]`, the rest of `[plugins]` (plugins are loaded at startup), `sid`, `cloak_key`, `casemapping` |
 
 `[tls]` certificate/key reload is live for every TLS listener (no dropped
 connections; a bad PEM leaves the previous material armed).
@@ -433,10 +433,11 @@ connections; a bad PEM leaves the previous material armed).
 - the boot-time auto-dial loops pick up an edited address, fingerprint or
   certificate on their next attempt, and stop for links removed from the
   file — but `REHASH` never *starts* a loop for a newly added link;
-- the **inbound** link listener (`link_bind`) keeps matching peers against
-  the `[[links]]` it was started with. A newly added accept-only peer is
-  therefore only accepted after a restart — or let the new side be the one
-  that dials (`connect` on the existing server, then `CONNECT`).
+- the **inbound** link listener (`link_bind`) matches each connecting peer
+  against the refreshed definitions, so a newly added peer (accept-only or
+  not) can link in at once, and a removed peer — or one with a changed
+  fingerprint or password — is judged by the new file on its next attempt.
+  Links already up are not dropped; `SQUIT` a removed peer to cut it off.
 
 Runtime switches (`ferrixd ctl set …`, the admin dashboard) override the
 file across `REHASH` until reset with `default`.

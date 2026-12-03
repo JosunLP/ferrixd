@@ -1783,6 +1783,21 @@ impl Server {
             .cloned()
     }
 
+    /// The configured link definition pinning `fingerprint` (lowercase hex
+    /// SHA-256), for matching an inbound link's client certificate against the
+    /// current (`REHASH`-reloaded) `[[links]]`.
+    #[must_use]
+    pub fn link_config_by_fingerprint(
+        &self,
+        fingerprint: &str,
+    ) -> Option<crate::config::LinkConfig> {
+        self.link_configs
+            .read()
+            .iter()
+            .find(|l| l.fingerprint == fingerprint)
+            .cloned()
+    }
+
     /// Resolve `target` (a SID or a server name, case-insensitive) to a directly
     /// linked peer's handle.
     #[must_use]
