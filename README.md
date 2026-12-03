@@ -14,13 +14,14 @@ TLS-first, federated over mutual TLS, and load-tested to
 [![CI](https://github.com/josunlp/ferrixd/actions/workflows/ci.yml/badge.svg)](https://github.com/josunlp/ferrixd/actions/workflows/ci.yml)
 ![Rust](https://img.shields.io/badge/rust-stable-d4581e?logo=rust&logoColor=white)
 ![unsafe_code](https://img.shields.io/badge/unsafe__code-forbid-1b1815)
-![IRCv3](https://img.shields.io/badge/IRCv3-29_capabilities-d4581e)
+![IRCv3](https://img.shields.io/badge/IRCv3-32_capabilities-d4581e)
 ![License](https://img.shields.io/badge/license-MIT_%2F_Apache--2.0-1b1815)
 
 **[📖 Documentation](https://josunlp.github.io/ferrixd/)** ·
 [Quick Start](https://josunlp.github.io/ferrixd/guide/quick-start) ·
 [Installation](https://josunlp.github.io/ferrixd/guide/installation) ·
 [Configuration](https://josunlp.github.io/ferrixd/guide/configuration) ·
+[Web Client](https://josunlp.github.io/ferrixd/guide/web-client) ·
 [Federation](https://josunlp.github.io/ferrixd/guide/federation) ·
 [CLI](https://josunlp.github.io/ferrixd/reference/cli)
 
@@ -210,15 +211,19 @@ modes, and ban lists. After that, everything propagates live:
 ### WASM plugin host
 
 Sandboxed `.wasm` plugins run in the pure-Rust
-[`wasmi`](https://docs.rs/wasmi) interpreter — no JIT, no `cmake`. Hooks:
-`on_message` (v1 plain-text, or v2 with JSON `{"source","target","text"}`) can
-veto channel messages — including ones relayed over S2S — and `ferrix_on_join`
-can veto joins. Each call runs under a bounded *fuel* budget, so a runaway
-plugin traps instead of wedging the server (blocked calls fail open). Plugins
-have no ambient authority — only the host functions we grant. Plugin ABI v4
-adds package manifests checked at load, audited network grants (`GLINE`,
-`CONNECT`/`SQUIT`), an allowlisted HTTP client and bot pseudo-clients — see
-the [LLM assistant example](examples/plugins/llm-assistant/).
+[`wasmi`](https://docs.rs/wasmi) interpreter — no JIT, no `cmake`. Veto hooks
+cover messages (channel and, if the operator opts in, private), joins, parts,
+kicks, modes, invites, nick and topic changes — including events relayed over
+S2S; observe-only hooks cover connects, quits, away and account changes, plus a
+periodic timer. A plugin can rewrite message text, keep bounded key-value
+state, and — only with a per-plugin grant — act: send notices and messages,
+kick, set modes and topics, K-/G-line, `CONNECT`/`SQUIT`, call allowlisted
+HTTP APIs or run a bot pseudo-client. Each call runs under a bounded *fuel*
+and memory budget, so a runaway plugin traps instead of wedging the server
+(a trapping plugin fails open). Plugins have no ambient authority — only the
+host functions the operator grants. Plugin ABI v4 adds package manifests
+checked at load and an audit trail for network actions — see the
+[LLM assistant example](examples/plugins/llm-assistant/).
 
 *Docs: [WASM Plugins](https://josunlp.github.io/ferrixd/guide/plugins)*
 
@@ -229,8 +234,9 @@ the [LLM assistant example](examples/plugins/llm-assistant/).
   promoted to errors in CI.
 - The parser lives in its own dependency-light crate
   ([`ferrix-protocol`](crates/ferrix-protocol/)) so it can be fuzzed and
-  audited in isolation; it never panics on hostile input, and message tags
-  (8191 B) and body (512 B) have separate length budgets.
+  audited in isolation; it never panics on hostile input, and client message
+  tags (4094 B, the IRCv3 client limit) and body (512 B) have separate length
+  budgets.
 - DoS controls: bounded SendQ, per-connection token-bucket rate limiting,
   per-IP connection throttling, and server-initiated ping timeout.
 
@@ -369,6 +375,11 @@ docker run -d --name ferrixd -p 6697:6697 \
 docker compose up -d
 ```
 
+Prebuilt multi-arch images (amd64/arm64, with the web client bundled at
+`/usr/share/ferrixd/web`) are published for every release:
+`docker pull ghcr.io/josunlp/ferrixd:latest` (or a version tag such as
+`1.4.0`). Map `8443` as well when you enable the `[web]` listener.
+
 Paths inside the container: the config is expected at `/etc/ferrixd/ferrixd.toml`
 (the image's workdir, so the default `./ferrixd.toml` resolves there), and
 durable state belongs on the `/var/lib/ferrixd` volume — set
@@ -391,10 +402,12 @@ Run `ferrixd --help` (or `ferrixd <cmd> --help`) for full details.
 | `ferrixd gen-cert -H irc.example.test` | Mint a self-signed cert + key (PEM), print the fingerprint.                |
 | `ferrixd hash-password [--toml]`       | Read a password (no echo) → Argon2id hash; `--toml` adds the `scram` line. |
 | `ferrixd fingerprint cert.pem`         | SHA-256 fingerprint for `[[links]]` / SASL EXTERNAL.                       |
+| `ferrixd ctl <command>`                | Administer a running server (status, backup, drain, …) via `[control]`.    |
+| `ferrixd plugin inspect x.wasm`        | Show a plugin's manifest, hooks, imports and required grants.              |
 | `ferrixd completions <shell>`          | Emit a completion script (bash/zsh/fish/…).                                |
 
 Global flags (valid before any subcommand): `-c/--config <PATH>`,
-`--log <FILTER>` (overrides `RUST_LOG`), `--log-format full|compact|pretty`, and
+`--log <FILTER>` (overrides `RUST_LOG`), `--log-format full|compact|pretty|json`, and
 `--color auto|always|never`.
 
 *Docs: [CLI Reference](https://josunlp.github.io/ferrixd/reference/cli)*
@@ -426,6 +439,9 @@ ferrixd/
 cargo test                     # unit + integration tests (incl. S2S federation e2e)
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
+
+# The web client (Node 24):
+cd web && npm ci && npm test && npm run build && cd ..
 
 # Fuzzing (requires nightly + cargo-fuzz):
 cargo install cargo-fuzz

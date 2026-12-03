@@ -15,28 +15,52 @@ The logo is iron's periodic-table tile.
 A single static binary that is:
 
 - **A complete IRC server.** Registration, channels, modes, topics, WHO/WHOIS,
-  MOTD, LUSERS, MONITOR, LIST — the full classic surface, with consistent
-  `ascii` or `rfc1459` case mapping.
-- **An IRCv3 server.** 29 capabilities, including `server-time`,
-  `message-tags`, `batch`, `echo-message`, `labeled-response`,
-  `standard-replies`, `draft/chathistory`, `draft/multiline`, and
-  `draft/metadata-2`. Capabilities are implemented against the spec text, not
-  against what other servers happen to do. See the
+  MOTD, LUSERS, MONITOR, LIST — the full classic surface, including the RFC
+  2811 channel types (`&` local, `+` modeless) and the RFC 2812 service and
+  `TRACE` commands, with consistent `ascii` or `rfc1459` case mapping.
+- **An IRCv3 server.** 32 negotiable capabilities (29 always offered, plus
+  search, calls and E2EE when those features are on), including
+  `server-time`, `message-tags`, `batch`, `echo-message`,
+  `labeled-response`, `standard-replies`, `draft/chathistory`,
+  `draft/multiline`, `draft/read-marker` and `draft/metadata-2`.
+  Capabilities are implemented against the spec text, not against what
+  other servers happen to do, and CI runs the
+  [irctest](https://github.com/progval/irctest) conformance suite. See the
   [capability reference](/reference/capabilities).
 - **Its own services.** Accounts, SASL (`PLAIN`, `EXTERNAL`,
-  `SCRAM-SHA-256`), account self-registration, and channel registration are
-  built into the daemon — there is no bolted-on NickServ/ChanServ
-  pseudo-server to keep in sync or crash independently.
+  `SCRAM-SHA-256`), account self-registration with optional e-mail
+  verification, account self-service (`ACCOUNT`), nick protection and
+  channel registration are built into the daemon — there is no bolted-on
+  NickServ/ChanServ pseudo-server to keep in sync or crash independently.
+  With **multiclient**, several devices share one user, optionally
+  always-on like a bouncer. See [Accounts & SASL](/guide/accounts).
+- **A web chat platform.** One HTTPS port serves a first-party,
+  installable **web client** (history, read markers, replies, reactions,
+  file and voice uploads), IRC over WebSocket and **file uploads** to a
+  local directory or S3. 1:1 **call signalling** and an experimental
+  **E2EE key directory** sit on top. See
+  [Web Client & Admin](/guide/web-client), [File Uploads](/guide/uploads)
+  and [Calls & E2EE](/guide/calls-e2ee).
 - **A federation node.** Servers link over mutual TLS with pinned certificate
   fingerprints and form a multi-hop mesh: cross-server channels, messages,
   WHOIS, netsplit cleanup, and deterministic nick-collision resolution — no
-  synchronized clocks required. See [Federation](/guide/federation).
-- **Extensible, safely.** Moderation hooks can be written as sandboxed WASM
-  plugins executed under a fuel budget — a buggy or malicious plugin traps
-  instead of hanging the server. See [WASM Plugins](/guide/plugins).
-- **Operable.** Prometheus metrics, structured tracing, `REHASH` hot-reload,
-  a config validator (`ferrixd check`), and built-in helpers for certificates
-  and password hashes. See [Observability](/guide/observability).
+  synchronized clocks required. A TS6 bridge links to charybdis/solanum.
+  See [Federation](/guide/federation).
+- **Extensible, safely.** Moderation hooks, bots and automations can be
+  written as sandboxed WASM plugins executed under a fuel and memory budget
+  — a buggy or malicious plugin traps instead of hanging the server, and it
+  can only do what the operator granted. See [WASM Plugins](/guide/plugins).
+- **Operable.** Prometheus metrics, structured (or JSON) logs, `REHASH`
+  hot-reload, a loopback **admin dashboard**, a control socket
+  (`ferrixd ctl`: status, backup, graceful drain), automatic certificate
+  reload and built-in ACME, a config validator (`ferrixd check`), and
+  built-in helpers for certificates and password hashes. See
+  [Observability](/guide/observability) and
+  [Production Deployment](/guide/deployment).
+
+Everything beyond the IRC core is **off by default**: a plain
+`ferrixd gen-config` server is a lean, TLS-only IRC daemon until you switch
+more on.
 
 ## What makes it different
 
@@ -61,7 +85,8 @@ HMAC so they are unforgeable.
 
 Every resource a client can consume is bounded: outbound queues (SendQ),
 inbound command rate (token bucket), connections per IP, registration time,
-TLS handshake time, history memory, list-mode entries. Exceeding a bound has
+TLS handshake time, history memory, list-mode entries, upload sizes and
+quotas, call offers, key fetches. Exceeding a bound has
 a defined, documented consequence — usually disconnection with a reason that
 shows up in the [metrics](/reference/metrics).
 
@@ -79,8 +104,14 @@ The methodology and generator live in the repository's `loadtest/` directory.
   charybdis/solanum works through the dedicated
   [TS6 bridge](/guide/federation#bridging-to-ts6-ircds), which translates
   at the network edge — the native protocol stays legacy-free.
-- **Not a hosted service.** ferrixd is software you run. It has no accounts
-  web portal, no built-in web client.
+- **Not a hosted service.** ferrixd is software you run on your own
+  machine. It *does* ship its own browser client and admin dashboard
+  (served by the daemon itself, see [Web Client & Admin](/guide/web-client)),
+  but there is no central service, sign-up portal or telemetry behind it.
+- **Not a media server.** Calls are signalled through the server, but audio
+  and video flow peer-to-peer (or through your own TURN server, such as
+  coturn); ferrixd never relays media. The E2EE key directory brokers keys,
+  it never sees plaintext.
 - **Not finished deciding what IRC should be.** Draft capabilities
   (`draft/…`) are implemented as drafts and will track the specs as they
   stabilize.
@@ -92,6 +123,8 @@ The methodology and generator live in the repository's `loadtest/` directory.
 | See it run in 60 seconds | [Quick Start](/guide/quick-start) |
 | Install it properly | [Installation](/guide/installation) |
 | Configure a real server | [Configuration](/guide/configuration) |
+| Offer chat in the browser | [Web Client & Admin](/guide/web-client) |
+| Run it in production | [Production Deployment](/guide/deployment) |
 | Link two servers | [Federation](/guide/federation) |
 | Look up an exact flag, cap, or limit | [Reference](/reference/cli) |
 | Understand how it's built | [Architecture](/internals/architecture) |

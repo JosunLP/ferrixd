@@ -56,7 +56,7 @@ ended by the server with
 to both parties. Frames to users on linked servers are routed like any
 `TAGMSG`.
 
-### ICE servers — `CALL ICE`
+### ICE servers — `CALL ICE` {#ice-servers-call-ice}
 
 ```
 CALL ICE

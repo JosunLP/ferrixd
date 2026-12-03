@@ -5,14 +5,17 @@ they can veto or **rewrite** messages, veto joins, nick changes, topics,
 parts, kicks, mode changes, and invites, observe connects, quits, away and
 account changes, run on a timer, keep bounded persistent state, query a
 read-only view of the server, and — when the operator grants it — act:
-notices, messages, kicks, modes, topics, K-Lines. Plugins run inside a
+notices, messages, kicks, modes, topics, K- and G-Lines, `CONNECT`/`SQUIT`,
+calls to allowlisted HTTP APIs, and a bot pseudo-client of their own.
+Plugins run inside a
 pure-Rust WASM interpreter ([`wasmi`](https://docs.rs/wasmi)) under a
 strict sandbox:
 
 - **No ambient authority.** A plugin can only call the host functions
-  ferrixd provides (`ferrix.*`). No filesystem, no network, no process —
+  ferrixd provides (`ferrix.*`). No filesystem, no sockets, no process —
   persistence exists only through the host-managed, size-bounded
-  key-value store.
+  key-value store, and the network only through the `http` grant, limited
+  to the hosts you list in `[plugins.http]`.
 - **A fuel budget per call and a memory cap per instance.** Every hook
   invocation gets a bounded number of WASM instructions (default
   5,000,000); linear memory tops out at `max_memory` (default 16 MiB). An
@@ -304,5 +307,12 @@ the trap is logged. Watch your logs after deploying a new plugin.
   level (truncated to 4 KiB) — your `println!` equivalent.
 - Load failures and traps appear in the server log with the plugin's
   filename.
-- Test locally against `ferrixd run --dev` with the `[plugins]` section in
-  a dev config: `ferrixd -c dev.toml`.
+- `ferrixd plugin inspect file.wasm` shows the manifest, the hooks a
+  module exports, the `ferrix.*` functions it imports and the grants those
+  need — before you deploy it.
+- On a running server, `ferrixd ctl plugins` lists loaded plugins with
+  their live grants and call/block/trap counters; the same counters are in
+  [`/metrics`](/reference/metrics#plugin-counters).
+- Test locally with a small config (`ferrixd run --dev` ignores config
+  files, so it cannot load plugins): `self_signed_dev = true` in `[tls]`,
+  a `[plugins]` section, then `ferrixd -c dev.toml`.
