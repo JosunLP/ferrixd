@@ -6,6 +6,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.4.1] — 2026-12-03
+
+Bug-fix release. No configuration, protocol, CLI, S2S or plugin-ABI
+changes; a drop-in upgrade from 1.4.0.
+
 ### Fixed
 
 - **`REHASH` now governs inbound S2S links.** The link listener
@@ -15,6 +20,27 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   restarting the accepting server, and a removed peer — or one whose
   fingerprint or password changed — can no longer connect in with its old
   settings. Links that are already up are not dropped by a `REHASH`.
+- **Dependencies:** `pin-project-lite` 0.2.18, pinned in 1.4.0's lockfile,
+  was yanked upstream; the lockfile now uses 0.2.19. (This is what made
+  `cargo deny` fail.)
+- **Tests:** the integration suite matched numerics such as `318` as
+  substrings, so a Unix timestamp containing the same digits (for example
+  in `317 RPL_WHOISIDLE`) ended a read early. Two tests failed for about
+  17 minutes at a time; numerics are now matched as the line's command.
+
+### Documentation
+
+- "What is ferrixd?" no longer claims there is no built-in web client.
+  Also corrected: the capability count (32), the client tag budget
+  (4094 bytes), `OPER` numerics, the `REHASH` tables, what chathistory
+  records, the toolchain and MSRV, and anchor links into the
+  configuration reference that VitePress had broken.
+- The example systemd unit now allows `AF_UNIX` and creates
+  `/run/ferrixd`, so the `[control]` socket works under it. Update your
+  unit if you copied the one from 1.4.0.
+- New and extended guides for every 1.4 configuration section, the
+  container image on ghcr.io, the web client bundle, running behind a
+  reverse proxy, backups and certificate renewal.
 
 ## [1.4.0] — 2026-12-02
 
@@ -455,7 +481,8 @@ daemon is the product, the crates are its implementation.
 - Bounded SendQ, token-bucket rate limits, per-IP connection throttling, ping
   timeouts, K/D/G-lines, and HMAC host cloaking.
 
-[Unreleased]: https://github.com/josunlp/ferrixd/compare/v1.4.0...HEAD
+[Unreleased]: https://github.com/josunlp/ferrixd/compare/v1.4.1...HEAD
+[1.4.1]: https://github.com/josunlp/ferrixd/releases/tag/v1.4.1
 [1.4.0]: https://github.com/josunlp/ferrixd/releases/tag/v1.4.0
 [1.3.1]: https://github.com/josunlp/ferrixd/releases/tag/v1.3.1
 [1.3.0]: https://github.com/josunlp/ferrixd/releases/tag/v1.3.0
