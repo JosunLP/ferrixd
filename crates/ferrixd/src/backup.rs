@@ -171,6 +171,10 @@ pub async fn take(server: &Server, file: &str) -> Result<Value, String> {
         "started_ms": started_ms,
         "uploads": uploads_status(server),
         "persist_failed_total": failed,
+        // Writes that had already failed (and were lost) before this backup
+        // started: the recovery point does not bring them back. Non-zero
+        // means the history has gaps no backup taken now can close.
+        "failed_before_backup": failed_before,
     });
     let result = tokio::task::spawn_blocking(move || -> rusqlite::Result<Value> {
         let copied = (|| -> rusqlite::Result<()> {
@@ -477,6 +481,15 @@ fn verify_restored(
         .as_ref()
         .and_then(|m| m["guaranteed_through"]["msgid"].as_str().map(str::to_owned));
     let mut guaranteed = json!(null);
+    if let Some(lost) = manifest
+        .as_ref()
+        .and_then(|m| m["failed_before_backup"].as_u64())
+        .filter(|&n| n > 0)
+    {
+        warnings.push(format!(
+            "{lost} persistence write(s) had failed before this backup was taken: those messages were lost and are not in it"
+        ));
+    }
     match (&manifest, guaranteed_row, &guaranteed_msgid) {
         (None, _, _) => warnings.push(
             "no manifest: not taken with `ferrixd ctl backup`, the recovery point is unknown"

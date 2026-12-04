@@ -4994,6 +4994,15 @@ async fn online_backup_restores_accounts_founders_and_guaranteed_messages() {
         })
     };
     tokio::time::sleep(Duration::from_millis(30)).await;
+    // A write lost before the backup started (simulated): the copy cannot
+    // contain it, and its manifest must say so rather than imply a gapless
+    // history.
+    ctx.server
+        .history
+        .persist_progress()
+        .unwrap()
+        .failed
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let backup = live_dir.join("backup.db");
     let report = ferrixd::control::execute(
         &ctx.server,
@@ -5017,6 +5026,8 @@ async fn online_backup_restores_accounts_founders_and_guaranteed_messages() {
         report["high_water"]["row"].as_i64().unwrap() >= guaranteed_row,
         "{report}"
     );
+    assert_eq!(report["failed_before_backup"], 1, "{report}");
+    assert_eq!(report["persist_failed_total"], 1, "{report}");
     assert_eq!(report["accounts"], 1, "{report}");
     assert_eq!(report["registered_channels"], 1, "{report}");
     assert_eq!(report["uploads"]["status"], "not_applicable", "{report}");
@@ -5043,6 +5054,12 @@ async fn online_backup_restores_accounts_founders_and_guaranteed_messages() {
     let verdict = ferrixd::backup::verify(&backup, Some(&live_dir), false, Some(&[])).unwrap();
     assert_eq!(verdict["ok"], true, "{verdict}");
     assert_eq!(verdict["guaranteed"]["retrievable"], true, "{verdict}");
+    assert!(
+        verdict["warnings"].as_array().is_some_and(|w| w
+            .iter()
+            .any(|w| w.as_str().is_some_and(|w| w.contains("had failed before")))),
+        "{verdict}"
+    );
     assert_eq!(
         std::fs::read(&backup).unwrap(),
         before,

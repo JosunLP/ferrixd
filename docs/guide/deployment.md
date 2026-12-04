@@ -245,6 +245,7 @@ printed by the command — stating its **recovery point**:
 | `guaranteed_through.row` / `.msgid` | every message up to this one is in the backup |
 | `high_water.row` / `.msgid` | the newest message actually in it (≥ guaranteed: messages committed while the copy ran) |
 | `messages`, `accounts`, `registered_channels` | counts in the copy |
+| `persist_failed_total`, `failed_before_backup` | persistence writes given up on since the server started, and how many of them before this backup — those messages were lost before the copy and are not in it (a failure *while* the backup waits makes it refuse instead) |
 | `uploads.status` | `not_included` (local upload directory — back it up separately), `external_reference` (S3: messages point into the bucket, which is not in the backup) or `not_applicable` |
 
 Messages accepted *after* the backup started may or may not be included.
@@ -268,7 +269,8 @@ stored account restored and has a usable credential (an account without a
 password, SCRAM credentials or certificate fingerprint fails the check),
 that every registered channel's founder account exists — or is declared in
 the config file's `[[accounts]]` (read from `--config` when present), and that the guaranteed message is retrievable by
-its original msgid. It exits `0` when the restore is sound and `1`
+its original msgid (it warns when the manifest records writes lost before
+the backup). It exits `0` when the restore is sound and `1`
 otherwise; `--json` prints the full report, `--keep` keeps the scratch
 directory, `--scratch <dir>` places it. Run it before every upgrade.
 

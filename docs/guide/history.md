@@ -122,7 +122,10 @@ What each operation guarantees:
 - **`ferrixd ctl backup`** waits until every operation accepted *before the
   backup started* is committed, then copies. The copy states this point as
   its *guaranteed* row/msgid; messages accepted while the copy runs may or
-  may not be in it — never fewer than guaranteed. See
+  may not be in it — never fewer than guaranteed. Writes that had already
+  *failed* before the backup are lost and cannot be in any copy; the
+  manifest counts them (`failed_before_backup`), and a write that fails
+  while the backup waits makes it refuse. See
   [Deployment → Backup](/guide/deployment#backup).
 - **SIGTERM / Ctrl-C** waits up to 2 s for the queue.
 - **A crash or `kill -9`** loses what was accepted but not committed —
