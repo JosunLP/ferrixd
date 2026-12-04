@@ -286,9 +286,11 @@ pub const MAX_BAN_BYTES: usize = 6 * 1024;
 
 /// Bytes of ban decisions a call may hold in all, counting those replicated
 /// from other servers: several servers that banned independently during a
-/// split may together exceed [`MAX_BAN_BYTES`]. Decisions travel one per
-/// `SCALLMOD` record, so no link line limits this.
-pub const MAX_BAN_BYTES_MERGED: usize = 16 * MAX_BAN_BYTES;
+/// split may together exceed [`MAX_BAN_BYTES`]. Room for 256 servers' full
+/// lists (1.5 MiB), so in any real network the merged set holds every
+/// decision and converges; only a flood past that drops new identities.
+/// Decisions travel one per `SCALLMOD` record, so no link line limits this.
+pub const MAX_BAN_BYTES_MERGED: usize = 256 * MAX_BAN_BYTES;
 
 /// The latest decision time (ms) a ban record may carry on the wire — far
 /// past any clock, and leaving room below `u64::MAX` for the later local
@@ -303,6 +305,9 @@ pub const MAX_DECISION_AT: u64 = 1 << 53;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Bans {
     decisions: HashMap<String, (bool, u64)>,
+    /// The summed [`Bans::cost`] of `decisions`, kept in step so a size
+    /// check stays O(1) however large the merged list grows.
+    bytes: usize,
 }
 
 impl Bans {
@@ -331,7 +336,7 @@ impl Bans {
     }
 
     fn bytes(&self) -> usize {
-        self.decisions.keys().map(|k| Self::cost(k)).sum()
+        self.bytes
     }
 
     /// Ban `key` by a local moderator, decided at `at` ms. Returns the time
@@ -390,7 +395,13 @@ impl Bans {
     }
 
     fn decide(&mut self, key: &str, banned: bool, at: u64) {
-        let entry = self.decisions.entry(key.to_owned()).or_insert((banned, at));
+        let entry = match self.decisions.entry(key.to_owned()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                self.bytes += Self::cost(entry.key());
+                entry.insert((banned, at))
+            }
+        };
         // Never let an older decision override a newer one; at the same
         // instant a ban wins.
         if (at, banned) >= (entry.1, entry.0) {
@@ -3367,6 +3378,38 @@ mod tests {
         assert!(calls.ended.contains_key("c-fresh"));
     }
 
+    /// Far more servers than the old cap allowed (17 full lists overflowed
+    /// it) each fill their own list during a split; merged in any order,
+    /// every server ends with the same, complete set.
+    #[test]
+    fn many_servers_full_ban_lists_converge_in_any_order() {
+        let sides: Vec<Bans> = (0..64u64)
+            .map(|server| {
+                let mut side = Bans::default();
+                let mut i = 0u64;
+                while side
+                    .ban(&format!("n:s{server}x{i}"), server * 10_000 + i)
+                    .is_some()
+                {
+                    i += 1;
+                }
+                assert!(i > 100, "a full list holds many short keys");
+                side
+            })
+            .collect();
+        let mut forward = Bans::default();
+        for side in &sides {
+            forward.merge(side);
+        }
+        let mut backward = Bans::default();
+        for side in sides.iter().rev() {
+            backward.merge(side);
+        }
+        let total: usize = sides.iter().map(|s| s.active().len()).sum();
+        assert_eq!(forward.active().len(), total, "no decision was dropped");
+        assert_eq!(forward, backward);
+    }
+
     #[test]
     fn ban_decisions_merge_by_time_and_stay_bounded() {
         // A ban lifted on one side of a split stays lifted when the other
@@ -3438,6 +3481,17 @@ mod tests {
             full.apply(&format!("a:{i:0>200}"), true, i);
             i += 1;
         }
+        // Top up with keys one byte cheaper than the newcomer's, until it no
+        // longer fits.
+        while full.bytes() + Bans::cost("a:newcomer") <= MAX_BAN_BYTES_MERGED {
+            full.apply(&format!("b{i:0>8}"), true, i);
+            i += 1;
+        }
+        assert_eq!(
+            full.bytes(),
+            full.decisions.keys().map(|k| Bans::cost(k)).sum::<usize>(),
+            "the running size matches the decisions"
+        );
         full.apply("a:newcomer", true, 99);
         assert!(!full.contains("a:newcomer"));
         full.apply("a:lifted", true, 0); // the older ban from across a split

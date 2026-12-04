@@ -79,7 +79,9 @@ through an overlap of two pins. Every new feature is **off by default**.
   `mesh_max_participants`). Moderators (`moderate_level`) can
   `MUTE`/`UNMUTE`, `KICK`, `BAN`/`UNBAN` participants and `END` a call;
   `start_level` limits who may start one; `+m` channels let only voiced
-  users speak.
+  users speak. Ban decisions replicate across linked servers and converge
+  (the latest per identity wins); a call's merged ban list holds 1.5 MiB,
+  room for 256 servers' full lists.
 - **1:1 calls across several devices.** An offer rings every
   calls-capable connection of the callee; the first to answer takes the
   call and the others stop ringing (`answered-elsewhere`). The call is bound
