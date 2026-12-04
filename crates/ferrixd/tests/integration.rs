@@ -3458,6 +3458,7 @@ fn calls_context(max_duration_secs: u64) -> ConnContext {
     ctx.server.accounts.set_password("bob", "pw").unwrap();
     ctx.server.calls.set_config(ferrixd::config::CallsConfig {
         enabled: true,
+        group_calls: true,
         stun_urls: vec!["stun:stun.test:3478".to_owned()],
         offers_per_minute: 2,
         max_duration_secs,
@@ -4676,6 +4677,7 @@ async fn linked_call_servers(tag: &str) -> (LinkNode, LinkNode, ConnContext, Con
     for node in [&hub, &leaf] {
         node.server.calls.set_config(ferrixd::config::CallsConfig {
             enabled: true,
+            group_calls: true,
             group_media: ferrixd::config::GroupMedia::Mesh,
             offers_per_minute: 50,
             ..Default::default()
@@ -5007,7 +5009,7 @@ async fn online_backup_restores_accounts_founders_and_guaranteed_messages() {
 
     // The offline restore test agrees, without touching the backup.
     let before = std::fs::read(&backup).unwrap();
-    let verdict = ferrixd::backup::verify(&backup, Some(&live_dir), false).unwrap();
+    let verdict = ferrixd::backup::verify(&backup, Some(&live_dir), false, Some(&[])).unwrap();
     assert_eq!(verdict["ok"], true, "{verdict}");
     assert_eq!(verdict["guaranteed"]["retrievable"], true, "{verdict}");
     assert_eq!(

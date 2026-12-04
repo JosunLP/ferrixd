@@ -45,8 +45,9 @@ All settings are in the [configuration reference](/reference/config#calls-option
 | **Channel call, SFU** | every participant sends once to the SFU, which forwards to the others | the SFU (the server revokes publish rights / removes the participant through the LiveKit room-service API) |
 | **Channel call, mesh** | a 1:1 WebRTC connection between every pair — small calls only (`mesh_max_participants`) | the server stops relaying signalling; clients stop playing a muted participant |
 
-`group_media = "auto"` (the default) uses the SFU when `[calls.sfu]` is
-configured and the mesh otherwise.
+Channel calls are opt-in: set `group_calls = true`. `group_media = "auto"`
+(the default) uses the SFU when `[calls.sfu]` is configured **and** its
+secret environment variable is set and non-empty, and the mesh otherwise.
 
 ::: info Encryption
 WebRTC media is always encrypted in transit (DTLS-SRTP). On top of that,
@@ -81,8 +82,14 @@ follow the [coturn REST scheme](https://github.com/coturn/coturn/wiki/turnserver
 `username = <expiry>:<account>`, `credential = base64(HMAC-SHA1(secret, username))`.
 Configure coturn with `use-auth-secret` and the same `static-auth-secret`.
 They are only minted for logged-in users, and only when the secret
-environment variable is set. `relay_only = true` means no participant learns
-another's IP address, at the cost of relaying all media.
+environment variable is set. `relay_only = true` means no participant of a
+1:1 or mesh call learns another's IP address, at the cost of relaying all
+media; it needs `require_account = true` (guests get no TURN credentials).
+If TURN cannot be offered (the secret is missing), `CALL ICE` answers
+`FAIL CALL RELAY_UNAVAILABLE` rather than handing out a configuration that
+would expose addresses. `relay_only` does not reach **SFU-backed** channel
+calls: media to the SFU follows the SFU's own ICE settings, so configure
+relay-only transport there (LiveKit: its TURN settings) if you need it.
 
 ### 1:1 calls — signalling frames
 
@@ -233,7 +240,10 @@ to every member — when its last participant leaves (`empty`), a
 moderator ends it (`ended`), it lasts longer than `max_duration_secs`
 (`timeout`), calls are disabled (`disabled`), or — across linked servers —
 it lost to an older call started in the same channel at the same time
-(`replaced`). A participant who parts the
+(`replaced`), or the channel started hiding its members (`+q`/`+a`, reason
+`hidden` — `CALL WHO` is refused there too). If joins on two linked servers
+overfill a call at once, the latest joins leave again with reason `full`.
+A participant who parts the
 channel or quits leaves the call; one whose connection drops is shown as
 `conn=lost` and removed after `reconnect_grace_secs` unless it sends
 `CALL JOIN` again from a new connection, which resumes its place (keeping a
@@ -250,8 +260,12 @@ Errors are `FAIL CALL <code> <subcommand> …`: `INVALID_PARAMS`,
 (channel calls disabled), `NOT_PERMITTED`, `ALREADY_ACTIVE` (with the
 running call's id), `CALL_FULL`, `BANNED_FROM_CALL`, `NOT_IN_CALL`,
 `ALREADY_IN_CALL`, `USER_NOT_ON_CHANNEL`, `CALL_UNAVAILABLE`, `MUTED`,
-`CALL_LIMIT`, `RATE_LIMITED`, `SFU_UNAVAILABLE`, `E2EE_REQUIRED` (an
-end-to-end encrypted call joined without `key=`).
+`CALL_LIMIT` (also: the call's ban list is full on `CALL BAN`),
+`RATE_LIMITED`, `SFU_UNAVAILABLE`, `E2EE_REQUIRED` (an end-to-end encrypted
+call joined without `key=`, or an unencrypted call on a server that
+requires encryption), `RELAY_UNAVAILABLE` (`CALL ICE` under `relay_only`
+without TURN). Switching to another call keeps your current one until the
+new join has succeeded.
 
 #### Mesh signalling
 
@@ -259,8 +273,10 @@ In a mesh call the participants signal each other pairwise with the 1:1
 frames above, using the **channel call's id** as `call-id`. The participant
 that joined later sends the offers to everyone already in the call. The
 server relays such frames only between current participants (from and to
-the devices they joined from), so a removed participant cannot keep a
-connection alive.
+the devices they joined from), so a removed participant cannot negotiate
+again. Withholding signalling does not close a media path already
+established: the remaining clients close their peer connection to a seat
+when its departure arrives (the web client does).
 
 #### SFU (LiveKit)
 
@@ -306,7 +322,8 @@ The web client shows a shared screen whole, above the participants.
 
 `e2ee = "optional"` (the default) lets clients encrypt calls end to end;
 `"required"` makes every call encrypted (clients that cannot encrypt cannot
-take part); `"off"` leaves media with transport encryption only. Clients see
+take part, and a call mirrored from a linked server that is not encrypted
+cannot be joined from here — `FAIL CALL E2EE_REQUIRED`); `"off"` leaves media with transport encryption only. Clients see
 the setting in `CALL INFO` (`"e2ee"`).
 
 Every participant makes a fresh ECDH P-256 key pair for each call and
@@ -354,8 +371,9 @@ drops frames that do not decrypt.
 The server cannot read the media, but it could hand out a key of its own (a
 man in the middle). The **safety code** shows that: SHA-256 over every
 participant's public key, sorted, shown as six groups of five digits. It is
-the same for everyone in the call exactly when nobody's key was swapped —
-compare it out of band (the web client shows it on the lock in the call
+a fingerprint of the keys: when it matches for everyone, they saw the same
+keys (a shortened hash, so a match is overwhelming evidence, not a
+mathematical proof) — compare it out of band (the web client shows it on the lock in the call
 header). It changes whenever someone joins or leaves.
 
 ### Across linked servers

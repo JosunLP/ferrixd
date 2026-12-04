@@ -182,8 +182,10 @@ ferrixd verify-backup /backup/ferrixd.db [--json] [--keep] [--scratch <dir>]
 
 An isolated restore test: copies the backup into a new, empty scratch
 directory, boots a server on it without listeners, links, plugins or
-uploads, and checks integrity, accounts, channel founders and that the
-backup's guaranteed message is retrievable by its original msgid. The
+uploads, and checks integrity, accounts (each with a usable credential),
+channel founders (a founder declared in the config's `[[accounts]]` counts)
+and that the backup's guaranteed message is retrievable by its original
+msgid. The
 backup file is never written. Exits `0` when the restore is sound, `1`
 otherwise. See [Deployment → Backup](/guide/deployment#verify-a-backup-before-you-need-it).
 

@@ -603,8 +603,9 @@ pub struct CallsConfig {
     /// resume) for this long before it is removed.
     #[serde(default = "default_reconnect_grace")]
     pub reconnect_grace_secs: u64,
-    /// Channel (group) calls.
-    #[serde(default = "default_true_cfg")]
+    /// Channel (group) calls. Off by default, so enabling `[calls]` on an
+    /// existing 1.4 server does not silently add channel calls.
+    #[serde(default)]
     pub group_calls: bool,
     /// Most participants in one channel call.
     #[serde(default = "default_max_participants")]
@@ -676,8 +677,22 @@ impl CallsConfig {
     /// Returns [`ConfigError::Invalid`] for an inconsistent section.
     pub fn validate(&self) -> Result<(), ConfigError> {
         let bad = |msg: &str| Err(ConfigError::Invalid(format!("[calls] {msg}")));
+        if self
+            .turn_secret_env
+            .as_deref()
+            .is_some_and(|v| v.trim().is_empty())
+        {
+            return bad("turn_secret_env must name an environment variable");
+        }
         if self.relay_only && (self.turn_urls.is_empty() || self.turn_secret_env.is_none()) {
             return bad("relay_only needs turn_urls and turn_secret_env");
+        }
+        if self.relay_only && !self.require_account {
+            // TURN credentials are minted per account; a guest would get a
+            // relay-only policy with no relay to use.
+            return bad(
+                "relay_only needs require_account = true (TURN credentials are per account)",
+            );
         }
         if self.max_participants < 2 || self.mesh_max_participants < 2 {
             return bad("max_participants and mesh_max_participants must be at least 2");
@@ -686,13 +701,20 @@ impl CallsConfig {
             return bad("group_media = \"sfu\" needs a [calls.sfu] section");
         }
         if let Some(sfu) = &self.sfu {
-            if !(sfu.url.starts_with("wss://") || sfu.url.starts_with("ws://")) {
-                return bad("sfu.url must be a ws(s):// URL");
+            let has_host = |url: &str, schemes: &[&str]| {
+                schemes.iter().any(|scheme| {
+                    url.strip_prefix(scheme)
+                        .and_then(|rest| rest.split(['/', '?', '#']).next())
+                        .is_some_and(|host| !host.is_empty())
+                })
+            };
+            if !has_host(&sfu.url, &["wss://", "ws://"]) {
+                return bad("sfu.url must be a ws(s):// URL with a host");
             }
             if let Some(api) = &sfu.api_url
-                && !(api.starts_with("https://") || api.starts_with("http://"))
+                && !has_host(api, &["https://", "http://"])
             {
-                return bad("sfu.api_url must be an http(s):// URL");
+                return bad("sfu.api_url must be an http(s):// URL with a host");
             }
             if sfu.api_key.is_empty() || sfu.api_secret_env.is_empty() || sfu.token_ttl_secs == 0 {
                 return bad("sfu needs api_key, api_secret_env and a non-zero token_ttl_secs");
@@ -717,7 +739,7 @@ impl Default for CallsConfig {
             max_duration_secs: default_max_call(),
             ring_timeout_secs: default_ring_timeout(),
             reconnect_grace_secs: default_reconnect_grace(),
-            group_calls: true,
+            group_calls: false,
             max_participants: default_max_participants(),
             max_concurrent_calls: default_max_concurrent(),
             max_bitrate_kbps: 0,

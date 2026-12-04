@@ -186,6 +186,15 @@ export class CallManager {
   /** Bumped whenever a call ends: async work of an ended call checks it
    * before touching the state of the next. */
   private epoch = 0;
+  /** What the pending `CALL START`/`JOIN` asked for (a channel or a call
+   * id), so a late answer to an abandoned attempt is told apart. */
+  private pendingTarget: string | null = null;
+  /** Mesh peers whose frames go through the E2EE transforms. */
+  private readonly cryptoPeers = new Set<string>();
+  /** Mesh signalling that arrived before frame encryption was ready. */
+  private heldMesh: { frame: Frame; payload: unknown }[] = [];
+  /** What a preview without a stream left switched on, for the next call. */
+  private wanted: { audio: boolean; video: boolean } | null = null;
 
   // Screen sharing.
   private screenTrack: MediaStreamTrack | null = null;
@@ -300,16 +309,18 @@ export class CallManager {
       CALL_LIMIT: 'limit',
       E2EE_REQUIRED: 'e2eeUnsupported',
       CALL_NOT_ALLOWED: 'notAllowed',
+      RELAY_UNAVAILABLE: 'relayUnavailable',
     };
     const sub = context[0] ?? '';
+    if (code === 'ALREADY_ACTIVE' && sub === 'START' && context[2] && call?.kind === 'group' && call.status === 'connecting') {
+      // Someone was faster: join theirs (the attempt stays "connecting").
+      this.pendingTarget = context[2];
+      this.client.send('CALL', ['JOIN', context[2], this.local.peek().video ? 'video' : 'audio', ...this.keyOption()]);
+      return;
+    }
     // A join that failed leaves the "connecting" state.
     if (call?.kind === 'group' && call.status === 'connecting' && (sub === 'JOIN' || sub === 'START')) {
       this.finish(known[code] ?? 'error');
-      return;
-    }
-    if (code === 'ALREADY_ACTIVE' && sub === 'START' && context[2]) {
-      // Someone was faster: join theirs.
-      this.client.send('CALL', ['JOIN', context[2], this.local.peek().video ? 'video' : 'audio', ...this.keyOption()]);
       return;
     }
     this.problem.value = known[code] ?? text;
@@ -534,6 +545,7 @@ export class CallManager {
   private dropParticipant(sid: string): boolean {
     this.peers.get(sid)?.close();
     this.peers.delete(sid);
+    this.cryptoPeers.delete(sid);
     this.remoteStream(sid, null);
     this.setTile(sid, () => undefined);
     this.remoteStreams.delete(sid);
@@ -547,8 +559,14 @@ export class CallManager {
 
   /** Use the stream a preview already opened (so the browser does not ask
    * twice). Ignored, and stopped, while another call is running. */
-  adoptStream(stream: MediaStream | null, audio = true): void {
-    if (!stream) return;
+  adoptStream(stream: MediaStream | null, audio = true, video = true): void {
+    if (!stream) {
+      // No preview stream (both switched off, or capture failed or still
+      // pending): the next call opens only what the user left switched on,
+      // never the microphone behind their back.
+      this.wanted = this.call.peek() ? null : { audio, video };
+      return;
+    }
     if (this.call.peek()) {
       stopStream(stream);
       return;
@@ -635,13 +653,20 @@ export class CallManager {
       (kind, payload) => this.sendFrames(ring.from, frameTags(kind, id, this.withKey(kind, payload))),
       secure ? this.linkCrypto(id) : undefined,
     );
+    // Each step re-checks that this call (and this peer) is still current:
+    // a late result of an ended call must not touch the next one.
+    const current = () => epoch === this.epoch && this.peers.get(id) === peer;
     try {
       await peer.accept(description, this.local.peek().stream);
-      for (const candidate of [...early, ...(this.early.get(id) ?? [])]) await peer.handle('candidate', candidate);
+      if (!current()) return;
+      for (const candidate of [...early, ...(this.early.get(id) ?? [])]) {
+        await peer.handle('candidate', candidate);
+        if (!current()) return;
+      }
       this.early.delete(id);
       this.sendMedia();
     } catch {
-      this.hangup('error');
+      if (current()) this.hangup('error');
     }
   }
 
@@ -682,6 +707,7 @@ export class CallManager {
       return;
     }
     const encrypt = secure && (this.preferE2ee.peek() || this.e2eePolicy() === 'required');
+    this.pendingTarget = channel;
     this.client.send('CALL', ['START', channel, video ? 'video' : 'audio', ...(encrypt ? ['e2ee'] : []), ...this.keyOption()]);
   }
 
@@ -699,16 +725,24 @@ export class CallManager {
     // Without keys we can still join calls that are not encrypted.
     await this.prepareE2ee('', false);
     if (epoch !== this.epoch) return;
+    this.pendingTarget = idOrChannel;
     this.client.send('CALL', ['JOIN', idOrChannel, video ? 'video' : 'audio', ...this.keyOption()]);
   }
 
   private async joined(id: string, channel: string, info: JoinedInfo | null): Promise<void> {
     const call = this.call.peek();
-    if (!info || !call || call.kind !== 'group' || (call.id && call.id !== id)) {
-      // Joined from another tab of ours, or after we gave up: leave again.
-      if (info && !call) this.client.send('CALL', ['LEAVE', id]);
+    // Before the first JOINED the attempt has no id yet: it must answer
+    // what we asked for (a channel or an id), not an attempt we abandoned.
+    const target = this.pendingTarget;
+    const answersPending =
+      !!call?.id || (target !== null && (target === id || this.client.fold(target) === this.client.fold(channel)));
+    if (!info || !call || call.kind !== 'group' || (call.id && call.id !== id) || !answersPending) {
+      // Joined from another tab of ours, or after we gave up: leave again
+      // (without disturbing the attempt that is current).
+      if (info && (!call || !answersPending)) this.client.send('CALL', ['LEAVE', id]);
       return;
     }
+    this.pendingTarget = null;
     const resumed = call.id === id && call.status !== 'connecting';
     const sidChanged = this.selfSid !== info.self.sid;
     const e2ee = info.e2ee === true;
@@ -783,6 +817,10 @@ export class CallManager {
       this.hangup('e2ee');
       return;
     }
+    // Signalling that waited for frame encryption can go ahead now.
+    const held = this.heldMesh;
+    this.heldMesh = [];
+    for (const h of held) this.meshFrame(h.frame, h.payload);
     // Mesh: the newcomer offers to everyone already there.
     if (resumed && !sidChanged) {
       for (const peer of this.peers.values()) peer.restart();
@@ -797,19 +835,28 @@ export class CallManager {
         this.remoteStreams.delete(sid);
       }
       this.peers.clear();
+      this.cryptoPeers.clear();
     }
     for (const p of info.participants) {
       const peer = this.meshPeer(p.sid, p.nick, false);
+      if (!peer) continue;
       peer.start(local.stream);
       this.shareWith(peer, p.nick);
     }
     if (!info.participants.length) this.mediaState('connected');
   }
 
-  private meshPeer(sid: string, nick: string, polite: boolean): PeerLink {
+  private meshPeer(sid: string, nick: string, polite: boolean): PeerLink | null {
     const call = this.call.peek();
     const existing = this.peers.get(sid);
-    if (existing) return existing;
+    // An encrypted call never reuses a link made without the transforms.
+    if (existing && (!call?.e2ee || this.cryptoPeers.has(sid))) return existing;
+    if (call?.e2ee && !this.frameCrypto) return null; // not ready: see heldMesh
+    if (existing) {
+      existing.close();
+      this.peers.delete(sid);
+    }
+    if (call?.e2ee) this.cryptoPeers.add(sid);
     const peer = this.createPeer(
       sid,
       sid,
@@ -836,12 +883,25 @@ export class CallManager {
       return;
     }
     if (call?.mode !== 'mesh') return;
+    if (call.e2ee && !this.frameCrypto) {
+      // Frame encryption is still starting: no link may exist without it,
+      // so hold the signalling (a few frames per newcomer) until it can.
+      if (this.heldMesh.length < 64) this.heldMesh.push({ frame, payload });
+      return;
+    }
     const sid = this.tileByNick(frame.from)?.sid ?? frame.from;
     const existing = this.peers.get(sid);
     if (frame.kind === 'offer' && !existing) {
       // A newcomer's first offer: answer it with our media.
       const peer = this.meshPeer(sid, frame.from, true);
-      void peer.accept(payload as SessionDescription, this.local.peek().stream).then(() => this.shareWith(peer, frame.from));
+      if (!peer) return;
+      const epoch = this.epoch;
+      void peer
+        .accept(payload as SessionDescription, this.local.peek().stream)
+        .then(() => {
+          if (epoch === this.epoch && this.peers.get(sid) === peer) this.shareWith(peer, frame.from);
+        })
+        .catch(() => undefined);
     } else if (frame.kind === 'offer' || frame.kind === 'answer' || frame.kind === 'candidate') {
       void existing?.handle(frame.kind, payload);
     }
@@ -961,7 +1021,12 @@ export class CallManager {
       return true;
     }
     if (known === key) return true;
-    if (known || !(await this.keyLink(id, key))) {
+    const epoch = this.epoch;
+    const linked = !known && (await this.keyLink(id, key));
+    // The call may have ended while the key was derived: neither its
+    // failure nor its key belongs to whatever call is current now.
+    if (epoch !== this.epoch || this.call.peek()?.id !== id) return false;
+    if (!linked) {
       // A key that changes mid-call (or is no key at all) is an attack.
       this.problem.value = 'e2eeFailed';
       this.hangup('e2ee');
@@ -1179,18 +1244,32 @@ export class CallManager {
   private async openMedia(audio: boolean, video: boolean): Promise<boolean> {
     const current = this.local.peek();
     if (current.stream) return true;
-    try {
-      const stream = await this.deps.capture(audio, video, this.devices.peek());
+    if (this.wanted) {
+      audio &&= this.wanted.audio;
+      video &&= this.wanted.video;
+      this.wanted = null;
+      if (!audio && !video) return true; // listening only
+    }
+    const epoch = this.epoch;
+    // A capture that resolves after its call ended is stopped, never
+    // installed: the microphone must not stay open after a hang-up.
+    const install = (stream: MediaStream): boolean => {
+      if (epoch !== this.epoch) {
+        stopStream(stream);
+        return false;
+      }
       this.setLocal(stream);
       return true;
+    };
+    try {
+      return install(await this.deps.capture(audio, video, this.devices.peek()));
     } catch (err) {
+      if (epoch !== this.epoch) return false;
       this.problem.value = err instanceof MediaError ? err.kind : 'media';
       // A camera problem should not cost the call: try audio alone.
       if (video) {
         try {
-          const stream = await this.deps.capture(audio, false, this.devices.peek());
-          this.setLocal(stream);
-          return true;
+          return install(await this.deps.capture(audio, false, this.devices.peek()));
         } catch {
           /* fall through */
         }
@@ -1270,17 +1349,28 @@ export class CallManager {
     this.sendMedia();
   }
 
-  /** Capture a track of `kind` and send it on every connection. */
-  private async addTrack(kind: 'audio' | 'video'): Promise<void> {
+  /** Capture a track of `kind` and send it on every connection. A new
+   * microphone starts muted when `enabled` is false (or a moderator muted
+   * us), before anyone can hear it. */
+  private async addTrack(kind: 'audio' | 'video', enabled = true): Promise<void> {
+    const epoch = this.epoch;
+    const call = this.call.peek();
     let fresh: MediaStream;
     try {
       fresh = await this.deps.capture(kind === 'audio', kind === 'video', this.devices.peek());
     } catch (err) {
-      this.problem.value = err instanceof MediaError ? err.kind : 'media';
+      if (epoch === this.epoch) this.problem.value = err instanceof MediaError ? err.kind : 'media';
+      return;
+    }
+    // Captured for a call that is over (or another one): never publish it.
+    const stale = () => epoch !== this.epoch || this.call.peek()?.id !== call?.id;
+    if (stale()) {
+      stopStream(fresh);
       return;
     }
     const track = kind === 'audio' ? fresh.getAudioTracks()[0] : fresh.getVideoTracks()[0];
     if (!track) return;
+    if (kind === 'audio') track.enabled = enabled && !this.local.peek().muted;
     const local = this.local.peek();
     const stream = local.stream ?? new MediaStream();
     for (const old of stream.getTracks().filter((t) => t.kind === kind)) {
@@ -1288,10 +1378,16 @@ export class CallManager {
       stream.removeTrack(old);
     }
     stream.addTrack(track);
-    for (const peer of this.peers.values()) await peer.setTrack(kind, track, stream);
+    for (const peer of this.peers.values()) {
+      await peer.setTrack(kind, track, stream);
+      if (stale()) return;
+    }
     await this.sfu?.setTrack(kind, track);
+    if (stale()) return;
+    // A moderator's mute may have arrived meanwhile.
+    if (kind === 'audio' && this.local.peek().muted) track.enabled = false;
     if (!local.stream) this.setLocal(stream);
-    else this.local.value = { ...local, [kind]: true };
+    else this.local.value = { ...this.local.peek(), [kind]: kind === 'audio' ? track.enabled : true };
   }
 
   /** Switch the microphone, camera or speaker during a call (or before). */
@@ -1305,9 +1401,8 @@ export class CallManager {
     const media = kind === 'audioInput' ? 'audio' : 'video';
     const live = local.stream?.getTracks().some((t) => t.kind === media && t.readyState === 'live');
     if (this.call.peek() && live) {
-      const enabled = media === 'audio' ? local.audio : true;
-      await this.addTrack(media);
-      if (media === 'audio' && !enabled) for (const t of this.local.peek().stream?.getAudioTracks() ?? []) t.enabled = false;
+      // A replacement microphone keeps the mute state from the first frame.
+      await this.addTrack(media, media === 'audio' ? local.audio : true);
       this.setSelfTile();
     }
   }
@@ -1392,6 +1487,10 @@ export class CallManager {
     clearTimeout(this.ringTimer);
     for (const peer of this.peers.values()) peer.close();
     this.peers.clear();
+    this.cryptoPeers.clear();
+    this.heldMesh = [];
+    this.wanted = null;
+    this.pendingTarget = null;
     for (const d of this.detectors.values()) d.stop();
     this.detectors.clear();
     this.localDetector?.stop();

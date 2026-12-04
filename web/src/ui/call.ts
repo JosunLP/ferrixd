@@ -91,17 +91,29 @@ export function previewDialog(calls: CallManager, target: PreviewTarget): void {
   const error = h('p', { class: 'error', role: 'alert' });
   let stream: MediaStream | null = null;
   let handedOver = false;
+  let closed = false;
+  // Each refresh supersedes the one before: a capture that resolves after a
+  // newer refresh started, or after the dialog closed, is stopped at once.
+  let generation = 0;
 
   const refresh = async () => {
+    const mine = ++generation;
     stopStream(stream);
     stream = null;
+    preview.srcObject = null;
     error.textContent = '';
-    if (!withVideo.peek() && !withAudio.peek()) return;
+    if (closed || (!withVideo.peek() && !withAudio.peek())) return;
     try {
-      stream = await capture(withAudio.peek(), withVideo.peek(), calls.devices.peek());
+      const captured = await capture(withAudio.peek(), withVideo.peek(), calls.devices.peek());
+      if (closed || mine !== generation) {
+        stopStream(captured);
+        return;
+      }
+      stream = captured;
       preview.srcObject = stream;
       await fillDevices(selects, calls);
     } catch (err) {
+      if (closed || mine !== generation) return;
       error.textContent = t(`call.errors.${err instanceof MediaError ? err.kind : 'media'}`);
       if (withVideo.peek()) {
         withVideo.value = false;
@@ -147,7 +159,7 @@ export function previewDialog(calls: CallManager, target: PreviewTarget): void {
       onsubmit: (e: Event) => {
         e.preventDefault();
         handedOver = true;
-        calls.adoptStream(stream, withAudio.peek());
+        calls.adoptStream(stream, withAudio.peek(), withVideo.peek());
         const video = withVideo.peek();
         dialog.close();
         if (target.kind === 'direct') void calls.startDirect(target.target, video);
@@ -170,6 +182,7 @@ export function previewDialog(calls: CallManager, target: PreviewTarget): void {
   document.body.append(dialog);
   const trap = trapFocus(dialog);
   dialog.addEventListener('close', () => {
+    closed = true;
     releaseFocus(trap);
     scope.dispose();
     if (!handedOver) stopStream(stream);

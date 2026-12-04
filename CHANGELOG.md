@@ -26,6 +26,10 @@ through an overlap of two pins. Every new feature is **off by default**.
   delivered only to connections that negotiated the capability, and call
   `TAGMSG`s to channels are dropped — channel calls use `CALL`. Update
   third-party call clients accordingly; the bundled web client already is.
+- Channel calls are opt-in: set `group_calls = true` in `[calls]`. A
+  `turn_secret_env` that is set must not be empty, and `relay_only` is
+  rejected together with `require_account = false` (guests get no TURN
+  credentials, so their media would not be relayed).
 - Channel calls between servers need both sides on 1.5 (older peers ignore
   the new `SCALL*` frames, so their users simply do not see those calls).
 - Configuration, database, CLI and Plugin ABI stay compatible; no
@@ -84,9 +88,10 @@ through an overlap of two pins. Every new feature is **off by default**.
 - **Who may call you:** `CALL PRIVACY all|accounts|channels|none`; a
   `SILENCE`d user cannot ring you. Refusals look like an offline callee
   (`CALL_UNAVAILABLE`).
-- New `[calls]` settings: `relay_only` (TURN only, hides IP addresses),
-  `invites_per_minute`, `ring_timeout_secs`, `reconnect_grace_secs`,
-  `group_calls`, `max_participants`, `max_concurrent_calls`,
+- New `[calls]` settings: `relay_only` (TURN only for 1:1 and mesh calls,
+  hides IP addresses; needs `require_account`), `invites_per_minute`,
+  `ring_timeout_secs`, `reconnect_grace_secs`, `group_calls` (channel calls,
+  off by default), `max_participants`, `max_concurrent_calls`,
   `max_bitrate_kbps`, `group_media`, `mesh_max_participants`, `start_level`,
   `moderate_level`, `[calls.sfu]`. `CALL INFO` tells clients what the server
   supports.

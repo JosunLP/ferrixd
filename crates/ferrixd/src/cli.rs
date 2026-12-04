@@ -326,7 +326,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
             scratch,
             keep,
             json,
-        }) => cmd_verify_backup(&file, scratch.as_deref(), keep, json),
+        }) => cmd_verify_backup(&global, &file, scratch.as_deref(), keep, json),
     }
 }
 
@@ -1072,6 +1072,7 @@ async fn ctl_drain_wait(
 // ---------------------------------------------------------------------------
 
 fn cmd_verify_backup(
+    global: &GlobalOpts,
     file: &Path,
     scratch: Option<&Path>,
     keep: bool,
@@ -1080,7 +1081,12 @@ fn cmd_verify_backup(
     if !file.is_file() {
         anyhow::bail!("{} is not a file", file.display());
     }
-    let report = crate::backup::verify(file, scratch, keep)?;
+    // Founders may be `[[accounts]]` from the configuration rather than
+    // persisted accounts; check them against the config when one is readable.
+    let config_accounts: Option<Vec<String>> = Config::load(&global.config)
+        .ok()
+        .map(|c| c.accounts.into_iter().map(|a| a.name).collect());
+    let report = crate::backup::verify(file, scratch, keep, config_accounts.as_deref())?;
     if json {
         println!(
             "{}",

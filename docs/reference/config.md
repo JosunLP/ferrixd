@@ -294,20 +294,20 @@ Voice/video calls (`ferrix.chat/calls`): 1:1 and channel calls.
 | `enabled` | bool | `false` | offer the capability, the `CALL` command and police call frames |
 | `stun_urls` | string list | `[]` | STUN URLs handed out by `CALL ICE` |
 | `turn_urls` | string list | `[]` | TURN URLs handed out with minted credentials |
-| `turn_secret_env` | string | — | environment variable holding the coturn `static-auth-secret` |
+| `turn_secret_env` | string | — | environment variable holding the coturn `static-auth-secret`; must not be empty when set |
 | `turn_ttl_secs` | int | `3600` | TURN credential lifetime |
-| `relay_only` | bool | `false` | tell clients to use TURN relays only (hides participants' IP addresses); needs `turn_urls` and `turn_secret_env` |
+| `relay_only` | bool | `false` | tell clients to use TURN relays only (hides participants' IP addresses); needs `turn_urls`, `turn_secret_env` and `require_account = true`; applies to 1:1 and mesh calls, not to SFU-backed channel calls |
 | `require_account` | bool | `true` | only logged-in users may call, join channel calls or get TURN credentials |
 | `offers_per_minute` | int | `5` | call offers and channel-call starts per user per minute |
 | `invites_per_minute` | int | `10` | `CALL INVITE`s per user per minute |
 | `max_duration_secs` | int | `14400` | the server ends calls older than this |
 | `ring_timeout_secs` | int | `45` | an unanswered 1:1 call ends (`unanswered`) after this |
 | `reconnect_grace_secs` | int | `30` | how long a dropped participant keeps its place and may resume |
-| `group_calls` | bool | `true` | allow channel calls |
+| `group_calls` | bool | `false` | allow channel calls (opt-in since 1.5) |
 | `max_participants` | int | `25` | most participants per channel call (≥ 2) |
 | `max_concurrent_calls` | int | `500` | most calls (1:1 and channel) this server tracks at once |
 | `max_bitrate_kbps` | int | `0` | per-track send bitrate cap handed to clients; `0` leaves it to the browser |
-| `group_media` | `"auto"` \| `"sfu"` \| `"mesh"` | `"auto"` | how channel calls carry media; `auto` = the SFU when `[calls.sfu]` is set, else mesh |
+| `group_media` | `"auto"` \| `"sfu"` \| `"mesh"` | `"auto"` | how channel calls carry media; `auto` = the SFU when `[calls.sfu]` is set and its secret environment variable is non-empty, else mesh |
 | `mesh_max_participants` | int | `4` | most participants of a mesh call (≥ 2) |
 | `start_level` | `"member"` \| `"voice"` \| `"op"` | `"member"` | who may start a channel call |
 | `moderate_level` | `"member"` \| `"voice"` \| `"op"` | `"op"` | who may mute, kick, ban participants and end a channel call |

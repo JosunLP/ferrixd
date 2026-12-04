@@ -119,7 +119,19 @@ pub fn open(path: &str, load_limit: usize) -> Result<(Loaded, PersistSink)> {
     let writer_progress = progress.clone();
     thread::Builder::new()
         .name("ferrixd-persist".to_owned())
-        .spawn(move || writer_loop(connection, rx, &writer_progress))
+        .spawn(move || {
+            // Mark the writer as stopped however it ends (a closed queue or a
+            // panic), so a drain or backup cannot mistake its silence for
+            // "nothing left to write".
+            struct Stopped<'a>(&'a PersistProgress);
+            impl Drop for Stopped<'_> {
+                fn drop(&mut self) {
+                    self.0.writer_stopped.store(true, Ordering::SeqCst);
+                }
+            }
+            let _stopped = Stopped(&writer_progress);
+            writer_loop(connection, rx, &writer_progress);
+        })
         .context("spawning persistence thread")?;
 
     Ok((loaded, PersistSink::new(tx, progress)))

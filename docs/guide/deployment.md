@@ -248,6 +248,9 @@ printed by the command — stating its **recovery point**:
 | `uploads.status` | `not_included` (local upload directory — back it up separately), `external_reference` (S3: messages point into the bucket, which is not in the backup) or `not_applicable` |
 
 Messages accepted *after* the backup started may or may not be included.
+If persistence writes fail while the backup waits for its recovery point,
+the command refuses to write a backup rather than claim a recovery point
+it does not have.
 (`sqlite3 … ".backup …"` from outside works too, but has no manifest, so its
 recovery point is unknown.)
 
@@ -261,8 +264,10 @@ restores the file into a fresh, empty scratch directory and boots an
 **isolated** server on it — no listeners, no links, no plugins, no
 uploads; the backup file itself is not modified and nothing outside the
 scratch directory is touched. It then checks SQLite integrity, that every
-account restored with a usable credential, that every registered channel's
-founder account exists, and that the guaranteed message is retrievable by
+stored account restored and has a usable credential (an account without a
+password, SCRAM credentials or certificate fingerprint fails the check),
+that every registered channel's founder account exists — or is declared in
+the config file's `[[accounts]]` (read from `--config` when present), and that the guaranteed message is retrievable by
 its original msgid. It exits `0` when the restore is sound and `1`
 otherwise; `--json` prints the full report, `--keep` keeps the scratch
 directory, `--scratch <dir>` places it. Run it before every upgrade.
@@ -330,7 +335,7 @@ process:
   "clients": 0,
   "persistence": { "enabled": true, "pending": 12, "committed": 48210,
                    "failed": 0, "failed_during_drain": 0, "retrying": true,
-                   "settled": false },
+                   "writer_stopped": false, "settled": false },
   "complete": false
 }
 ```
@@ -338,6 +343,9 @@ process:
 `phase` runs `serving` → `disconnecting_clients` → `flushing_persistence`
 → `complete`. The same facts are metrics without per-user labels
 (`ferrixd_draining`, `ferrixd_clients`, `ferrixd_persist_pending`).
+`writer_stopped: true` means the persistence writer thread has ended: what
+it still held counts as `failed_during_drain` (so `--wait` exits `4`), and
+`settled` stays `false`.
 
 For Docker: rebuild/pull the image, `docker compose up -d`. Watch `ferrixd_clients` recover and skim the log for anything new.
 

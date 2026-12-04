@@ -70,7 +70,7 @@ export class SfuSession {
       encryption?.worker.terminate();
       throw new Error('disconnected');
     }
-    const room = new lk.Room({ adaptiveStream: true, dynacast: true, ...(encryption ? { encryption } : {}) });
+    const room = new lk.Room({ adaptiveStream: false, dynacast: true, ...(encryption ? { encryption } : {}) });
     this.room = room;
     room
       .on(lk.RoomEvent.TrackSubscribed, (track: RemoteTrack, pub: RemoteTrackPublication, participant: RemoteParticipant) =>

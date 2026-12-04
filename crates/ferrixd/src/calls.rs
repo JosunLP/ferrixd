@@ -19,7 +19,7 @@
 //!
 //! See `docs/guide/calls-e2ee.md` for the wire protocol.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -95,7 +95,7 @@ pub struct Binding {
 }
 
 /// A 1:1 call the server is tracking (offered or established).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Call {
     /// Folded nick of the caller (when the call was placed).
     pub caller: String,
@@ -231,9 +231,11 @@ impl Participant {
     pub fn from_link_json(uid: &str, value: &Value) -> Option<Self> {
         let text = |k: &str| value.get(k).and_then(Value::as_str).map(str::to_owned);
         let flag = |k: &str| value.get(k).and_then(Value::as_bool).unwrap_or(false);
-        let key = text("party").filter(|k| k.len() <= 128)?;
-        let nick = text("nick").filter(|n| !n.is_empty() && n.len() <= 64)?;
-        let sid = text("sid").filter(|s| !s.is_empty() && s.len() <= 128)?;
+        // Every field may end up in an IRC line: check it against its wire
+        // grammar (JSON decoding can produce line delimiters).
+        let key = text("party").filter(|k| valid_party_key(k))?;
+        let nick = text("nick").filter(|n| n.len() <= 64 && crate::casemap::is_valid_nick(n))?;
+        let sid = text("sid").filter(|s| valid_seat_id(s))?;
         let conn = text("conn")
             .filter(|c| matches!(c.as_str(), "ok" | "poor" | "reconnecting" | "lost"))
             .unwrap_or_else(|| "ok".to_owned());
@@ -276,6 +278,178 @@ impl GroupMode {
     }
 }
 
+/// Encoded bytes the ban decisions of one call may take in its `SCALL`
+/// record. Two servers that banned independently during a split merge to
+/// at most twice this, which still fits a link line (16 KiB) with the rest
+/// of the record.
+pub const MAX_BAN_BYTES: usize = 6 * 1024;
+
+/// The ban decisions of a channel call: per identity ([`party_key`]),
+/// whether it is banned and when that was decided. Unbans are kept as
+/// decisions too, so a ban one side of a netsplit lifted does not come back
+/// from the other side's older copy when the servers reconnect: the later
+/// decision wins on every server.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Bans {
+    decisions: HashMap<String, (bool, u64)>,
+}
+
+impl Bans {
+    fn cost(key: &str) -> usize {
+        // `["key",true,1234567890123],` in the record.
+        key.len() + 26
+    }
+
+    /// Whether identity `key` is banned.
+    #[must_use]
+    pub fn contains(&self, key: &str) -> bool {
+        self.decisions.get(key).is_some_and(|(banned, _)| *banned)
+    }
+
+    /// The banned identities, sorted.
+    #[must_use]
+    pub fn active(&self) -> Vec<&str> {
+        let mut keys: Vec<&str> = self
+            .decisions
+            .iter()
+            .filter(|(_, (banned, _))| *banned)
+            .map(|(k, _)| k.as_str())
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    fn active_bytes(&self) -> usize {
+        self.decisions
+            .iter()
+            .filter(|(_, (banned, _))| *banned)
+            .map(|(k, _)| Self::cost(k))
+            .sum()
+    }
+
+    /// Ban `key` (decided at `at` ms). `false` — and nothing changes — when
+    /// the call's bans are at their size limit ([`MAX_BAN_BYTES`]).
+    pub fn ban(&mut self, key: &str, at: u64) -> bool {
+        if !self.contains(key) && self.active_bytes() + Self::cost(key) > MAX_BAN_BYTES {
+            return false;
+        }
+        self.decide(key, true, at);
+        true
+    }
+
+    /// Lift a ban on `key` (decided at `at` ms).
+    pub fn unban(&mut self, key: &str, at: u64) {
+        self.decide(key, false, at);
+    }
+
+    fn decide(&mut self, key: &str, banned: bool, at: u64) {
+        let entry = self.decisions.entry(key.to_owned()).or_insert((banned, at));
+        // Never let an older decision override a newer one.
+        if at >= entry.1 {
+            *entry = (banned, at);
+        }
+        self.prune();
+    }
+
+    /// Merge another server's decisions: per identity the later decision
+    /// wins (a ban over an unban at the same instant).
+    pub fn merge(&mut self, other: &Bans) {
+        for (key, &(banned, at)) in &other.decisions {
+            match self.decisions.get(key) {
+                Some(&(mine, mine_at)) if (mine_at, mine) >= (at, banned) => {}
+                _ => {
+                    self.decisions.insert(key.clone(), (banned, at));
+                }
+            }
+        }
+        self.prune();
+    }
+
+    /// Drop the oldest unban decisions beyond the size limit (active bans
+    /// are never dropped).
+    fn prune(&mut self) {
+        let mut total: usize = self.decisions.keys().map(|k| Self::cost(k)).sum();
+        if total <= MAX_BAN_BYTES {
+            return;
+        }
+        let mut lifted: Vec<(u64, String)> = self
+            .decisions
+            .iter()
+            .filter(|(_, (banned, _))| !*banned)
+            .map(|(k, (_, at))| (*at, k.clone()))
+            .collect();
+        lifted.sort_unstable();
+        for (_, key) in lifted {
+            if total <= MAX_BAN_BYTES {
+                break;
+            }
+            total -= Self::cost(&key);
+            self.decisions.remove(&key);
+        }
+    }
+
+    /// The decisions as an `SCALL` `bans` value: `[[key, banned, at], …]`.
+    #[must_use]
+    pub fn to_link(&self) -> Value {
+        let mut list: Vec<(&String, &(bool, u64))> = self.decisions.iter().collect();
+        list.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        Value::Array(
+            list.into_iter()
+                .map(|(k, (banned, at))| json!([k, banned, at]))
+                .collect(),
+        )
+    }
+
+    /// Decisions from an `SCALL` `bans` value (malformed entries skipped,
+    /// bounded like local ones).
+    #[must_use]
+    pub fn from_link(value: Option<&Value>) -> Self {
+        let mut bans = Self::default();
+        let mut bytes = 0;
+        for entry in value.and_then(Value::as_array).into_iter().flatten() {
+            let (Some(key), Some(banned), Some(at)) = (
+                entry.get(0).and_then(Value::as_str),
+                entry.get(1).and_then(Value::as_bool),
+                entry.get(2).and_then(Value::as_u64),
+            ) else {
+                continue;
+            };
+            if key.is_empty() || key.len() > 128 || !valid_party_key(key) {
+                continue;
+            }
+            bytes += Self::cost(key);
+            if bytes > 2 * MAX_BAN_BYTES {
+                break;
+            }
+            bans.decisions.insert(key.to_owned(), (banned, at));
+        }
+        bans
+    }
+}
+
+/// A plausible [`party_key`]: `a:` or `n:` and printable characters without
+/// spaces or IRC delimiters.
+#[must_use]
+pub fn valid_party_key(key: &str) -> bool {
+    (key.starts_with("a:") || key.starts_with("n:"))
+        && key.len() > 2
+        && key.len() <= 128
+        && key
+            .chars()
+            .all(|c| !c.is_control() && !matches!(c, ' ' | ',' | ';' | '=' | '\\'))
+}
+
+/// A valid SFU identity of a participant: `<nick>~<server sid><conn id>`.
+#[must_use]
+pub fn valid_seat_id(sid: &str) -> bool {
+    sid.len() <= 128
+        && sid.split_once('~').is_some_and(|(nick, rest)| {
+            crate::casemap::is_valid_nick(nick)
+                && !rest.is_empty()
+                && rest.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+}
+
 /// A channel call.
 #[derive(Debug, Clone)]
 pub struct GroupCall {
@@ -297,8 +471,9 @@ pub struct GroupCall {
     pub started_ms: u64,
     /// Current participants.
     pub participants: Vec<Participant>,
-    /// Identities ([`party_key`]) a moderator removed for good.
-    pub banned: HashSet<String>,
+    /// Identities ([`party_key`]) a moderator removed for good, and lifted
+    /// bans.
+    pub banned: Bans,
     /// Most participants.
     pub capacity: usize,
     /// Participants encrypt their media end to end (a client contract: the
@@ -306,6 +481,9 @@ pub struct GroupCall {
     pub e2ee: bool,
     /// The SID of the server that started it.
     pub origin: String,
+    /// When this server started or first mirrored it (ms); the grace for a
+    /// mirror that has not heard of its participants yet runs from here.
+    pub adopted_ms: u64,
 }
 
 impl GroupCall {
@@ -338,8 +516,6 @@ impl GroupCall {
     /// The call as an `SCALL` state record.
     #[must_use]
     pub fn link_state(&self) -> Value {
-        let mut banned: Vec<&String> = self.banned.iter().collect();
-        banned.sort();
         json!({
             "display": self.display,
             "media": self.media(),
@@ -349,7 +525,7 @@ impl GroupCall {
             "startedAt": self.started_ms,
             "capacity": self.capacity,
             "origin": self.origin,
-            "banned": banned,
+            "bans": self.banned.to_link(),
         })
     }
 
@@ -362,17 +538,7 @@ impl GroupCall {
             "mesh" => GroupMode::Mesh,
             _ => return None,
         };
-        let banned = state
-            .get("banned")
-            .and_then(Value::as_array)
-            .map(|list| {
-                list.iter()
-                    .filter_map(Value::as_str)
-                    .take(1000)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let banned = Bans::from_link(state.get("bans"));
         Some(Self {
             id: id.to_owned(),
             channel: channel.to_owned(),
@@ -391,6 +557,7 @@ impl GroupCall {
                 .clamp(2, 1000),
             e2ee: state.get("e2ee").and_then(Value::as_bool).unwrap_or(false),
             origin: text("origin").unwrap_or("").to_owned(),
+            adopted_ms: now_millis(),
         })
     }
 }
@@ -695,7 +862,13 @@ impl Calls {
 
     /// Forget 1:1 call `id`, returning it.
     pub fn end(&self, id: &str) -> Option<Call> {
-        let call = self.active.remove(id).map(|(_, c)| c);
+        self.end_if(id, |_| true)
+    }
+
+    /// Forget 1:1 call `id` only if `still` holds for its current state
+    /// (checked under the same lock that removes it), returning it.
+    pub fn end_if(&self, id: &str, still: impl FnOnce(&Call) -> bool) -> Option<Call> {
+        let call = self.active.remove_if(id, |_, c| still(c)).map(|(_, c)| c);
         if call.is_some() {
             self.tombstone(id);
         }
@@ -766,6 +939,7 @@ impl Calls {
             dashmap::mapref::entry::Entry::Vacant(e) => {
                 // The SID keeps ids unique network-wide.
                 let id = format!("g{}{}", origin.to_ascii_lowercase(), random_hex(8));
+                let now = now_millis();
                 let call = GroupCall {
                     id: id.clone(),
                     channel: channel.to_owned(),
@@ -774,12 +948,13 @@ impl Calls {
                     mode,
                     room: format!("ferrix-{id}"),
                     started_by: started_by.to_owned(),
-                    started_ms: now_millis(),
+                    started_ms: now,
                     participants: Vec::new(),
-                    banned: HashSet::new(),
+                    banned: Bans::default(),
                     capacity,
                     e2ee,
                     origin: origin.to_owned(),
+                    adopted_ms: now,
                 };
                 e.insert(id.clone());
                 self.groups.insert(id, call.clone());
@@ -799,6 +974,25 @@ impl Calls {
     pub fn channel_call(&self, channel: &str) -> Option<GroupCall> {
         let id = self.by_channel.get(channel)?.clone();
         self.group(&id)
+    }
+
+    /// A channel was renamed (draft/channel-rename): its call, if any, now
+    /// lives under the new name.
+    pub fn rename_channel(&self, old_folded: &str, new_folded: &str, display: &str) {
+        let id = if old_folded == new_folded {
+            self.by_channel.get(old_folded).map(|id| id.clone())
+        } else {
+            self.by_channel.remove(old_folded).map(|(_, id)| {
+                self.by_channel.insert(new_folded.to_owned(), id.clone());
+                id
+            })
+        };
+        if let Some(id) = id
+            && let Some(mut call) = self.groups.get_mut(&id)
+        {
+            new_folded.clone_into(&mut call.channel);
+            display.clone_into(&mut call.display);
+        }
     }
 
     /// Ids of every channel call.
@@ -875,15 +1069,41 @@ impl Calls {
     /// Remove the participant with identity `key`; returns it and whether
     /// the call is now empty.
     pub fn leave_group(&self, id: &str, key: &str) -> Option<(Participant, bool)> {
+        self.leave_group_if(id, key, |_| true)
+    }
+
+    /// Remove the participant with identity `key` only if `still` holds for
+    /// its current seat (checked under the call's lock): a seat that has
+    /// meanwhile moved to another device or server is left alone.
+    pub fn leave_group_if(
+        &self,
+        id: &str,
+        key: &str,
+        still: impl FnOnce(&Participant) -> bool,
+    ) -> Option<(Participant, bool)> {
         let mut call = self.groups.get_mut(id)?;
         let idx = call.participants.iter().position(|p| p.key == key)?;
+        if !still(&call.participants[idx]) {
+            return None;
+        }
         let gone = call.participants.remove(idx);
         Some((gone, call.participants.is_empty()))
     }
 
     /// End a channel call, returning it.
     pub fn end_group(&self, id: &str) -> Option<GroupCall> {
-        let (_, call) = self.groups.remove(id)?;
+        self.end_group_if(id, |_| true)
+    }
+
+    /// End a channel call only if `still` holds for its current state —
+    /// checked under the lock that removes it, so a participant who joins
+    /// just before an "empty" end keeps the call alive.
+    pub fn end_group_if(
+        &self,
+        id: &str,
+        still: impl FnOnce(&GroupCall) -> bool,
+    ) -> Option<GroupCall> {
+        let (_, call) = self.groups.remove_if(id, |_, g| still(g))?;
         self.by_channel.remove_if(&call.channel, |_, v| v == id);
         self.tombstone(id);
         Some(call)
@@ -903,17 +1123,16 @@ impl Calls {
     /// channel the older one (then the smaller id) wins on every server.
     pub fn adopt_group(&self, call: GroupCall) -> Adopted {
         if let Some(mut known) = self.groups.get_mut(&call.id) {
-            known.banned.extend(call.banned);
+            known.banned.merge(&call.banned);
             return Adopted::Known;
         }
         if self.ended.contains_key(&call.id) {
             return Adopted::Known;
         }
-        let current = self
-            .by_channel
-            .get(&call.channel)
-            .map(|id| id.clone())
-            .and_then(|id| self.group(&id));
+        // Decide and install under the channel index's entry lock, the same
+        // one `start_group` holds: a local start cannot slip in between.
+        let mut index = self.by_channel.entry(call.channel.clone()).or_default();
+        let current = (!index.is_empty()).then(|| self.group(&index)).flatten();
         let displaced = match current {
             Some(current) if (current.started_ms, &current.id) <= (call.started_ms, &call.id) => {
                 return Adopted::Lost(current);
@@ -925,8 +1144,7 @@ impl Calls {
             }
             None => None,
         };
-        self.by_channel
-            .insert(call.channel.clone(), call.id.clone());
+        index.clone_from(&call.id);
         self.groups.insert(call.id.clone(), call);
         Adopted::New(displaced)
     }
@@ -954,16 +1172,17 @@ impl Calls {
         Some(Upserted::Joined(displaced))
     }
 
-    /// Every (call id, identity) user `uid` takes part in remotely.
+    /// Every (call id, identity, seat id) user `uid` takes part in
+    /// remotely.
     #[must_use]
-    pub fn remote_seats(&self, uid: &str) -> Vec<(String, String)> {
+    pub fn remote_seats(&self, uid: &str) -> Vec<(String, String, String)> {
         self.groups
             .iter()
             .filter_map(|g| {
                 g.participants
                     .iter()
                     .find(|p| p.remote && p.uid == uid)
-                    .map(|p| (g.key().clone(), p.key.clone()))
+                    .map(|p| (g.key().clone(), p.key.clone(), p.sid.clone()))
             })
             .collect()
     }
@@ -1245,11 +1464,28 @@ pub fn announce_participant(
 /// same way everywhere (empty, too long) or only here (calls switched off
 /// on this server) are not.
 pub fn finish_group(server: &Server, id: &str, reason: &str, propagate: bool) {
-    let Some(call) = server.calls.end_group(id) else {
+    finish_group_if(server, id, reason, propagate, |_| true);
+}
+
+/// [`finish_group`] only if `still` holds for the call's current state,
+/// checked under the lock that ends it.
+pub fn finish_group_if(
+    server: &Server,
+    id: &str,
+    reason: &str,
+    propagate: bool,
+    still: impl FnOnce(&GroupCall) -> bool,
+) {
+    let Some(call) = server.calls.end_group_if(id, still) else {
         return;
     };
-    announce_end(server, &call, reason);
-    if propagate {
+    // Ends that hold on every server (propagated, or "empty": nobody is in
+    // it anywhere) may close the shared SFU room; a local-only end (this
+    // server's duration limit, calls switched off here) must not take the
+    // media away from the other servers' participants.
+    let network_wide = propagate || reason == "empty";
+    announce_end_scoped(server, &call, reason, network_wide);
+    if propagate && !crate::casemap::is_local_channel(&call.channel) {
         server.propagate_to_links(
             &crate::s2s::LinkMessage::CallEnd {
                 id: call.id.clone(),
@@ -1260,8 +1496,16 @@ pub fn finish_group(server: &Server, id: &str, reason: &str, propagate: bool) {
     }
 }
 
-/// Tell this server's side of an ended call (and the SFU) it is over.
+/// Tell this server's side of an ended call (and the SFU) it is over; the
+/// call ended on every server.
 fn announce_end(server: &Server, call: &GroupCall, reason: &str) {
+    announce_end_scoped(server, call, reason, true);
+}
+
+/// Tell this server's side of an ended call it is over. A `network_wide`
+/// end deletes the SFU room; otherwise only this server's participants are
+/// removed from it.
+fn announce_end_scoped(server: &Server, call: &GroupCall, reason: &str, network_wide: bool) {
     let line = call_line(server, &["ENDED", &call.display, &call.id, reason], None);
     to_channel_members(server, &call.channel, &line);
     // Participants no longer in the channel still need to hear it.
@@ -1269,12 +1513,23 @@ fn announce_end(server: &Server, call: &GroupCall, reason: &str) {
         to_participant(server, p, &line);
     }
     if call.mode == GroupMode::Sfu && call.participants.iter().any(|p| !p.remote) {
-        sfu_request(
-            server,
-            "DeleteRoom",
-            &call.room,
-            json!({ "room": call.room }),
-        );
+        if network_wide {
+            sfu_request(
+                server,
+                "DeleteRoom",
+                &call.room,
+                json!({ "room": call.room }),
+            );
+        } else {
+            for p in call.participants.iter().filter(|p| !p.remote) {
+                sfu_request(
+                    server,
+                    "RemoveParticipant",
+                    &call.room,
+                    json!({ "room": call.room, "identity": p.sid }),
+                );
+            }
+        }
     }
     tracing::info!(event = "calls.group_ended", call = %call.id, reason, "channel call ended");
 }
@@ -1288,7 +1543,20 @@ pub fn remove_participant(
     key: &str,
     reason: &str,
 ) -> Option<Participant> {
-    let (gone, empty) = server.calls.leave_group(id, key)?;
+    remove_participant_if(server, id, key, reason, |_| true)
+}
+
+/// [`remove_participant`] only if `still` holds for the identity's current
+/// seat (checked under the call's lock): used when the decision was made
+/// from a snapshot, so a seat that moved meanwhile is not removed.
+pub fn remove_participant_if(
+    server: &Server,
+    id: &str,
+    key: &str,
+    reason: &str,
+    still: impl FnOnce(&Participant) -> bool,
+) -> Option<Participant> {
+    let (gone, empty) = server.calls.leave_group_if(id, key, still)?;
     if let Some(call) = server.calls.group(id) {
         announce_participant(server, &call, &gone, "LEAVE", reason);
         if !gone.remote {
@@ -1309,9 +1577,43 @@ pub fn remove_participant(
         }
     }
     if empty {
-        finish_group(server, id, "empty", false);
+        // Only if still empty: someone may have joined since.
+        finish_group_if(server, id, "empty", false, |g| g.participants.is_empty());
     }
     Some(gone)
+}
+
+/// Whether channel call `id` lives on a server-local (`&`) channel, whose
+/// calls never leave this server.
+fn is_local_call(server: &Server, id: &str) -> bool {
+    server
+        .calls
+        .group(id)
+        .is_some_and(|g| crate::casemap::is_local_channel(&g.channel))
+}
+
+/// After a remote join, enforce the call's capacity the same way on every
+/// server: seats are ordered by join time (then uid) and this server
+/// removes those of its own participants that fall past the capacity (each
+/// server is authoritative for its own users, so together they converge).
+fn enforce_capacity(server: &Server, id: &str) {
+    let Some(call) = server.calls.group(id) else {
+        return;
+    };
+    if call.participants.len() <= call.capacity {
+        return;
+    }
+    let mut seats: Vec<&Participant> = call.participants.iter().collect();
+    seats.sort_by(|a, b| (a.joined_ms, &a.uid).cmp(&(b.joined_ms, &b.uid)));
+    let over: Vec<(String, String)> = seats
+        .into_iter()
+        .skip(call.capacity)
+        .filter(|p| !p.remote)
+        .map(|p| (p.key.clone(), p.sid.clone()))
+        .collect();
+    for (key, sid) in over {
+        remove_participant_if(server, id, &key, "full", |p| p.sid == sid && !p.remote);
+    }
 }
 
 // ----------------------------------------------------------- federation --
@@ -1324,6 +1626,9 @@ pub fn remove_participant(
 
 /// Announce channel call `call` to the other servers.
 pub fn publish_group(server: &Server, call: &GroupCall) {
+    if crate::casemap::is_local_channel(&call.channel) {
+        return;
+    }
     server.propagate_to_links(&group_sync(call).to_line());
 }
 
@@ -1337,7 +1642,7 @@ fn group_sync(call: &GroupCall) -> crate::s2s::LinkMessage {
 
 /// Announce a local participant's (new) state to the other servers.
 pub fn publish_participant(server: &Server, id: &str, p: &Participant) {
-    if p.remote {
+    if p.remote || is_local_call(server, id) {
         return;
     }
     server.propagate_to_links(&participant_sync(id, p).to_line());
@@ -1353,6 +1658,9 @@ fn participant_sync(id: &str, p: &Participant) -> crate::s2s::LinkMessage {
 }
 
 fn publish_leave(server: &Server, id: &str, p: &Participant, reason: &str) {
+    if is_local_call(server, id) {
+        return;
+    }
     server.propagate_to_links(
         &crate::s2s::LinkMessage::CallParticipant {
             id: id.to_owned(),
@@ -1375,6 +1683,9 @@ pub fn publish_moderation(
     key: &str,
     reason: &str,
 ) {
+    if is_local_call(server, call_id) {
+        return;
+    }
     server.propagate_to_links(
         &crate::s2s::LinkMessage::CallModerate {
             id: call_id.to_owned(),
@@ -1504,7 +1815,11 @@ pub fn on_link_participant(
         let Some(p) = call.participant_by_uid(uid).filter(|p| p.remote).cloned() else {
             return;
         };
-        remove_participant(server, id, &p.key, reason);
+        // Only that remote seat: the identity may have moved to a device
+        // here since the lookup.
+        remove_participant_if(server, id, &p.key, reason, |q| {
+            q.remote && q.uid == p.uid && q.sid == p.sid
+        });
         server.forward_to_links(peer_sid, raw);
         return;
     }
@@ -1537,6 +1852,9 @@ pub fn on_link_participant(
                 }
             }
             announce_participant(server, &call, &p, "JOIN", "");
+            server.forward_to_links(peer_sid, raw);
+            enforce_capacity(server, id);
+            return;
         }
         Some(Upserted::Updated(before)) => {
             if before.sid != p.sid {
@@ -1575,13 +1893,15 @@ pub fn on_link_moderate(
         return;
     };
     match action {
-        "BAN" => {
+        "BAN" if valid_party_key(key) => {
             server
                 .calls
-                .with_group(id, |g| g.banned.insert(key.to_owned()));
+                .with_group(id, |g| g.banned.ban(key, now_millis()));
         }
-        "UNBAN" => {
-            server.calls.with_group(id, |g| g.banned.remove(key));
+        "UNBAN" if valid_party_key(key) => {
+            server
+                .calls
+                .with_group(id, |g| g.banned.unban(key, now_millis()));
         }
         _ => {}
     }
@@ -1670,8 +1990,14 @@ pub fn remote_may_call(
 /// A remote user left the network (quit, killed, netsplit): it leaves
 /// every channel call here.
 pub fn remote_user_gone(server: &Server, uid: &str, split: bool) {
-    for (id, key) in server.calls.remote_seats(uid) {
-        remove_participant(server, &id, &key, if split { "split" } else { "lost" });
+    for (id, key, sid) in server.calls.remote_seats(uid) {
+        remove_participant_if(
+            server,
+            &id,
+            &key,
+            if split { "split" } else { "lost" },
+            |q| q.remote && q.uid == uid && q.sid == sid,
+        );
     }
 }
 
@@ -1754,7 +2080,7 @@ pub fn apply_kick(
     if ban {
         server
             .calls
-            .with_group(&call.id, |g| g.banned.insert(p.key.clone()));
+            .with_group(&call.id, |g| g.banned.ban(&p.key, now_millis()));
     }
     to_binding(
         server,
@@ -1769,38 +2095,100 @@ pub fn apply_kick(
     );
 }
 
-/// Fire-and-forget a room-service call to the SFU (moderation enforcement,
-/// cleanup). Failures are logged without the token.
+/// Back-off between attempts of a room-service request that failed in a
+/// way a retry can fix (unreachable, 5xx, 429).
+const SFU_RETRY_SECS: &[u64] = &[1, 4, 15];
+
+/// Whether a room-service request still expresses what the server wants
+/// for that room: the participant is still (un)muted as requested, the
+/// removed seat is still gone. A retry of an outdated request (a mute after
+/// an unmute, a removal of a seat that came back) would undo a newer
+/// decision, so it is dropped instead.
+fn sfu_still_wanted(server: &Server, method: &str, room: &str, body: &Value) -> bool {
+    let call = room
+        .strip_prefix("ferrix-")
+        .and_then(|id| server.calls.group(id));
+    let identity = body.get("identity").and_then(Value::as_str);
+    match method {
+        "UpdateParticipant" => {
+            let may_speak = body["permission"]["canPublishSources"]
+                .as_array()
+                .is_some_and(|s| s.iter().any(|v| v == "MICROPHONE"));
+            call.and_then(|c| {
+                c.participants
+                    .iter()
+                    .find(|p| Some(p.sid.as_str()) == identity && !p.remote)
+                    .map(|p| p.muted != may_speak)
+            })
+            .unwrap_or(false)
+        }
+        "RemoveParticipant" => call.is_none_or(|c| {
+            !c.participants
+                .iter()
+                .any(|p| Some(p.sid.as_str()) == identity)
+        }),
+        // A room is deleted once its call is over; call ids are never
+        // reused, so the call stays over.
+        "DeleteRoom" => call.is_none(),
+        _ => true,
+    }
+}
+
+/// Send a room-service call to the SFU in the background (moderation
+/// enforcement, cleanup). A failure a retry can fix is retried with
+/// back-off as long as the request still matches the server's state;
+/// failures are logged without the token.
 pub fn sfu_request(server: &Server, method: &str, room: &str, body: Value) {
-    let Some((url, token)) = server.calls.sfu_admin(method, room) else {
+    let Some(arc) = server.arc() else {
         return;
     };
+    let weak = Arc::downgrade(&arc);
     let method = method.to_owned();
+    let room = room.to_owned();
     tokio::spawn(async move {
-        let auth = format!("Bearer {token}");
-        let body = body.to_string();
-        let result = crate::netclient::request(
-            "POST",
-            &url,
-            &[
-                ("Authorization", &auth),
-                ("Content-Type", "application/json"),
-            ],
-            Some(body.as_bytes()),
-            crate::netclient::Limits {
-                timeout: Duration::from_secs(10),
-                max_body: 64 * 1024,
-            },
-        )
-        .await;
-        match result {
-            Ok(resp) if resp.is_success() => {}
-            Ok(resp) => {
-                tracing::warn!(event = "calls.sfu_error", %method, status = resp.status, "SFU room service refused a request")
+        let body_text = body.to_string();
+        for attempt in 0..=SFU_RETRY_SECS.len() {
+            let Some(server) = weak.upgrade() else {
+                return;
+            };
+            if attempt > 0 && !sfu_still_wanted(&server, &method, &room, &body) {
+                tracing::debug!(event = "calls.sfu_retry_dropped", %method, "a newer decision replaced a failed SFU request");
+                return;
             }
-            Err(err) => {
-                tracing::warn!(event = "calls.sfu_error", %method, error = %err, "SFU room service unreachable")
-            }
+            let Some((url, token)) = server.calls.sfu_admin(&method, &room) else {
+                return;
+            };
+            drop(server);
+            let auth = format!("Bearer {token}");
+            let result = crate::netclient::request(
+                "POST",
+                &url,
+                &[
+                    ("Authorization", &auth),
+                    ("Content-Type", "application/json"),
+                ],
+                Some(body_text.as_bytes()),
+                crate::netclient::Limits {
+                    timeout: Duration::from_secs(10),
+                    max_body: 64 * 1024,
+                },
+            )
+            .await;
+            let retry = match result {
+                Ok(resp) if resp.is_success() => return,
+                Ok(resp) => {
+                    tracing::warn!(event = "calls.sfu_error", %method, status = resp.status, attempt, "SFU room service refused a request");
+                    resp.status >= 500 || resp.status == 429
+                }
+                Err(err) => {
+                    tracing::warn!(event = "calls.sfu_error", %method, error = %err, attempt, "SFU room service unreachable");
+                    true
+                }
+            };
+            let Some(&delay) = SFU_RETRY_SECS.get(attempt).filter(|_| retry) else {
+                return;
+            };
+            tokio::time::sleep(Duration::from_secs(delay)).await;
         }
     });
 }
@@ -2026,7 +2414,9 @@ pub fn sweep(server: &Server) {
             }
         };
         if let Some(reason) = reason {
-            end_direct(server, &id, reason, None);
+            // Decided from a snapshot: end it only if nothing changed since
+            // (a rebind or an answer in between leaves it to the next sweep).
+            end_direct_if(server, &id, reason, None, |current| *current == call);
         }
     }
 
@@ -2047,6 +2437,15 @@ pub fn sweep(server: &Server) {
             continue;
         }
         let channel = server.find_channel(&call.channel);
+        // A channel that became quiet or anonymous (+q/+a) hides its
+        // members; a call roster would reveal them, so the call ends.
+        if channel.as_ref().is_some_and(|c| {
+            let d = c.data.lock();
+            d.modes.quiet || d.modes.anonymous
+        }) {
+            finish_group(server, &id, "hidden", true);
+            continue;
+        }
         // Remote participants are their own servers' business.
         for p in call.participants.iter().filter(|p| !p.remote) {
             let member = channel
@@ -2056,8 +2455,9 @@ pub fn sweep(server: &Server) {
             let alive = user
                 .as_ref()
                 .is_some_and(|u| u.connections().iter().any(|c| c.id == p.at.conn));
+            let seat = p.sid.clone();
             if user.is_some() && !member {
-                remove_participant(server, &id, &p.key, "parted");
+                remove_participant_if(server, &id, &p.key, "parted", |q| q.sid == seat);
                 continue;
             }
             if alive {
@@ -2068,7 +2468,7 @@ pub fn sweep(server: &Server) {
                     .with_group(&id, |g| {
                         g.participants
                             .iter_mut()
-                            .find(|q| q.key == p.key)
+                            .find(|q| q.key == p.key && q.sid == seat)
                             .and_then(|q| {
                                 let mut changed = false;
                                 if q.nick != nick {
@@ -2094,11 +2494,14 @@ pub fn sweep(server: &Server) {
                     let updated = server
                         .calls
                         .with_group(&id, |g| {
-                            g.participants.iter_mut().find(|q| q.key == p.key).map(|q| {
-                                q.lost_since = Some(now);
-                                q.conn = "lost".to_owned();
-                                q.clone()
-                            })
+                            g.participants
+                                .iter_mut()
+                                .find(|q| q.key == p.key && q.sid == seat && q.lost_since.is_none())
+                                .map(|q| {
+                                    q.lost_since = Some(now);
+                                    q.conn = "lost".to_owned();
+                                    q.clone()
+                                })
                         })
                         .flatten();
                     if let Some(updated) = updated {
@@ -2107,18 +2510,26 @@ pub fn sweep(server: &Server) {
                     }
                 }
                 Some(since) if now.saturating_sub(since) >= grace_ms => {
-                    remove_participant(server, &id, &p.key, "lost");
+                    // The seat that was lost, if it is still lost: a rejoin
+                    // on a new device has a new seat and is left alone.
+                    remove_participant_if(server, &id, &p.key, "lost", |q| {
+                        q.sid == seat
+                            && q.lost_since
+                                .is_some_and(|s| now.saturating_sub(s) >= grace_ms)
+                    });
                 }
                 Some(_) => {}
             }
         }
         // A mirrored call may briefly have no participants before the
-        // first SCALLP arrives.
-        if let Some(call) = server.calls.group(&id)
-            && call.participants.is_empty()
-            && now.saturating_sub(call.started_ms) >= 30_000
-        {
-            finish_group(server, &id, "empty", false);
+        // first SCALLP arrives: the grace runs from when this server
+        // learned of it, not from when it started elsewhere.
+        if server.calls.group(&id).is_some_and(|c| {
+            c.participants.is_empty() && now.saturating_sub(c.adopted_ms) >= 30_000
+        }) {
+            finish_group_if(server, &id, "empty", false, |g| {
+                g.participants.is_empty() && now.saturating_sub(g.adopted_ms) >= 30_000
+            });
         }
     }
 }
@@ -2127,7 +2538,19 @@ pub fn sweep(server: &Server) {
 /// devices (every ringing device of an unanswered callee), except the
 /// connection `except` (the one that ended it).
 pub fn end_direct(server: &Server, id: &str, reason: &str, except: Option<u64>) {
-    let Some(call) = server.calls.end(id) else {
+    end_direct_if(server, id, reason, except, |_| true);
+}
+
+/// [`end_direct`] only if `still` holds for the call's current state,
+/// checked under the lock that removes it.
+pub fn end_direct_if(
+    server: &Server,
+    id: &str,
+    reason: &str,
+    except: Option<u64>,
+    still: impl FnOnce(&Call) -> bool,
+) {
+    let Some(call) = server.calls.end_if(id, still) else {
         return;
     };
     // A party on another server is told through the link.
@@ -2188,8 +2611,14 @@ mod tests {
             at: Binding { user: conn, conn },
             uid: format!("1AA{conn}"),
             remote: false,
-            nick: key.to_owned(),
-            sid: format!("{key}~{conn}"),
+            nick: key
+                .trim_start_matches(['a', 'n'])
+                .trim_start_matches(':')
+                .to_owned(),
+            sid: format!(
+                "{}~1aa{conn}",
+                key.trim_start_matches(['a', 'n']).trim_start_matches(':')
+            ),
             audio: true,
             video: false,
             screen: false,
@@ -2274,6 +2703,7 @@ mod tests {
         let calls = Calls::default();
         calls.set_config(CallsConfig {
             enabled: true,
+            group_calls: true,
             group_media: GroupMedia::Mesh,
             mesh_max_participants: 2,
             ..CallsConfig::default()
@@ -2303,7 +2733,7 @@ mod tests {
         assert!(moved.resumed);
         assert_eq!(moved.replaced, Some(Binding { user: 1, conn: 1 }));
         // … and the others hear the old seat leave.
-        assert_eq!(moved.previous.map(|p| p.sid).as_deref(), Some("a:alice~1"));
+        assert_eq!(moved.previous.map(|p| p.sid).as_deref(), Some("alice~1aa1"));
         assert!(
             calls
                 .join_group(&id, participant("a:alice", 3))
@@ -2320,7 +2750,7 @@ mod tests {
                 .unwrap_err(),
             JoinError::Full
         );
-        calls.with_group(&id, |g| g.banned.insert("a:carol".to_owned()));
+        calls.with_group(&id, |g| g.banned.ban("a:carol", 1));
         assert_eq!(
             calls
                 .join_group(&id, participant("a:carol", 4))
@@ -2366,6 +2796,7 @@ mod tests {
         };
         calls.set_config(CallsConfig {
             enabled: true,
+            group_calls: true,
             group_media: GroupMedia::Sfu,
             sfu: Some(sfu.clone()),
             ..CallsConfig::default()
@@ -2375,6 +2806,7 @@ mod tests {
         // PATH is always set; its value doubles as a test secret.
         calls.set_config(CallsConfig {
             enabled: true,
+            group_calls: true,
             group_media: GroupMedia::Auto,
             sfu: Some(crate::config::SfuConfig {
                 api_secret_env: "PATH".into(),
@@ -2471,9 +2903,26 @@ mod tests {
         assert!(back.remote && back.screen && back.uid == "2BB7" && back.key == "a:alice");
         assert_eq!(back.pubkey.as_deref(), Some("BPk_x-1"));
         assert_eq!(back.flags(), p.flags());
-        assert!(p.flags().contains("screen=on,sid=a:alice~3,key=BPk_x-1"));
+        assert!(p.flags().contains("screen=on,sid=alice~1aa3,key=BPk_x-1"));
         // Garbage is refused, not trusted.
         assert!(Participant::from_link_json("2BB7", &json!({"nick": "x"})).is_none());
+        // Fields that end up in IRC lines must match their grammar: no line
+        // breaks or spaces smuggled in through JSON escapes.
+        for (field, value) in [
+            ("nick", "eve\r\nQUIT"),
+            ("nick", "has space"),
+            ("sid", "alice~1aa3\r\nPRIVMSG"),
+            ("sid", "no-tilde"),
+            ("party", "a:alice bob"),
+            ("party", "x:alice"),
+        ] {
+            let mut forged = p.to_link_json();
+            forged[field] = json!(value);
+            assert!(
+                Participant::from_link_json("2BB7", &forged).is_none(),
+                "{field}={value:?} must be refused"
+            );
+        }
         let mut bad = p.to_link_json();
         bad["key"] = json!("has spaces");
         assert!(
@@ -2491,6 +2940,39 @@ mod tests {
         let mirror = GroupCall::from_link_state(&call.id, "#room", &call.link_state()).unwrap();
         assert!(mirror.e2ee && mirror.video && mirror.origin == "1AA");
         assert_eq!(mirror.started_ms, call.started_ms);
+    }
+
+    #[test]
+    fn ban_decisions_merge_by_time_and_stay_bounded() {
+        // A ban lifted on one side of a split stays lifted when the other
+        // side's older copy comes back, and a later ban wins over an unban.
+        let mut a = Bans::default();
+        assert!(a.ban("a:carol", 10));
+        let mut b = a.clone();
+        a.unban("a:carol", 20);
+        b.merge(&a);
+        assert!(!b.contains("a:carol"));
+        a.merge(&b);
+        assert!(!a.contains("a:carol"));
+        b.ban("a:carol", 30);
+        a.merge(&b);
+        assert!(a.contains("a:carol"));
+        // Old decisions never override newer ones.
+        a.unban("a:carol", 25);
+        assert!(a.contains("a:carol"));
+        // Round trip through the link record.
+        assert_eq!(Bans::from_link(Some(&a.to_link())), a);
+        // The encoded bans stay well inside a link line.
+        let mut many = Bans::default();
+        let mut refused = false;
+        for i in 0..10_000 {
+            if !many.ban(&format!("a:{i:0>100}"), i) {
+                refused = true;
+                break;
+            }
+        }
+        assert!(refused, "bans past the size limit are refused, not dropped");
+        assert!(many.to_link().to_string().len() <= MAX_BAN_BYTES + 1024);
     }
 
     #[test]

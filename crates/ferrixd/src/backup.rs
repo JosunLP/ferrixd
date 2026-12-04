@@ -132,7 +132,12 @@ pub async fn take(server: &Server, file: &str) -> Result<Value, String> {
     let started = std::time::Instant::now();
     let started_ms = crate::state::now_millis();
 
-    // 1. Everything accepted before this point must be on disk.
+    // 1. Everything accepted before this point must be on disk. Writes that
+    // fail before the barrier is acknowledged break that promise.
+    let failed_before = server
+        .history
+        .persist_progress()
+        .map_or(0, |p| p.failed.load(std::sync::atomic::Ordering::SeqCst));
     if let Some(barrier) = server.history.flush_barrier() {
         match tokio::time::timeout(BARRIER_TIMEOUT, barrier).await {
             Ok(Ok(())) => {}
@@ -147,6 +152,14 @@ pub async fn take(server: &Server, file: &str) -> Result<Value, String> {
     }
     let progress = server.history.persist_progress();
     let failed = progress.map_or(0, |p| p.failed.load(std::sync::atomic::Ordering::SeqCst));
+    // An acknowledged barrier means "written or given up on", not
+    // "committed": refuse a backup whose recovery point would be a lie.
+    if failed > failed_before {
+        return Err(format!(
+            "{} persistence write(s) failed while waiting for the queue; the copy would miss accepted messages, backup not taken",
+            failed - failed_before
+        ));
+    }
     let guaranteed_row =
         progress.map_or(0, |p| p.last_row.load(std::sync::atomic::Ordering::SeqCst));
 
@@ -318,22 +331,33 @@ fn scratch_dir(parent: Option<&Path>) -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// Accounts defined in the configuration (`[[accounts]]`), which live in
+/// the config file rather than the database. `None` when no configuration
+/// could be read, so founders cannot be checked against it.
+pub type ConfigAccounts<'a> = Option<&'a [String]>;
+
 /// Restore `file` into an empty scratch directory, boot an isolated server on
 /// it and check what a real restore needs. Returns the report; its `ok` field
 /// is the verdict. The scratch directory is removed unless `keep` is set (its
-/// path is in the report).
+/// path is in the report). `config_accounts` are the `[[accounts]]` names of
+/// the configuration the backup will be restored under.
 ///
 /// # Errors
 ///
 /// Returns an error if the file cannot be copied or opened at all; failed
 /// checks are reported, not returned as errors.
-pub fn verify(file: &Path, scratch_parent: Option<&Path>, keep: bool) -> Result<Value> {
+pub fn verify(
+    file: &Path,
+    scratch_parent: Option<&Path>,
+    keep: bool,
+    config_accounts: ConfigAccounts<'_>,
+) -> Result<Value> {
     let manifest = read_manifest(file)?;
     let dir = scratch_dir(scratch_parent)?;
     let db = dir.join("ferrixd.db");
     std::fs::copy(file, &db)
         .with_context(|| format!("copying {} to {}", file.display(), db.display()))?;
-    let report = verify_restored(&db, manifest);
+    let report = verify_restored(&db, manifest, config_accounts);
     if !keep {
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -347,7 +371,11 @@ pub fn verify(file: &Path, scratch_parent: Option<&Path>, keep: bool) -> Result<
     Ok(report)
 }
 
-fn verify_restored(db: &Path, manifest: Option<Value>) -> Result<Value> {
+fn verify_restored(
+    db: &Path,
+    manifest: Option<Value>,
+    config_accounts: ConfigAccounts<'_>,
+) -> Result<Value> {
     let mut problems: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
@@ -390,8 +418,18 @@ fn verify_restored(db: &Path, manifest: Option<Value>) -> Result<Value> {
         },
     )?;
 
-    // 3. Accounts: restored, and each can still authenticate somehow.
+    // 3. Accounts: every persisted account restored, and each can still
+    // authenticate somehow.
     let names = server.accounts.names();
+    let stored_accounts: i64 = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?
+        .query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get(0))
+        .unwrap_or(0);
+    if usize::try_from(stored_accounts).unwrap_or(0) != names.len() {
+        problems.push(format!(
+            "{stored_accounts} account(s) are stored but {} restored",
+            names.len()
+        ));
+    }
     let without_credentials: Vec<String> = names
         .iter()
         .filter_map(|n| server.accounts.record(n))
@@ -399,23 +437,37 @@ fn verify_restored(db: &Path, manifest: Option<Value>) -> Result<Value> {
         .map(|r| r.display)
         .collect();
     if !without_credentials.is_empty() {
-        warnings.push(format!(
+        problems.push(format!(
             "{} account(s) have no credential and cannot log in",
             without_credentials.len()
         ));
     }
 
-    // 4. Every registered channel still belongs to an existing account.
+    // 4. Every registered channel still belongs to an existing account —
+    // persisted, or defined in the configuration's `[[accounts]]`.
     let channels = server.registered_channels_snapshot();
+    let in_config = |founder: &str| {
+        config_accounts.is_some_and(|names| {
+            names
+                .iter()
+                .any(|n| server.info.casemapping.fold(n) == server.info.casemapping.fold(founder))
+        })
+    };
     let orphaned: Vec<String> = channels
         .iter()
-        .filter(|(_, founder)| !server.accounts.exists(founder))
+        .filter(|(_, founder)| !server.accounts.exists(founder) && !in_config(founder))
         .map(|(name, founder)| format!("{name} (founder {founder})"))
         .collect();
     for orphan in &orphaned {
-        problems.push(format!(
-            "registered channel without its founder account: {orphan}"
-        ));
+        let message = format!("registered channel without its founder account: {orphan}");
+        if config_accounts.is_some() {
+            problems.push(message);
+        } else {
+            // Without the configuration the founder may be a config account.
+            warnings.push(format!(
+                "{message} (no configuration was read; it may be defined in [[accounts]])"
+            ));
+        }
     }
 
     // 5. The guaranteed messages are retrievable by their original msgids.
@@ -504,7 +556,7 @@ mod tests {
         }
         // `open` returns before its writer thread has necessarily created the
         // schema; `verify` must cope either way.
-        let report = verify(&db, Some(&dir), false).unwrap();
+        let report = verify(&db, Some(&dir), false, Some(&[])).unwrap();
         assert_eq!(report["ok"], true, "{report}");
         assert_eq!(report["manifest"], Value::Null);
         assert!(report["warnings"][0].as_str().unwrap().contains("manifest"));
@@ -517,7 +569,7 @@ mod tests {
         let dir = scratch_dir(None).unwrap();
         let db = dir.join("junk.db");
         std::fs::write(&db, b"definitely not sqlite").unwrap();
-        let outcome = verify(&db, Some(&dir), false);
+        let outcome = verify(&db, Some(&dir), false, Some(&[]));
         assert!(outcome.map_or(true, |r| r["ok"] == false));
         let _ = std::fs::remove_dir_all(&dir);
     }

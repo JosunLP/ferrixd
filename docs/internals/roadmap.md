@@ -134,7 +134,7 @@ holding the 1.x stability promise:
     persistence backlog and writes a manifest) and
     **`ferrixd verify-backup`**, an isolated restore test;
   - **drain progress** (`ctl drain --wait`, `drain-status`) with persistence
-    metrics, and a history writer that retries instead of dropping batches;
+    metrics, and a history writer that retries transient failures instead of dropping batches;
   - **S2S certificate rotation** with `next_fingerprint`/`rotation_ends`;
   - one documented **visibility rule** for `SEARCH` and `CHATHISTORY`, and
     a `loadtest traffic` mode that measures end-to-end delivery latency.
@@ -144,7 +144,8 @@ holding the 1.x stability promise:
 Direction, not commitment:
 
 - **Web Push** for the web client, so mentions reach a closed tab.
-- **E2EE for messages**: calls already encrypt their media end to end;
+- **E2EE for messages**: calls can already encrypt their media end to end
+  (where enabled — see [Calls & E2EE](/guide/calls-e2ee#end-to-end-encrypted-media));
   for text, ferrixd follows the IRCv3 end-to-end encryption work as it
   stabilises, including group sessions for channels.
 - **Latency thresholds in CI**: `loadtest traffic` gates only on lost

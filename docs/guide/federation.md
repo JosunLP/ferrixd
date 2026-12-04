@@ -178,7 +178,9 @@ the old pin valid until `rotation_ends`. Instead:
 
 1. Replace the pin outright: set `fingerprint` to the peer's new
    certificate (or remove the `[[links]]` block until you have one), with
-   no `next_fingerprint`, and `REHASH`. From now on no new handshake with
+   no `next_fingerprint` **and no `rotation_ends`** (a deadline without a
+   successor fails validation, and the old configuration would stay in
+   force), and `REHASH`. From now on no new handshake with
    the compromised certificate succeeds.
 2. **End the existing connection**, which a `REHASH` deliberately leaves
    up: `SQUIT <server> :key compromised` as an operator, or

@@ -70,6 +70,9 @@ pub struct PersistProgress {
     pub retrying: AtomicBool,
     /// The history row id of the newest committed message (0 = none yet).
     pub last_row: AtomicU64,
+    /// The writer thread has stopped: whatever is still pending will never
+    /// be committed.
+    pub writer_stopped: AtomicBool,
 }
 
 impl PersistProgress {
@@ -77,11 +80,14 @@ impl PersistProgress {
     #[must_use]
     pub fn pending(&self) -> u64 {
         // `enqueued` is bumped before the send, `committed`/`failed` after the
-        // write, so this never underflows in practice; saturate regardless.
-        self.enqueued
+        // write. Read the completions first: an operation enqueued and
+        // completed between the loads then shows up as pending (harmless)
+        // instead of a completion hiding an older outstanding write.
+        let done = self
+            .committed
             .load(Ordering::SeqCst)
-            .saturating_sub(self.committed.load(Ordering::SeqCst))
-            .saturating_sub(self.failed.load(Ordering::SeqCst))
+            .saturating_add(self.failed.load(Ordering::SeqCst));
+        self.enqueued.load(Ordering::SeqCst).saturating_sub(done)
     }
 }
 
@@ -269,12 +275,17 @@ impl History {
     }
 
     /// Queue a flush barrier; the returned receiver resolves once everything
-    /// enqueued before it has been committed to disk. `None` when persistence
-    /// is not attached (there is nothing to drain).
+    /// enqueued before it has been written (committed, or given up on and
+    /// counted as failed). `None` only when persistence is not attached
+    /// (there is nothing to drain); if the writer has stopped, the receiver
+    /// resolves with an error instead.
     pub fn flush_barrier(&self) -> Option<oneshot::Receiver<()>> {
         let sink = self.persist.get()?;
         let (tx, rx) = oneshot::channel();
-        sink.send(PersistOp::Flush(tx)).then_some(rx)
+        // On a stopped writer the barrier is dropped with the failed send,
+        // which closes `rx`: the caller sees the error rather than `None`.
+        let _ = sink.send(PersistOp::Flush(tx));
+        Some(rx)
     }
 
     /// Seed the msgid counter after loading persisted history so new ids stay

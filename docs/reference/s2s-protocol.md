@@ -120,7 +120,7 @@ not see calls of other servers).
 
 | Frame | Meaning |
 | --- | --- |
-| `SCALL <id> <channel> :<json>` | a channel call exists (started, or burst): media, mode, `e2ee`, who started it and when, capacity, bans and its participants. If two servers started calls in the same channel, every server keeps the older one (start time, then id) and ends the other with `replaced` |
+| `SCALL <id> <channel> :<json>` | a channel call exists (started, or burst): media, mode, `e2ee`, who started it and when, capacity and its ban decisions (`bans`: `[key, banned, at]`, merged by time). Participants travel separately as `SCALLP`, in a burst too. If two servers started calls in the same channel, every server keeps the older one (start time, then id) and ends the other with `replaced` |
 | `SCALLEND <id> :<reason>` | a moderator ended the call (`ended`); calls ending because they emptied are ended by each server on its own |
 | `SCALLP <id> <uid> + :<json>` | a participant of the sender's server joined or changed (flags, screen sharing, public key, join time). If the same identity joined on two servers, the later join wins |
 | `SCALLP <id> <uid> - :<reason>` | that participant left (`left`, `kicked`, `banned`, `moved`, `lost`, …) |
@@ -129,7 +129,9 @@ not see calls of other servers).
 
 1:1 call frames and mesh signalling are ordinary `STAGMSG`s. A link line
 may be up to 16 KiB long (a client's whole tag budget fits), unlike client
-lines. On a netsplit each server removes the participants behind the split
+lines — but only when every hop is a 1.5 server on a native link: a 1.4
+server in between ignores the `SCALL*` verbs and keeps the old line limit,
+and the TS6 bridge does not carry channel-call frames. On a netsplit each server removes the participants behind the split
 (reason `split`).
 
 ### Nick holds

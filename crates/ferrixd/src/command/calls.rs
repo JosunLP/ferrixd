@@ -521,6 +521,23 @@ impl Session {
         match sub.as_str() {
             "ICE" => {
                 let ice = self.server.calls.ice_servers(self.account().as_deref());
+                if ice["iceTransportPolicy"] == "relay"
+                    && ice["iceServers"].as_array().is_none_or(Vec::is_empty)
+                {
+                    // Relay-only without a relay: the TURN secret variable is
+                    // unset or empty. Say so rather than hand out a policy no
+                    // client can satisfy.
+                    tracing::error!(
+                        event = "calls.relay_unavailable",
+                        "[calls] relay_only is on but no TURN credential could be minted (is turn_secret_env set?)"
+                    );
+                    self.call_error(
+                        "RELAY_UNAVAILABLE",
+                        &["ICE"],
+                        "No TURN relay is available for relay-only calls",
+                    );
+                    return;
+                }
                 self.call_reply(&["ICE"], Some(&ice.to_string()));
             }
             "INFO" => self.call_info(),
@@ -780,12 +797,20 @@ impl Session {
         let Some((call, _)) = self.call_target("JOIN", rest.first()) else {
             return;
         };
-        let video = match rest.get(1).map(|m| m.to_ascii_lowercase()).as_deref() {
+        // The media argument is optional: `CALL JOIN <id> key=…` is valid.
+        let media = rest
+            .get(1)
+            .filter(|m| !m.contains('='))
+            .map(|m| m.to_ascii_lowercase());
+        let video = match media.as_deref() {
             None => call.video,
             Some("video") => true,
             _ => false,
         };
-        let pubkey = match join_key(rest.get(2..).unwrap_or_default()) {
+        let options = rest
+            .get(if media.is_some() { 2 } else { 1 }..)
+            .unwrap_or_default();
+        let pubkey = match join_key(options) {
             Ok(key) => key,
             Err(()) => {
                 self.call_error("INVALID_PARAMS", &["JOIN", &call.id], "Malformed key");
@@ -813,11 +838,15 @@ impl Session {
             );
             return;
         }
-        // One channel call at a time: joining another leaves the previous.
-        for other in self.server.calls.groups_of_user(self.entry.id) {
-            if other != id {
-                crate::calls::remove_participant(&self.server, &other, &key, "left");
-            }
+        // `e2ee = "required"` here: an unencrypted call mirrored from a
+        // server with a laxer policy is not joinable from this one.
+        if !call.e2ee && self.server.calls.config().e2ee == crate::config::MediaE2ee::Required {
+            self.call_error(
+                "E2EE_REQUIRED",
+                &["JOIN", id],
+                "This server only allows end-to-end encrypted calls",
+            );
+            return;
         }
         // A moderated channel: those who may not speak listen.
         let may_speak = self.server.find_channel(&call.channel).is_some_and(|c| {
@@ -908,7 +937,10 @@ impl Session {
                     info["sfu"] = serde_json::json!({ "url": url, "token": token })
                 }
                 None => {
-                    crate::calls::remove_participant(&self.server, id, &key, "error");
+                    let seat = p.sid.clone();
+                    crate::calls::remove_participant_if(&self.server, id, &key, "error", |q| {
+                        q.sid == seat
+                    });
                     self.call_error(
                         "SFU_UNAVAILABLE",
                         &["JOIN", id],
@@ -916,6 +948,14 @@ impl Session {
                     );
                     return;
                 }
+            }
+        }
+        // One channel call at a time: only now that the new seat is taken
+        // (and its media credentials exist) does the previous call go — a
+        // full call or an SFU failure leaves the user where they were.
+        for other in self.server.calls.groups_of_user(self.entry.id) {
+            if other != id {
+                crate::calls::remove_participant(&self.server, &other, &key, "left");
             }
         }
         self.call_reply(&["JOINED", id, &call.display], Some(&info.to_string()));
@@ -1056,6 +1096,20 @@ impl Session {
         let Some((call, _)) = self.call_target("WHO", rest.first()) else {
             return;
         };
+        // A channel that became quiet or anonymous hides its members; the
+        // sweeper ends the call, and until then the roster stays hidden.
+        if self
+            .server
+            .find_channel(&call.channel)
+            .is_some_and(|c| channel_hides_members(&c))
+        {
+            self.call_error(
+                "CALL_NOT_ALLOWED",
+                &["WHO", &call.id],
+                "Calls would reveal the members of this channel",
+            );
+            return;
+        }
         for p in &call.participants {
             self.call_reply(
                 &["PARTICIPANT", &call.id, &p.nick, "STATE", &p.flags()],
@@ -1210,13 +1264,22 @@ impl Session {
         };
         let reason = rest.get(2).copied().unwrap_or("");
         let me = self.entry.nick();
+        if ban
+            && !self
+                .server
+                .calls
+                .with_group(&call.id, |g| g.banned.ban(&target.key, state::now_millis()))
+                .unwrap_or(false)
+        {
+            self.call_error(
+                "CALL_LIMIT",
+                &[sub, &call.id],
+                "This call cannot hold more bans",
+            );
+            return;
+        }
         if target.remote {
             // Its own server removes it; every server records a ban.
-            if ban {
-                self.server
-                    .calls
-                    .with_group(&call.id, |g| g.banned.insert(target.key.clone()));
-            }
             crate::calls::publish_moderation(
                 &self.server,
                 &call.id,
@@ -1272,7 +1335,7 @@ impl Session {
         let key = crate::calls::party_key(&self.server, account.as_deref(), nick);
         self.server
             .calls
-            .with_group(&call.id, |g| g.banned.remove(&key));
+            .with_group(&call.id, |g| g.banned.unban(&key, state::now_millis()));
         crate::calls::publish_moderation(
             &self.server,
             &call.id,

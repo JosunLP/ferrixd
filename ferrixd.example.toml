@@ -252,7 +252,9 @@ recv_rate = 10
 # turn_urls = ["turn:turn.example.org:3478"]
 # turn_secret_env = "FERRIXD_TURN_SECRET"  # coturn static-auth-secret
 # turn_ttl_secs = 3600
-# relay_only = false             # true: media only via TURN (hides IP addresses)
+# relay_only = false             # true: 1:1 and mesh media only via TURN (hides IP
+#                                # addresses); needs require_account = true. SFU
+#                                # channel calls are not covered: configure the SFU.
 # require_account = true
 # offers_per_minute = 5
 # invites_per_minute = 10
@@ -261,7 +263,7 @@ recv_rate = 10
 # reconnect_grace_secs = 30      # a dropped participant may come back this long
 # max_concurrent_calls = 500
 # max_bitrate_kbps = 0           # 0 = browser decides
-# group_calls = true             # calls in channels
+# group_calls = false            # calls in channels (opt-in)
 # max_participants = 25
 # group_media = "auto"           # auto | sfu | mesh
 # mesh_max_participants = 4

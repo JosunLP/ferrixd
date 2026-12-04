@@ -1321,17 +1321,23 @@ impl Server {
         let clients = self.client_count();
         let persistence = match self.history.persist_progress() {
             Some(p) => {
+                let pending = p.pending();
                 let failed = p.failed.load(Ordering::SeqCst);
                 let base = self.drain_failed_base.load(Ordering::SeqCst);
+                let stopped = p.writer_stopped.load(Ordering::SeqCst);
+                // A stopped writer will never commit what is still pending:
+                // during a drain that is lost, not "in progress".
+                let lost = if stopped { pending } else { 0 };
                 serde_json::json!({
                     "enabled": true,
                     "enqueued": p.enqueued.load(Ordering::SeqCst),
                     "committed": p.committed.load(Ordering::SeqCst),
-                    "pending": p.pending(),
+                    "pending": pending,
                     "failed": failed,
-                    "failed_during_drain": if phase == DRAIN_SERVING { 0 } else { failed.saturating_sub(base) },
+                    "failed_during_drain": if phase == DRAIN_SERVING { 0 } else { failed.saturating_sub(base).saturating_add(lost) },
                     "retrying": p.retrying.load(Ordering::SeqCst),
-                    "settled": p.pending() == 0,
+                    "writer_stopped": stopped,
+                    "settled": pending == 0 && !stopped,
                 })
             }
             None => serde_json::json!({"enabled": false, "pending": 0, "settled": true}),
@@ -4187,6 +4193,9 @@ impl Server {
                 d.remote_members.keys().cloned().collect::<Vec<_>>(),
             )
         };
+        if new_folded == old_folded {
+            self.calls.rename_channel(old_folded, &new_folded, new_name);
+        }
         if new_folded != old_folded {
             for id in local_ids {
                 if let Some(entry) = self.by_id.get(&id).map(|e| e.clone()) {
@@ -4203,6 +4212,8 @@ impl Server {
             }
             // History, registration and read markers follow the new name.
             self.history.rename_target(old_folded, &new_folded);
+            // A running channel call moves with its channel.
+            self.calls.rename_channel(old_folded, &new_folded, new_name);
             if let Some((_, mut record)) = self.registered_channels.remove(old_folded) {
                 record.folded = new_folded.clone();
                 record.name = new_name.to_owned();
