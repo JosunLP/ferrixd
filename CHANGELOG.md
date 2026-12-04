@@ -155,7 +155,9 @@ through an overlap of two pins. Every new feature is **off by default**.
   the end-of-burst marker) could be dropped silently. The burst is now
   written whole before anything queued for the new peer, and a link whose
   send queue still overflows is closed (as documented) instead of silently
-  losing lines; the peer resynchronises when it relinks.
+  losing lines; the peer resynchronises when it relinks. A dropped link's
+  writer gets 5 seconds to flush (a parting `SQUIT`), then is stopped, so a
+  peer that stopped reading cannot keep the connection open.
 
 ## [1.4.1] — 2026-12-03
 

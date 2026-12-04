@@ -298,10 +298,12 @@ where
     server.announce_link_to_others(&handle);
     // The burst goes out first, whole: it never competes for the queue.
     let burst = server.burst_lines(&sid);
-    tokio::spawn(link_writer(writer, burst, rx));
+    let writing = tokio::spawn(link_writer(writer, burst, rx));
 
     let result = read_loop(&mut reader, &sid, server, &shutdown).await;
     server.drop_link(&sid);
+    drop(handle);
+    finish_writer(writing, WRITER_GRACE).await;
     info!(event = "link.down", peer = %name, protocol = "ferrix", "S2S link down");
     result
 }
@@ -840,6 +842,26 @@ async fn link_writer<W>(
     let _ = writer.close().await;
 }
 
+/// How long a link's writer may go on flushing (a parting `SQUIT`, say)
+/// once its read loop has ended.
+const WRITER_GRACE: Duration = Duration::from_secs(5);
+
+/// Let a link's writer flush what is queued, but no longer than `grace`: a
+/// peer that stops reading would otherwise keep the connection (whose read
+/// half is already gone) open with the writer stuck, after the link was
+/// dropped for an overflowing queue or a local `SQUIT`. Aborting the writer
+/// drops its half and closes the connection.
+async fn finish_writer(writing: tokio::task::JoinHandle<()>, grace: Duration) {
+    let abort = writing.abort_handle();
+    if tokio::time::timeout(grace, writing).await.is_err() {
+        abort.abort();
+        warn!(
+            event = "link.writer_stalled",
+            "link writer did not finish; connection closed"
+        );
+    }
+}
+
 /// The next line for a link's writer: the burst's, then the queue's.
 async fn next_line(
     burst: &mut std::vec::IntoIter<Bytes>,
@@ -1019,7 +1041,7 @@ where
     server.announce_link_to_others(&handle);
     // The burst goes out first, whole: it never competes for the queue.
     let burst = server.burst_lines(&sid);
-    tokio::spawn(ts6_link_writer(
+    let writing = tokio::spawn(ts6_link_writer(
         writer,
         burst,
         rx,
@@ -1038,6 +1060,8 @@ where
     let shutdown = handle.shutdown_signal();
     let result = ts6_read_loop(&mut reader, &sid, server, &ctx, &shutdown).await;
     server.drop_link(&sid);
+    drop(handle);
+    finish_writer(writing, WRITER_GRACE).await;
     info!(event = "link.down", peer = %name, protocol = "ts6", "TS6 link down");
     result
 }
@@ -1567,6 +1591,37 @@ mod tests {
     use crate::casemap::CaseMapping;
     use crate::state::{ClientEntry, Member, MemberPrefix, Outbound, ServerInfo};
     use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn a_stalled_link_writer_is_stopped_and_its_connection_closed() {
+        // A peer that has stopped reading: the writer blocks on a full pipe.
+        let (ours, mut peer) = tokio::io::duplex(1024);
+        let (rd, wr) = tokio::io::split(ours);
+        let writer = FramedWrite::new(wr, IrcCodec::new(LINK_MAX_LINE));
+        let burst = vec![Bytes::from(format!("{}\r\n", "x".repeat(400))); 64];
+        let (tx, rx) = mpsc::channel(4);
+        let writing = tokio::spawn(link_writer(writer, burst, rx));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!writing.is_finished(), "the writer should be stuck");
+
+        // The read loop has ended and dropped its half.
+        drop(rd);
+        let started = std::time::Instant::now();
+        finish_writer(writing, Duration::from_millis(100)).await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // The queue's sender stays alive (a lingering handle clone), yet the
+        // connection still ends: the peer reads what was flushed, then EOF.
+        let mut got = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::io::AsyncReadExt::read_to_end(&mut peer, &mut got),
+        )
+        .await
+        .expect("the connection was left open")
+        .unwrap();
+        assert!(got.len() < 64 * 402);
+        drop(tx);
+    }
 
     fn test_server() -> Arc<Server> {
         Server::new(ServerInfo {
