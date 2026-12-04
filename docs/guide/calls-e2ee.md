@@ -53,7 +53,10 @@ secret environment variable is set and non-empty, and the mesh otherwise.
 
 ::: info Encryption
 WebRTC media is always encrypted in transit (DTLS-SRTP). On top of that,
-calls are **end-to-end encrypted** when the clients can do it (see
+a call is **end-to-end encrypted** when the server's `e2ee` policy permits
+it (not `"off"`), the call uses it (a 1:1 call between capable clients; a
+channel call started with `e2ee`, or any call under `"required"`) and every
+participant's client can do it (see
 [End-to-end encrypted media](#end-to-end-encrypted-media)): then neither
 ferrixd, nor the SFU, nor a TURN relay can see or hear the media — they
 only ever handle ciphertext.
