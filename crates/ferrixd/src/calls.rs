@@ -19,7 +19,7 @@
 //!
 //! See `docs/guide/calls-e2ee.md` for the wire protocol.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -308,9 +308,14 @@ pub const MAX_DECISION_AT: u64 = 1 << 53;
 /// remembers the newest one dropped so that nothing as old comes back in.
 /// Every server thus keeps the newest decisions of the whole network, the
 /// same set whatever order the records arrive in.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct Bans {
     decisions: HashMap<String, (bool, u64)>,
+    /// The identities this server's own moderators added to the list, and
+    /// their summed cost: [`MAX_BAN_BYTES`] bounds these, not what other
+    /// servers replicated, so a server's moderators always have their share.
+    local_keys: HashSet<String>,
+    local_bytes: usize,
     /// `decisions` ordered oldest first, for eviction.
     by_age: BTreeSet<(u64, String)>,
     /// The summed [`Bans::cost`] of `decisions`, kept in step so a size
@@ -321,6 +326,16 @@ pub struct Bans {
     /// lifted ban's older copy must not come back).
     floor: Option<(u64, String)>,
 }
+
+/// Two lists are equal when they hold the same decisions (which server's
+/// moderators added them is bookkeeping, not ban state).
+impl PartialEq for Bans {
+    fn eq(&self, other: &Self) -> bool {
+        self.decisions == other.decisions
+    }
+}
+
+impl Eq for Bans {}
 
 impl Bans {
     fn cost(key: &str) -> usize {
@@ -347,6 +362,7 @@ impl Bans {
         keys
     }
 
+    #[cfg(test)]
     fn bytes(&self) -> usize {
         self.bytes
     }
@@ -382,7 +398,7 @@ impl Bans {
             // No successor of the stored time (only a corrupt record can
             // get there): refuse rather than report a decision that lost.
             Some(&(_, prev)) => at.max(prev.checked_add(1)?),
-            None if self.bytes() + Self::cost(key) > MAX_BAN_BYTES => return None,
+            None if self.local_bytes + Self::cost(key) > MAX_BAN_BYTES => return None,
             None => at,
         };
         // A new decision must be newer than anything evicted (a peer's
@@ -395,6 +411,9 @@ impl Bans {
         // replicate.
         if at > MAX_DECISION_AT {
             return None;
+        }
+        if !self.decisions.contains_key(key) && self.local_keys.insert(key.to_owned()) {
+            self.local_bytes += Self::cost(key);
         }
         self.decide(key, banned, at);
         self.evict_to_fit();
@@ -446,6 +465,9 @@ impl Bans {
             };
             self.decisions.remove(&key);
             self.bytes -= Self::cost(&key);
+            if self.local_keys.remove(&key) {
+                self.local_bytes -= Self::cost(&key);
+            }
             self.floor = Some((at, key));
             evicted += 1;
         }
@@ -3569,6 +3591,27 @@ mod tests {
         // is never pruned to make room.
         assert!(many.unban(&format!("a:{:0>100}", 0), 20_000).is_some());
         assert!(!many.contains(&format!("a:{:0>100}", 0)));
+        // What other servers replicated does not use up this server's
+        // share: with far more than the local limit replicated, local
+        // moderators still record their own, up to that limit.
+        let mut shared = Bans::default();
+        for i in 0..1_000u64 {
+            shared.apply(&format!("a:remote{i:0>100}"), true, i);
+        }
+        assert!(shared.bytes() > 10 * MAX_BAN_BYTES);
+        let mut own = 0usize;
+        while shared.ban(&format!("a:own{own:0>100}"), 5_000).is_some() {
+            own += 1;
+        }
+        assert!(own > 0, "replicated bans left local moderators no room");
+        assert!(own * Bans::cost(&format!("a:own{:0>100}", 0)) <= MAX_BAN_BYTES);
+        assert!((own + 1) * Bans::cost(&format!("a:own{:0>100}", 0)) > MAX_BAN_BYTES);
+        // Changing a replicated decision is no new entry for this server.
+        assert!(
+            shared
+                .unban(&format!("a:remote{:0>100}", 0), 6_000)
+                .is_some()
+        );
         // Replicas of several servers' bans all survive a merge.
         let mut merged = Bans::default();
         for server in 0..3u64 {

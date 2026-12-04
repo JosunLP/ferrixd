@@ -83,7 +83,9 @@ through an overlap of two pins. Every new feature is **off by default**.
   (the latest per identity wins); a call's merged ban list holds 1.5 MiB,
   room for 256 servers' full lists. Past that the oldest decisions drop
   out and nothing as old comes back, so every server keeps the same
-  newest decisions whatever order they arrive in.
+  newest decisions whatever order they arrive in. Each server's
+  moderators can add 6 KiB of identities per call, however many bans
+  other servers replicated.
 - **1:1 calls across several devices.** An offer rings every
   calls-capable connection of the callee; the first to answer takes the
   call and the others stop ringing (`answered-elsewhere`). The call is bound

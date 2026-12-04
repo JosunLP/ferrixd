@@ -103,7 +103,7 @@ All of these are off by default; values are the defaults when enabled.
 | Voice message length | 300 s | `[filehost] voice_max_secs` | Ogg/Opus only |
 | Call offers | 5 per user per minute | `[calls] offers_per_minute` | `FAIL TAGMSG RATE_LIMITED` |
 | Call duration | 4 h | `[calls] max_duration_secs` | the server hangs up |
-| Call ban decisions (local) | 6 KiB per call | fixed | `FAIL CALL CALL_LIMIT` for a new identity; changing a recorded decision always works |
+| Call ban decisions (local) | 6 KiB per call per server | fixed | counts only identities this server's moderators added (not replicated ones); `FAIL CALL CALL_LIMIT` for a new identity past it; changing a recorded decision always works |
 | Call ban decisions (merged) | 1.5 MiB per call | fixed | room for 256 servers' full lists; past it the oldest decisions drop out on every server alike (`calls.ban_limit`), and nothing as old comes back |
 | E2EE devices | 10 per account | `[e2ee] max_devices` | `FAIL KEYS TOO_MANY_DEVICES` |
 | One-time prekeys | 100 per device | `[e2ee] max_prekeys` | `FAIL KEYS TOO_MANY_PREKEYS` |
