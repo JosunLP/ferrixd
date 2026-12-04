@@ -3225,6 +3225,39 @@ mod tests {
     }
 
     #[test]
+    fn a_ban_lifted_before_the_removal_keeps_the_seat() {
+        let calls = Calls::default();
+        let call = calls
+            .start_group("#room", "#Room", false, false, "alice", "1AA")
+            .unwrap();
+        calls.join_group(&call.id, participant("a:bob", 1)).unwrap();
+        // A ban is checked, then a newer unban lands before the removal:
+        // the removal (as `apply_kick` makes it) re-checks under the lock.
+        calls.with_group(&call.id, |g| g.banned.ban("a:bob", 10));
+        calls.with_group(&call.id, |g| g.banned.unban("a:bob", 20));
+        let banned_only = |q: &Participant, bans: &Bans| !q.remote && bans.contains(&q.key);
+        assert!(
+            calls
+                .leave_group_if(&call.id, "a:bob", banned_only)
+                .is_none()
+        );
+        assert!(
+            calls
+                .group(&call.id)
+                .unwrap()
+                .participant("a:bob")
+                .is_some()
+        );
+        // Banned again, the seat goes.
+        calls.with_group(&call.id, |g| g.banned.ban("a:bob", 30));
+        assert!(
+            calls
+                .leave_group_if(&call.id, "a:bob", banned_only)
+                .is_some()
+        );
+    }
+
+    #[test]
     fn a_stale_channel_index_entry_does_not_block_a_new_call() {
         let calls = Calls::default();
         let first = calls
