@@ -455,6 +455,35 @@ impl Bans {
         }
     }
 
+    /// The eviction floor, if any decision was evicted: `(at, key)`.
+    #[must_use]
+    pub fn floor(&self) -> Option<(u64, &str)> {
+        self.floor.as_ref().map(|(at, key)| (*at, key.as_str()))
+    }
+
+    /// Adopt another server's eviction floor (from its burst): it evicted
+    /// everything up to `(at, key)` for newer decisions it also sends, so
+    /// those decisions are out of the network's newest set here too. Drops
+    /// every decision not newer than it; returns whether the floor rose.
+    pub fn raise_floor(&mut self, key: &str, at: u64) -> bool {
+        if self.below_floor(key, at) {
+            return false;
+        }
+        let floor = (at, key.to_owned());
+        while self.by_age.first().is_some_and(|oldest| *oldest <= floor) {
+            let Some((_, old)) = self.by_age.pop_first() else {
+                break;
+            };
+            self.decisions.remove(&old);
+            self.bytes -= Self::cost(&old);
+            if self.local_keys.remove(&old) {
+                self.local_bytes -= Self::cost(&old);
+            }
+        }
+        self.floor = Some(floor);
+        true
+    }
+
     /// Drop the oldest decisions until the list fits
     /// [`MAX_BAN_BYTES_MERGED`], raising the floor past each.
     fn evict_to_fit(&mut self) {
@@ -1896,7 +1925,23 @@ pub fn burst(server: &Server, peer_sid: &str) -> Vec<Bytes> {
             continue;
         }
         out.push(group_sync(&call).to_line());
-        // Its ban decisions, one record each (with their original times).
+        // Its eviction floor first (a peer that holds a decision this
+        // server evicted drops it), then its ban decisions, one record
+        // each (with their original times).
+        if let Some((at, key)) = call.banned.floor() {
+            out.push(
+                crate::s2s::LinkMessage::CallModerate {
+                    id: call.id.clone(),
+                    source: server.info.sid.clone(),
+                    action: "FLOOR".to_owned(),
+                    target: "*".to_owned(),
+                    key: key.to_owned(),
+                    at,
+                    reason: String::new(),
+                }
+                .to_line(),
+            );
+        }
         for (key, banned, at) in call.banned.records() {
             out.push(
                 crate::s2s::LinkMessage::CallModerate {
@@ -2094,7 +2139,7 @@ pub fn on_link_moderate(
     let from_server = server.route_for(source).as_deref() == Some(peer_sid)
         && server.remote_user_by_uid(source).is_none();
     if from_server {
-        if !matches!(action, "BAN" | "UNBAN") || target != "*" {
+        if !matches!(action, "BAN" | "UNBAN" | "FLOOR") || target != "*" {
             return;
         }
     } else if !server.remote_uid_authorized(peer_sid, source) {
@@ -2110,6 +2155,10 @@ pub fn on_link_moderate(
         server
             .calls
             .with_group(id, |g| g.banned.apply(key, action == "BAN", at));
+    } else if from_server && action == "FLOOR" && valid_party_key(key) {
+        server
+            .calls
+            .with_group(id, |g| g.banned.raise_floor(key, at));
     }
     let by = match server.remote_user_by_uid(source) {
         Some(by) => by.nick,
@@ -3540,6 +3589,88 @@ mod tests {
         b.merge(&a_burst);
         assert_eq!(a.records(), b.records());
         assert_eq!(a.records(), reference.records());
+    }
+
+    /// What a relink exchanges: each side's floor, then its decisions.
+    fn relink(a: &mut Bans, b: &mut Bans) {
+        let (a_floor, a_records) = (a.floor().map(|(at, k)| (at, k.to_owned())), a.records());
+        let (b_floor, b_records) = (b.floor().map(|(at, k)| (at, k.to_owned())), b.records());
+        if let Some((at, key)) = a_floor {
+            b.raise_floor(&key, at);
+        }
+        for (key, banned, at) in a_records {
+            b.apply(&key, banned, at);
+        }
+        if let Some((at, key)) = b_floor {
+            a.raise_floor(&key, at);
+        }
+        for (key, banned, at) in b_records {
+            a.apply(&key, banned, at);
+        }
+    }
+
+    /// A server that evicted a decision tells its peers, so a peer that
+    /// still holds an older decision about it (and has room) drops it too:
+    /// with mixed sizes, an old ban fitting the room eviction left must
+    /// not survive on one side only.
+    #[test]
+    fn an_eviction_floor_reaches_the_peer_on_relink() {
+        let (mut a, mut b) = (Bans::default(), Bans::default());
+        b.apply("a:x", true, 5); // an older ban, on b only
+        a.apply("a:x", false, 10); // lifted on a
+        let slots = u64::try_from(MAX_BAN_BYTES_MERGED / 64).unwrap();
+        for n in 0..slots {
+            a.apply(&format!("k{n:0>37}"), true, 100 + n);
+        }
+        // A 65-byte decision evicts the unban and the oldest 64-byte one,
+        // leaving room for b's 29-byte ban.
+        a.apply(&format!("k{:0>38}", 0), true, 100_000);
+        assert!(!a.decisions.contains_key("a:x"));
+        assert!(a.bytes() + Bans::cost("a:x") <= MAX_BAN_BYTES_MERGED);
+        relink(&mut a, &mut b);
+        assert!(!b.contains("a:x"), "b kept a ban the network lifted");
+        assert_eq!(a.records(), b.records());
+        assert_eq!(a.floor(), b.floor());
+    }
+
+    /// Random mixed-size decisions, split across two servers that each
+    /// overflow, then relink: both end equal to one server that saw all.
+    #[test]
+    fn split_servers_with_mixed_sizes_converge_on_relink() {
+        // Keys of 30 to 120 bytes; some identities decided more than once.
+        let records: Vec<(String, bool, u64)> = (0..100_000u64)
+            .map(|n| {
+                let id = n % 75_000;
+                let pad = "x".repeat(usize::try_from(id * 7919 % 90).unwrap());
+                (
+                    format!("a:{id}-{pad}"),
+                    n % 5 != 0,
+                    10 + (n * 104_729) % 1_000_000,
+                )
+            })
+            .collect();
+        let mut all = Bans::default();
+        for (k, banned, at) in &records {
+            all.apply(k, *banned, *at);
+        }
+        for seed in 1..=3u64 {
+            let mixed = shuffled(&records, seed);
+            let (left, right) = mixed.split_at(mixed.len() / 2);
+            let (mut a, mut b) = (Bans::default(), Bans::default());
+            for (k, banned, at) in left {
+                a.apply(k, *banned, *at);
+            }
+            for (k, banned, at) in right {
+                b.apply(k, *banned, *at);
+            }
+            assert!(
+                a.floor().is_some() && b.floor().is_some(),
+                "both overflowed"
+            );
+            relink(&mut a, &mut b);
+            assert_eq!(a.records(), b.records(), "split {seed}");
+            assert_eq!(a.records(), all.records(), "split {seed} vs one server");
+        }
     }
 
     #[test]

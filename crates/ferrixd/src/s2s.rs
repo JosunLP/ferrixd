@@ -1216,6 +1216,7 @@ mod tests {
             ("42BAAAAAA", "BAN", "*", "spam"),
             ("42BAAAAAA", "KICK", "1AAAAAAAB", ""),
             ("42B", "UNBAN", "*", ""),
+            ("42B", "FLOOR", "*", ""),
         ] {
             roundtrip(LinkMessage::CallModerate {
                 id: "g1aa0f".into(),

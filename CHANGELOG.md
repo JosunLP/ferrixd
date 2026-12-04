@@ -82,8 +82,9 @@ through an overlap of two pins. Every new feature is **off by default**.
   users speak. Ban decisions replicate across linked servers and converge
   (the latest per identity wins); a call's merged ban list holds 1.5 MiB,
   room for 256 servers' full lists. Past that the oldest decisions drop
-  out and nothing as old comes back, so every server keeps the same
-  newest decisions whatever order they arrive in. Each server's
+  out and nothing as old comes back (a burst passes that floor on as
+  `SCALLMOD … FLOOR`), so every server keeps the same newest decisions
+  whatever order they arrive in, across splits too. Each server's
   moderators can add 6 KiB of identities per call, however many bans
   other servers replicated.
 - **1:1 calls across several devices.** An offer rings every
