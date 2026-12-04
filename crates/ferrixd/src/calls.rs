@@ -19,7 +19,7 @@
 //!
 //! See `docs/guide/calls-e2ee.md` for the wire protocol.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -302,12 +302,24 @@ pub const MAX_DECISION_AT: u64 = 1 << 53;
 /// decisions too, so a ban one side of a netsplit lifted does not come back
 /// from the other side's older copy when the servers reconnect: the later
 /// decision wins on every server.
+///
+/// The list is bounded ([`MAX_BAN_BYTES_MERGED`]): past it the oldest
+/// decisions (by decision time, then identity) drop out, and a floor
+/// remembers the newest one dropped so that nothing as old comes back in.
+/// Every server thus keeps the newest decisions of the whole network, the
+/// same set whatever order the records arrive in.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Bans {
     decisions: HashMap<String, (bool, u64)>,
+    /// `decisions` ordered oldest first, for eviction.
+    by_age: BTreeSet<(u64, String)>,
     /// The summed [`Bans::cost`] of `decisions`, kept in step so a size
     /// check stays O(1) however large the merged list grows.
     bytes: usize,
+    /// The newest decision evicted to keep the list in bounds: a decision
+    /// not newer than it is ignored (it would be evicted again, and a
+    /// lifted ban's older copy must not come back).
+    floor: Option<(u64, String)>,
 }
 
 impl Bans {
@@ -339,6 +351,13 @@ impl Bans {
         self.bytes
     }
 
+    /// Whether a decision `(at, key)` is at or below the eviction floor.
+    fn below_floor(&self, key: &str, at: u64) -> bool {
+        self.floor
+            .as_ref()
+            .is_some_and(|(f_at, f_key)| (at, key) <= (*f_at, f_key.as_str()))
+    }
+
     /// Ban `key` by a local moderator, decided at `at` ms. Returns the time
     /// recorded (and to replicate): `at`, or just after the decision it
     /// replaces, so a moderator's decision always overrides the one they
@@ -366,46 +385,76 @@ impl Bans {
             None if self.bytes() + Self::cost(key) > MAX_BAN_BYTES => return None,
             None => at,
         };
+        // A new decision must be newer than anything evicted (a peer's
+        // clock may run ahead), or peers would ignore it.
+        let at = match &self.floor {
+            Some((f_at, _)) => at.max(f_at.checked_add(1)?),
+            None => at,
+        };
         // Never record a time peers would reject: the decision would not
         // replicate.
         if at > MAX_DECISION_AT {
             return None;
         }
         self.decide(key, banned, at);
+        self.evict_to_fit();
         Some(at)
     }
 
     /// Apply a decision replicated from another server (an `SCALLMOD`
     /// record): the later decision per identity wins (a ban over an unban
-    /// at the same instant). A new identity past [`MAX_BAN_BYTES_MERGED`]
-    /// is dropped and logged (only a flood can get there). No decision is
-    /// ever evicted to make room: dropping a lifted ban would let an older
-    /// copy of the ban from across a split come back.
+    /// at the same instant). Past [`MAX_BAN_BYTES_MERGED`] the oldest
+    /// decisions drop out (logged), and a decision not newer than the
+    /// newest one dropped is ignored, so every server converges on the same
+    /// newest decisions whatever order they arrive in.
     pub fn apply(&mut self, key: &str, banned: bool, at: u64) {
-        if !self.decisions.contains_key(key)
-            && self.bytes() + Self::cost(key) > MAX_BAN_BYTES_MERGED
-        {
-            tracing::warn!(
-                event = "calls.ban_limit",
-                "dropping a replicated call ban decision: the call's ban list is full"
-            );
+        if self.below_floor(key, at) {
             return;
         }
         self.decide(key, banned, at);
+        self.evict_to_fit();
     }
 
     fn decide(&mut self, key: &str, banned: bool, at: u64) {
-        let entry = match self.decisions.entry(key.to_owned()) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                self.bytes += Self::cost(entry.key());
-                entry.insert((banned, at))
+        match self.decisions.get_mut(key) {
+            // Never let an older decision override a newer one; at the same
+            // instant a ban wins.
+            Some(entry) => {
+                if (at, banned) > (entry.1, entry.0) {
+                    if at != entry.1 {
+                        self.by_age.remove(&(entry.1, key.to_owned()));
+                        self.by_age.insert((at, key.to_owned()));
+                    }
+                    *entry = (banned, at);
+                }
             }
-        };
-        // Never let an older decision override a newer one; at the same
-        // instant a ban wins.
-        if (at, banned) >= (entry.1, entry.0) {
-            *entry = (banned, at);
+            None => {
+                self.bytes += Self::cost(key);
+                self.decisions.insert(key.to_owned(), (banned, at));
+                self.by_age.insert((at, key.to_owned()));
+            }
+        }
+    }
+
+    /// Drop the oldest decisions until the list fits
+    /// [`MAX_BAN_BYTES_MERGED`], raising the floor past each.
+    fn evict_to_fit(&mut self) {
+        let mut evicted = 0usize;
+        while self.bytes > MAX_BAN_BYTES_MERGED {
+            let Some((at, key)) = self.by_age.pop_first() else {
+                break;
+            };
+            self.decisions.remove(&key);
+            self.bytes -= Self::cost(&key);
+            self.floor = Some((at, key));
+            evicted += 1;
+        }
+        if evicted > 0 {
+            tracing::warn!(
+                event = "calls.ban_limit",
+                evicted,
+                "the call's ban list is full: its oldest decisions dropped out"
+            );
         }
     }
 
@@ -3410,6 +3459,67 @@ mod tests {
         assert_eq!(forward, backward);
     }
 
+    /// A small deterministic shuffle (no rand dependency in unit tests).
+    fn shuffled<T: Clone>(items: &[T], seed: u64) -> Vec<T> {
+        let mut out = items.to_vec();
+        let mut state = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        for i in (1..out.len()).rev() {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let j = usize::try_from(state >> 33).unwrap() % (i + 1);
+            out.swap(i, j);
+        }
+        out
+    }
+
+    /// Past the cap, servers still agree: each keeps the newest decisions
+    /// of the network, whatever order the records arrive in, through
+    /// relinks that forward only what a server still holds, and with bans
+    /// lifted later in the stream.
+    #[test]
+    fn ban_lists_past_the_cap_converge_in_any_order() {
+        // Records worth twice the cap: bans, plus later unbans of some.
+        let key = |n: u64| format!("a:{n:0>120}");
+        let mut records: Vec<(String, bool, u64)> =
+            (0..30_000u64).map(|n| (key(n), true, 10 + n)).collect();
+        records.extend(
+            (0..30_000u64)
+                .step_by(7)
+                .map(|n| (key(n), false, 50_000 + n)),
+        );
+        assert!(records.len() * Bans::cost(&key(0)) > 2 * MAX_BAN_BYTES_MERGED);
+
+        let mut reference = Bans::default();
+        for (k, banned, at) in &records {
+            reference.apply(k, *banned, *at);
+        }
+        assert!(reference.bytes() <= MAX_BAN_BYTES_MERGED);
+        for seed in 1..=4u64 {
+            let mut server = Bans::default();
+            for (k, banned, at) in shuffled(&records, seed) {
+                server.apply(&k, banned, at);
+            }
+            assert_eq!(server.records(), reference.records(), "order {seed}");
+        }
+        // Split: two servers each see half, then exchange only what they
+        // still hold (a relink burst), in both directions.
+        let mixed = shuffled(&records, 9);
+        let (left, right) = mixed.split_at(mixed.len() / 2);
+        let (mut a, mut b) = (Bans::default(), Bans::default());
+        for (k, banned, at) in left {
+            a.apply(k, *banned, *at);
+        }
+        for (k, banned, at) in right {
+            b.apply(k, *banned, *at);
+        }
+        let a_burst = a.clone();
+        a.merge(&b);
+        b.merge(&a_burst);
+        assert_eq!(a.records(), b.records());
+        assert_eq!(a.records(), reference.records());
+    }
+
     #[test]
     fn ban_decisions_merge_by_time_and_stay_bounded() {
         // A ban lifted on one side of a split stays lifted when the other
@@ -3472,30 +3582,59 @@ mod tests {
             merged.merge(&side);
         }
         assert_eq!(merged.active().len(), 120);
-        // A full list drops a new replicated decision rather than evicting a
-        // lifted ban, which an older copy of the ban could then restore.
+        // A full list drops its oldest decisions for a newer one, and an
+        // evicted unban's older ban cannot come back: it is below the floor.
         let mut full = Bans::default();
         full.apply("a:lifted", false, 1);
         let mut i = 0u64;
         while full.bytes() + Bans::cost(&format!("a:{i:0>200}")) <= MAX_BAN_BYTES_MERGED {
-            full.apply(&format!("a:{i:0>200}"), true, i);
+            full.apply(&format!("a:{i:0>200}"), true, 2 + i);
             i += 1;
         }
         // Top up with keys one byte cheaper than the newcomer's, until it no
         // longer fits.
         while full.bytes() + Bans::cost("a:newcomer") <= MAX_BAN_BYTES_MERGED {
-            full.apply(&format!("b{i:0>8}"), true, i);
+            full.apply(&format!("b{i:0>8}"), true, 2 + i);
             i += 1;
         }
+        assert!(full.decisions.contains_key("a:lifted"));
+        full.apply("a:newcomer", true, 1_000_000);
+        assert!(full.contains("a:newcomer"), "the newest decision is kept");
+        assert!(
+            !full.decisions.contains_key("a:lifted"),
+            "the oldest decision made room"
+        );
+        assert!(full.bytes() <= MAX_BAN_BYTES_MERGED);
         assert_eq!(
             full.bytes(),
             full.decisions.keys().map(|k| Bans::cost(k)).sum::<usize>(),
             "the running size matches the decisions"
         );
-        full.apply("a:newcomer", true, 99);
-        assert!(!full.contains("a:newcomer"));
         full.apply("a:lifted", true, 0); // the older ban from across a split
         assert!(!full.contains("a:lifted"));
+        // Even where it would fit in the room eviction left, nothing as old
+        // as an evicted decision comes back (a server that never had to
+        // evict it would not hold it either). Filled exactly to the cap
+        // with 64-byte decisions, a 65-byte one evicts two, leaving room.
+        let mut exact = Bans::default();
+        let slots = u64::try_from(MAX_BAN_BYTES_MERGED / 64).unwrap();
+        for n in 0..slots {
+            let key = format!("k{n:0>37}");
+            assert_eq!(Bans::cost(&key), 64);
+            exact.apply(&key, true, 10 + n);
+        }
+        assert_eq!(exact.bytes(), MAX_BAN_BYTES_MERGED);
+        exact.apply(&format!("k{:0>38}", 0), true, 10 + slots);
+        assert_eq!(exact.bytes(), MAX_BAN_BYTES_MERGED - 128 + 65);
+        exact.apply("a:old", true, 5); // older than both evicted decisions
+        assert!(!exact.contains("a:old"));
+        // A local decision lands above the floor, so peers keep it too.
+        let (floor_at, _) = full.floor.clone().unwrap();
+        let mut skewed = Bans {
+            floor: Some((floor_at + 500, "a:z".to_owned())),
+            ..Bans::default()
+        };
+        assert_eq!(skewed.ban("a:erin", 7), Some(floor_at + 501));
         // A stored decision without a successor time refuses a local one
         // instead of overflowing or reporting a decision that lost.
         let mut last = Bans::default();

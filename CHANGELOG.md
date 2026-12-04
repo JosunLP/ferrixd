@@ -81,7 +81,9 @@ through an overlap of two pins. Every new feature is **off by default**.
   `start_level` limits who may start one; `+m` channels let only voiced
   users speak. Ban decisions replicate across linked servers and converge
   (the latest per identity wins); a call's merged ban list holds 1.5 MiB,
-  room for 256 servers' full lists.
+  room for 256 servers' full lists. Past that the oldest decisions drop
+  out and nothing as old comes back, so every server keeps the same
+  newest decisions whatever order they arrive in.
 - **1:1 calls across several devices.** An offer rings every
   calls-capable connection of the callee; the first to answer takes the
   call and the others stop ringing (`answered-elsewhere`). The call is bound
