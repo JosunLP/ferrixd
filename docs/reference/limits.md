@@ -30,7 +30,7 @@ in `[limits]` (see the [configuration reference](/reference/config));
 | Inbound burst | 20 commands | `recv_burst` | token bucket — |
 | Inbound sustained rate | 10 commands/s | `recv_rate` | disconnect (`Excess Flood`) |
 | Outbound SendQ | 2,048 lines | `sendq_lines` | disconnect (`SendQ exceeded`) |
-| S2S link mailbox | 4,096 frames | fixed | link dropped (`link.sendq_exceeded`; the peer resynchronises when it relinks). A burst is written ahead of the mailbox and never counts against it; lines forwarded from another peer (its netjoin) wait for room (64 lines, or every member of a TS6 `SJOIN`) — up to 10 s, then the link counts as stalled — instead of overflowing a slower but healthy link. A dropped link's writer gets 5 s to flush, then the connection is closed (`link.writer_stalled`) |
+| S2S link mailbox | 4,096 frames | fixed | link dropped (`link.sendq_exceeded`; the peer resynchronises when it relinks). A burst is written ahead of the mailbox and never counts against it; lines forwarded from another peer (its netjoin) wait for room (64 lines; a TS6 `SJOIN` holds room for every member it forwards) — up to 10 s, then the link counts as stalled — instead of overflowing a slower but healthy link. A dropped link's writer gets 5 s to flush, then the connection is closed (`link.writer_stalled`) |
 
 ## Names & content
 

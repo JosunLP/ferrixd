@@ -307,6 +307,38 @@ impl LinkHandle {
         }
     }
 
+    /// Queue `lines` as one block: wait (up to [`LINK_ROOM_WAIT`]) until
+    /// the queue has room for all of them, hold those slots, then fill
+    /// them. Unlike a probe, the held slots cannot be taken by another
+    /// producer in between. A queue that does not drain in time is
+    /// stalled: the lines then go through [`Self::send`], which closes
+    /// the link once its queue is full.
+    pub async fn send_reserved(&self, lines: &[Bytes]) {
+        let lines: Vec<&Bytes> = lines.iter().filter(|b| self.sendable(b)).collect();
+        // A block larger than the whole queue reserves what it can.
+        let held = lines.len().min(self.tx.max_capacity());
+        if held == 0 {
+            return;
+        }
+        match tokio::time::timeout(LINK_ROOM_WAIT, self.tx.reserve_many(held)).await {
+            Ok(Ok(permits)) => {
+                for (permit, line) in permits.zip(&lines) {
+                    permit.send((*line).clone());
+                }
+                for line in lines.iter().skip(held) {
+                    self.send((*line).clone());
+                }
+            }
+            Ok(Err(_)) => {} // the link is gone
+            Err(_) => {
+                tracing::warn!(event = "link.backpressure_timeout", peer = %self.name, "a link is not draining its send queue");
+                for line in lines {
+                    self.send(line.clone());
+                }
+            }
+        }
+    }
+
     /// Whether `bytes` may go to the peer at all.
     fn sendable(&self, bytes: &Bytes) -> bool {
         if bytes.is_empty() {
@@ -325,8 +357,6 @@ impl LinkHandle {
     /// Wait until the send queue has room for `lines` more lines. A closed
     /// link counts as room (its lines go nowhere anyway).
     pub async fn room_for(&self, lines: usize) {
-        // Never ask for more than the queue can ever hold.
-        let lines = lines.min(self.tx.max_capacity());
         if self.tx.capacity() >= lines {
             return;
         }
@@ -2802,28 +2832,43 @@ impl Server {
     /// tree (the configured topology); a cyclic mesh is not supported.
     /// Backpressure for a link's read loop: before applying (and forwarding)
     /// the next line from `origin_sid`, wait until every other link's send
-    /// queue has room for the `lines` that line may fan out into
-    /// ([`LINK_ROOM_LINES`] for an ordinary line; a TS6 `SJOIN` asks for
-    /// one per member before it forwards them). A peer's burst
+    /// queue has room for what that line may fan out into (a line that
+    /// fans out into more, a TS6 `SJOIN`, uses [`Self::forward_reserved`]).
+    /// A peer's burst
     /// (a netjoin) is forwarded line by line to every other link; without
     /// this, a large one could fill a slower link's queue and close that
     /// healthy link. A link that does not drain within
     /// [`LINK_ROOM_WAIT`] is stalled: the reader goes on, and that link
     /// closes once its queue is full.
-    pub async fn room_on_other_links(&self, origin_sid: &str, lines: usize) {
+    pub async fn room_on_other_links(&self, origin_sid: &str) {
         let others: Vec<LinkHandle> = self
             .links
             .iter()
-            .filter(|l| l.sid != origin_sid && l.tx.capacity() < lines.min(l.tx.max_capacity()))
+            .filter(|l| l.sid != origin_sid && l.tx.capacity() < LINK_ROOM_LINES)
             .map(|l| l.clone())
             .collect();
         for link in others {
-            if tokio::time::timeout(LINK_ROOM_WAIT, link.room_for(lines))
+            if tokio::time::timeout(LINK_ROOM_WAIT, link.room_for(LINK_ROOM_LINES))
                 .await
                 .is_err()
             {
                 tracing::warn!(event = "link.backpressure_timeout", peer = %link.name, "a link is not draining its send queue");
             }
+        }
+    }
+
+    /// Forward a block of lines from one inbound frame to every link but
+    /// `origin_sid`, holding room for the whole block on each (see
+    /// [`LinkHandle::send_reserved`]).
+    pub async fn forward_reserved(&self, origin_sid: &str, lines: &[Bytes]) {
+        let others: Vec<LinkHandle> = self
+            .links
+            .iter()
+            .filter(|l| l.sid != origin_sid)
+            .map(|l| l.clone())
+            .collect();
+        for link in others {
+            link.send_reserved(lines).await;
         }
     }
 
@@ -7378,7 +7423,7 @@ mod tests {
     /// Forward a burst of `lines` from irc.b to a healthy irc.c whose queue
     /// holds `queue` lines and whose writer drains more slowly than the
     /// burst arrives; every line must arrive and irc.c must stay linked.
-    async fn forward_burst_to_a_slow_link(queue: usize, lines: usize, per_frame: usize) {
+    async fn forward_burst_to_a_slow_link(queue: usize, lines: usize) {
         let server = test_server();
         let (bursting, _from_b) = link_handle("2BB", "irc.b");
         server.register_link(bursting);
@@ -7390,14 +7435,9 @@ mod tests {
         let reader = {
             let server = server.clone();
             tokio::spawn(async move {
-                // As the read loop does: room for an ordinary line before
-                // each frame, then room for the frame's whole fan-out.
-                for frame in 0..lines / per_frame {
-                    server.room_on_other_links("2BB", LINK_ROOM_LINES).await;
-                    server.room_on_other_links("2BB", per_frame).await;
-                    for n in frame * per_frame..(frame + 1) * per_frame {
-                        server.forward_to_links("2BB", &Bytes::from(format!("L{n}\r\n")));
-                    }
+                for n in 0..lines {
+                    server.room_on_other_links("2BB").await;
+                    server.forward_to_links("2BB", &Bytes::from(format!("L{n}\r\n")));
                 }
             })
         };
@@ -7427,21 +7467,57 @@ mod tests {
 
     #[tokio::test]
     async fn a_peer_burst_waits_for_a_slow_link_instead_of_closing_it() {
-        forward_burst_to_a_slow_link(LINK_ROOM_LINES * 2, LINK_ROOM_LINES * 8, 1).await;
+        forward_burst_to_a_slow_link(LINK_ROOM_LINES * 2, LINK_ROOM_LINES * 8).await;
     }
 
+    /// A block for a full queue waits for room for all of it, then arrives
+    /// whole and in order behind the queued lines; the freed slots go to
+    /// the waiting block, and the link stays up.
     #[tokio::test]
-    async fn a_large_sjoin_waits_for_room_for_every_member() {
-        // A TS6 `SJOIN` of 400 members fans out into 400 lines at once:
-        // far more than the per-line reserve.
-        forward_burst_to_a_slow_link(512, 400 * 8, 400).await;
+    async fn a_reserved_block_waits_for_room_and_arrives_whole() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let link = LinkHandle::new("3CC".to_owned(), "irc.c".to_owned(), "d".to_owned(), tx);
+        let shutdown = link.shutdown_signal();
+        for n in 0..8 {
+            link.send(Bytes::from(format!("F{n}\r\n")));
+        }
+        let block: Vec<Bytes> = (0..6).map(|n| Bytes::from(format!("B{n}\r\n"))).collect();
+        let sender = {
+            let link = link.clone();
+            tokio::spawn(async move { link.send_reserved(&block).await })
+        };
+        tokio::task::yield_now().await;
+        // Free six slots; the waiting block takes them at once, so another
+        // producer that tries right away finds no room.
+        for _ in 0..6 {
+            rx.recv().await.unwrap();
+        }
+        assert!(
+            link.tx.try_send(Bytes::from_static(b"X\r\n")).is_err(),
+            "the freed slots went to the waiting block"
+        );
+        sender.await.unwrap();
+        let mut got = Vec::new();
+        while let Ok(line) = rx.try_recv() {
+            got.push(line);
+        }
+        let want: Vec<Bytes> = ["F6", "F7", "B0", "B1", "B2", "B3", "B4", "B5"]
+            .iter()
+            .map(|l| Bytes::from(format!("{l}\r\n")))
+            .collect();
+        assert_eq!(got, want);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), shutdown.notified())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
     async fn a_netjoin_larger_than_the_link_queue_keeps_a_slow_link_up() {
         // The production queue, and a burst three times its size.
         let queue = crate::link::LINK_SENDQ;
-        forward_burst_to_a_slow_link(queue, queue * 3, 1).await;
+        forward_burst_to_a_slow_link(queue, queue * 3).await;
     }
 
     fn link_handle(sid: &str, name: &str) -> (LinkHandle, mpsc::Receiver<Bytes>) {

@@ -160,7 +160,7 @@ through an overlap of two pins. Every new feature is **off by default**.
   peer that stopped reading cannot keep the connection open. A peer's
   burst is forwarded to the other links with backpressure, so a large
   netjoin can no longer overflow (and close) a slower but healthy link;
-  a TS6 `SJOIN` waits for room for every member it forwards.
+  a TS6 `SJOIN` holds room for every member it forwards before sending.
 - Channel-call state from a linked server is checked before use: a call's
   display name or starter containing line breaks or spaces is refused, and
   so is a call whose display name names a different channel than the one
