@@ -74,6 +74,23 @@ describe('call manager', () => {
     expect(frames(sent).some((m) => m.tags['+ferrix.chat/call'] === 'ringing')).toBe(false);
   });
 
+  it('does not bring media back when the call hangs up while the camera turns off', async () => {
+    const { calls, feed, peers } = fakeCalls();
+    const wire = (tags: Record<string, string>) => `@${Object.entries(tags).map(([k, v]) => `${k}=${v}`).join(';')} :bob!u@h TAGMSG me`;
+    feed(...frameTags('offer', 'c3', { type: 'offer', sdp: 'v=0' }).map(wire));
+    const accepting = calls.accept('c3', true);
+    feed(':srv CALL ICE :{"iceServers":[{"urls":["stun:s"]}],"ttl":600}');
+    await accepting;
+    expect(calls.local.peek().video).toBe(true);
+    let release!: () => void;
+    peers[0]!.gate = new Promise<void>((resolve) => (release = resolve));
+    const turningOff = calls.toggleVideo();
+    calls.hangup();
+    release();
+    await turningOff;
+    expect(calls.local.peek()).toEqual({ stream: null, audio: false, video: false, muted: false, screen: false });
+  });
+
   it('accepts a call, answers the offer and hangs up', async () => {
     const { calls, feed, sent, peers } = fakeCalls();
     const wire = (tags: Record<string, string>) => `@${Object.entries(tags).map(([k, v]) => `${k}=${v}`).join(';')} :bob!u@h TAGMSG me`;

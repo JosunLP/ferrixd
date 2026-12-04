@@ -1187,6 +1187,51 @@ mod tests {
 
     #[test]
     fn messages_round_trip() {
+        roundtrip(LinkMessage::CallSync {
+            id: "g1aa0f".into(),
+            channel: "#room".into(),
+            state: r##"{"display":"#Room","mode":"sfu"}"##.into(),
+        });
+        for reason in ["ended", ""] {
+            roundtrip(LinkMessage::CallEnd {
+                id: "g1aa0f".into(),
+                reason: reason.into(),
+            });
+        }
+        roundtrip(LinkMessage::CallParticipant {
+            id: "g1aa0f".into(),
+            uid: "42BAAAAAA".into(),
+            joined: true,
+            data: r#"{"nick":"bob","party":"a:bob"}"#.into(),
+        });
+        for reason in ["left", ""] {
+            roundtrip(LinkMessage::CallParticipant {
+                id: "g1aa0f".into(),
+                uid: "42BAAAAAA".into(),
+                joined: false,
+                data: reason.into(),
+            });
+        }
+        for (source, action, target, reason) in [
+            ("42BAAAAAA", "BAN", "*", "spam"),
+            ("42BAAAAAA", "KICK", "1AAAAAAAB", ""),
+            ("42B", "UNBAN", "*", ""),
+        ] {
+            roundtrip(LinkMessage::CallModerate {
+                id: "g1aa0f".into(),
+                source: source.into(),
+                action: action.into(),
+                target: target.into(),
+                key: "a:erin".into(),
+                at: 1_700_000_000_000,
+                reason: reason.into(),
+            });
+        }
+        roundtrip(LinkMessage::CallInvite {
+            source: "42BAAAAAA".into(),
+            target: "1AAAAAAAB".into(),
+            id: "g1aa0f".into(),
+        });
         roundtrip(LinkMessage::Pass {
             token: "s3cret".into(),
         });

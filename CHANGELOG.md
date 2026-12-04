@@ -157,7 +157,17 @@ through an overlap of two pins. Every new feature is **off by default**.
   send queue still overflows is closed (as documented) instead of silently
   losing lines; the peer resynchronises when it relinks. A dropped link's
   writer gets 5 seconds to flush (a parting `SQUIT`), then is stopped, so a
-  peer that stopped reading cannot keep the connection open.
+  peer that stopped reading cannot keep the connection open. A peer's
+  burst is forwarded to the other links with backpressure, so a large
+  netjoin can no longer overflow (and close) a slower but healthy link.
+- Channel-call state from a linked server is checked before use: a call's
+  display name or starter containing line breaks or spaces is refused.
+- A guest (no account) who changes nick during a call keeps its seat in a
+  channel call and its side of a 1:1 call.
+- Turning the camera off while an SFU call is still connecting, then hanging
+  up, no longer brings the ended call's media state back.
+- The traffic load test asks for at most the server's `CHATHISTORY` limit
+  (100) and counts only lines of the history batch as replayed.
 
 ## [1.4.1] — 2026-12-03
 

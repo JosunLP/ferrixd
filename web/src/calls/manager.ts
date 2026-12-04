@@ -1382,11 +1382,15 @@ export class CallManager {
     const local = this.local.peek();
     const track = local.stream?.getVideoTracks().find((t) => t.readyState === 'live');
     if (track) {
+      const epoch = this.epoch;
       track.stop();
       local.stream?.removeTrack(track);
       for (const peer of this.peers.values()) await peer.setTrack('video', null, local.stream!);
       await this.sfu?.setTrack('video', null);
-      this.local.value = { ...local, video: false };
+      // A hangup while the SFU was still connecting settles that wish and
+      // clears local media: do not bring the old call's state back.
+      if (epoch !== this.epoch) return;
+      this.local.value = { ...this.local.peek(), video: false };
     } else {
       await this.addTrack('video');
     }

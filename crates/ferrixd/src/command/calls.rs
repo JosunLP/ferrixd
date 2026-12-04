@@ -27,6 +27,14 @@ impl Session {
         crate::calls::party_key(&self.server, self.account().as_deref(), &self.entry.nick())
     }
 
+    /// This user's identity in channel call `call`: the seat it already
+    /// holds keeps the key it joined with, so a guest (whose key follows
+    /// the nick) is still found after a nick change.
+    fn group_key(&self, call: &crate::calls::GroupCall) -> String {
+        call.participant_by_user(self.entry.id)
+            .map_or_else(|| self.call_key(), |p| p.key.clone())
+    }
+
     /// This connection's binding.
     fn call_binding(&self) -> Binding {
         Binding {
@@ -149,7 +157,7 @@ impl Session {
             return self.call_offer(msg, target, &call_id, &key, me, dest.as_ref());
         };
 
-        let Some(role) = self.server.calls.role(&call_id, &key) else {
+        let Some(role) = self.server.calls.role(&call_id, &key, self.entry.id) else {
             self.call_fail(
                 "CALL_NOT_ALLOWED",
                 &[target, &call_id],
@@ -862,12 +870,12 @@ impl Session {
     }
 
     fn join_group_call(&mut self, id: &str, video: bool, pubkey: Option<String>) {
-        let key = self.call_key();
         let me = self.call_binding();
         let Some(call) = self.server.calls.group(id) else {
             self.call_error("NO_SUCH_CALL", &["JOIN", id], "No such call");
             return;
         };
+        let key = self.group_key(&call);
         // In an end-to-end encrypted call everyone needs a key to agree on
         // media keys; a client that cannot encrypt stays out (and stays in
         // the call it is in).
@@ -1033,13 +1041,16 @@ impl Session {
         } else {
             self.server.calls.group(id)
         };
-        let key = self.call_key();
-        let mine = call.filter(|c| {
-            c.participant(&key)
-                .is_some_and(|p| p.at.conn == self.conn.id)
+        let mine = call.and_then(|c| {
+            let key = c
+                .participant_by_user(self.entry.id)
+                .filter(|p| p.at.conn == self.conn.id)?
+                .key
+                .clone();
+            Some((c, key))
         });
         match mine {
-            Some(call) => {
+            Some((call, key)) => {
                 crate::calls::remove_participant(&self.server, &call.id, &key, "left");
             }
             None => self.call_error("NOT_IN_CALL", &["LEAVE", id], "You are not in that call"),
@@ -1052,8 +1063,7 @@ impl Session {
             self.need_more_params("CALL");
             return;
         };
-        let key = self.call_key();
-        let conn = self.conn.id;
+        let me = self.call_binding();
         let mut refused_audio = false;
         let mut refused_screen = false;
         let screen_allowed = self.server.calls.config().screen_share;
@@ -1065,7 +1075,7 @@ impl Session {
                 let p = g
                     .participants
                     .iter_mut()
-                    .find(|p| !p.remote && p.key == key && p.at.conn == conn)?;
+                    .find(|p| !p.remote && p.at == me)?;
                 let before = p.flags();
                 for pair in flags.split(',') {
                     match pair.split_once('=') {

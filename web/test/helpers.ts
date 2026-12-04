@@ -65,6 +65,8 @@ export interface FakePeer {
   closed: boolean;
   screen?: MediaStreamTrack | null;
   crypto: boolean;
+  /** While set, `setTrack` waits for it (a slow renegotiation). */
+  gate?: Promise<void>;
   signal: (kind: 'offer' | 'answer' | 'candidate', payload: unknown) => void;
 }
 
@@ -93,7 +95,9 @@ export function fakeCalls(nick = 'me', overrides: Partial<CallDeps> = {}) {
         handle: async (kind: string, payload: unknown) => {
           peer.handled.push([kind, payload]);
         },
-        setTrack: async () => undefined,
+        setTrack: async () => {
+          await peer.gate;
+        },
         setScreen: async (track: MediaStreamTrack | null) => {
           peer.screen = track;
         },

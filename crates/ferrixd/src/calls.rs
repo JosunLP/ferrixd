@@ -529,16 +529,31 @@ impl GroupCall {
             "mesh" => GroupMode::Mesh,
             _ => return None,
         };
+        // `display` and `startedBy` end up as parameters of IRC lines
+        // (`STARTED`, `ENDED`): a peer must not smuggle in line breaks or
+        // spaces through JSON escapes.
+        let display = text("display").unwrap_or(channel);
+        let display_ok = !display.is_empty()
+            && display.len() <= 200
+            && display
+                .chars()
+                .all(|c| !c.is_control() && !matches!(c, ' ' | ','));
+        let started_by = text("startedBy").unwrap_or("*");
+        let started_by_ok = started_by == "*"
+            || (started_by.len() <= 64 && crate::casemap::is_valid_nick(started_by));
+        if !display_ok || !started_by_ok {
+            return None;
+        }
         // Ban decisions travel as `SCALLMOD` records of their own.
         let banned = Bans::default();
         Some(Self {
             id: id.to_owned(),
             channel: channel.to_owned(),
-            display: text("display").unwrap_or(channel).to_owned(),
+            display: display.to_owned(),
             video: text("media") == Some("video"),
             mode,
             room: format!("ferrix-{id}"),
-            started_by: text("startedBy").unwrap_or("*").to_owned(),
+            started_by: started_by.to_owned(),
             started_ms: state.get("startedAt").and_then(Value::as_u64)?,
             participants: Vec::new(),
             banned,
@@ -812,13 +827,17 @@ impl Calls {
         self.active.get(id).map(|c| c.clone())
     }
 
-    /// The side of call `id` the identity `key` is on, if any.
+    /// The side of call `id` the identity `key`, local user `user`, is on,
+    /// if any. A local party is also recognised by its user entry, so a
+    /// guest (whose key follows the nick) keeps its side across a nick
+    /// change.
     #[must_use]
-    pub fn role(&self, id: &str, key: &str) -> Option<Role> {
+    pub fn role(&self, id: &str, key: &str, user: u64) -> Option<Role> {
         let call = self.active.get(id)?;
-        if call.caller_key == key {
+        let local_caller = call.caller_remote.is_none() && call.caller_at.user == user;
+        if call.caller_key == key || local_caller {
             Some(Role::Caller)
-        } else if call.callee_key.as_deref() == Some(key) {
+        } else if call.callee_key.as_deref() == Some(key) || call.callee_user == Some(user) {
             Some(Role::Callee)
         } else {
             None
@@ -2426,7 +2445,7 @@ pub fn inbound_frame(
     let dest_key = party_key(server, dest_account.as_deref(), &dest_nick);
     if let Some(call) = server.calls.call(id) {
         let peer_ok = from_server
-            || match server.calls.role(id, &dest_key) {
+            || match server.calls.role(id, &dest_key, dest.id) {
                 Some(Role::Caller) => nick == call.callee,
                 Some(Role::Callee) => nick == call.caller,
                 None => false,
@@ -2434,7 +2453,7 @@ pub fn inbound_frame(
         if !peer_ok {
             return Inbound::Drop;
         }
-        return match server.calls.role(id, &dest_key) {
+        return match server.calls.role(id, &dest_key, dest.id) {
             Some(Role::Caller) => {
                 match kind {
                     "answer" => server.calls.mark_established(id),
@@ -2855,9 +2874,12 @@ mod tests {
             !calls.offer("c1", direct("mallory", "bob")),
             "ids are unique"
         );
-        assert_eq!(calls.role("c1", "a:alice"), Some(Role::Caller));
-        assert_eq!(calls.role("c1", "a:bob"), Some(Role::Callee));
-        assert_eq!(calls.role("c1", "a:mallory"), None);
+        assert_eq!(calls.role("c1", "a:alice", 9), Some(Role::Caller));
+        assert_eq!(calls.role("c1", "a:bob", 9), Some(Role::Callee));
+        assert_eq!(calls.role("c1", "a:mallory", 9), None);
+        // A guest renamed mid-call keeps its side: its user entry is the same.
+        assert_eq!(calls.role("c1", "n:alice2", 1), Some(Role::Caller));
+        assert_eq!(calls.role("c1", "n:bob2", 2), Some(Role::Callee));
         let phone = Binding { user: 2, conn: 20 };
         let laptop = Binding { user: 2, conn: 21 };
         assert_eq!(calls.answer("c1", phone), Ok(true));
@@ -3127,6 +3149,19 @@ mod tests {
             .unwrap();
         assert!(call.id.starts_with("g1aa"));
         let mirror = GroupCall::from_link_state(&call.id, "#room", &call.link_state()).unwrap();
+        for (field, value) in [
+            ("display", "#room\r\nQUIT"),
+            ("display", "#room x"),
+            ("startedBy", "eve\r\nPRIVMSG"),
+            ("startedBy", "eve mallory"),
+        ] {
+            let mut forged = call.link_state();
+            forged[field] = json!(value);
+            assert!(
+                GroupCall::from_link_state(&call.id, "#room", &forged).is_none(),
+                "{field}={value:?} must be refused"
+            );
+        }
         assert!(mirror.e2ee && mirror.video && mirror.origin == "1AA");
         assert_eq!(mirror.started_ms, call.started_ms);
     }

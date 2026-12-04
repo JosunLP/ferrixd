@@ -238,6 +238,15 @@ impl RemoteUser {
 /// The longest link line (including CRLF) a native peer accepts.
 pub const LINK_LINE_LIMIT: usize = 16_384;
 
+/// Free queue slots a link's read loop waits for on every other link before
+/// it applies its next line (see [`Server::room_on_other_links`]): more than
+/// one inbound line ever fans out into.
+pub const LINK_ROOM_LINES: usize = 64;
+
+/// How long a read loop waits for another link's queue to drain before it
+/// treats that link as stalled.
+pub const LINK_ROOM_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// A handle to a linked peer server: its identity plus a channel to its writer.
 #[derive(Debug, Clone)]
 pub struct LinkHandle {
@@ -311,6 +320,16 @@ impl LinkHandle {
             return false;
         }
         true
+    }
+
+    /// Wait until the send queue has room for `lines` more lines. A closed
+    /// link counts as room (its lines go nowhere anyway).
+    pub async fn room_for(&self, lines: usize) {
+        if self.tx.capacity() >= lines {
+            return;
+        }
+        // The permits are only a probe: dropping them frees the slots again.
+        let _ = self.tx.reserve_many(lines).await;
     }
 
     /// Ask the link's read loop to stop (local `SQUIT`); the loop then unwinds
@@ -2775,6 +2794,31 @@ impl Server {
     /// what makes multi-hop (tree) topologies work: state changes applied from
     /// one link are re-announced down every other link. Loop-free on a link
     /// tree (the configured topology); a cyclic mesh is not supported.
+    /// Backpressure for a link's read loop: before applying (and forwarding)
+    /// the next line from `origin_sid`, wait until every other link's send
+    /// queue has room for what that line may fan out into. A peer's burst
+    /// (a netjoin) is forwarded line by line to every other link; without
+    /// this, a large one could fill a slower link's queue and close that
+    /// healthy link. A link that does not drain within
+    /// [`LINK_ROOM_WAIT`] is stalled: the reader goes on, and that link
+    /// closes once its queue is full.
+    pub async fn room_on_other_links(&self, origin_sid: &str) {
+        let others: Vec<LinkHandle> = self
+            .links
+            .iter()
+            .filter(|l| l.sid != origin_sid && l.tx.capacity() < LINK_ROOM_LINES)
+            .map(|l| l.clone())
+            .collect();
+        for link in others {
+            if tokio::time::timeout(LINK_ROOM_WAIT, link.room_for(LINK_ROOM_LINES))
+                .await
+                .is_err()
+            {
+                tracing::warn!(event = "link.backpressure_timeout", peer = %link.name, "a link is not draining its send queue");
+            }
+        }
+    }
+
     pub fn forward_to_links(&self, origin_sid: &str, bytes: &Bytes) {
         for link in self.links.iter() {
             if link.sid != origin_sid {
@@ -7321,6 +7365,50 @@ mod tests {
             .await
             .expect("an overflowing link is closed");
         assert_eq!(rx.recv().await.unwrap(), Bytes::from_static(b"A\r\n"));
+    }
+
+    #[tokio::test]
+    async fn a_peer_burst_waits_for_a_slow_link_instead_of_closing_it() {
+        let server = test_server();
+        let (bursting, _from_b) = link_handle("2BB", "irc.b");
+        server.register_link(bursting);
+        // A healthy link whose writer is slower than the burst arrives.
+        let (tx, mut slow_rx) = mpsc::channel(LINK_ROOM_LINES * 2);
+        let slow = LinkHandle::new("3CC".to_owned(), "irc.c".to_owned(), "d".to_owned(), tx);
+        let shutdown = slow.shutdown_signal();
+        server.register_link(slow);
+
+        // The burst from irc.b: far more lines than the slow link's queue
+        // holds, each forwarded to irc.c after the read loop's backpressure.
+        let lines = LINK_ROOM_LINES * 8;
+        let reader = {
+            let server = server.clone();
+            tokio::spawn(async move {
+                for n in 0..lines {
+                    server.room_on_other_links("2BB").await;
+                    server.forward_to_links("2BB", &Bytes::from(format!("L{n}\r\n")));
+                }
+            })
+        };
+        // irc.c's writer drains slowly, a line at a time.
+        let mut got = 0;
+        while got < lines {
+            tokio::time::timeout(std::time::Duration::from_secs(5), slow_rx.recv())
+                .await
+                .expect("the burst keeps flowing")
+                .expect("the link stays open");
+            got += 1;
+            if got % 32 == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        }
+        reader.await.unwrap();
+        // Every line arrived, and the slow but healthy link was never closed.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), shutdown.notified())
+                .await
+                .is_err()
+        );
     }
 
     fn link_handle(sid: &str, name: &str) -> (LinkHandle, mpsc::Receiver<Bytes>) {

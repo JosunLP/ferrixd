@@ -112,6 +112,17 @@ struct Params {
 }
 
 impl Params {
+    /// The `CHATHISTORY` limit actually asked for: the server serves at most
+    /// [`CHATHISTORY_MAX`] lines a request.
+    fn replay_request(&self) -> usize {
+        self.replay_limit.clamp(1, CHATHISTORY_MAX)
+    }
+
+    /// The lines one complete replay holds.
+    fn replay_expected(&self) -> u64 {
+        self.replay_request().min(self.prefill) as u64
+    }
+
     fn defaults(addr: SocketAddr, profile: Profile) -> Self {
         let mut p = Self {
             addr,
@@ -570,7 +581,7 @@ pub async fn run(args: &[String]) -> i32 {
         let mut replay = shared.replay.lock().unwrap_or_else(|e| e.into_inner());
         let unfinished = replay.started.saturating_sub(replay.finished());
         replay.failed += unfinished;
-        replay.expected_lines += unfinished * params.replay_limit.min(params.prefill) as u64;
+        replay.expected_lines += unfinished * params.replay_expected();
         replay.closed = true;
     }
 
@@ -770,7 +781,7 @@ async fn churn(
         return;
     }
     let started = Instant::now();
-    let expected_lines = params.replay_limit.min(params.prefill) as u64;
+    let expected_lines = params.replay_expected();
     shared
         .replay
         .lock()
@@ -783,14 +794,16 @@ async fn churn(
             format!(
                 "CHATHISTORY LATEST #lt{} * {}\r\n",
                 params.channel_of(id),
-                params.replay_limit
+                params.replay_request()
             )
             .as_bytes(),
         )
         .await?;
         let mut lines = 0u64;
         let mut line = String::new();
-        let mut in_batch = false;
+        // The history batch's reference: live lines (stable clients keep
+        // sending) can arrive between its boundaries and must not count.
+        let mut batch: Option<String> = None;
         loop {
             line.clear();
             let n = tokio::time::timeout(Duration::from_secs(30), reader.read_line(&mut line))
@@ -799,12 +812,15 @@ async fn churn(
             if n == 0 {
                 return Err(std::io::Error::other("closed during replay"));
             }
-            if line.contains(" BATCH +") && line.contains("chathistory") {
-                in_batch = true;
-            } else if line.contains(" BATCH -") && in_batch {
-                break;
-            } else if in_batch && line.contains(" PRIVMSG ") {
-                lines += 1;
+            if let Some(reference) = batch_opened(&line, "chathistory") {
+                batch = Some(reference.to_owned());
+            } else if let Some(reference) = batch.as_deref() {
+                if batch_closed(&line) == Some(reference) {
+                    break;
+                }
+                if line.contains(" PRIVMSG ") && batch_tag(&line) == Some(reference) {
+                    lines += 1;
+                }
             } else if line.contains("FAIL CHATHISTORY") {
                 return Err(std::io::Error::other(line.trim().to_owned()));
             }
@@ -878,6 +894,26 @@ async fn idle(
     }
 }
 
+/// The reference of a `BATCH +<ref> <kind>` line of this kind.
+fn batch_opened<'a>(line: &'a str, kind: &str) -> Option<&'a str> {
+    let rest = &line[line.find(" BATCH +")? + 8..];
+    let mut words = rest.split_whitespace();
+    let reference = words.next()?;
+    (words.next() == Some(kind)).then_some(reference)
+}
+
+/// The reference of a `BATCH -<ref>` line.
+fn batch_closed(line: &str) -> Option<&str> {
+    let rest = &line[line.find(" BATCH -")? + 8..];
+    rest.split_whitespace().next()
+}
+
+/// The `batch` tag of a line.
+fn batch_tag(line: &str) -> Option<&str> {
+    let tags = line.strip_prefix('@')?.split(' ').next()?;
+    tags.split(';').find_map(|tag| tag.strip_prefix("batch="))
+}
+
 /// Answer a `PING`. The write is bounded: a server that stops reading must
 /// not let it hold the connection's writer (which a sender then waits for)
 /// past the run.
@@ -886,6 +922,10 @@ async fn pong(writer: &tokio::sync::Mutex<OwnedWriteHalf>, token: &str) {
     let deadline = tokio::time::Instant::now() + PONG_TIMEOUT;
     let _ = write_line(writer, line.as_bytes(), deadline).await;
 }
+
+/// The most lines a server answers one `CHATHISTORY` request with
+/// (`CHATHISTORY=100`).
+const CHATHISTORY_MAX: usize = 100;
 
 /// How long a `PONG` may take to write.
 const PONG_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1338,6 +1378,37 @@ fn print_summary(report: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_lines_of_the_history_batch_count_as_replayed() {
+        assert_eq!(
+            batch_opened(":irc BATCH +h1 chathistory #lt0\r\n", "chathistory"),
+            Some("h1")
+        );
+        assert_eq!(
+            batch_opened(":irc BATCH +n1 netjoin\r\n", "chathistory"),
+            None
+        );
+        assert_eq!(batch_closed(":irc BATCH -h1\r\n"), Some("h1"));
+        assert_eq!(
+            batch_tag("@batch=h1;time=x :a!b@c PRIVMSG #lt0 :lt 1 2 3\r\n"),
+            Some("h1")
+        );
+        assert_eq!(batch_tag("@time=x :a!b@c PRIVMSG #lt0 :lt 1 2 3\r\n"), None);
+        assert_eq!(batch_tag(":a!b@c PRIVMSG #lt0 :x batch=h1\r\n"), None);
+    }
+
+    #[test]
+    fn replay_expectations_follow_the_servers_limit() {
+        let mut p = Params::defaults("127.0.0.1:6667".parse().unwrap(), Profile::Ci);
+        p.prefill = 200;
+        p.replay_limit = 200;
+        assert_eq!((p.replay_request(), p.replay_expected()), (100, 100));
+        p.replay_limit = 30;
+        assert_eq!((p.replay_request(), p.replay_expected()), (30, 30));
+        p.prefill = 10;
+        assert_eq!(p.replay_expected(), 10);
+    }
 
     #[tokio::test]
     async fn a_write_cut_off_mid_line_is_followed_by_nothing() {

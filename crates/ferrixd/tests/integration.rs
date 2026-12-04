@@ -3858,6 +3858,31 @@ async fn channel_calls_are_for_members_and_moderated() {
     carol.send(&format!("CALL JOIN {id}")).await;
     carol.expect("CALL JOINED").await;
 
+    // A guest renamed mid-call still holds its seat: it can change its
+    // state and leave (its identity is the one it joined with).
+    let mut config = ctx.server.calls.config();
+    config.require_account = false;
+    ctx.server.calls.set_config(config);
+    let mut erin = Conn::spawn(ctx.clone(), 9894);
+    erin.register_caps("erin", "message-tags standard-replies ferrix.chat/calls")
+        .await;
+    erin.send("JOIN #room").await;
+    erin.expect("366").await;
+    erin.send(&format!("CALL JOIN {id} audio")).await;
+    erin.expect("CALL JOINED").await;
+    alice.expect("erin JOIN").await;
+    erin.send("NICK erin2").await;
+    erin.expect("NICK :erin2").await;
+    erin.send(&format!("CALL STATE {id} audio=off")).await;
+    let update = alice.expect(" UPDATE audio=off").await;
+    assert!(update.contains("erin"), "{update}");
+    erin.send(&format!("CALL LEAVE {id}")).await;
+    erin.expect(&format!("CALL LEFT {id} left")).await;
+    alice.expect("LEAVE reason=left").await;
+    let mut config = ctx.server.calls.config();
+    config.require_account = true;
+    ctx.server.calls.set_config(config);
+
     // Leaving the channel leaves the call.
     bob.send("PART #room").await;
     alice.expect("bob LEAVE reason=parted").await;

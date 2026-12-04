@@ -320,6 +320,8 @@ where
     R: AsyncRead + Unpin,
 {
     loop {
+        // Never let this peer's lines outrun the other links' queues.
+        server.room_on_other_links(peer_sid).await;
         let frame = tokio::select! {
             biased;
             () = shutdown.notified() => {
@@ -1115,6 +1117,8 @@ where
     R: AsyncRead + Unpin,
 {
     loop {
+        // Never let this peer's lines outrun the other links' queues.
+        server.room_on_other_links(peer_sid).await;
         let frame = tokio::select! {
             biased;
             () = shutdown.notified() => {
