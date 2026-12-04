@@ -880,24 +880,49 @@ async fn idle(
 
 /// Answer a `PING`. The write is bounded: a server that stops reading must
 /// not let it hold the connection's writer (which a sender then waits for)
-/// past the run. A write cut off may leave a partial line, so the
-/// connection is then shut down and carries nothing more.
+/// past the run.
 async fn pong(writer: &tokio::sync::Mutex<OwnedWriteHalf>, token: &str) {
     let line = format!("PONG {token}");
-    let write = async { writer.lock().await.write_all(line.as_bytes()).await };
-    if tokio::time::timeout(PONG_TIMEOUT, write).await.is_err() {
-        close_writer(writer).await;
-    }
+    let deadline = tokio::time::Instant::now() + PONG_TIMEOUT;
+    let _ = write_line(writer, line.as_bytes(), deadline).await;
 }
 
 /// How long a `PONG` may take to write.
 const PONG_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Shut a connection's writing side down — if no other task holds it (which
-/// then has its own bound): never wait for the writer here.
-async fn close_writer(writer: &tokio::sync::Mutex<OwnedWriteHalf>) {
-    if let Ok(mut wr) = writer.try_lock() {
-        let _ = wr.shutdown().await;
+/// How a bounded write ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Wrote {
+    Done,
+    /// The connection is unusable (an I/O error, or shut down by a write
+    /// cut off before).
+    Failed,
+    /// The deadline passed. If the line was cut off mid-way, the writing
+    /// side has been shut down.
+    TimedOut,
+}
+
+/// Write one line by `deadline`. Waiting for the writer and writing are
+/// bounded separately: a write cut off may leave a partial line, so the
+/// connection is shut down while the guard is still held, and no other task
+/// can append a line to the fragment.
+async fn write_line(
+    writer: &tokio::sync::Mutex<OwnedWriteHalf>,
+    line: &[u8],
+    deadline: tokio::time::Instant,
+) -> Wrote {
+    let Ok(mut wr) = tokio::time::timeout_at(deadline, writer.lock()).await else {
+        // Nothing written: the connection is still whole.
+        return Wrote::TimedOut;
+    };
+    match tokio::time::timeout_at(deadline, wr.write_all(line)).await {
+        Ok(Ok(())) => Wrote::Done,
+        Ok(Err(_)) => Wrote::Failed,
+        Err(_) => {
+            // Shutting a TCP write half down does not wait for the peer.
+            let _ = wr.shutdown().await;
+            Wrote::TimedOut
+        }
     }
 }
 
@@ -997,16 +1022,8 @@ async fn send_loop(
         shared.slow.expected.fetch_add(slow, Ordering::SeqCst);
         // The write ends at the deadline too: a server that stops reading
         // fills the socket buffer, and the run must still report.
-        let write = async { writer.lock().await.write_all(line.as_bytes()).await };
-        match tokio::time::timeout_at(deadline, write).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => break,
-            Err(_) => {
-                // Cut off mid-line, perhaps: the connection cannot carry
-                // another line, so close it.
-                close_writer(&writer).await;
-                break;
-            }
+        if write_line(&writer, line.as_bytes(), deadline).await != Wrote::Done {
+            break;
         }
         seq += 1;
     }
@@ -1321,6 +1338,71 @@ fn print_summary(report: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_write_cut_off_mid_line_is_followed_by_nothing() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let (_rd, wr) = client.into_split();
+        let writer = Arc::new(tokio::sync::Mutex::new(wr));
+
+        // A line far larger than the socket buffers, which the peer does not
+        // read yet: its write is cut off part-way.
+        let big = vec![b'x'; 32 << 20];
+        let first = tokio::spawn({
+            let writer = writer.clone();
+            async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+                write_line(&writer, &big, deadline).await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // A second line already waiting for the writer when the first times out.
+        let second = tokio::spawn({
+            let writer = writer.clone();
+            async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                write_line(&writer, b"PONG :after\r\n", deadline).await
+            }
+        });
+        assert_eq!(first.await.unwrap(), Wrote::TimedOut);
+        assert_eq!(second.await.unwrap(), Wrote::Failed);
+
+        let mut got = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut peer, &mut got)
+            .await
+            .unwrap();
+        assert!(!got.is_empty() && got.len() < 32 << 20, "{}", got.len());
+        assert!(
+            got.iter().all(|b| *b == b'x'),
+            "a line followed the fragment"
+        );
+    }
+
+    #[tokio::test]
+    async fn waiting_for_a_busy_writer_ends_at_the_deadline_without_closing() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (_peer, _) = listener.accept().await.unwrap();
+        let (_rd, wr) = client.into_split();
+        let writer = tokio::sync::Mutex::new(wr);
+        let held = writer.lock().await;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+        assert_eq!(
+            write_line(&writer, b"PING x\r\n", deadline).await,
+            Wrote::TimedOut
+        );
+        drop(held);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        assert_eq!(
+            write_line(&writer, b"PING x\r\n", deadline).await,
+            Wrote::Done
+        );
+    }
 
     #[test]
     fn percentiles_use_nearest_rank() {
