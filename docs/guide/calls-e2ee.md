@@ -238,8 +238,12 @@ channel or quits leaves the call; one whose connection drops is shown as
 `conn=lost` and removed after `reconnect_grace_secs` unless it sends
 `CALL JOIN` again from a new connection, which resumes its place (keeping a
 moderator's mute). `CALL JOIN` from another device of the same user moves
-the call there; the old device gets `CALL LEFT <id> moved`. A user is in
-at most one channel call at a time.
+the call there; the old device gets `CALL LEFT <id> moved`. A seat taken
+over by a new connection (a resume or a move, here or on a linked server)
+gets a new `sid`: the others see `PARTICIPANT <id> <nick> LEAVE
+reason=moved,sid=<old>` before the `JOIN` with the new one, and drop their
+media connections and keys for the old seat. A user is in at most one
+channel call at a time.
 
 Errors are `FAIL CALL <code> <subcommand> …`: `INVALID_PARAMS`,
 `ACCOUNT_REQUIRED`, `NOT_ON_CHANNEL`, `NO_SUCH_CALL`, `CALL_NOT_ALLOWED`

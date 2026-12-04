@@ -534,6 +534,7 @@ export function callPanel(scope: Scope, calls: CallManager, chat: Chat): HTMLEle
         screens.delete(sid);
       }
     }
+    let at = 0;
     for (const tile of tiles.values()) {
       if (!tile.screen) continue;
       let view = screens.get(tile.sid);
@@ -550,7 +551,9 @@ export function callPanel(scope: Scope, calls: CallManager, chat: Chat): HTMLEle
       }
       view.label.textContent = tile.self ? t('call.screenYours') : t('call.screenOf', { nick: tile.nick });
       view.root.setAttribute('aria-label', view.label.textContent);
-      if (grid.firstChild !== view.root) grid.prepend(view.root);
+      // In a stable order, so videos are not moved on every update.
+      if (grid.children[at] !== view.root) grid.insertBefore(view.root, grid.children[at] ?? null);
+      at++;
     }
     grid.dataset.count = String(Math.min(tiles.size, 9));
     grid.classList.toggle('sharing', screens.size > 0);

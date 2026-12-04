@@ -22,9 +22,12 @@ import { CALL_TAG, MEDIA_TAG, REASON_TAG, type Frame, Reassembler, frameTags, ne
 import { type DeviceChoice, MediaError, SpeakingDetector, capture, stopStream } from './media';
 import { CallKeys, FrameCrypto, type WrappedKey, isWrappedKey, mediaE2eeSupported, newMediaKey, safetyCode, validPublicKey } from './e2ee';
 import { type IceConfig, type LinkCrypto, PeerLink, type PeerOptions, type PeerState, type SessionDescription } from './peer';
-import { type SfuEvents, SfuSession } from './sfu';
+import { SFU_KEYRING, type SfuEvents, SfuSession } from './sfu';
 
 export const CALLS_CAP = 'ferrix.chat/calls';
+
+/** Keys from participants not known yet, kept at most. */
+const MAX_PENDING_KEYS = 32;
 
 export type CallStatus = 'outgoing' | 'connecting' | 'connected' | 'reconnecting';
 export type Privacy = 'all' | 'accounts' | 'channels' | 'none';
@@ -177,6 +180,12 @@ export class CallManager {
   private readonly pendingKeys = new Map<string, { nick: string; key: WrappedKey }>();
   private rotateTimer: ReturnType<typeof setTimeout> | undefined;
   private safetySeq = 0;
+  /** 1:1 offers and answers, applied one after the other (each may first
+   * wait for its key). */
+  private directChain: Promise<void> = Promise.resolve();
+  /** Bumped whenever a call ends: async work of an ended call checks it
+   * before touching the state of the next. */
+  private epoch = 0;
 
   // Screen sharing.
   private screenTrack: MediaStreamTrack | null = null;
@@ -489,15 +498,7 @@ export class CallManager {
       const f = parseFlags(flags);
       const sid = f.sid ?? nick;
       if (event === 'LEAVE') {
-        this.peers.get(sid)?.close();
-        this.peers.delete(sid);
-        this.remoteStream(sid, null);
-        this.setTile(sid, () => undefined);
-        this.remoteStreams.delete(sid);
-        this.remoteScreenIds.delete(sid);
-        this.pendingKeys.delete(sid);
-        this.frameCrypto?.drop(sid);
-        if (this.pubkeys.delete(sid)) {
+        if (this.dropParticipant(sid)) {
           // Whoever left must not follow the rest of the call.
           if (call.mode === 'sfu' && call.e2ee) this.rotateMediaKey();
           void this.updateSafety();
@@ -529,6 +530,19 @@ export class CallManager {
 
   private selfSid = '';
 
+  /** Forget a participant of the channel call; `true` if it had a key. */
+  private dropParticipant(sid: string): boolean {
+    this.peers.get(sid)?.close();
+    this.peers.delete(sid);
+    this.remoteStream(sid, null);
+    this.setTile(sid, () => undefined);
+    this.remoteStreams.delete(sid);
+    this.remoteScreenIds.delete(sid);
+    this.pendingKeys.delete(sid);
+    this.frameCrypto?.drop(sid);
+    return this.pubkeys.delete(sid);
+  }
+
   // ----- actions: 1:1 --------------------------------------------------------
 
   /** Use the stream a preview already opened (so the browser does not ask
@@ -550,17 +564,21 @@ export class CallManager {
     const id = newCallId();
     this.clearEnded();
     this.call.value = { kind: 'direct', id, peer: nick, mode: 'p2p', status: 'outgoing', video, since: 0, e2ee: false };
-    if (!(await this.openMedia(true, video))) {
+    const epoch = this.epoch;
+    const opened = await this.openMedia(true, video);
+    if (epoch !== this.epoch) return; // cancelled meanwhile
+    if (!opened) {
       this.finish('media', false);
       return;
     }
     const secure = await this.prepareE2ee(id, true);
+    if (epoch !== this.epoch) return;
     if (secure === null) {
       this.finish('e2ee', false);
       return;
     }
     const ice = await this.fetchIce();
-    if (this.call.peek()?.id !== id) return; // cancelled meanwhile
+    if (epoch !== this.epoch) return;
     this.setSelfTile();
     this.setTile(nick, () => ({ sid: nick, nick, self: false, audio: true, video, muted: false, conn: 'ok', speaking: false, stream: null, screen: null }));
     let first = true;
@@ -591,21 +609,24 @@ export class CallManager {
     if (this.call.peek() || !offer) return;
     this.clearEnded();
     this.call.value = { kind: 'direct', id, peer: ring.from, mode: 'p2p', status: 'connecting', video: ring.video, since: 0, e2ee: false };
+    const epoch = this.epoch;
     // Without media we still connect (and can listen); the user may retry.
     await this.openMedia(true, video);
+    if (epoch !== this.epoch) return;
     const { key: offerKey, ...description } = offer as SessionDescription & { key?: unknown };
     // Encrypt when the caller does (and we can); the server may insist.
     const secure = validPublicKey(offerKey) || this.e2eePolicy() === 'required' ? await this.prepareE2ee(id, true) : false;
+    if (epoch !== this.epoch) return;
     if (secure === null || (!validPublicKey(offerKey) && this.e2eePolicy() === 'required')) {
       if (secure !== null) this.problem.value = 'e2eePeerUnsupported';
       this.hangup('e2ee');
       return;
     }
     const ice = await this.fetchIce();
-    if (this.call.peek()?.id !== id) return;
+    if (epoch !== this.epoch) return;
     this.setSelfTile();
     this.setTile(ring.from, () => ({ sid: ring.from, nick: ring.from, self: false, audio: true, video: ring.video, muted: false, conn: 'ok', speaking: false, stream: null, screen: null }));
-    if (secure) await this.directKey(id, ring.from, offerKey);
+    if (secure && (!(await this.directKey(id, ring.from, offerKey)) || epoch !== this.epoch)) return;
     const peer = this.createPeer(
       id,
       ring.from,
@@ -647,11 +668,15 @@ export class CallManager {
     if (!this.groupAvailable() || this.call.peek()) return;
     this.clearEnded();
     this.call.value = { kind: 'group', id: '', peer: channel, mode: 'mesh', status: 'connecting', video, since: 0, e2ee: false };
-    if (!(await this.openMedia(true, video))) {
+    const epoch = this.epoch;
+    const opened = await this.openMedia(true, video);
+    if (epoch !== this.epoch) return; // cancelled meanwhile
+    if (!opened) {
       this.finish('media', false);
       return;
     }
     const secure = await this.prepareE2ee('', false);
+    if (epoch !== this.epoch) return;
     if (secure === null) {
       this.finish('e2ee', false);
       return;
@@ -668,9 +693,12 @@ export class CallManager {
     this.clearEnded();
     const known = [...this.channelCalls.peek().values()].find((c) => c.id === idOrChannel || this.client.fold(c.channel) === this.client.fold(idOrChannel));
     this.call.value = { kind: 'group', id: known?.id ?? '', peer: known?.channel ?? idOrChannel, mode: 'mesh', status: 'connecting', video, since: 0, e2ee: false };
+    const epoch = this.epoch;
     await this.openMedia(true, video);
+    if (epoch !== this.epoch) return; // cancelled meanwhile
     // Without keys we can still join calls that are not encrypted.
     await this.prepareE2ee('', false);
+    if (epoch !== this.epoch) return;
     this.client.send('CALL', ['JOIN', idOrChannel, video ? 'video' : 'audio', ...this.keyOption()]);
   }
 
@@ -696,6 +724,12 @@ export class CallManager {
     if (info.self.muted) this.mutedByModerator(true, false);
     const local = this.local.peek();
     this.setSelfTile();
+    // Whoever left while we were away (a resume) is gone.
+    const present = new Set(info.participants.map((p) => p.sid));
+    let dropped = false;
+    for (const sid of new Set([...this.tiles.peek().keys(), ...this.pubkeys.keys(), ...this.peers.keys()])) {
+      if (!this.tiles.peek().get(sid)?.self && sid !== this.selfSid && !present.has(sid)) dropped = this.dropParticipant(sid) || dropped;
+    }
     for (const p of info.participants) {
       const { key, screen, ...rest } = p;
       this.setTile(p.sid, (t) => ({ ...rest, self: false, speaking: t?.speaking ?? false, stream: t?.stream ?? null, screen: screen ? (t?.screen ?? null) : null }));
@@ -704,7 +738,10 @@ export class CallManager {
     void this.updateSafety();
     this.ice = { config: info.ice, until: Date.now() + 5 * 60 * 1000 };
     if (info.mode === 'sfu' && info.sfu) {
-      if (resumed && !sidChanged) return;
+      if (resumed && !sidChanged) {
+        if (dropped && e2ee) this.rotateMediaKey();
+        return;
+      }
       this.sfu?.disconnect();
       const sfu = this.deps.sfu({
         onStream: (sid, stream) => this.remoteStream(sid, stream),
@@ -732,20 +769,34 @@ export class CallManager {
         await sfu.connect(info.sfu.url, info.sfu.token, local.stream, { ...(info.ice.maxBitrateKbps ? { maxBitrateKbps: info.ice.maxBitrateKbps } : {}), e2ee });
         if (this.screenTrack && this.sfu === sfu) await sfu.setScreen(this.screenTrack);
       } catch {
+        if (this.sfu !== sfu) return; // left (or reconnected) meanwhile
         this.problem.value = e2ee && !this.deps.e2eeSupported() ? 'e2eeUnsupported' : 'sfuUnavailable';
         this.hangup('error');
       }
       return;
     }
-    if (e2ee && !(await this.frameCryptoReady())) {
+    const epoch = this.epoch;
+    const ready = !e2ee || !!(await this.frameCryptoReady());
+    if (epoch !== this.epoch) return;
+    if (!ready) {
       this.problem.value = 'e2eeUnsupported';
       this.hangup('e2ee');
       return;
     }
     // Mesh: the newcomer offers to everyone already there.
-    if (resumed) {
+    if (resumed && !sidChanged) {
       for (const peer of this.peers.values()) peer.restart();
       return;
+    }
+    if (resumed) {
+      // Back on a new connection: the others dropped our old seat (and
+      // their connections to it), so we connect afresh, as a newcomer.
+      for (const [sid, peer] of this.peers) {
+        peer.close();
+        this.frameCrypto?.drop(sid);
+        this.remoteStreams.delete(sid);
+      }
+      this.peers.clear();
     }
     for (const p of info.participants) {
       const peer = this.meshPeer(p.sid, p.nick, false);
@@ -815,15 +866,19 @@ export class CallManager {
    * browser lacks.
    */
   private async prepareE2ee(id: string, frames: boolean): Promise<boolean | null> {
+    const epoch = this.epoch;
     let ready = false;
     if (this.e2eeAvailable()) {
       try {
-        this.keys ??= await CallKeys.create(id);
+        const keys = this.keys ?? (await CallKeys.create(id));
+        if (epoch !== this.epoch) return false; // the call ended meanwhile
+        this.keys = keys;
         ready = !frames || !!(await this.frameCryptoReady());
       } catch {
         ready = false;
       }
     }
+    if (epoch !== this.epoch) return false;
     if (ready) return true;
     this.keys = null;
     if (this.e2eePolicy() === 'required') {
@@ -834,8 +889,16 @@ export class CallManager {
   }
 
   private async frameCryptoReady(): Promise<FrameCrypto | null> {
-    this.frameCrypto ??= await this.deps.frameCrypto().catch(() => null);
-    return this.frameCrypto;
+    if (this.frameCrypto) return this.frameCrypto;
+    const epoch = this.epoch;
+    const made = await this.deps.frameCrypto().catch(() => null);
+    if (epoch !== this.epoch || (this.frameCrypto && this.frameCrypto !== made)) {
+      // The call ended meanwhile (or another caller was faster).
+      made?.close();
+      return epoch === this.epoch ? this.frameCrypto : null;
+    }
+    this.frameCrypto = made;
+    return made;
   }
 
   /** `key=<our public key>` for `CALL START`/`JOIN`, if we have keys. */
@@ -868,12 +931,18 @@ export class CallManager {
     }
   }
 
-  /** A 1:1 offer or answer: learn the other side's key, then apply it. */
-  private async directDescription(id: string, kind: 'offer' | 'answer', payload: unknown): Promise<void> {
-    const { key, ...description } = (payload ?? {}) as SessionDescription & { key?: unknown };
-    const call = this.call.peek();
-    if (call && this.frameCrypto && !(await this.directKey(id, call.peer, key))) return;
-    await this.peers.get(id)?.handle(kind, description);
+  /** A 1:1 offer or answer: learn the other side's key, then apply it
+   * (in the order they arrived). */
+  private directDescription(id: string, kind: 'offer' | 'answer', payload: unknown): Promise<void> {
+    const run = this.directChain.then(async () => {
+      const { key, ...description } = (payload ?? {}) as SessionDescription & { key?: unknown };
+      const call = this.call.peek();
+      if (call?.id !== id) return;
+      if (this.frameCrypto && !(await this.directKey(id, call.peer, key))) return;
+      await this.peers.get(id)?.handle(kind, description);
+    });
+    this.directChain = run.catch((err) => console.warn('call signalling failed', err));
+    return this.directChain;
   }
 
   /** The other side of 1:1 call `id` announced `key` (or none); `false`
@@ -941,7 +1010,7 @@ export class CallManager {
    * (once the others have it). */
   private rotateMediaKey(): void {
     if (!this.mediaKey) return;
-    const media = { raw: newMediaKey(), idx: (this.mediaKey.idx + 1) % 256 };
+    const media = { raw: newMediaKey(), idx: (this.mediaKey.idx + 1) % SFU_KEYRING };
     this.mediaKey = media;
     for (const tile of this.tiles.peek().values()) if (!tile.self) void this.sendMediaKey(tile.sid, tile.nick);
     clearTimeout(this.rotateTimer);
@@ -956,8 +1025,10 @@ export class CallManager {
     const tile = this.tiles.peek().get(payload.from);
     const pub = this.pubkeys.get(payload.from);
     if (!tile || !pub) {
-      // Their PARTICIPANT line has not arrived yet.
-      this.pendingKeys.set(payload.from, { nick: from, key: payload });
+      // Their PARTICIPANT line has not arrived yet (keep a few, not a flood).
+      if (this.pendingKeys.size < MAX_PENDING_KEYS || this.pendingKeys.has(payload.from)) {
+        this.pendingKeys.set(payload.from, { nick: from, key: payload });
+      }
       return;
     }
     if (tile.self || this.client.fold(tile.nick) !== this.client.fold(from)) return;
@@ -1343,6 +1414,8 @@ export class CallManager {
     this.mediaKey = null;
     clearTimeout(this.rotateTimer);
     this.safetySeq++;
+    this.epoch++;
+    this.directChain = Promise.resolve();
     batch(() => {
       this.call.value = null;
       this.tiles.value = new Map();

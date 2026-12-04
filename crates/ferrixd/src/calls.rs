@@ -409,7 +409,8 @@ pub enum Adopted {
 /// What a remote participant record did.
 #[derive(Debug, Clone)]
 pub enum Upserted {
-    /// A new participant; a local device of the same identity it displaced.
+    /// A new participant; the seat of the same identity it displaced (a
+    /// local device, or one on yet another server).
     Joined(Option<Participant>),
     /// An update of a known one (its previous state).
     Updated(Participant),
@@ -438,6 +439,9 @@ pub struct Joined {
     pub replaced: Option<Binding>,
     /// Whether the identity was already a participant (a resume or a move).
     pub resumed: bool,
+    /// The seat this join took over under another `sid` (a move from
+    /// another device or server): the others are told it left.
+    pub previous: Option<Participant>,
 }
 
 /// Incoming-call policy a user chose (`CALL PRIVACY`).
@@ -820,6 +824,7 @@ impl Calls {
         }
         // The identity takes part through another server: this join moves
         // it here (that server drops its participant when it hears of it).
+        let mut previous = None;
         if let Some(idx) = call
             .participants
             .iter()
@@ -827,6 +832,7 @@ impl Calls {
         {
             let old = call.participants.remove(idx);
             participant.muted |= old.muted;
+            previous = Some(old);
         }
         if let Some(existing) = call
             .participants
@@ -845,8 +851,9 @@ impl Calls {
             if replaced.is_none() {
                 participant.joined_ms = existing.joined_ms;
             }
-            *existing = participant.clone();
+            let before = std::mem::replace(existing, participant.clone());
             return Ok(Joined {
+                previous: (before.sid != participant.sid).then_some(before),
                 participant,
                 replaced,
                 resumed: true,
@@ -861,6 +868,7 @@ impl Calls {
             participant,
             replaced: None,
             resumed: false,
+            previous,
         })
     }
 
@@ -940,10 +948,7 @@ impl Calls {
             if (other.joined_ms, &other.uid) > (p.joined_ms, &p.uid) {
                 return Some(Upserted::Ignored);
             }
-            let gone = call.participants.remove(idx);
-            if !gone.remote {
-                displaced = Some(gone);
-            }
+            displaced = Some(call.participants.remove(idx));
         }
         call.participants.push(p);
         Some(Upserted::Joined(displaced))
@@ -1512,19 +1517,33 @@ pub fn on_link_participant(
     match server.calls.upsert_remote(id, p.clone()) {
         None | Some(Upserted::Ignored) => return,
         Some(Upserted::Joined(displaced)) => {
-            if let Some(local) = displaced {
+            if let Some(old) = displaced {
                 // The identity moved to a device on another server.
-                announce_participant(server, &call, &local, "LEAVE", "moved");
-                to_binding(
-                    server,
-                    local.at,
-                    &call_line(server, &["LEFT", id, "moved"], None),
-                );
+                announce_participant(server, &call, &old, "LEAVE", "moved");
+                if !old.remote {
+                    to_binding(
+                        server,
+                        old.at,
+                        &call_line(server, &["LEFT", id, "moved"], None),
+                    );
+                    if call.mode == GroupMode::Sfu {
+                        sfu_request(
+                            server,
+                            "RemoveParticipant",
+                            &call.room,
+                            json!({ "room": call.room, "identity": old.sid }),
+                        );
+                    }
+                }
             }
             announce_participant(server, &call, &p, "JOIN", "");
         }
         Some(Upserted::Updated(before)) => {
-            if before.flags() != p.flags() || before.nick != p.nick {
+            if before.sid != p.sid {
+                // Another connection of the same user took the seat.
+                announce_participant(server, &call, &before, "LEAVE", "moved");
+                announce_participant(server, &call, &p, "JOIN", "");
+            } else if before.flags() != p.flags() || before.nick != p.nick {
                 announce_participant(server, &call, &p, "UPDATE", "");
             }
         }
@@ -2283,6 +2302,16 @@ mod tests {
         let moved = calls.join_group(&id, participant("a:alice", 3)).unwrap();
         assert!(moved.resumed);
         assert_eq!(moved.replaced, Some(Binding { user: 1, conn: 1 }));
+        // … and the others hear the old seat leave.
+        assert_eq!(moved.previous.map(|p| p.sid).as_deref(), Some("a:alice~1"));
+        assert!(
+            calls
+                .join_group(&id, participant("a:alice", 3))
+                .unwrap()
+                .previous
+                .is_none(),
+            "a resume keeps the seat"
+        );
         assert!(moved.participant.muted && !moved.participant.audio);
         calls.join_group(&id, participant("a:bob", 2)).unwrap();
         assert_eq!(
@@ -2516,6 +2545,7 @@ mod tests {
         // A local join takes the place back.
         let back = calls.join_group(&call.id, participant("a:bob", 5)).unwrap();
         assert!(!back.resumed);
+        assert!(back.previous.is_some_and(|p| p.remote));
         assert_eq!(calls.group(&call.id).unwrap().participants.len(), 1);
     }
 }

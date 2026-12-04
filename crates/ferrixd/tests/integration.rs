@@ -3915,6 +3915,8 @@ async fn channel_call_survives_a_short_disconnect() {
     bob.expect("366").await;
     bob.send(&format!("CALL JOIN {id}")).await;
     bob.expect("CALL JOINED").await;
+    // The seat of the lost connection goes (its `sid` with it).
+    alice.expect("bob LEAVE reason=moved,sid=bob~").await;
     alice
         .expect("bob JOIN audio=on,video=off,muted=no,conn=ok")
         .await;

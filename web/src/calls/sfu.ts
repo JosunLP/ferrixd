@@ -28,6 +28,9 @@ export interface SfuOptions {
   e2ee?: boolean;
 }
 
+/** Key slots per participant: key indexes wrap around at this. */
+export const SFU_KEYRING = 16;
+
 interface KeySetter {
   set(key: CryptoKey, identity: string, index: number): void;
 }
@@ -41,6 +44,8 @@ export class SfuSession {
   private maxBitrateKbps: number | undefined;
   /** Keys that arrived before the key provider existed. */
   private pendingKeys: [string, Uint8Array<ArrayBuffer>, number][] = [];
+  /** Disconnected (possibly while still connecting). */
+  private closed = false;
 
   constructor(private readonly events: SfuEvents) {}
 
@@ -55,11 +60,15 @@ export class SfuSession {
           this.onSetEncryptionKey(key, identity, index);
         }
       }
-      const keyProvider = new Keys({ sharedKey: false, ratchetWindowSize: 0, failureTolerance: -1, keyringSize: 16, keySize: 256 });
+      const keyProvider = new Keys({ sharedKey: false, ratchetWindowSize: 0, failureTolerance: -1, keyringSize: SFU_KEYRING, keySize: 256 });
       const { default: E2eeWorker } = await import('livekit-client/e2ee-worker?worker');
       encryption = { keyProvider, worker: new E2eeWorker() };
       this.keys = keyProvider;
       for (const [identity, raw, index] of this.pendingKeys.splice(0)) await this.setKey(identity, raw, index);
+    }
+    if (this.closed) {
+      encryption?.worker.terminate();
+      throw new Error('disconnected');
     }
     const room = new lk.Room({ adaptiveStream: true, dynacast: true, ...(encryption ? { encryption } : {}) });
     this.room = room;
@@ -82,6 +91,12 @@ export class SfuSession {
       .on(lk.RoomEvent.Disconnected, () => this.events.onState('disconnected'));
     if (encryption) await (room as unknown as { setE2EEEnabled(on: boolean): Promise<void> }).setE2EEEnabled(true);
     await room.connect(url, token);
+    if (this.closed) {
+      // Hung up while connecting: do not stay in the room.
+      room.removeAllListeners();
+      void room.disconnect();
+      throw new Error('disconnected');
+    }
     this.events.onState('connected');
     for (const track of local?.getTracks() ?? []) await this.publish(track, track.kind === 'video' ? 'camera' : 'microphone');
   }
@@ -181,6 +196,9 @@ export class SfuSession {
   }
 
   disconnect(): void {
+    this.closed = true;
+    // Its late events (`Disconnected` above all) are no news to anyone.
+    this.room?.removeAllListeners();
     void this.room?.disconnect();
     this.room = null;
     this.keys = null;

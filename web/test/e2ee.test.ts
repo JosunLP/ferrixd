@@ -241,3 +241,61 @@ describe('screen sharing', () => {
     expect(calls.screenAvailable()).toBe(false);
   });
 });
+
+describe('call lifecycle', () => {
+  it('does not start a call the user cancelled while it was being prepared', async () => {
+    let release: (s: MediaStream) => void = () => undefined;
+    const me = fakeCalls('me', { e2eeSupported: () => true, capture: () => new Promise((resolve) => (release = resolve)) });
+    const starting = me.calls.startGroup('#c', false);
+    me.calls.hangup();
+    release(fakeStream(true, false));
+    await starting;
+    expect(me.sent.some((l) => l.startsWith('CALL START'))).toBe(false);
+    expect(me.calls.call.peek()).toBeNull();
+  });
+
+  it('forgets participants that left while it was away', async () => {
+    const me = fakeCalls('me', { e2eeSupported: () => true });
+    await me.calls.joinGroup('g1', false);
+    const info = (participants: { nick: string; sid: string }[]) =>
+      `:srv CALL JOINED g1 #c :${JSON.stringify({
+        channel: '#c',
+        media: 'audio',
+        mode: 'mesh',
+        self: { nick: 'me', sid: 'me~1', audio: true, video: false, muted: false, conn: 'ok' },
+        participants: participants.map((p) => ({ ...p, audio: true, video: false, muted: false, conn: 'ok' })),
+        ice: { iceServers: [] },
+      })}`;
+    me.feed(info([{ nick: 'alice', sid: 'alice~2' }, { nick: 'bob', sid: 'bob~3' }]));
+    expect([...me.calls.tiles.peek().keys()].sort()).toEqual(['alice~2', 'bob~3', 'me~1']);
+    // Reconnected: bob left meanwhile.
+    me.feed(':srv 001 me :Welcome', info([{ nick: 'alice', sid: 'alice~2' }]));
+    await vi.waitFor(() => expect([...me.calls.tiles.peek().keys()].sort()).toEqual(['alice~2', 'me~1']));
+    expect(me.peers.filter((p) => p.closed)).toHaveLength(1);
+  });
+
+  it('connects afresh when it comes back on a new connection', async () => {
+    const me = fakeCalls('me');
+    await me.calls.joinGroup('g1', false);
+    const joined = (self: string) =>
+      `:srv CALL JOINED g1 #c :${JSON.stringify({
+        channel: '#c',
+        media: 'audio',
+        mode: 'mesh',
+        self: { nick: 'me', sid: self, audio: true, video: false, muted: false, conn: 'ok' },
+        participants: [{ nick: 'alice', sid: 'alice~2', audio: true, video: false, muted: false, conn: 'ok' }],
+        ice: { iceServers: [] },
+      })}`;
+    me.feed(joined('me~1'));
+    expect(me.peers).toHaveLength(1);
+    me.calls.call.value = { ...me.calls.call.peek()!, status: 'connected' };
+    // Same connection: an ICE restart is enough.
+    me.feed(joined('me~1'));
+    expect(me.peers).toHaveLength(1);
+    // A new connection (new sid): alice dropped our old seat, so we offer anew.
+    me.feed(':srv 001 me :Welcome', joined('me~9'));
+    await vi.waitFor(() => expect(me.peers).toHaveLength(2));
+    expect(me.peers[0]!.closed).toBe(true);
+    expect(me.peers[1]!.started).toBe(true);
+  });
+});

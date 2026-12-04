@@ -798,18 +798,13 @@ impl Session {
     fn join_group_call(&mut self, id: &str, video: bool, pubkey: Option<String>) {
         let key = self.call_key();
         let me = self.call_binding();
-        // One channel call at a time: joining another leaves the previous.
-        for other in self.server.calls.groups_of_user(self.entry.id) {
-            if other != id {
-                crate::calls::remove_participant(&self.server, &other, &key, "left");
-            }
-        }
         let Some(call) = self.server.calls.group(id) else {
             self.call_error("NO_SUCH_CALL", &["JOIN", id], "No such call");
             return;
         };
         // In an end-to-end encrypted call everyone needs a key to agree on
-        // media keys; a client that cannot encrypt stays out.
+        // media keys; a client that cannot encrypt stays out (and stays in
+        // the call it is in).
         if call.e2ee && pubkey.is_none() {
             self.call_error(
                 "E2EE_REQUIRED",
@@ -817,6 +812,12 @@ impl Session {
                 "This call is end-to-end encrypted; join with key=",
             );
             return;
+        }
+        // One channel call at a time: joining another leaves the previous.
+        for other in self.server.calls.groups_of_user(self.entry.id) {
+            if other != id {
+                crate::calls::remove_participant(&self.server, &other, &key, "left");
+            }
         }
         // A moderated channel: those who may not speak listen.
         let may_speak = self.server.find_channel(&call.channel).is_some_and(|c| {
@@ -865,12 +866,16 @@ impl Session {
                 old,
                 &crate::calls::call_line(&self.server, &["LEFT", id, "moved"], None),
             );
-            if call.mode == GroupMode::Sfu {
+        }
+        if let Some(previous) = &joined.previous {
+            // The others drop the seat this device took over.
+            crate::calls::announce_participant(&self.server, &call, previous, "LEAVE", "moved");
+            if call.mode == GroupMode::Sfu && !previous.remote {
                 crate::calls::sfu_request(
                     &self.server,
                     "RemoveParticipant",
                     &call.room,
-                    serde_json::json!({ "room": call.room, "identity": format!("{}~{}{}", joined.participant.nick, self.server.info.sid.to_ascii_lowercase(), old.conn) }),
+                    serde_json::json!({ "room": call.room, "identity": previous.sid }),
                 );
             }
         }

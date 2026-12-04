@@ -116,28 +116,40 @@ scope.onrtctransform = (event) => {
   pipe(readable, writable, options);
 };
 
-scope.onmessage = (event: MessageEvent) => {
-  const msg = event.data as { type: string; link: string; send?: ArrayBuffer; recv?: ArrayBuffer; readable?: ReadableStream; writable?: WritableStream; dir?: string };
+/** Control messages, applied strictly in order (importing keys is async:
+ * a later `plain` or `drop` must not be undone by an earlier `keys`). */
+let queue: Promise<void> = Promise.resolve();
+
+async function control(msg: { type: string; link: string; send?: ArrayBuffer; recv?: ArrayBuffer }): Promise<void> {
   switch (msg.type) {
-    case 'stream':
-      if (msg.readable && msg.writable) pipe(msg.readable, msg.writable, { link: msg.link, dir: msg.dir });
-      break;
     case 'keys': {
-      const { send, recv } = msg;
-      if (!send || !recv) break;
-      void Promise.all([aes(send), aes(recv)]).then(([s, r]) => {
-        const l = link(msg.link);
-        l.plain = false;
-        l.send = s;
-        l.recv = r;
-      });
-      break;
+      if (!msg.send || !msg.recv) return;
+      const [send, recv] = await Promise.all([aes(msg.send), aes(msg.recv)]);
+      const l = link(msg.link);
+      l.plain = false;
+      l.send = send;
+      l.recv = recv;
+      return;
     }
-    case 'plain':
-      link(msg.link).plain = true;
-      break;
+    case 'plain': {
+      const l = link(msg.link);
+      l.plain = true;
+      delete l.send;
+      delete l.recv;
+      return;
+    }
     case 'drop':
       links.delete(msg.link);
-      break;
+      return;
   }
+}
+
+scope.onmessage = (event: MessageEvent) => {
+  const msg = event.data as { type: string; link: string; send?: ArrayBuffer; recv?: ArrayBuffer; readable?: ReadableStream; writable?: WritableStream; dir?: string };
+  if (typeof msg?.link !== 'string') return;
+  if (msg.type === 'stream') {
+    if (msg.readable && msg.writable) pipe(msg.readable, msg.writable, { link: msg.link, dir: msg.dir });
+    return;
+  }
+  queue = queue.then(() => control(msg)).catch(() => undefined);
 };
