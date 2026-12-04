@@ -280,6 +280,17 @@ struct Replay {
     lines: u64,
     expected_lines: u64,
     failed: u64,
+    /// Replay attempts begun (each ends in `millis` or `failed`).
+    started: u64,
+    /// The report is being assembled: an attempt still running then has
+    /// already been counted as failed, and records nothing more.
+    closed: bool,
+}
+
+impl Replay {
+    fn finished(&self) -> u64 {
+        self.millis.len() as u64 + self.failed
+    }
 }
 
 #[derive(Debug)]
@@ -539,7 +550,12 @@ pub async fn run(args: &[String]) -> i32 {
             >= shared.normal.expected.load(Ordering::SeqCst);
         let slow_done = shared.slow.received.load(Ordering::SeqCst)
             >= shared.slow.expected.load(Ordering::SeqCst);
-        if normal_done && slow_done {
+        // Replays still running are waited for too (within the budget).
+        let replays_done = {
+            let replay = shared.replay.lock().unwrap_or_else(|e| e.into_inner());
+            replay.finished() >= replay.started
+        };
+        if normal_done && slow_done && replays_done {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -547,6 +563,15 @@ pub async fn run(args: &[String]) -> i32 {
     shared.stopping.store(true, Ordering::SeqCst);
     for task in tasks {
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+    {
+        // A replay still unfinished now failed: it must not vanish from
+        // the report (a detached task records nothing after this).
+        let mut replay = shared.replay.lock().unwrap_or_else(|e| e.into_inner());
+        let unfinished = replay.started.saturating_sub(replay.finished());
+        replay.failed += unfinished;
+        replay.expected_lines += unfinished * params.replay_limit.min(params.prefill) as u64;
+        replay.closed = true;
     }
 
     let report = report(&params, &shared, setup_failed, measured, resources);
@@ -750,6 +775,11 @@ async fn churn(
     }
     let started = Instant::now();
     let expected_lines = params.replay_limit.min(params.prefill) as u64;
+    shared
+        .replay
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .started += 1;
     let outcome = async {
         let (mut reader, mut wr) =
             join(&params, &shared, id, &format!("r{}x{id}", shared.run), true).await?;
@@ -791,6 +821,9 @@ async fn churn(
         Ok((lines, reader, wr)) => {
             {
                 let mut replay = shared.replay.lock().unwrap_or_else(|e| e.into_inner());
+                if replay.closed {
+                    return;
+                }
                 replay.millis.push(millis);
                 replay.lines += lines;
                 replay.expected_lines += expected_lines;
@@ -799,6 +832,9 @@ async fn churn(
         }
         Err(_) => {
             let mut replay = shared.replay.lock().unwrap_or_else(|e| e.into_inner());
+            if replay.closed {
+                return;
+            }
             replay.failed += 1;
             replay.expected_lines += expected_lines;
         }
@@ -944,14 +980,18 @@ async fn send_loop(
             .expected
             .fetch_add(expected_normal, Ordering::SeqCst);
         shared.slow.expected.fetch_add(slow, Ordering::SeqCst);
-        if writer
-            .lock()
-            .await
-            .write_all(line.as_bytes())
-            .await
-            .is_err()
-        {
-            break;
+        // The write ends at the deadline too: a server that stops reading
+        // fills the socket buffer, and the run must still report.
+        let write = async { writer.lock().await.write_all(line.as_bytes()).await };
+        match tokio::time::timeout_at(deadline, write).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => break,
+            Err(_) => {
+                // Cut off mid-line, perhaps: the connection cannot carry
+                // another line, so close it.
+                let _ = writer.lock().await.shutdown().await;
+                break;
+            }
         }
         seq += 1;
     }

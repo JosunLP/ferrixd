@@ -920,22 +920,23 @@ impl Session {
         };
         // Check what the join will need before anything changes: a refusal
         // here leaves the user's current seat (and other call) untouched.
-        if call.mode == GroupMode::Mesh {
-            let ice = self.server.calls.ice_servers(self.account().as_deref());
-            if ice["iceTransportPolicy"] == "relay"
-                && ice["iceServers"].as_array().is_none_or(Vec::is_empty)
-            {
-                tracing::error!(
-                    event = "calls.relay_unavailable",
-                    "[calls] relay_only is on but no TURN credential could be minted (is turn_secret_env set?)"
-                );
-                self.call_error(
-                    "RELAY_UNAVAILABLE",
-                    &["JOIN", id],
-                    "No relay server is available for this call",
-                );
-                return;
-            }
+        // One ICE snapshot for the check and the reply: a `REHASH` in
+        // between cannot hand the client a relay policy without relays.
+        let ice = self.server.calls.ice_servers(self.account().as_deref());
+        if call.mode == GroupMode::Mesh
+            && ice["iceTransportPolicy"] == "relay"
+            && ice["iceServers"].as_array().is_none_or(Vec::is_empty)
+        {
+            tracing::error!(
+                event = "calls.relay_unavailable",
+                "[calls] relay_only is on but no TURN credential could be minted (is turn_secret_env set?)"
+            );
+            self.call_error(
+                "RELAY_UNAVAILABLE",
+                &["JOIN", id],
+                "No relay server is available for this call",
+            );
+            return;
         }
         // The SFU credentials as they are now: the token for the seat is
         // minted from these after the join, so a `REHASH` in between cannot
@@ -982,7 +983,7 @@ impl Session {
                 .filter(|q| q.key != p.key)
                 .map(Participant::to_json)
                 .collect::<Vec<_>>(),
-            "ice": self.server.calls.ice_servers(self.account().as_deref()),
+            "ice": ice,
         });
         if let Some(minter) = &minter {
             let (url, token) = minter.join(&call.room, &p.sid, &p.nick, !p.muted);
@@ -1346,7 +1347,7 @@ impl Session {
             // Its own server removes it; every server records a ban.
             crate::calls::publish_moderation(
                 &self.server,
-                &call.id,
+                &call,
                 &self.server.local_uid(self.entry.id),
                 sub,
                 &target.uid,
@@ -1355,11 +1356,11 @@ impl Session {
                 reason,
             );
         } else {
-            crate::calls::apply_kick(&self.server, &call, &target, &me, reason);
+            crate::calls::apply_kick(&self.server, &call, &target, &me, reason, ban);
             if ban {
                 crate::calls::publish_moderation(
                     &self.server,
-                    &call.id,
+                    &call,
                     &self.server.local_uid(self.entry.id),
                     "BAN",
                     "*",
@@ -1414,7 +1415,7 @@ impl Session {
         };
         crate::calls::publish_moderation(
             &self.server,
-            &call.id,
+            &call,
             &self.server.local_uid(self.entry.id),
             "UNBAN",
             "*",
@@ -1439,7 +1440,7 @@ impl Session {
         if target.remote {
             crate::calls::publish_moderation(
                 &self.server,
-                &call.id,
+                &call,
                 &self.server.local_uid(self.entry.id),
                 sub,
                 &target.uid,

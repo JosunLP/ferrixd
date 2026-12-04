@@ -150,6 +150,10 @@ through an overlap of two pins. Every new feature is **off by default**.
   a source, msgid and time) still fits the next native link, and a line
   over the limit is dropped (and logged) on send instead of breaking the
   receiving link.
+- A link's burst no longer competes for the bounded send queue: on a large
+  network the end of a burst (later users, channels, call ban decisions,
+  the end-of-burst marker) could be dropped silently. The burst is now
+  written whole before anything queued for the new peer.
 
 ## [1.4.1] — 2026-12-03
 

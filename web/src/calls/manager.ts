@@ -1452,8 +1452,9 @@ export class CallManager {
       return;
     }
     if (stale()) return abandon();
-    // The user (or a moderator) may have muted or unmuted meanwhile.
-    track.enabled = wanted();
+    // The user (or a moderator) may have muted or unmuted meanwhile — on
+    // this track, which is in the stream already: keep a mute, never undo it.
+    track.enabled &&= wanted();
     this.local.value = { ...this.local.peek(), [kind]: kind === 'audio' ? track.enabled : true };
   }
 

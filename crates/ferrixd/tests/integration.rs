@@ -5287,6 +5287,7 @@ fn markers_in(text: &str) -> (std::collections::BTreeSet<String>, usize) {
 async fn visible_to(
     viewer: &mut Conn,
     me: &str,
+    account: &str,
 ) -> (
     std::collections::BTreeSet<String>,
     std::collections::BTreeSet<String>,
@@ -5315,7 +5316,25 @@ async fn visible_to(
             found.len(),
             "unexpected records replaying {target}: {reply}"
         );
-        replayed.push_str(&reply);
+        // …and every marker belongs to this target: one leaking from
+        // another target must not hide behind that target's own copy.
+        // (Conversations belong to accounts, not nicks.)
+        let pair =
+            |a: &str, b: &str| (account == a && target == b) || (account == b && target == a);
+        let belongs = |marker: &str| match target {
+            "#pub" => marker.starts_with("pub-"),
+            "#sec" => marker == "sec-msg",
+            _ => {
+                (marker == "dm-ab" && pair("alice", "bob"))
+                    || (marker == "dm-cd" && pair("carol", "dave"))
+            }
+        };
+        assert!(
+            found.iter().all(|m| belongs(m)),
+            "foreign markers replaying {target}: {found:?}"
+        );
+        // Pool the replays only: live lines read on the way are not part.
+        replayed.push_str(batch);
     }
     let (history, _) = markers_in(&replayed);
     viewer.send("SEARCH text=vis").await;
@@ -5336,7 +5355,18 @@ fn marker_set(list: &[&str]) -> std::collections::BTreeSet<String> {
 
 /// Assert that SEARCH and CHATHISTORY both show `viewer` exactly `expected`.
 async fn assert_visibility(case: &str, viewer: &mut Conn, me: &str, expected: &[&str]) {
-    let (history, search) = visible_to(viewer, me).await;
+    assert_visibility_as(case, viewer, me, me, expected).await;
+}
+
+/// [`assert_visibility`] for a viewer whose nick `me` is not its account.
+async fn assert_visibility_as(
+    case: &str,
+    viewer: &mut Conn,
+    me: &str,
+    account: &str,
+    expected: &[&str],
+) {
+    let (history, search) = visible_to(viewer, me, account).await;
     let expected = marker_set(expected);
     assert_eq!(history, expected, "{case}: CHATHISTORY");
     assert_eq!(search, expected, "{case}: SEARCH");
@@ -5437,7 +5467,14 @@ async fn search_and_chathistory_share_one_visibility_rule() {
     dave.send(&format!("AUTHENTICATE {}", plain_payload("bob", "pw-bob")))
         .await;
     dave.expect("903").await;
-    assert_visibility("dave after switching to bob", &mut dave, "dave", &["dm-ab"]).await;
+    assert_visibility_as(
+        "dave after switching to bob",
+        &mut dave,
+        "dave",
+        "bob",
+        &["dm-ab"],
+    )
+    .await;
 
     // The same rule after a restart, from the persisted history and index.
     let restarted = persistent_context(&db);

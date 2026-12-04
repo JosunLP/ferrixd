@@ -290,6 +290,11 @@ pub const MAX_BAN_BYTES: usize = 6 * 1024;
 /// `SCALLMOD` record, so no link line limits this.
 pub const MAX_BAN_BYTES_MERGED: usize = 16 * MAX_BAN_BYTES;
 
+/// The latest decision time (ms) a ban record may carry on the wire — far
+/// past any clock, and leaving room below `u64::MAX` for the later local
+/// decisions that must follow it ([`Bans::ban`]).
+pub const MAX_DECISION_AT: u64 = 1 << 53;
+
 /// The ban decisions of a channel call: per identity ([`party_key`]),
 /// whether it is banned and when that was decided. Unbans are kept as
 /// decisions too, so a ban one side of a netsplit lifted does not come back
@@ -333,7 +338,8 @@ impl Bans {
     /// recorded (and to replicate): `at`, or just after the decision it
     /// replaces, so a moderator's decision always overrides the one they
     /// saw. `None` — and nothing changes — when the identity is new and
-    /// the call's decisions are at their size limit ([`MAX_BAN_BYTES`]).
+    /// the call's decisions are at their size limit ([`MAX_BAN_BYTES`]), or
+    /// when no later time exists.
     pub fn ban(&mut self, key: &str, at: u64) -> Option<u64> {
         self.local(key, true, at)
     }
@@ -349,7 +355,9 @@ impl Bans {
 
     fn local(&mut self, key: &str, banned: bool, at: u64) -> Option<u64> {
         let at = match self.decisions.get(key) {
-            Some(&(_, prev)) => at.max(prev + 1),
+            // No successor of the stored time (only a corrupt record can
+            // get there): refuse rather than report a decision that lost.
+            Some(&(_, prev)) => at.max(prev.checked_add(1)?),
             None if self.bytes() + Self::cost(key) > MAX_BAN_BYTES => return None,
             None => at,
         };
@@ -1084,21 +1092,22 @@ impl Calls {
     /// Remove the participant with identity `key`; returns it and whether
     /// the call is now empty.
     pub fn leave_group(&self, id: &str, key: &str) -> Option<(Participant, bool)> {
-        self.leave_group_if(id, key, |_| true)
+        self.leave_group_if(id, key, |_, _| true)
     }
 
     /// Remove the participant with identity `key` only if `still` holds for
-    /// its current seat (checked under the call's lock): a seat that has
-    /// meanwhile moved to another device or server is left alone.
+    /// its current seat and the call's ban decisions (checked under the
+    /// call's lock): a seat that has meanwhile moved to another device or
+    /// server is left alone, as is one whose ban a newer unban lifted.
     pub fn leave_group_if(
         &self,
         id: &str,
         key: &str,
-        still: impl FnOnce(&Participant) -> bool,
+        still: impl FnOnce(&Participant, &Bans) -> bool,
     ) -> Option<(Participant, bool)> {
         let mut call = self.groups.get_mut(id)?;
         let idx = call.participants.iter().position(|p| p.key == key)?;
-        if !still(&call.participants[idx]) {
+        if !still(&call.participants[idx], &call.banned) {
             return None;
         }
         let gone = call.participants.remove(idx);
@@ -1551,7 +1560,7 @@ pub fn remove_participant(
     key: &str,
     reason: &str,
 ) -> Option<Participant> {
-    remove_participant_if(server, id, key, reason, |_| true)
+    remove_participant_if(server, id, key, reason, |_, _| true)
 }
 
 /// [`remove_participant`] only if `still` holds for the identity's current
@@ -1562,7 +1571,7 @@ pub fn remove_participant_if(
     id: &str,
     key: &str,
     reason: &str,
-    still: impl FnOnce(&Participant) -> bool,
+    still: impl FnOnce(&Participant, &Bans) -> bool,
 ) -> Option<Participant> {
     // A call's media mode and room never change: read them before the
     // seat goes, so its SFU cleanup is scheduled even if the call ends (a
@@ -1632,7 +1641,7 @@ fn enforce_capacity(server: &Server, id: &str) {
         .map(|p| (p.key.clone(), p.sid.clone()))
         .collect();
     for (key, sid) in over {
-        remove_participant_if(server, id, &key, "full", |p| p.sid == sid && !p.remote);
+        remove_participant_if(server, id, &key, "full", |p, _| p.sid == sid && !p.remote);
     }
 }
 
@@ -1697,7 +1706,7 @@ fn publish_leave(server: &Server, id: &str, p: &Participant, reason: &str) {
 #[allow(clippy::too_many_arguments)]
 pub fn publish_moderation(
     server: &Server,
-    call_id: &str,
+    call: &GroupCall,
     source_uid: &str,
     action: &str,
     target_uid: &str,
@@ -1705,12 +1714,14 @@ pub fn publish_moderation(
     at: u64,
     reason: &str,
 ) {
-    if is_local_call(server, call_id) {
+    // By the call's channel, not a lookup of the call: a ban of the last
+    // participant has already ended the call here.
+    if crate::casemap::is_local_channel(&call.channel) {
         return;
     }
     server.propagate_to_links(
         &crate::s2s::LinkMessage::CallModerate {
-            id: call_id.to_owned(),
+            id: call.id.clone(),
             source: source_uid.to_owned(),
             action: action.to_owned(),
             target: target_uid.to_owned(),
@@ -1855,7 +1866,7 @@ pub fn on_link_participant(
         };
         // Only that remote seat: the identity may have moved to a device
         // here since the lookup.
-        remove_participant_if(server, id, &p.key, reason, |q| {
+        remove_participant_if(server, id, &p.key, reason, |q, _| {
             q.remote && q.uid == p.uid && q.sid == p.sid
         });
         server.forward_to_links(peer_sid, raw);
@@ -1946,6 +1957,14 @@ pub fn on_link_moderate(
     let by = match server.remote_user_by_uid(source) {
         Some(by) => by.nick,
         None => {
+            // A burst's ban record: a participant here who stayed in the
+            // call across the split leaves if the ban (still) holds. The
+            // server enforces it; the moderator is not known here.
+            if action == "BAN"
+                && let Some(p) = call.participants.iter().find(|p| !p.remote && p.key == key)
+            {
+                apply_kick(server, &call, p, &server.info.name, "", true);
+            }
             server.forward_to_links(peer_sid, raw);
             return;
         }
@@ -1958,17 +1977,10 @@ pub fn on_link_moderate(
     if let Some(p) = local {
         match action {
             "MUTE" | "UNMUTE" => apply_mute(server, &call, &p, action == "MUTE", &by),
-            "KICK" => apply_kick(server, &call, &p, &by, reason),
+            "KICK" => apply_kick(server, &call, &p, &by, reason, false),
             // Only an effective ban removes the seat: an older ban that lost
             // to a newer unban leaves the participant in the call.
-            "BAN"
-                if server
-                    .calls
-                    .group(id)
-                    .is_some_and(|g| g.banned.contains(&p.key)) =>
-            {
-                apply_kick(server, &call, &p, &by, reason);
-            }
+            "BAN" => apply_kick(server, &call, &p, &by, reason, true),
             _ => {}
         }
     }
@@ -2059,7 +2071,7 @@ pub fn remote_user_gone(server: &Server, uid: &str, split: bool) {
             &id,
             &key,
             if split { "split" } else { "lost" },
-            |q| q.remote && q.uid == uid && q.sid == sid,
+            |q, _| q.remote && q.uid == uid && q.sid == sid,
         );
     }
 }
@@ -2131,24 +2143,34 @@ pub fn publish_sources(may_speak: bool, screen: bool) -> Vec<&'static str> {
     sources
 }
 
-/// Remove local participant `p`. A ban is recorded by the caller first
-/// (with the moderator's decision time); the seat leaves as `banned` when
-/// its identity is banned, else as `kicked`.
-pub fn apply_kick(server: &Server, call: &GroupCall, p: &Participant, by: &str, reason: &str) {
-    let ban = server
-        .calls
-        .group(&call.id)
-        .is_some_and(|g| g.banned.contains(&p.key));
-    to_binding(
-        server,
-        p.at,
-        &call_line(server, &["KICKED", &call.id, by], Some(reason)),
-    );
-    remove_participant(
+/// Remove local participant `p` (by any of its local devices). For a ban
+/// (`ban`, recorded by the caller first with the moderator's decision time)
+/// the seat leaves as `banned`, and only if the identity is still banned
+/// when it goes — checked under the call's lock, so a newer unban recorded
+/// meanwhile keeps the participant in the call. Otherwise it leaves as
+/// `kicked`.
+pub fn apply_kick(
+    server: &Server,
+    call: &GroupCall,
+    p: &Participant,
+    by: &str,
+    reason: &str,
+    ban: bool,
+) {
+    let notice = call_line(server, &["KICKED", &call.id, by], Some(reason));
+    remove_participant_if(
         server,
         &call.id,
         &p.key,
         if ban { "banned" } else { "kicked" },
+        |q, bans| {
+            let go = !q.remote && (!ban || bans.contains(&q.key));
+            if go {
+                // Before its `LEFT`, to the device that holds the seat now.
+                to_binding(server, q.at, &notice);
+            }
+            go
+        },
     );
 }
 
@@ -2561,7 +2583,7 @@ pub fn sweep(server: &Server) {
                 .is_some_and(|u| u.connections().iter().any(|c| c.id == p.at.conn));
             let seat = p.sid.clone();
             if user.is_some() && !member {
-                remove_participant_if(server, &id, &p.key, "parted", |q| q.sid == seat);
+                remove_participant_if(server, &id, &p.key, "parted", |q, _| q.sid == seat);
                 continue;
             }
             if alive {
@@ -2616,7 +2638,7 @@ pub fn sweep(server: &Server) {
                 Some(since) if now.saturating_sub(since) >= grace_ms => {
                     // The seat that was lost, if it is still lost: a rejoin
                     // on a new device has a new seat and is left alone.
-                    remove_participant_if(server, &id, &p.key, "lost", |q| {
+                    remove_participant_if(server, &id, &p.key, "lost", |q, _| {
                         q.sid == seat
                             && q.lost_since
                                 .is_some_and(|s| now.saturating_sub(s) >= grace_ms)
@@ -3194,6 +3216,12 @@ mod tests {
         assert!(!full.contains("a:newcomer"));
         full.apply("a:lifted", true, 0); // the older ban from across a split
         assert!(!full.contains("a:lifted"));
+        // A stored decision without a successor time refuses a local one
+        // instead of overflowing or reporting a decision that lost.
+        let mut last = Bans::default();
+        last.apply("a:erin", true, u64::MAX);
+        assert_eq!(last.unban("a:erin", 1), None);
+        assert!(last.contains("a:erin"));
     }
 
     #[test]

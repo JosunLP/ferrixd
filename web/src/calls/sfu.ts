@@ -49,6 +49,10 @@ export class SfuSession {
   private pendingKeys: [string, Uint8Array<ArrayBuffer>, number][] = [];
   /** Disconnected (possibly while still connecting). */
   private closed = false;
+  /** Joined the room and published the initial tracks. */
+  private connected = false;
+  /** Tracks set (or cleared) before that: applied once connected. */
+  private readonly deferred = new Map<'microphone' | 'camera' | 'screen', MediaStreamTrack | null>();
 
   constructor(private readonly events: SfuEvents) {}
 
@@ -119,6 +123,15 @@ export class SfuSession {
     for (const track of local?.getTracks() ?? []) {
       if (track.kind === 'audio' && options.microphone === false) continue;
       await this.publish(track, track.kind === 'video' ? 'camera' : 'microphone');
+    }
+    this.connected = true;
+    // What was asked for while connecting (a microphone after a moderator's
+    // unmute, a camera switched on): never lost, and never failing the join
+    // (a grant revoked again meanwhile refuses the microphone).
+    while (this.deferred.size && !this.closed) {
+      const [kind, track] = this.deferred.entries().next().value!;
+      this.deferred.delete(kind);
+      await this.put(kind, track).catch(() => undefined);
     }
   }
 
@@ -196,6 +209,11 @@ export class SfuSession {
   }
 
   private async put(kind: 'microphone' | 'camera' | 'screen', track: MediaStreamTrack | null): Promise<void> {
+    if (!this.connected) {
+      // Not in the room yet: `connect` applies the latest wish when it is.
+      if (!this.closed) this.deferred.set(kind, track);
+      return;
+    }
     const pub = this.publication(kind);
     if (!track) {
       if (pub?.track) await this.room?.localParticipant.unpublishTrack(pub.track, false);
@@ -229,6 +247,7 @@ export class SfuSession {
     this.room = null;
     this.keys = null;
     this.pendingKeys = [];
+    this.deferred.clear();
     this.streams.clear();
     this.screens.clear();
   }

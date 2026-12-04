@@ -946,7 +946,10 @@ impl LinkMessage {
                 action: s(2)?,
                 target: s(3)?,
                 key: s(4)?,
-                at: s(5)?.parse().ok()?,
+                at: s(5)?
+                    .parse()
+                    .ok()
+                    .filter(|at| *at <= crate::calls::MAX_DECISION_AT)?,
                 reason: s(6).unwrap_or_default(),
             }),
             "SCALLINV" => Some(LinkMessage::CallInvite {
@@ -1164,6 +1167,16 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn ban_decision_times_leave_room_for_later_decisions() {
+        let parse = |at: &str| {
+            let text = format!("SCALLMOD g1aa 1AAAAAAAA BAN * a:erin {at} :r");
+            LinkMessage::from_message(&Message::parse(text.as_bytes()).unwrap())
+        };
+        assert!(parse(&crate::calls::MAX_DECISION_AT.to_string()).is_some());
+        assert!(parse(&u64::MAX.to_string()).is_none());
+    }
 
     fn roundtrip(msg: LinkMessage) {
         let line = msg.to_line();

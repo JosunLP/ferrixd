@@ -295,9 +295,10 @@ where
 
     // Full-duplex: a writer task drains the mailbox; announce + burst; read loop.
     let shutdown = handle.shutdown_signal();
-    tokio::spawn(link_writer(writer, rx));
     server.announce_link_to_others(&handle);
-    server.burst_to_peer(&sid);
+    // The burst goes out first, whole: it never competes for the queue.
+    let burst = server.burst_lines(&sid);
+    tokio::spawn(link_writer(writer, burst, rx));
 
     let result = read_loop(&mut reader, &sid, server, &shutdown).await;
     server.drop_link(&sid);
@@ -823,16 +824,31 @@ fn link_source_authorized(server: &Server, peer_sid: &str, source: &str) -> bool
 }
 
 /// Drain the mailbox to the link socket.
-async fn link_writer<W>(mut writer: FramedWrite<W, IrcCodec>, mut rx: mpsc::Receiver<Bytes>)
-where
+async fn link_writer<W>(
+    mut writer: FramedWrite<W, IrcCodec>,
+    burst: Vec<Bytes>,
+    mut rx: mpsc::Receiver<Bytes>,
+) where
     W: AsyncWrite + Unpin,
 {
-    while let Some(bytes) = rx.recv().await {
+    let mut burst = burst.into_iter();
+    while let Some(bytes) = next_line(&mut burst, &mut rx).await {
         if writer.send(bytes).await.is_err() {
             break;
         }
     }
     let _ = writer.close().await;
+}
+
+/// The next line for a link's writer: the burst's, then the queue's.
+async fn next_line(
+    burst: &mut std::vec::IntoIter<Bytes>,
+    rx: &mut mpsc::Receiver<Bytes>,
+) -> Option<Bytes> {
+    match burst.next() {
+        Some(line) => Some(line),
+        None => rx.recv().await,
+    }
 }
 
 /// Read and decode the next [`LinkMessage`] (used during the handshake).
@@ -1000,9 +1016,16 @@ where
         mapper: Arc::new(Mutex::new(UidMapper::default())),
         caps: Arc::new(peer_caps),
     };
-    tokio::spawn(ts6_link_writer(writer, rx, server.clone(), ctx.clone()));
     server.announce_link_to_others(&handle);
-    server.burst_to_peer(&sid);
+    // The burst goes out first, whole: it never competes for the queue.
+    let burst = server.burst_lines(&sid);
+    tokio::spawn(ts6_link_writer(
+        writer,
+        burst,
+        rx,
+        server.clone(),
+        ctx.clone(),
+    ));
     // End-of-burst marker: TS6 peers use the post-burst PING as the boundary.
     server.send_to_link(
         &sid,
@@ -1024,13 +1047,15 @@ where
 /// would receive, so every state producer stays protocol-agnostic.
 async fn ts6_link_writer<W>(
     mut writer: FramedWrite<W, IrcCodec>,
+    burst: Vec<Bytes>,
     mut rx: mpsc::Receiver<Bytes>,
     server: Arc<Server>,
     ctx: Ts6Ctx,
 ) where
     W: AsyncWrite + Unpin,
 {
-    while let Some(bytes) = rx.recv().await {
+    let mut burst = burst.into_iter();
+    while let Some(bytes) = next_line(&mut burst, &mut rx).await {
         let body = &bytes[..bytes.len().saturating_sub(2)]; // strip CRLF
         let Ok(parsed) = Message::parse_with(body, &LINK_LIMITS) else {
             continue;

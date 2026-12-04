@@ -279,17 +279,24 @@ impl LinkHandle {
     /// Queue bytes to the peer (best-effort). An empty buffer — what a frame
     /// about a server-local `&` channel serialises to — is never sent.
     pub fn send(&self, bytes: Bytes) {
+        if self.sendable(&bytes) {
+            let _ = self.tx.try_send(bytes);
+        }
+    }
+
+    /// Whether `bytes` may go to the peer at all.
+    fn sendable(&self, bytes: &Bytes) -> bool {
         if bytes.is_empty() {
-            return;
+            return false;
         }
         // A line the peer would reject would close the link: drop it (and
         // say so) instead. Nothing we originate gets near this; a relay of
         // an oversized line must not take the link down.
         if bytes.len() > LINK_LINE_LIMIT {
             tracing::warn!(event = "link.line_too_long", peer = %self.name, bytes = bytes.len(), "dropping a link line longer than the peer accepts");
-            return;
+            return false;
         }
-        let _ = self.tx.try_send(bytes);
+        true
     }
 
     /// Ask the link's read loop to stop (local `SQUIT`); the loop then unwinds
@@ -302,6 +309,21 @@ impl LinkHandle {
     #[must_use]
     pub fn shutdown_signal(&self) -> Arc<Notify> {
         self.shutdown.clone()
+    }
+}
+
+/// Collects a burst's lines (see [`Server::burst_lines`]) with the same
+/// filter as [`LinkHandle::send`], but unbounded.
+struct BurstBuf<'a> {
+    handle: &'a LinkHandle,
+    lines: std::cell::RefCell<Vec<Bytes>>,
+}
+
+impl BurstBuf<'_> {
+    fn send(&self, bytes: Bytes) {
+        if self.handle.sendable(&bytes) {
+            self.lines.borrow_mut().push(bytes);
+        }
     }
 }
 
@@ -2753,9 +2775,27 @@ impl Server {
     /// channel's memberships (with prefixes), topic, modes, and
     /// ban/exception/invite lists.
     pub fn burst_to_peer(&self, sid: &str) {
-        use crate::s2s::LinkMessage;
         let Some(link) = self.links.get(sid).map(|l| l.clone()) else {
             return;
+        };
+        for line in self.burst_lines(sid) {
+            link.send(line);
+        }
+    }
+
+    /// Our complete state for new peer `sid`, as the lines of its burst. A
+    /// link's writer sends these before anything queued for the peer: the
+    /// queue is bounded and drops what does not fit, which a burst (every
+    /// user, channel and call ban decision) must never lose.
+    #[must_use]
+    pub fn burst_lines(&self, sid: &str) -> Vec<Bytes> {
+        use crate::s2s::LinkMessage;
+        let Some(handle) = self.links.get(sid).map(|l| l.clone()) else {
+            return Vec::new();
+        };
+        let link = BurstBuf {
+            handle: &handle,
+            lines: std::cell::RefCell::new(Vec::new()),
         };
 
         // 0. Topology: every other server we know, parents before children so
@@ -3041,6 +3081,7 @@ impl Server {
             }
             .to_line(),
         );
+        link.lines.into_inner()
     }
 
     /// Announce a newly-registered local user to all peers.
