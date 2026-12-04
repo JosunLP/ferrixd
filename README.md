@@ -245,7 +245,10 @@ checked at load and an audit trail for network actions — see the
 Load-tested to **~100k concurrent connections** on an 8-core host at
 **~1.38 GB RSS (~13.8 KB/connection)**, scaling linearly with a fixed
 worker-thread count (one async task per connection, not one OS thread) — see
-[`loadtest/`](loadtest/) for the generator and methodology. A Prometheus
+[`loadtest/`](loadtest/) for the generator and methodology — including a
+`traffic` mode that measures p50/p95/p99 end-to-end delivery latency under
+active message load (many small channels, one large channel, slow receivers,
+reconnect storms with history replay). A Prometheus
 `/metrics` endpoint, per-connection tracing spans and **JSON logs** cover
 operations; `ferrixd ctl` (online backup, graceful drain, runtime switches)
 and the loopback **admin dashboard** cover administration. Certificates
@@ -428,7 +431,7 @@ ferrixd/
 ├── ci/                    # irctest controller + baseline, IRCv3 draft-spec pins
 ├── docs/                  # documentation site (VitePress → GitHub Pages)
 ├── fuzz/                  # cargo-fuzz harness for the parser (nightly)
-├── loadtest/              # connection-density load generator (excluded crate)
+├── loadtest/              # density + message-latency load generator (excluded crate)
 ├── scripts/               # one-line install/update/uninstall (sh + PowerShell)
 └── .github/workflows/     # CI (fmt, clippy, test, cargo-deny) + release builds
 ```

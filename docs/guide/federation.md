@@ -126,6 +126,67 @@ away, and one removed — or whose fingerprint or password changed — is
 matched against the new settings on its next attempt. A `REHASH` does not
 drop links that are already up; `SQUIT` a removed peer to disconnect it.
 
+## Rotating a link certificate
+
+A link trusts exactly the pinned fingerprint, so a certificate change on
+one server must be matched by the other's `[[links]]` block. Two
+procedures exist; keep them apart.
+
+### Planned rotation: overlapping pins
+
+The peer that rotates (say *irc2*) mints its new certificate **in
+advance** and tells the other operator its fingerprint. On *irc1*, add the
+successor pin next to the current one, with an explicit end of the
+transition:
+
+```toml
+[[links]]
+name = "irc2.example.org"
+fingerprint = "<irc2's current cert sha256>"
+next_fingerprint = "<irc2's new cert sha256>"
+rotation_ends = 2026-12-31T00:00:00Z   # UTC; a quoted string works too
+password = "shared-link-secret"
+```
+
+and `REHASH`. The three phases:
+
+| Phase | New handshakes accepted with |
+| --- | --- |
+| before (no `next_fingerprint`) | the current pin only |
+| until `rotation_ends` | the current **or** the successor pin |
+| from `rotation_ends` on | the successor pin only — the old one is refused, even though the file still names it |
+
+Any other certificate is refused in every phase. *irc2* swaps to the new
+certificate whenever it suits it inside the window (`REHASH` or
+`reload-certs`; the next handshake presents it). Links that are already
+up are not cut when the window ends — the pins govern *new* handshakes.
+Afterwards, tidy up at leisure: `fingerprint = "<new>"`, drop
+`next_fingerprint` and `rotation_ends`, `REHASH`. A handshake on the
+successor pin is logged as `link.pin_rotation`; one on an expired pin is
+refused with a log line naming the link.
+
+Each `[[links]]` block is validated as a unit before anything is applied:
+`next_fingerprint` without `rotation_ends` (or the reverse), a malformed
+pin, a successor equal to the current pin, or a pin shared by two links
+makes the whole `REHASH` fail, and the last valid configuration — every
+pin in it — stays in force.
+
+### Emergency revocation: a compromised key
+
+Do **not** use a rotation window for a key you no longer trust — it keeps
+the old pin valid until `rotation_ends`. Instead:
+
+1. Replace the pin outright: set `fingerprint` to the peer's new
+   certificate (or remove the `[[links]]` block until you have one), with
+   no `next_fingerprint`, and `REHASH`. From now on no new handshake with
+   the compromised certificate succeeds.
+2. **End the existing connection**, which a `REHASH` deliberately leaves
+   up: `SQUIT <server> :key compromised` as an operator, or
+   `ferrixd ctl squit <server> key compromised`. Check `ferrixd ctl links`
+   that it is gone.
+3. Rotate the shared `password` as well if the peer's host was
+   compromised, not just its key.
+
 ## What happens at link-up
 
 On a successful handshake, each side bursts its state to the other:
@@ -267,7 +328,9 @@ These are enforced per-frame, not assumed:
 
 - [ ] Unique `sid` per server; stable — changing it is a rejoin.
 - [ ] `casemapping` (and `cloak_key`, if used) identical network-wide.
-- [ ] Fingerprints re-pinned whenever a peer rotates its TLS certificate.
+- [ ] Fingerprints re-pinned whenever a peer rotates its TLS certificate
+      (planned: [overlapping pins](#planned-rotation-overlapping-pins);
+      compromise: [revoke and `SQUIT`](#emergency-revocation-a-compromised-key)).
 - [ ] `link_bind` firewalled to peer addresses — it speaks only the link
       protocol, but there's no reason to expose it.
 - [ ] Distinct `password` per link pair.

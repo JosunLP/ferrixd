@@ -64,6 +64,8 @@ EXAMPLES:
   ferrixd hash-password            Hash a password for [[accounts]]/[[operators]]
   ferrixd fingerprint cert.pem     Print a cert fingerprint for links/EXTERNAL
   ferrixd ctl status               Ask a running server (needs [control])
+  ferrixd ctl drain --wait         Drain, exit 0 once clients and persistence are done
+  ferrixd verify-backup b.db       Restore a backup in isolation and check it
   ferrixd completions bash         Print a bash completion script
 
 Set RUST_LOG (or --log) to tune logging, e.g. RUST_LOG=ferrixd=debug.";
@@ -219,6 +221,27 @@ enum Command {
         command: Vec<String>,
     },
 
+    /// Restore a backup taken with `ferrixd ctl backup` into an empty
+    /// scratch directory, boot an isolated server on it (no listeners, no
+    /// links, no plugins) and check integrity, accounts, channel founders and
+    /// the guaranteed messages. The backup file itself is not modified.
+    /// Exits 0 when the restore is sound, 1 otherwise.
+    VerifyBackup {
+        /// The backup file.
+        #[arg(value_name = "BACKUP.db")]
+        file: PathBuf,
+        /// Create the scratch directory under this directory (default: the
+        /// system temp directory).
+        #[arg(long, value_name = "DIR")]
+        scratch: Option<PathBuf>,
+        /// Keep the scratch directory for inspection.
+        #[arg(long)]
+        keep: bool,
+        /// Print the raw JSON report.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Work with plugin modules.
     Plugin {
         #[command(subcommand)]
@@ -298,6 +321,12 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
             json,
             command,
         }) => cmd_ctl(&global, socket, addr, json, &command),
+        Some(Command::VerifyBackup {
+            file,
+            scratch,
+            keep,
+            json,
+        }) => cmd_verify_backup(&file, scratch.as_deref(), keep, json),
     }
 }
 
@@ -427,38 +456,7 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
 
     // Optional SQLite persistence: load recent history and attach write-behind.
     if let Some(persistence) = &config.persistence {
-        let path = persistence.path.display().to_string();
-        server.set_persistence_path(persistence.path.clone());
-        let (loaded, sink) = crate::persist::open(&path, persistence.load_limit)
-            .context("opening history persistence")?;
-        let count = loaded.messages.len();
-        for (folded, message) in loaded.messages {
-            server.history.load(&folded, message);
-        }
-        server.history.seed_next_id(loaded.next_id);
-        server.history.attach_persistence(sink);
-        info!(path = %path, loaded = count, "history persistence enabled");
-
-        // Message search reads the same database through its own read-only
-        // connection (the writer thread created the FTS index above).
-        if persistence.search {
-            let index =
-                crate::search::SearchIndex::open(&persistence.path, persistence.search_max_results)
-                    .context("opening the search index")?;
-            server.attach_search(index);
-            info!(path = %path, "message search enabled");
-        }
-
-        // Channel registrations share the database (separate connection/table).
-        let (store, records) =
-            crate::chanreg::ChanRegStore::open(&path).context("opening channel registrations")?;
-        let registered = records.len();
-        server.attach_chanreg(store, records);
-        info!(path = %path, registered, "channel registration enabled");
-
-        // Self-registered accounts share the same database.
-        let restored = server.restore_persisted_accounts();
-        info!(path = %path, restored, "account registration enabled");
+        crate::backup::attach_persistence(&server, persistence)?;
     }
 
     // Optional WebAssembly plugin host.
@@ -967,6 +965,10 @@ fn cmd_ctl(
         .enable_all()
         .build()
         .context("building Tokio runtime")?;
+    if cmd == "drain" && args.iter().any(|a| a == "--wait") {
+        let timeout = drain_wait_timeout(args)?;
+        return runtime.block_on(ctl_drain_wait(&endpoint, timeout, json));
+    }
     let data = runtime.block_on(crate::control::request(&endpoint, cmd, args))?;
     if json {
         println!(
@@ -977,6 +979,121 @@ fn cmd_ctl(
         println!("{}", crate::control::render_human(&data));
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Exit code of `ctl drain --wait` when the timeout elapsed first.
+pub const EXIT_DRAIN_TIMEOUT: u8 = 3;
+/// Exit code of `ctl drain --wait` when the drain finished but persistence
+/// writes were given up on during it (those operations are lost).
+pub const EXIT_DRAIN_PERSIST_FAILED: u8 = 4;
+
+/// `--timeout <secs>` of `ctl drain --wait` (default 300).
+fn drain_wait_timeout(args: &[String]) -> Result<Duration> {
+    let mut timeout = Duration::from_secs(300);
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--wait" => {}
+            "--timeout" => {
+                let secs: u64 = iter
+                    .next()
+                    .context("--timeout needs a number of seconds")?
+                    .parse()
+                    .context("--timeout needs a number of seconds")?;
+                timeout = Duration::from_secs(secs);
+            }
+            other => anyhow::bail!("unexpected argument to `drain`: {other}"),
+        }
+    }
+    Ok(timeout)
+}
+
+/// Start (or join) a drain and wait for its verdict. Exit 0 once no client
+/// is left and every operation accepted for persistence is committed;
+/// [`EXIT_DRAIN_TIMEOUT`] naming the open step if `timeout` elapses first.
+async fn ctl_drain_wait(
+    endpoint: &crate::control::Endpoint,
+    timeout: Duration,
+    json: bool,
+) -> Result<ExitCode> {
+    use crate::control::{MAX_DRAIN_WAIT_SECS, request};
+    if let Err(err) = request(endpoint, "drain", &[]).await
+        && !err.to_string().contains("already draining")
+    {
+        return Err(err);
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let chunk = left.as_secs().clamp(1, MAX_DRAIN_WAIT_SECS);
+        let status = request(endpoint, "drain-wait", &[chunk.to_string()])
+            .await
+            .context("waiting for the drain (did the server exit early?)")?;
+        if status["complete"] == true || std::time::Instant::now() >= deadline {
+            break status;
+        }
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&status).unwrap_or_default()
+        );
+    } else {
+        println!("{}", crate::control::render_human(&status));
+    }
+    if status["complete"] != true {
+        let step = status["waiting_for"].as_str().unwrap_or("unknown");
+        let detail = match step {
+            "clients" => format!("{} client(s) still connected", status["clients"]),
+            "persistence" => format!(
+                "{} operation(s) not yet committed",
+                status["persistence"]["pending"]
+            ),
+            other => other.to_owned(),
+        };
+        eprintln!(
+            "drain did not complete within {}s: waiting for {step} ({detail})",
+            timeout.as_secs()
+        );
+        return Ok(ExitCode::from(EXIT_DRAIN_TIMEOUT));
+    }
+    let failed = status["persistence"]["failed_during_drain"]
+        .as_u64()
+        .unwrap_or(0);
+    if failed > 0 {
+        eprintln!("drain complete, but {failed} persistence operation(s) failed and were lost");
+        return Ok(ExitCode::from(EXIT_DRAIN_PERSIST_FAILED));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+// ---------------------------------------------------------------------------
+// verify-backup — isolated restore test
+// ---------------------------------------------------------------------------
+
+fn cmd_verify_backup(
+    file: &Path,
+    scratch: Option<&Path>,
+    keep: bool,
+    json: bool,
+) -> Result<ExitCode> {
+    if !file.is_file() {
+        anyhow::bail!("{} is not a file", file.display());
+    }
+    let report = crate::backup::verify(file, scratch, keep)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_default()
+        );
+    } else {
+        println!("{}", crate::control::render_human(&report));
+    }
+    Ok(if report["ok"] == true {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
 // ---------------------------------------------------------------------------

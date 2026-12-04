@@ -6,7 +6,7 @@
 //! same ids the client saw live.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use dashmap::DashMap;
@@ -47,6 +47,81 @@ pub enum PersistOp {
 
 /// A `(folded_target, message)` pair queued for durable storage.
 pub type PersistItem = PersistOp;
+
+/// Progress of the write-behind queue, shared between the producers (the
+/// [`History`]) and the writer thread.
+///
+/// **The durability promise.** An operation is *accepted for persistence* the
+/// moment it is queued (for a message: when the server assigns its msgid and
+/// delivers it). It is *durable* once the writer has committed the
+/// transaction that contains it. `enqueued - committed - failed` operations
+/// are therefore still at risk; a drain or backup waits for that number to
+/// reach zero (see `docs/guide/history.md`, *Durability*).
+#[derive(Debug, Default)]
+pub struct PersistProgress {
+    /// Operations accepted for persistence (flush barriers not counted).
+    pub enqueued: AtomicU64,
+    /// Operations committed to the database.
+    pub committed: AtomicU64,
+    /// Operations given up on after the writer's retries were exhausted.
+    pub failed: AtomicU64,
+    /// Whether the writer is currently retrying a failed transaction (the
+    /// database is locked or unavailable).
+    pub retrying: AtomicBool,
+    /// The history row id of the newest committed message (0 = none yet).
+    pub last_row: AtomicU64,
+}
+
+impl PersistProgress {
+    /// Operations accepted but neither committed nor given up on.
+    #[must_use]
+    pub fn pending(&self) -> u64 {
+        // `enqueued` is bumped before the send, `committed`/`failed` after the
+        // write, so this never underflows in practice; saturate regardless.
+        self.enqueued
+            .load(Ordering::SeqCst)
+            .saturating_sub(self.committed.load(Ordering::SeqCst))
+            .saturating_sub(self.failed.load(Ordering::SeqCst))
+    }
+}
+
+/// The producer side of the write-behind queue: the channel to the writer
+/// thread plus its progress counters.
+#[derive(Debug, Clone)]
+pub struct PersistSink {
+    tx: mpsc::UnboundedSender<PersistItem>,
+    progress: Arc<PersistProgress>,
+}
+
+impl PersistSink {
+    /// Wrap a writer channel and its progress counters.
+    #[must_use]
+    pub fn new(tx: mpsc::UnboundedSender<PersistItem>, progress: Arc<PersistProgress>) -> Self {
+        Self { tx, progress }
+    }
+
+    /// The shared progress counters.
+    #[must_use]
+    pub fn progress(&self) -> &Arc<PersistProgress> {
+        &self.progress
+    }
+
+    /// Queue one operation. Returns `false` if the writer has stopped.
+    pub fn send(&self, op: PersistOp) -> bool {
+        let counted = !matches!(op, PersistOp::Flush(_));
+        if counted {
+            self.progress.enqueued.fetch_add(1, Ordering::SeqCst);
+        }
+        if self.tx.send(op).is_ok() {
+            return true;
+        }
+        if counted {
+            // Never reaches the writer: it can neither commit nor fail it.
+            self.progress.failed.fetch_add(1, Ordering::SeqCst);
+        }
+        false
+    }
+}
 
 /// What a stored history entry represents: a message (`PRIVMSG`/`NOTICE`) or a
 /// membership/state event replayed only to `draft/event-playback` clients.
@@ -158,7 +233,7 @@ pub struct History {
     /// unique network-wide — required for cross-server `msgid` references
     /// (replies, reactions, redaction). Empty until [`History::set_msgid_prefix`].
     msgid_prefix: OnceLock<String>,
-    persist: OnceLock<mpsc::UnboundedSender<PersistItem>>,
+    persist: OnceLock<PersistSink>,
 }
 
 impl History {
@@ -183,8 +258,14 @@ impl History {
     }
 
     /// Attach a write-behind persistence sink (called once at startup).
-    pub fn attach_persistence(&self, sink: mpsc::UnboundedSender<PersistItem>) {
+    pub fn attach_persistence(&self, sink: PersistSink) {
         let _ = self.persist.set(sink);
+    }
+
+    /// The write-behind queue's progress, when persistence is attached.
+    #[must_use]
+    pub fn persist_progress(&self) -> Option<&Arc<PersistProgress>> {
+        self.persist.get().map(PersistSink::progress)
     }
 
     /// Queue a flush barrier; the returned receiver resolves once everything
@@ -193,8 +274,7 @@ impl History {
     pub fn flush_barrier(&self) -> Option<oneshot::Receiver<()>> {
         let sink = self.persist.get()?;
         let (tx, rx) = oneshot::channel();
-        sink.send(PersistOp::Flush(tx)).ok()?;
-        Some(rx)
+        sink.send(PersistOp::Flush(tx)).then_some(rx)
     }
 
     /// Seed the msgid counter after loading persisted history so new ids stay
@@ -222,7 +302,7 @@ impl History {
     pub fn record(&self, folded_target: &str, message: Arc<StoredMessage>) {
         self.push(folded_target, message.clone());
         if let Some(sink) = self.persist.get() {
-            let _ = sink.send(PersistOp::Store(folded_target.to_owned(), message));
+            sink.send(PersistOp::Store(folded_target.to_owned(), message));
         }
     }
 
@@ -246,7 +326,7 @@ impl History {
         if removed.is_some()
             && let Some(sink) = self.persist.get()
         {
-            let _ = sink.send(PersistOp::Delete {
+            sink.send(PersistOp::Delete {
                 folded: folded_target.to_owned(),
                 msgid: msgid.to_owned(),
             });
@@ -261,7 +341,7 @@ impl History {
             self.log.insert(new_folded.to_owned(), ring);
         }
         if let Some(sink) = self.persist.get() {
-            let _ = sink.send(PersistOp::Rename {
+            sink.send(PersistOp::Rename {
                 old: old_folded.to_owned(),
                 new: new_folded.to_owned(),
             });
@@ -326,7 +406,7 @@ impl History {
             removed += before - ring.len();
         }
         if let Some(sink) = self.persist.get() {
-            let _ = sink.send(PersistOp::EraseAccountDms {
+            sink.send(PersistOp::EraseAccountDms {
                 account: account.to_owned(),
             });
         }

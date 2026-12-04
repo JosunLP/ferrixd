@@ -36,7 +36,7 @@ ferrixd/
 ├── ci/                    # irctest controller + baseline, IRCv3 draft-spec pins
 ├── docs/                  # this documentation (VitePress)
 ├── fuzz/                  # cargo-fuzz harness for the parser (nightly)
-├── loadtest/              # connection-density load generator (excluded crate)
+├── loadtest/              # density + message-latency load generator (excluded crate)
 ├── scripts/               # install/update/uninstall (sh + PowerShell)
 └── .github/workflows/     # CI, docs, spec-watch + release build matrix
 ```

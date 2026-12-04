@@ -4587,6 +4587,7 @@ async fn inbound_links_follow_rehashed_link_config() {
         fingerprint: hub.fingerprint.clone(),
         password: "s3cret".to_owned(),
         protocol: ferrixd::config::LinkProtocol::Ferrix,
+        ..Default::default()
     };
     let dial =
         || ferrixd::link::connect_now(to_hub.clone(), leaf.server.clone(), leaf_client.clone());
@@ -4659,6 +4660,7 @@ async fn linked_call_servers(tag: &str) -> (LinkNode, LinkNode, ConnContext, Con
         fingerprint: hub.fingerprint.clone(),
         password: "s3cret".to_owned(),
         protocol: ferrixd::config::LinkProtocol::Ferrix,
+        ..Default::default()
     };
     tokio::spawn(ferrixd::link::connect_now(
         to_hub,
@@ -4862,4 +4864,708 @@ async fn direct_calls_to_another_server_bind_to_one_device() {
         .send("@+ferrix.chat/call=offer;+ferrix.chat/call-id=x2 TAGMSG bob")
         .await;
     alice.expect("call-reason=unavailable").await;
+}
+
+// ---------------------------------------------------------------------------
+// Durability: backups with a recovery point (#60), drain progress (#64)
+// ---------------------------------------------------------------------------
+
+/// A fresh, empty directory for one test's databases.
+fn empty_dir(tag: &str) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("ferrixd-it-{tag}-{}-{nanos:x}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+    dir
+}
+
+/// A test server with SQLite persistence at `db`, opened exactly as
+/// `ferrixd run` opens it.
+fn persistent_context(db: &std::path::Path) -> ConnContext {
+    let ctx = test_context();
+    ferrixd::backup::attach_persistence(
+        &ctx.server,
+        &ferrixd::config::PersistenceConfig {
+            path: db.to_path_buf(),
+            load_limit: 10_000,
+            search: true,
+            search_max_results: 100,
+        },
+    )
+    .unwrap();
+    ctx
+}
+
+/// The `msgid` tag of the first line in `text` containing `needle`.
+fn msgid_of(text: &str, needle: &str) -> String {
+    let line = text
+        .lines()
+        .find(|l| l.contains(needle))
+        .unwrap_or_else(|| panic!("no line with {needle:?} in:\n{text}"));
+    line.split([';', ' ', '@'])
+        .find_map(|part| part.strip_prefix("msgid="))
+        .unwrap_or_else(|| panic!("no msgid on {line}"))
+        .to_owned()
+}
+
+/// Log in with SASL PLAIN and register.
+async fn sasl_register_caps(conn: &mut Conn, nick: &str, password: &str, caps: &str) {
+    conn.send(&format!("CAP REQ :sasl {caps}")).await;
+    conn.expect("ACK").await;
+    conn.send("AUTHENTICATE PLAIN").await;
+    conn.expect("AUTHENTICATE +").await;
+    conn.send(&format!("AUTHENTICATE {}", plain_payload(nick, password)))
+        .await;
+    let ok = conn.expect("903").await;
+    assert!(ok.contains("900"), "login failed: {ok}");
+    conn.send(&format!("NICK {nick}")).await;
+    conn.send(&format!("USER {nick} 0 * :{nick}")).await;
+    conn.send("CAP END").await;
+    conn.expect("001").await;
+}
+
+#[tokio::test]
+async fn online_backup_restores_accounts_founders_and_guaranteed_messages() {
+    let live_dir = empty_dir("backup-live");
+    let ctx = persistent_context(&live_dir.join("ferrixd.db"));
+
+    // An account, a registered channel and messages.
+    let mut alice = Conn::spawn(ctx.clone(), 11001);
+    alice.register_caps("alice", "message-tags").await;
+    alice.send("REGISTER * * s3cret").await;
+    alice.expect("REGISTER SUCCESS").await;
+    alice.send("JOIN #proj").await;
+    alice.expect("366").await;
+    alice.send("REGISTER #proj").await;
+    alice.expect("Channel registered to alice").await;
+    let mut bob = Conn::spawn(ctx.clone(), 11002);
+    bob.register("bob").await;
+    bob.send("JOIN #proj").await;
+    bob.expect("366").await;
+    let mut sent = Vec::new();
+    for i in 0..10 {
+        bob.send(&format!("PRIVMSG #proj :before-{i}")).await;
+        let got = alice.expect(&format!("before-{i}")).await;
+        sent.push((
+            format!("before-{i}"),
+            msgid_of(&got, &format!("before-{i}")),
+        ));
+    }
+
+    // Writes keep coming while the backup runs.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut carol = Conn::spawn(ctx.clone(), 11003);
+    carol.register("carol").await;
+    carol.send("JOIN #proj").await;
+    carol.expect("366").await;
+    let writer = {
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            let mut i = 0u32;
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                carol.send(&format!("PRIVMSG #proj :during-{i}")).await;
+                i += 1;
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            carol.sync().await;
+            i
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let backup = live_dir.join("backup.db");
+    let report = ferrixd::control::execute(
+        &ctx.server,
+        "backup",
+        &[backup.display().to_string()],
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let during = writer.await.unwrap();
+    assert!(during > 0, "no concurrent writes happened");
+
+    // The recovery point is stated and covers everything sent before.
+    let guaranteed_row = report["guaranteed_through"]["row"].as_i64().unwrap();
+    let guaranteed_msgid = report["guaranteed_through"]["msgid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        report["high_water"]["row"].as_i64().unwrap() >= guaranteed_row,
+        "{report}"
+    );
+    assert_eq!(report["accounts"], 1, "{report}");
+    assert_eq!(report["registered_channels"], 1, "{report}");
+    assert_eq!(report["uploads"]["status"], "not_applicable", "{report}");
+    let manifest = ferrixd::backup::read_manifest(&backup).unwrap().unwrap();
+    assert_eq!(manifest["guaranteed_through"]["msgid"], guaranteed_msgid);
+
+    // The offline restore test agrees, without touching the backup.
+    let before = std::fs::read(&backup).unwrap();
+    let verdict = ferrixd::backup::verify(&backup, Some(&live_dir), false).unwrap();
+    assert_eq!(verdict["ok"], true, "{verdict}");
+    assert_eq!(verdict["guaranteed"]["retrievable"], true, "{verdict}");
+    assert_eq!(
+        std::fs::read(&backup).unwrap(),
+        before,
+        "verify modified the backup"
+    );
+
+    // Restore into an empty data directory and start a server on it.
+    let restore_dir = empty_dir("backup-restore");
+    let restored_db = restore_dir.join("ferrixd.db");
+    std::fs::copy(&backup, &restored_db).unwrap();
+    let restored = persistent_context(&restored_db);
+    assert_eq!(
+        restored.server.link_count(),
+        0,
+        "a restore test must not federate"
+    );
+
+    // Someone else creates the channel first: the founder still gets ops.
+    let mut dave = Conn::spawn(restored.clone(), 11004);
+    dave.register("dave").await;
+    dave.send("JOIN #proj").await;
+    dave.expect("366").await;
+    let mut alice2 = Conn::spawn(restored.clone(), 11005);
+    sasl_register_caps(
+        &mut alice2,
+        "alice",
+        "s3cret",
+        "batch draft/chathistory message-tags server-time",
+    )
+    .await;
+    alice2.send("JOIN #proj").await;
+    let names = alice2.expect("366").await;
+    assert!(names.contains("@alice"), "founder lost ops: {names}");
+    // The registration itself survived: a second REGISTER is refused.
+    alice2.send("REGISTER #proj").await;
+    alice2.expect("ALREADY_REGISTERED").await;
+
+    // Every message up to the recovery point, with its original msgid.
+    alice2.send("CHATHISTORY LATEST #proj * 100").await;
+    let history = alice2.expect("BATCH -").await;
+    for (text, msgid) in &sent {
+        assert!(history.contains(text.as_str()), "{text} missing: {history}");
+        assert_eq!(&msgid_of(&history, text), msgid, "msgid changed for {text}");
+    }
+    assert!(
+        history.contains(&format!("msgid={guaranteed_msgid}")),
+        "guaranteed message {guaranteed_msgid} missing: {history}"
+    );
+    let _ = std::fs::remove_dir_all(&live_dir);
+    let _ = std::fs::remove_dir_all(&restore_dir);
+}
+
+#[tokio::test]
+async fn drain_waits_for_persistence_and_the_last_message_survives_a_restart() {
+    let dir = empty_dir("drain-restart");
+    let db = dir.join("ferrixd.db");
+    let ctx = persistent_context(&db);
+    let mut alice = Conn::spawn(ctx.clone(), 11011);
+    alice
+        .register_caps("alice", "echo-message message-tags")
+        .await;
+    alice.send("JOIN #d").await;
+    alice.expect("366").await;
+    alice.send("PRIVMSG #d :last words").await;
+    let echo = alice.expect("last words").await;
+    let msgid = msgid_of(&echo, "last words");
+
+    // Drain right after the message was accepted.
+    let started = ferrixd::control::execute(
+        &ctx.server,
+        "drain",
+        &[],
+        ferrixd::control::Options {
+            shutdown_grace: Duration::from_millis(200),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(started["accepting_connections"], false);
+    let done = ferrixd::control::execute(
+        &ctx.server,
+        "drain-wait",
+        &["10".to_owned()],
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(done["complete"], true, "{done}");
+    assert_eq!(done["timed_out"], false, "{done}");
+    assert_eq!(done["clients"], 0, "{done}");
+    assert_eq!(done["persistence"]["pending"], 0, "{done}");
+    assert_eq!(done["persistence"]["failed_during_drain"], 0, "{done}");
+
+    // "Restart": a new server on the same database.
+    let restarted = persistent_context(&db);
+    let mut bob = Conn::spawn(restarted.clone(), 11012);
+    bob.register_caps("bob", "batch draft/chathistory message-tags")
+        .await;
+    bob.send("JOIN #d").await;
+    bob.expect("366").await;
+    bob.send("CHATHISTORY LATEST #d * 10").await;
+    let history = bob.expect("BATCH -").await;
+    assert!(history.contains("last words"), "{history}");
+    assert_eq!(msgid_of(&history, "last words"), msgid);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn drain_status_names_a_delayed_sqlite_write_instead_of_completing() {
+    let dir = empty_dir("drain-stall");
+    let db = dir.join("ferrixd.db");
+    let ctx = persistent_context(&db);
+    let opts = ferrixd::control::Options {
+        shutdown_grace: Duration::from_millis(100),
+    };
+    let idle = ferrixd::control::execute(&ctx.server, "drain-status", &[], opts)
+        .await
+        .unwrap();
+    assert_eq!(idle["accepting_connections"], true, "{idle}");
+    assert_eq!(idle["phase"], "serving", "{idle}");
+
+    // Another connection holds the write lock: the writer cannot commit.
+    let blocker = rusqlite::Connection::open(&db).unwrap();
+    blocker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+
+    let mut alice = Conn::spawn(ctx.clone(), 11021);
+    alice.register_caps("alice", "echo-message").await;
+    alice.send("JOIN #stall").await;
+    alice.expect("366").await;
+    alice.send("PRIVMSG #stall :stuck in the queue").await;
+    alice.expect("stuck in the queue").await;
+
+    ferrixd::control::execute(&ctx.server, "drain", &[], opts)
+        .await
+        .unwrap();
+    wait_for("the drain to reach the persistence step", || {
+        ctx.server.drain_status()["phase"] == "flushing_persistence"
+    })
+    .await;
+    let waiting = ferrixd::control::execute(&ctx.server, "drain-wait", &["1".to_owned()], opts)
+        .await
+        .unwrap();
+    assert_eq!(waiting["complete"], false, "{waiting}");
+    assert_eq!(waiting["timed_out"], true, "{waiting}");
+    assert_eq!(waiting["waiting_for"], "persistence", "{waiting}");
+    assert_eq!(waiting["clients"], 0, "{waiting}");
+    assert_eq!(waiting["accepting_connections"], false, "{waiting}");
+    assert!(
+        waiting["persistence"]["pending"].as_u64().unwrap() > 0,
+        "{waiting}"
+    );
+
+    // Metrics expose the backlog without nick or channel labels.
+    let metrics = ferrixd::metrics::render(&ctx.server);
+    assert!(metrics.contains("ferrixd_persist_pending "), "{metrics}");
+    assert!(metrics.contains("ferrixd_draining 1"), "{metrics}");
+    assert!(!metrics.contains("alice") && !metrics.contains("#stall"));
+
+    // Release the lock: the drain finishes without losing anything.
+    blocker.execute_batch("COMMIT").unwrap();
+    drop(blocker);
+    assert!(ctx.server.wait_for_drain(Duration::from_secs(15)).await);
+    let done = ctx.server.drain_status();
+    assert_eq!(done["complete"], true, "{done}");
+    assert_eq!(done["persistence"]["pending"], 0, "{done}");
+    assert_eq!(done["persistence"]["failed_during_drain"], 0, "{done}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// One visibility rule for SEARCH and CHATHISTORY (#61) —
+// docs/reference/chathistory.md#visibility
+// ---------------------------------------------------------------------------
+
+/// Every marker the visibility test plants (each message is `vis <marker>`).
+const VIS_MARKERS: &[&str] = &[
+    "pub-before",
+    "pub-member",
+    "pub-after",
+    "sec-msg",
+    "dm-ab",
+    "dm-cd",
+];
+
+/// Read until a line satisfying any needle, returning everything read.
+async fn expect_any(conn: &mut Conn, needles: &[&str]) -> String {
+    let mut acc = String::new();
+    loop {
+        let mut line = String::new();
+        let n = tokio::time::timeout(Duration::from_secs(3), conn.reader.read_line(&mut line))
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {needles:?}; got:\n{acc}"))
+            .unwrap();
+        assert!(n != 0, "EOF waiting for {needles:?}; got:\n{acc}");
+        acc.push_str(&line);
+        if needles.iter().any(|needle| line.contains(needle)) {
+            return acc;
+        }
+    }
+}
+
+/// The markers in `text`, and how many result lines carried any.
+fn markers_in(text: &str) -> (std::collections::BTreeSet<String>, usize) {
+    let mut found = std::collections::BTreeSet::new();
+    let mut lines = 0;
+    for line in text.lines().filter(|l| l.contains(" :vis ")) {
+        lines += 1;
+        for marker in VIS_MARKERS {
+            if line.ends_with(&format!(" :vis {marker}")) {
+                found.insert((*marker).to_owned());
+            }
+        }
+    }
+    (found, lines)
+}
+
+/// What `viewer` (registered as `me`) can see through each interface:
+/// CHATHISTORY over every channel and conversation it could name, and one
+/// SEARCH matching every planted message.
+async fn visible_to(
+    viewer: &mut Conn,
+    me: &str,
+) -> (
+    std::collections::BTreeSet<String>,
+    std::collections::BTreeSet<String>,
+) {
+    let mut replayed = String::new();
+    for target in ["#pub", "#sec", "alice", "bob", "carol", "dave"] {
+        if target == me {
+            continue;
+        }
+        viewer
+            .send(&format!("CHATHISTORY LATEST {target} * 100"))
+            .await;
+        replayed.push_str(&expect_any(viewer, &["BATCH -", "FAIL CHATHISTORY"]).await);
+    }
+    let (history, _) = markers_in(&replayed);
+    viewer.send("SEARCH text=vis").await;
+    let searched = viewer.expect("BATCH -").await;
+    let (search, hits) = markers_in(&searched);
+    // A hidden message must not surface as an extra (unlabelled) hit either.
+    assert_eq!(hits, search.len(), "duplicate or foreign hits: {searched}");
+    assert!(
+        !searched.contains("count") && !searched.contains("total"),
+        "{searched}"
+    );
+    (history, search)
+}
+
+fn marker_set(list: &[&str]) -> std::collections::BTreeSet<String> {
+    list.iter().map(|m| (*m).to_owned()).collect()
+}
+
+/// Assert that SEARCH and CHATHISTORY both show `viewer` exactly `expected`.
+async fn assert_visibility(case: &str, viewer: &mut Conn, me: &str, expected: &[&str]) {
+    let (history, search) = visible_to(viewer, me).await;
+    let expected = marker_set(expected);
+    assert_eq!(history, expected, "{case}: CHATHISTORY");
+    assert_eq!(search, expected, "{case}: SEARCH");
+}
+
+const VIEWER_CAPS: &str = "batch draft/chathistory message-tags soju.im/search";
+
+#[tokio::test]
+async fn search_and_chathistory_share_one_visibility_rule() {
+    let dir = empty_dir("visibility");
+    let db = dir.join("ferrixd.db");
+    let ctx = persistent_context(&db);
+    for name in ["alice", "bob", "carol", "dave"] {
+        ferrixd::control::execute(
+            &ctx.server,
+            "account",
+            &["create".to_owned(), name.to_owned(), format!("pw-{name}")],
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    }
+    let login = |port: u16, ctx: &ConnContext| Conn::spawn(ctx.clone(), port);
+
+    // alice and bob share a public and a protected (+s +k) channel and a DM.
+    let mut alice = login(11101, &ctx);
+    sasl_register_caps(&mut alice, "alice", "pw-alice", VIEWER_CAPS).await;
+    let mut bob = login(11102, &ctx);
+    sasl_register_caps(&mut bob, "bob", "pw-bob", VIEWER_CAPS).await;
+    alice.send("JOIN #pub").await;
+    alice.expect("366").await;
+    alice.send("JOIN #sec").await;
+    alice.expect("366").await;
+    alice.send("MODE #sec +sk door").await;
+    alice.expect("MODE #sec").await;
+    bob.send("JOIN #pub").await;
+    bob.expect("366").await;
+    bob.send("JOIN #sec door").await;
+    bob.expect("366").await;
+    bob.send("PRIVMSG #pub :vis pub-before").await;
+    bob.send("PRIVMSG #sec :vis sec-msg").await;
+    bob.send("PRIVMSG alice :vis dm-ab").await;
+    alice.expect("dm-ab").await;
+
+    // carol joins #pub only after the first message; dave joins nothing.
+    let mut carol = login(11103, &ctx);
+    sasl_register_caps(&mut carol, "carol", "pw-carol", VIEWER_CAPS).await;
+    carol.send("JOIN #pub").await;
+    carol.expect("366").await;
+    bob.send("PRIVMSG #pub :vis pub-member").await;
+    carol.expect("pub-member").await;
+    let mut dave = login(11104, &ctx);
+    sasl_register_caps(&mut dave, "dave", "pw-dave", &format!("sasl {VIEWER_CAPS}")).await;
+    carol.send("PRIVMSG dave :vis dm-cd").await;
+    dave.expect("dm-cd").await;
+    ctx.server.history.flush_barrier().unwrap().await.unwrap();
+
+    // Members see the channel's whole history, including before they joined.
+    let all_ab = ["pub-before", "pub-member", "sec-msg", "dm-ab"];
+    assert_visibility("alice (member, DM party)", &mut alice, "alice", &all_ab).await;
+    assert_visibility(
+        "carol (joined later, not in #sec)",
+        &mut carol,
+        "carol",
+        &["pub-before", "pub-member", "dm-cd"],
+    )
+    .await;
+    assert_visibility("dave (uninvolved)", &mut dave, "dave", &["dm-cd"]).await;
+
+    // After leaving, a channel's history is gone for carol — old and new.
+    carol.send("PART #pub").await;
+    carol.expect("PART #pub").await;
+    bob.send("PRIVMSG #pub :vis pub-after").await;
+    alice.expect("pub-after").await;
+    ctx.server.history.flush_barrier().unwrap().await.unwrap();
+    assert_visibility("carol (after PART)", &mut carol, "carol", &["dm-cd"]).await;
+
+    // A second device of bob's account is the same user with the same rights.
+    ctx.server
+        .set_multiclient_policy(ferrixd::config::MulticlientConfig {
+            enabled: true,
+            ..Default::default()
+        });
+    let mut bob_laptop = login(11105, &ctx);
+    sasl_register_caps(&mut bob_laptop, "bob", "pw-bob", VIEWER_CAPS).await;
+    bob_laptop.sync().await;
+    let all_bob = ["pub-before", "pub-member", "pub-after", "sec-msg", "dm-ab"];
+    assert_visibility("bob's second device", &mut bob_laptop, "bob", &all_bob).await;
+    // (Off again: a connection switching *into* bob's account below must not
+    // turn into one more of bob's devices.)
+    ctx.server
+        .set_multiclient_policy(ferrixd::config::MulticlientConfig::default());
+
+    // Switching accounts switches rights: dave re-authenticates as bob and
+    // sees bob's conversations, none of dave's — and gains no channel.
+    dave.send("AUTHENTICATE PLAIN").await;
+    dave.expect("AUTHENTICATE +").await;
+    dave.send(&format!("AUTHENTICATE {}", plain_payload("bob", "pw-bob")))
+        .await;
+    dave.expect("903").await;
+    assert_visibility("dave after switching to bob", &mut dave, "dave", &["dm-ab"]).await;
+
+    // The same rule after a restart, from the persisted history and index.
+    let restarted = persistent_context(&db);
+    assert!(restarted.server.search_index().is_some());
+    let mut alice = login(11111, &restarted);
+    sasl_register_caps(&mut alice, "alice", "pw-alice", VIEWER_CAPS).await;
+    let mut carol = login(11112, &restarted);
+    sasl_register_caps(&mut carol, "carol", "pw-carol", VIEWER_CAPS).await;
+    let mut dave = login(11113, &restarted);
+    sasl_register_caps(&mut dave, "dave", "pw-dave", VIEWER_CAPS).await;
+    for chan in ["#pub", "#sec"] {
+        alice.send(&format!("JOIN {chan}")).await;
+        alice.expect("366").await;
+    }
+    carol.send("JOIN #pub").await;
+    carol.expect("366").await;
+    assert_visibility("alice after restart", &mut alice, "alice", &all_bob).await;
+    assert_visibility(
+        "carol after restart and rejoin",
+        &mut carol,
+        "carol",
+        &["pub-before", "pub-member", "pub-after", "dm-cd"],
+    )
+    .await;
+    assert_visibility("dave after restart", &mut dave, "dave", &["dm-cd"]).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// S2S certificate rotation with overlapping pins (#63)
+// ---------------------------------------------------------------------------
+
+/// A certificate (and its key) for the dialling side of a rotation test.
+fn leaf_identity(dir: &std::path::Path, tag: &str) -> (ferrixd::config::TlsConfig, String) {
+    let generated = ferrixd::tls::generate_self_signed_pem(&["localhost".to_owned()]).unwrap();
+    let cert = dir.join(format!("{tag}-cert.pem"));
+    let key = dir.join(format!("{tag}-key.pem"));
+    std::fs::write(&cert, &generated.cert_pem).unwrap();
+    std::fs::write(&key, &generated.key_pem).unwrap();
+    let tls = ferrixd::config::TlsConfig {
+        cert: Some(cert),
+        key: Some(key),
+        self_signed_dev: false,
+        dev_hostnames: Vec::new(),
+        reload_interval_secs: 0,
+        acme: None,
+    };
+    (tls, generated.fingerprint)
+}
+
+/// Dial `hub` from `leaf` presenting `identity`; on success take the link
+/// down again (SQUIT) and return `true`, on refusal return `false`.
+async fn link_handshake(
+    hub: &LinkNode,
+    leaf: &LinkNode,
+    to_hub: &ferrixd::config::LinkConfig,
+    identity: &ferrixd::config::TlsConfig,
+) -> bool {
+    let client = ferrixd::tls::build_link_client_config(identity).unwrap();
+    let task = tokio::spawn(ferrixd::link::connect_now(
+        to_hub.clone(),
+        leaf.server.clone(),
+        client,
+    ));
+    let mut linked = false;
+    for _ in 0..500 {
+        if hub.server.direct_link("leaf.test").is_some()
+            && leaf.server.direct_link("hub.test").is_some()
+        {
+            linked = true;
+            break;
+        }
+        if task.is_finished() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    if !linked {
+        let outcome = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("a refused handshake should end promptly")
+            .unwrap();
+        assert!(
+            outcome.is_err(),
+            "the dial ended without linking or failing"
+        );
+        return false;
+    }
+    assert!(leaf.server.squit_link("hub.test", "test").is_some());
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("SQUIT should end the link")
+        .unwrap()
+        .expect("a SQUIT is a clean link close");
+    wait_for("the hub to drop the link", || {
+        hub.server.direct_link("leaf.test").is_none()
+    })
+    .await;
+    true
+}
+
+#[tokio::test]
+async fn link_pins_rotate_through_an_explicit_overlap() {
+    use tokio::net::TcpListener;
+
+    let hub = LinkNode::new("hub.test", "1HB", "rotate");
+    let leaf = LinkNode::new("leaf.test", "2LF", "rotate");
+    let old = (leaf.tls_config(), leaf.fingerprint.clone());
+    let new = leaf_identity(&leaf.dir, "new");
+    let unknown = leaf_identity(&leaf.dir, "unknown");
+    let block = |extra: &str| {
+        format!(
+            "[[links]]\nname = \"leaf.test\"\nfingerprint = \"{}\"\npassword = \"s3cret\"\n{extra}",
+            old.1
+        )
+    };
+
+    hub.write_config_and_rehash(&block(""));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let to_hub = ferrixd::config::LinkConfig {
+        name: "hub.test".to_owned(),
+        connect: Some(listener.local_addr().unwrap()),
+        fingerprint: hub.fingerprint.clone(),
+        password: "s3cret".to_owned(),
+        ..Default::default()
+    };
+    let hub_tls = ferrixd::tls::SharedServerTls::new(
+        ferrixd::tls::build_server_config(&hub.tls_config()).unwrap(),
+    );
+    tokio::spawn(ferrixd::link::run_link_listener(
+        listener,
+        hub_tls,
+        hub.server.clone(),
+    ));
+    let phase = |old_ok: bool, new_ok: bool| [(&old, old_ok), (&new, new_ok), (&unknown, false)];
+
+    // Before the rotation: only the old pin.
+    for ((identity, _), expected) in phase(true, false) {
+        assert_eq!(
+            link_handshake(&hub, &leaf, &to_hub, identity).await,
+            expected,
+            "before rotation"
+        );
+    }
+
+    // During the transition: both pins, with an explicit end.
+    let overlap = block(&format!(
+        "next_fingerprint = \"{}\"\nrotation_ends = \"2999-01-01T00:00:00Z\"\n",
+        new.1
+    ));
+    hub.write_config_and_rehash(&overlap);
+    for ((identity, _), expected) in phase(true, true) {
+        assert_eq!(
+            link_handshake(&hub, &leaf, &to_hub, identity).await,
+            expected,
+            "during rotation"
+        );
+    }
+
+    // An invalid REHASH (successor pin without an end; a malformed pin)
+    // activates nothing: the overlap above stays in force.
+    let path = hub.dir.join("ferrixd.toml");
+    let valid = std::fs::read_to_string(&path).unwrap();
+    for broken in [
+        block(&format!("next_fingerprint = \"{}\"\n", new.1)),
+        block("next_fingerprint = \"not-a-pin\"\nrotation_ends = \"2999-01-01T00:00:00Z\"\n"),
+    ] {
+        let text = valid.replace(&overlap, &broken);
+        assert_ne!(text, valid);
+        std::fs::write(&path, text).unwrap();
+        assert!(hub.server.rehash().is_err(), "{broken}");
+    }
+    for ((identity, _), expected) in phase(true, true) {
+        assert_eq!(
+            link_handshake(&hub, &leaf, &to_hub, identity).await,
+            expected,
+            "after a rejected REHASH"
+        );
+    }
+
+    // After the transition ended: new handshakes need the new pin.
+    hub.write_config_and_rehash(&block(&format!(
+        "next_fingerprint = \"{}\"\nrotation_ends = 2000-01-01T00:00:00Z\n",
+        new.1
+    )));
+    for ((identity, _), expected) in phase(false, true) {
+        assert_eq!(
+            link_handshake(&hub, &leaf, &to_hub, identity).await,
+            expected,
+            "after rotation"
+        );
+    }
+
+    // The dialling side enforces the same rule on the hub's certificate.
+    let hub_rotated_away = ferrixd::config::LinkConfig {
+        fingerprint: hub.fingerprint.clone(),
+        next_fingerprint: Some(unknown.1.clone()),
+        rotation_ends_ms: Some(0),
+        ..to_hub.clone()
+    };
+    assert!(!link_handshake(&hub, &leaf, &hub_rotated_away, &new.0).await);
 }

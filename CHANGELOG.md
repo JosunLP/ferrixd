@@ -8,6 +8,37 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Backups with a stated recovery point** (#60). `ferrixd ctl backup`
+  first waits until every message accepted before it started is committed,
+  then copies; the copy carries a manifest (`guaranteed_through`,
+  `high_water`, counts, and whether uploads are `not_included` or an
+  `external_reference`). The durability promise — *accepted*, *committed*,
+  *failed* — is documented in the history guide.
+- **`ferrixd verify-backup <file>`** (#60): an isolated restore test. The
+  backup is restored into an empty scratch directory and booted without
+  listeners, links or plugins; integrity, accounts, channel founders and
+  the guaranteed msgid are checked. The backup file is never written.
+- **Drain progress** (#64). A drain now waits for the persistence backlog
+  after the clients are gone. `ferrixd ctl drain-status` reports whether
+  connections are accepted, how many clients remain and whether persistence
+  has settled, with the open step. `ferrixd ctl drain --wait [--timeout]`
+  exits `0` when it is safe to stop the process, `3` on a timeout (naming
+  the open step) and `4` if writes were lost. New label-free metrics:
+  `ferrixd_draining`, `ferrixd_persist_{enqueued,committed,failed}_total`,
+  `ferrixd_persist_pending`.
+- **S2S certificate rotation with overlapping pins** (#63):
+  `[[links]] next_fingerprint` and `rotation_ends`. Both pins are accepted
+  until the end, only the successor afterwards. Planned rotation and
+  emergency revocation are documented separately.
+- **`loadtest traffic`** (#62): active message load with p50/p95/p99
+  end-to-end latency, separate accounting of expected, received and missing
+  deliveries, and per-group latency for slow receivers. Profiles:
+  `small-channels`, `large-channel`, `slow-receivers`, `reconnect-replay` and
+  `ci`. A new CI job runs the `ci` profile.
+- **One visibility rule for `SEARCH` and `CHATHISTORY`** (#61), with a
+  decision table in the CHATHISTORY reference and a table-driven
+  integration test that also covers restarts, second devices and account
+  switches.
 - **Channel calls and a complete call experience** (`ferrix.chat/calls`,
   now `version=2`; #58). Channels get audio/video calls with the new
   `CALL START|JOIN|LEAVE|STATE|LIST|WHO|INVITE` subcommands: one call per
@@ -67,6 +98,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The history writer no longer drops a batch on the first SQLite error. It
+  waits on locks (5 s busy timeout) and retries with back-off for about a
+  minute before it gives up and counts the batch as failed. Errors retrying
+  cannot fix (a corrupt file) fail the batch at once.
+- `[[links]]` pins are now validated when the config is loaded. Each pin
+  must be 64 lowercase hex digits, and no two links may pin the same
+  certificate. One invalid block fails the whole `REHASH`.
 - Call frames are only delivered to connections that negotiated
   `ferrix.chat/calls`, and call `TAGMSG`s to channels are dropped.
 

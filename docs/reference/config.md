@@ -441,6 +441,8 @@ S2S peer definitions. See [Federation](/guide/federation).
 | `name` | string | **required** | peer's advertised `server.name`; must match at handshake |
 | `connect` | socket address | *unset* | peer's `link_bind`; omit for accept-only links |
 | `fingerprint` | string | **required** | peer TLS cert SHA-256, lowercase hex (`ferrixd fingerprint`) — pinned |
+| `next_fingerprint` | string | *unset* | successor pin for a [planned rotation](/guide/federation#planned-rotation-overlapping-pins): accepted alongside `fingerprint` until `rotation_ends`, instead of it afterwards. Requires `rotation_ends` |
+| `rotation_ends` | UTC timestamp | *unset* | end of the transition, e.g. `2026-12-31T00:00:00Z` (TOML datetime or string; must be UTC). Requires `next_fingerprint` |
 | `password` | string | **required** | shared link secret, compared in constant time |
 | `protocol` | string | `"ferrix"` | wire protocol on this link: `"ferrix"` (native) or `"ts6"` (charybdis-family bridge, e.g. solanum) |
 
@@ -465,6 +467,9 @@ connections; a bad PEM leaves the previous material armed).
   not) can link in at once, and a removed peer — or one with a changed
   fingerprint or password — is judged by the new file on its next attempt.
   Links already up are not dropped; `SQUIT` a removed peer to cut it off.
+- every `[[links]]` block is validated as a unit (pins, rotation window,
+  no pin shared by two links); one invalid block fails the whole `REHASH`
+  and the previous pins stay in force.
 
 Runtime switches (`ferrixd ctl set …`, the admin dashboard) override the
 file across `REHASH` until reset with `default`.

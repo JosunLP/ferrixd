@@ -233,9 +233,39 @@ a consistent online backup is:
 ferrixd ctl backup /backup/ferrixd-$(date +%F).db
 ```
 
-(It uses SQLite's online backup API on a background thread while the
-server keeps running; without a [`[control]`](/reference/config#control-optional)
-endpoint, `sqlite3 … ".backup …"` does the same from outside.)
+It first waits until every message the server had accepted when the
+command arrived is committed (see the
+[durability promise](/guide/history#durability-promise)), then copies the
+database with SQLite's online backup API while the server keeps running.
+The copy is self-contained (no `-wal` file) and carries a manifest — also
+printed by the command — stating its **recovery point**:
+
+| Field | Meaning |
+| --- | --- |
+| `guaranteed_through.row` / `.msgid` | every message up to this one is in the backup |
+| `high_water.row` / `.msgid` | the newest message actually in it (≥ guaranteed: messages committed while the copy ran) |
+| `messages`, `accounts`, `registered_channels` | counts in the copy |
+| `uploads.status` | `not_included` (local upload directory — back it up separately), `external_reference` (S3: messages point into the bucket, which is not in the backup) or `not_applicable` |
+
+Messages accepted *after* the backup started may or may not be included.
+(`sqlite3 … ".backup …"` from outside works too, but has no manifest, so its
+recovery point is unknown.)
+
+### Verify a backup before you need it
+
+```sh
+ferrixd verify-backup /backup/ferrixd-2026-12-04.db
+```
+
+restores the file into a fresh, empty scratch directory and boots an
+**isolated** server on it — no listeners, no links, no plugins, no
+uploads; the backup file itself is not modified and nothing outside the
+scratch directory is touched. It then checks SQLite integrity, that every
+account restored with a usable credential, that every registered channel's
+founder account exists, and that the guaranteed message is retrievable by
+its original msgid. It exits `0` when the restore is sound and `1`
+otherwise; `--json` prints the full report, `--keep` keeps the scratch
+directory, `--scratch <dir>` places it. Run it before every upgrade.
 
 The config directory (`/etc/ferrixd`) completes the picture, plus:
 
@@ -261,18 +291,55 @@ systemctl restart ferrixd
 The installer replaces the binary atomically (safe while running), the
 restart picks it up.
 
-For a **rolling restart** of one server in a network, drain it first:
+For a **rolling restart** of one server in a network, drain it first.
+
+### Graceful drain
 
 ```sh
-ferrixd ctl drain
+ferrixd ctl drain --wait --timeout 120
 ```
 
 Draining refuses new connections (they get an `ERROR` asking them to try
 another server), tells every connected client the server is restarting,
 waits up to `[control] shutdown_grace_secs` for them to leave, disconnects
-the rest and shuts down gracefully — your service manager then starts the
-new binary. For Docker: rebuild/pull the image, `docker compose up
--d`. Watch `ferrixd_clients` recover and skim the log for anything new.
+the rest, then waits until **every operation accepted for persistence up
+to that point is committed** — an empty server can still have history
+writes in flight — and only then shuts down. Messages a linked server keeps
+relaying after that point are not waited for (they are the peer's to keep),
+so `persistence.settled` may read `false` while `complete` is `true`. Your service manager then starts the new binary.
+
+With `--wait` the command returns only when it is safe to stop the
+process:
+
+| Exit | Meaning |
+| --- | --- |
+| `0` | no client left and the persistence backlog is committed |
+| `3` | the timeout elapsed first; stderr names the open step (`clients` or `persistence`) |
+| `4` | the drain finished, but persistence writes failed during it (lost; see the log) |
+| `1` | the control endpoint could not be reached or reported an error |
+
+`ferrixd ctl drain-status` answers at any time, machine-readably
+(`--json`):
+
+```json
+{
+  "accepting_connections": false,
+  "draining": true,
+  "phase": "flushing_persistence",
+  "waiting_for": "persistence",
+  "clients": 0,
+  "persistence": { "enabled": true, "pending": 12, "committed": 48210,
+                   "failed": 0, "failed_during_drain": 0, "retrying": true,
+                   "settled": false },
+  "complete": false
+}
+```
+
+`phase` runs `serving` → `disconnecting_clients` → `flushing_persistence`
+→ `complete`. The same facts are metrics without per-user labels
+(`ferrixd_draining`, `ferrixd_clients`, `ferrixd_persist_pending`).
+
+For Docker: rebuild/pull the image, `docker compose up -d`. Watch `ferrixd_clients` recover and skim the log for anything new.
 
 ## Pre-flight checklist
 
