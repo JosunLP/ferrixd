@@ -158,7 +158,10 @@ history playback (`@time`, `@msgid`, `@account` as negotiated).
 
 A search only ever covers **the channels you are in right now and your own
 direct-message conversations** — the scope is applied inside the query, not
-afterwards — and membership events are never returned. Words are matched as
+afterwards — and membership events are never returned. This is the same
+rule `CHATHISTORY` follows; the full decision table, and the deliberate
+differences between the two, are in the
+[CHATHISTORY reference](/reference/chathistory#visibility). Words are matched as
 quoted FTS5 terms, so search text can never be interpreted as query syntax.
 
 The index is an SQLite FTS5 table over the stored history, maintained by

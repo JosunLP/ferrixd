@@ -5170,3 +5170,215 @@ async fn drain_status_names_a_delayed_sqlite_write_instead_of_completing() {
     assert_eq!(done["persistence"]["failed_during_drain"], 0, "{done}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// One visibility rule for SEARCH and CHATHISTORY (#61) —
+// docs/reference/chathistory.md#visibility
+// ---------------------------------------------------------------------------
+
+/// Every marker the visibility test plants (each message is `vis <marker>`).
+const VIS_MARKERS: &[&str] = &[
+    "pub-before",
+    "pub-member",
+    "pub-after",
+    "sec-msg",
+    "dm-ab",
+    "dm-cd",
+];
+
+/// Read until a line satisfying any needle, returning everything read.
+async fn expect_any(conn: &mut Conn, needles: &[&str]) -> String {
+    let mut acc = String::new();
+    loop {
+        let mut line = String::new();
+        let n = tokio::time::timeout(Duration::from_secs(3), conn.reader.read_line(&mut line))
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {needles:?}; got:\n{acc}"))
+            .unwrap();
+        assert!(n != 0, "EOF waiting for {needles:?}; got:\n{acc}");
+        acc.push_str(&line);
+        if needles.iter().any(|needle| line.contains(needle)) {
+            return acc;
+        }
+    }
+}
+
+/// The markers in `text`, and how many result lines carried any.
+fn markers_in(text: &str) -> (std::collections::BTreeSet<String>, usize) {
+    let mut found = std::collections::BTreeSet::new();
+    let mut lines = 0;
+    for line in text.lines().filter(|l| l.contains(" :vis ")) {
+        lines += 1;
+        for marker in VIS_MARKERS {
+            if line.ends_with(&format!(" :vis {marker}")) {
+                found.insert((*marker).to_owned());
+            }
+        }
+    }
+    (found, lines)
+}
+
+/// What `viewer` (registered as `me`) can see through each interface:
+/// CHATHISTORY over every channel and conversation it could name, and one
+/// SEARCH matching every planted message.
+async fn visible_to(
+    viewer: &mut Conn,
+    me: &str,
+) -> (
+    std::collections::BTreeSet<String>,
+    std::collections::BTreeSet<String>,
+) {
+    let mut replayed = String::new();
+    for target in ["#pub", "#sec", "alice", "bob", "carol", "dave"] {
+        if target == me {
+            continue;
+        }
+        viewer
+            .send(&format!("CHATHISTORY LATEST {target} * 100"))
+            .await;
+        replayed.push_str(&expect_any(viewer, &["BATCH -", "FAIL CHATHISTORY"]).await);
+    }
+    let (history, _) = markers_in(&replayed);
+    viewer.send("SEARCH text=vis").await;
+    let searched = viewer.expect("BATCH -").await;
+    let (search, hits) = markers_in(&searched);
+    // A hidden message must not surface as an extra (unlabelled) hit either.
+    assert_eq!(hits, search.len(), "duplicate or foreign hits: {searched}");
+    assert!(
+        !searched.contains("count") && !searched.contains("total"),
+        "{searched}"
+    );
+    (history, search)
+}
+
+fn marker_set(list: &[&str]) -> std::collections::BTreeSet<String> {
+    list.iter().map(|m| (*m).to_owned()).collect()
+}
+
+/// Assert that SEARCH and CHATHISTORY both show `viewer` exactly `expected`.
+async fn assert_visibility(case: &str, viewer: &mut Conn, me: &str, expected: &[&str]) {
+    let (history, search) = visible_to(viewer, me).await;
+    let expected = marker_set(expected);
+    assert_eq!(history, expected, "{case}: CHATHISTORY");
+    assert_eq!(search, expected, "{case}: SEARCH");
+}
+
+const VIEWER_CAPS: &str = "batch draft/chathistory message-tags soju.im/search";
+
+#[tokio::test]
+async fn search_and_chathistory_share_one_visibility_rule() {
+    let dir = empty_dir("visibility");
+    let db = dir.join("ferrixd.db");
+    let ctx = persistent_context(&db);
+    for name in ["alice", "bob", "carol", "dave"] {
+        ferrixd::control::execute(
+            &ctx.server,
+            "account",
+            &["create".to_owned(), name.to_owned(), format!("pw-{name}")],
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    }
+    let login = |port: u16, ctx: &ConnContext| Conn::spawn(ctx.clone(), port);
+
+    // alice and bob share a public and a protected (+s +k) channel and a DM.
+    let mut alice = login(11101, &ctx);
+    sasl_register_caps(&mut alice, "alice", "pw-alice", VIEWER_CAPS).await;
+    let mut bob = login(11102, &ctx);
+    sasl_register_caps(&mut bob, "bob", "pw-bob", VIEWER_CAPS).await;
+    alice.send("JOIN #pub").await;
+    alice.expect("366").await;
+    alice.send("JOIN #sec").await;
+    alice.expect("366").await;
+    alice.send("MODE #sec +sk door").await;
+    alice.expect("MODE #sec").await;
+    bob.send("JOIN #pub").await;
+    bob.expect("366").await;
+    bob.send("JOIN #sec door").await;
+    bob.expect("366").await;
+    bob.send("PRIVMSG #pub :vis pub-before").await;
+    bob.send("PRIVMSG #sec :vis sec-msg").await;
+    bob.send("PRIVMSG alice :vis dm-ab").await;
+    alice.expect("dm-ab").await;
+
+    // carol joins #pub only after the first message; dave joins nothing.
+    let mut carol = login(11103, &ctx);
+    sasl_register_caps(&mut carol, "carol", "pw-carol", VIEWER_CAPS).await;
+    carol.send("JOIN #pub").await;
+    carol.expect("366").await;
+    bob.send("PRIVMSG #pub :vis pub-member").await;
+    carol.expect("pub-member").await;
+    let mut dave = login(11104, &ctx);
+    sasl_register_caps(&mut dave, "dave", "pw-dave", &format!("sasl {VIEWER_CAPS}")).await;
+    carol.send("PRIVMSG dave :vis dm-cd").await;
+    dave.expect("dm-cd").await;
+    ctx.server.history.flush_barrier().unwrap().await.unwrap();
+
+    // Members see the channel's whole history, including before they joined.
+    let all_ab = ["pub-before", "pub-member", "sec-msg", "dm-ab"];
+    assert_visibility("alice (member, DM party)", &mut alice, "alice", &all_ab).await;
+    assert_visibility(
+        "carol (joined later, not in #sec)",
+        &mut carol,
+        "carol",
+        &["pub-before", "pub-member", "dm-cd"],
+    )
+    .await;
+    assert_visibility("dave (uninvolved)", &mut dave, "dave", &["dm-cd"]).await;
+
+    // After leaving, a channel's history is gone for carol — old and new.
+    carol.send("PART #pub").await;
+    carol.expect("PART #pub").await;
+    bob.send("PRIVMSG #pub :vis pub-after").await;
+    alice.expect("pub-after").await;
+    ctx.server.history.flush_barrier().unwrap().await.unwrap();
+    assert_visibility("carol (after PART)", &mut carol, "carol", &["dm-cd"]).await;
+
+    // Switching accounts switches rights: dave re-authenticates as bob and
+    // sees bob's conversations, none of dave's — and gains no channel.
+    dave.send("AUTHENTICATE PLAIN").await;
+    dave.expect("AUTHENTICATE +").await;
+    dave.send(&format!("AUTHENTICATE {}", plain_payload("bob", "pw-bob")))
+        .await;
+    dave.expect("903").await;
+    assert_visibility("dave after switching to bob", &mut dave, "dave", &["dm-ab"]).await;
+
+    // A second device of bob's account is the same user with the same rights.
+    ctx.server
+        .set_multiclient_policy(ferrixd::config::MulticlientConfig {
+            enabled: true,
+            ..Default::default()
+        });
+    let mut bob_laptop = login(11105, &ctx);
+    sasl_register_caps(&mut bob_laptop, "bob", "pw-bob", VIEWER_CAPS).await;
+    bob_laptop.sync().await;
+    let all_bob = ["pub-before", "pub-member", "pub-after", "sec-msg", "dm-ab"];
+    assert_visibility("bob's second device", &mut bob_laptop, "bob", &all_bob).await;
+
+    // The same rule after a restart, from the persisted history and index.
+    let restarted = persistent_context(&db);
+    assert!(restarted.server.search_index().is_some());
+    let mut alice = login(11111, &restarted);
+    sasl_register_caps(&mut alice, "alice", "pw-alice", VIEWER_CAPS).await;
+    let mut carol = login(11112, &restarted);
+    sasl_register_caps(&mut carol, "carol", "pw-carol", VIEWER_CAPS).await;
+    let mut dave = login(11113, &restarted);
+    sasl_register_caps(&mut dave, "dave", "pw-dave", VIEWER_CAPS).await;
+    for chan in ["#pub", "#sec"] {
+        alice.send(&format!("JOIN {chan}")).await;
+        alice.expect("366").await;
+    }
+    carol.send("JOIN #pub").await;
+    carol.expect("366").await;
+    assert_visibility("alice after restart", &mut alice, "alice", &all_bob).await;
+    assert_visibility(
+        "carol after restart and rejoin",
+        &mut carol,
+        "carol",
+        &["pub-before", "pub-member", "pub-after", "dm-cd"],
+    )
+    .await;
+    assert_visibility("dave after restart", &mut dave, "dave", &["dm-cd"]).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
