@@ -200,7 +200,7 @@ impl Session {
         let call = self.server.calls.call(&call_id).unwrap_or(call);
 
         match (kind.as_str(), role) {
-            ("offer" | "media" | "candidate" | "part", _) | ("ringing", Role::Callee) => {
+            ("offer" | "media" | "candidate" | "part" | "key", _) | ("ringing", Role::Callee) => {
                 if kind == "offer" && !call.established {
                     self.call_fail(
                         "CALL_NOT_ALLOWED",
@@ -675,6 +675,14 @@ impl Session {
                 return;
             }
         };
+        if e2ee && pubkey.is_none() {
+            self.call_error(
+                "E2EE_REQUIRED",
+                &["START", name],
+                "End-to-end encrypted calls need key=",
+            );
+            return;
+        }
         if !config.group_calls {
             self.call_error(
                 "CALL_NOT_ALLOWED",
@@ -800,6 +808,16 @@ impl Session {
             self.call_error("NO_SUCH_CALL", &["JOIN", id], "No such call");
             return;
         };
+        // In an end-to-end encrypted call everyone needs a key to agree on
+        // media keys; a client that cannot encrypt stays out.
+        if call.e2ee && pubkey.is_none() {
+            self.call_error(
+                "E2EE_REQUIRED",
+                &["JOIN", id],
+                "This call is end-to-end encrypted; join with key=",
+            );
+            return;
+        }
         // A moderated channel: those who may not speak listen.
         let may_speak = self.server.find_channel(&call.channel).is_some_and(|c| {
             let d = c.data.lock();
@@ -852,7 +870,7 @@ impl Session {
                     &self.server,
                     "RemoveParticipant",
                     &call.room,
-                    serde_json::json!({ "room": call.room, "identity": format!("{}~{}", joined.participant.nick, old.conn) }),
+                    serde_json::json!({ "room": call.room, "identity": format!("{}~{}{}", joined.participant.nick, self.server.info.sid.to_ascii_lowercase(), old.conn) }),
                 );
             }
         }

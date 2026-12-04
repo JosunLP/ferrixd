@@ -311,6 +311,8 @@ Voice/video calls (`ferrix.chat/calls`): 1:1 and channel calls.
 | `mesh_max_participants` | int | `4` | most participants of a mesh call (≥ 2) |
 | `start_level` | `"member"` \| `"voice"` \| `"op"` | `"member"` | who may start a channel call |
 | `moderate_level` | `"member"` \| `"voice"` \| `"op"` | `"op"` | who may mute, kick, ban participants and end a channel call |
+| `screen_share` | bool | `true` | allow participants to share their screen (the SFU token grants the screen-share sources only then) |
+| `e2ee` | `"off"` \| `"optional"` \| `"required"` | `"optional"` | end-to-end encrypted media: `optional` lets clients encrypt (when all can), `required` refuses channel calls without it and tells clients to refuse unencrypted 1:1 calls, `off` keeps transport encryption only. See [End-to-end encrypted media](/guide/calls-e2ee#end-to-end-encrypted-media) |
 
 ### `[calls.sfu]`
 

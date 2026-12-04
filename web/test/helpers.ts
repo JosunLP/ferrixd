@@ -32,7 +32,15 @@ export function fakeChat(nick = 'me'): { chat: Chat; feed: (...lines: string[]) 
 
 /** A media track stand-in. */
 export function fakeTrack(kind: 'audio' | 'video'): MediaStreamTrack {
-  return { kind, enabled: true, readyState: 'live', stop() { (this as { readyState: string }).readyState = 'ended'; } } as unknown as MediaStreamTrack;
+  return {
+    kind,
+    enabled: true,
+    readyState: 'live',
+    addEventListener: () => undefined,
+    stop() {
+      (this as { readyState: string }).readyState = 'ended';
+    },
+  } as unknown as MediaStreamTrack;
 }
 
 /** A media stream stand-in. */
@@ -55,11 +63,13 @@ export interface FakePeer {
   accepted: unknown;
   handled: [string, unknown][];
   closed: boolean;
+  screen?: MediaStreamTrack | null;
+  crypto: boolean;
   signal: (kind: 'offer' | 'answer' | 'candidate', payload: unknown) => void;
 }
 
 /** A chat plus a call manager with stand-in media and peers. */
-export function fakeCalls(nick = 'me') {
+export function fakeCalls(nick = 'me', overrides: Partial<CallDeps> = {}) {
   const base = fakeChat(nick);
   const raw = base.chat.client as unknown as { caps: Set<string> };
   raw.caps.add('ferrix.chat/calls');
@@ -68,7 +78,7 @@ export function fakeCalls(nick = 'me') {
   const deps: CallDeps = {
     capture: async (audio, video) => fakeStream(audio, video),
     peer: (options) => {
-      const peer: FakePeer = { polite: options.polite, started: false, accepted: null, handled: [], closed: false, signal: options.signal };
+      const peer: FakePeer = { polite: options.polite, started: false, accepted: null, handled: [], closed: false, crypto: !!options.crypto, signal: options.signal };
       peers.push(peer);
       return {
         pc: { remoteDescription: null, localDescription: null, signalingState: 'stable' },
@@ -84,13 +94,28 @@ export function fakeCalls(nick = 'me') {
           peer.handled.push([kind, payload]);
         },
         setTrack: async () => undefined,
+        setScreen: async (track: MediaStreamTrack | null) => {
+          peer.screen = track;
+        },
         restart: () => undefined,
         close: () => {
           peer.closed = true;
         },
       } as unknown as PeerLink;
     },
-    sfu: () => ({ connect: async () => undefined, disconnect: () => undefined, setTrack: async () => undefined, setOutput: async () => undefined }) as unknown as SfuSession,
+    sfu: () =>
+      ({
+        connect: async () => undefined,
+        disconnect: () => undefined,
+        setTrack: async () => undefined,
+        setScreen: async () => undefined,
+        setKey: async () => undefined,
+        setOutput: async () => undefined,
+      }) as unknown as SfuSession,
+    display: async () => fakeStream(false, true),
+    e2eeSupported: () => false,
+    frameCrypto: async () => null,
+    ...overrides,
   };
   const calls = new CallManager(base.chat.client, deps);
   return { ...base, calls, peers };

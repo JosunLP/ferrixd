@@ -267,6 +267,8 @@ recv_rate = 10
 # mesh_max_participants = 4
 # start_level = "member"         # member | voice | op
 # moderate_level = "op"
+# screen_share = true            # let participants share their screen
+# e2ee = "optional"              # end-to-end encrypted media: off | optional | required
 # # A LiveKit-compatible SFU for channel calls (mesh is used without it):
 # [calls.sfu]
 # url = "wss://sfu.example.org"

@@ -224,6 +224,10 @@ a { color: var(--focus); }
 .call-head .icon-button:hover, .call-controls .icon-button:hover { background: rgb(255 255 255 / 0.1); }
 .call-title { margin: 0; font-size: 0.95rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .call-status { font-size: 0.78rem; color: #b8bfcc; }
+.call-sub { display: flex; align-items: center; gap: 6px; }
+.call-lock { display: inline-flex; color: #b8bfcc; }
+.call-lock.on { color: var(--ok); }
+.call-lock .icon { width: 14px; height: 14px; }
 .tiles { list-style: none; margin: 0; padding: 8px; display: grid; gap: 8px; flex: 1; min-height: 0; overflow-y: auto;
   grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); grid-auto-rows: minmax(120px, 1fr); }
 .tiles[data-count='1'] { grid-template-columns: 1fr; }
@@ -235,6 +239,10 @@ a { color: var(--focus); }
 .tile.has-video video { opacity: 1; }
 .tile.self.has-video video { transform: scaleX(-1); }
 .tile.has-video .avatar { display: none; }
+.tile.screen { grid-column: 1 / -1; aspect-ratio: auto; min-height: 200px; background: #000; }
+.tile.screen video { object-fit: contain; }
+.tiles.sharing { grid-auto-rows: auto; }
+.call-controls .ctl.active { background: var(--ok); }
 .avatar { width: 64px; height: 64px; border-radius: 50%; display: grid; place-items: center; font-size: 1.6rem; font-weight: 700; background: #2a303c; }
 .tile-caption { position: absolute; left: 8px; bottom: 8px; right: 8px; display: flex; gap: 6px; align-items: center; font-size: 0.8rem; }
 .tile-name { background: rgb(0 0 0 / 0.55); padding: 2px 8px; border-radius: 6px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

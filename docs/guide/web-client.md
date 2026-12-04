@@ -94,8 +94,10 @@ caveats:
   header; everyone on the channel sees a running call). A preview lets you
   check camera and microphone and pick devices before joining; during a
   call you can mute (Alt+M), switch the camera (Alt+V), change devices and
-  the speaker, invite channel members and — as a moderator — mute, remove
-  or ban participants. Speakers are highlighted, weak connections marked,
+  the speaker, share your screen, invite channel members and — as a
+  moderator — mute, remove or ban participants. Calls are end-to-end
+  encrypted when every participant's browser supports it: a lock in the
+  call header shows it, with a safety code to compare. Speakers are highlighted, weak connections marked,
   and a dropped connection rejoins the call automatically. Incoming calls
   ring on every open device (with a system notification when the tab is in
   the background) and stop ringing when one device answers. Settings let

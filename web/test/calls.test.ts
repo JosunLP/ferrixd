@@ -62,7 +62,7 @@ describe('call manager', () => {
     // Adding video mid-call: the peer renegotiates, the other side learns.
     await calls.toggleVideo();
     expect(calls.local.peek().video).toBe(true);
-    expect(frames(sent).some((m) => m.tags['+ferrix.chat/call'] === 'media' && m.tags['+ferrix.chat/call-media'] === 'audio=on,video=on')).toBe(true);
+    expect(frames(sent).some((m) => m.tags['+ferrix.chat/call'] === 'media' && m.tags['+ferrix.chat/call-media'] === 'audio=on,video=on,screen=off')).toBe(true);
     await calls.toggleAudio();
     expect(calls.local.peek().audio).toBe(false);
     calls.hangup();

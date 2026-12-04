@@ -4723,6 +4723,10 @@ async fn channel_calls_span_linked_servers() {
     })
     .await;
 
+    // An encrypted call needs a key to take part.
+    carol.send(&format!("CALL JOIN {id} audio")).await;
+    carol.expect("FAIL CALL E2EE_REQUIRED").await;
+
     // Joining on the leaf: bob sees alice (with her key), alice sees bob.
     bob.send(&format!("CALL JOIN {id} audio key=BobKey2")).await;
     let joined = bob.expect("CALL JOINED").await;
@@ -4773,11 +4777,13 @@ async fn channel_calls_span_linked_servers() {
     alice
         .expect(&format!("PARTICIPANT {id} bob LEAVE reason=banned"))
         .await;
-    bob.send(&format!("CALL JOIN {id}")).await;
+    bob.send(&format!("CALL JOIN {id} audio key=BobKey2")).await;
     bob.expect("FAIL CALL BANNED_FROM_CALL").await;
 
     // A netsplit takes the other server's participants out of the call.
-    carol.send(&format!("CALL JOIN {id} audio")).await;
+    carol
+        .send(&format!("CALL JOIN {id} audio key=CarolKey3"))
+        .await;
     carol.expect("CALL JOINED").await;
     alice.expect(&format!("PARTICIPANT {id} carol JOIN")).await;
     assert!(leaf.server.squit_link("hub.test", "test").is_some());
@@ -4806,13 +4812,17 @@ async fn direct_calls_to_another_server_bind_to_one_device() {
     })
     .await;
 
-    // Both of bob's devices ring; the phone answers, the laptop stops.
+    // Both of bob's devices ring; the phone answers, the laptop stops. An
+    // offer chunk is far longer than a classic IRC line: the link must
+    // carry it whole.
+    let sdp = "x".repeat(3000);
     alice
-        .send(
-            "@+ferrix.chat/call=offer;+ferrix.chat/call-id=x1;+ferrix.chat/call-data=eA TAGMSG bob",
-        )
+        .send(&format!(
+            "@+ferrix.chat/call=offer;+ferrix.chat/call-id=x1;+ferrix.chat/call-data={sdp} TAGMSG bob"
+        ))
         .await;
-    phone.expect("call-id=x1").await;
+    let rung = phone.expect("call-id=x1").await;
+    assert!(rung.contains(&sdp), "offer cut short: {} bytes", rung.len());
     laptop.expect("call-id=x1").await;
     assert!(leaf.server.calls.call("x1").is_some());
     phone

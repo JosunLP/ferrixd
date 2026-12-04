@@ -111,6 +111,27 @@ channel-membership and mode arguments always use UIDs, never nicks.
 | `SACCTDEL <account> <updated_ms>` | the account was dropped; ignored if the receiver holds a newer copy. Every server deletes its own channel registrations, read markers and DM history for it and logs out its local sessions |
 | `SKEY <account> <device> <updated_ms> :<record\|*>` | an E2EE key-directory device was published, had a prekey consumed, or (`*`) was removed; `record` is the device's JSON bundle. Last writer wins by `updated_ms`; removals are kept as tombstones so an older record cannot revive a device. Devices and tombstones are burst to every new peer. Added in 1.4 |
 
+### Calls {#calls}
+
+Channel calls (`ferrix.chat/calls`) are replicated so members on every
+server see and join them; each server is authoritative for its own
+participants. Added after 1.4.1 — older peers ignore the verbs (their users do
+not see calls of other servers).
+
+| Frame | Meaning |
+| --- | --- |
+| `SCALL <id> <channel> :<json>` | a channel call exists (started, or burst): media, mode, `e2ee`, who started it and when, capacity, bans and its participants. If two servers started calls in the same channel, every server keeps the older one (start time, then id) and ends the other with `replaced` |
+| `SCALLEND <id> :<reason>` | a moderator ended the call (`ended`); calls ending because they emptied are ended by each server on its own |
+| `SCALLP <id> <uid> + :<json>` | a participant of the sender's server joined or changed (flags, screen sharing, public key, join time). If the same identity joined on two servers, the later join wins |
+| `SCALLP <id> <uid> - :<reason>` | that participant left (`left`, `kicked`, `banned`, `moved`, `lost`, …) |
+| `SCALLMOD <id> <src-uid> <action> <target-uid\|*> <key> :<reason>` | a moderator asks the target's server to `mute`, `unmute`, `kick` or `ban` its participant (`ban`/`unban` with target `*` update the call's ban list everywhere); the target's server checks the call and applies it |
+| `SCALLINV <src-uid> <target-uid> <id>` | `CALL INVITE` of a member of another server, routed to the target's server, which rings the target |
+
+1:1 call frames and mesh signalling are ordinary `STAGMSG`s. A link line
+may be up to 16 KiB long (a client's whole tag budget fits), unlike client
+lines. On a netsplit each server removes the participants behind the split
+(reason `split`).
+
 ### Nick holds
 
 | Frame | Meaning |

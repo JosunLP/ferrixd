@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
-use ferrix_protocol::Message;
+use ferrix_protocol::{Limits, Message};
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -33,6 +33,15 @@ use crate::ts6::{self, Ts6In, UidMapper};
 use crate::wire::Line;
 
 const LINK_MAX_LINE: usize = 16_384;
+
+/// Parse budgets for link lines. A relayed line carries a client's whole
+/// tag budget in its trailing parameter (`STAGMSG`: call signalling with an
+/// SDP chunk) or a call's state as JSON, so the 512-byte client body limit
+/// would silently drop it; the link's own line cap bounds it instead.
+const LINK_LIMITS: Limits = Limits {
+    max_tag_bytes: Limits::IRCV3_TAG_BYTES,
+    max_body_bytes: LINK_MAX_LINE,
+};
 const RECONNECT_DELAY: Duration = Duration::from_secs(30);
 const LINK_SENDQ: usize = 4096;
 
@@ -292,7 +301,7 @@ where
             return Ok(());
         };
         let frame = frame?;
-        let Ok(parsed) = Message::parse(&frame) else {
+        let Ok(parsed) = Message::parse_with(&frame, &LINK_LIMITS) else {
             continue;
         };
         let Some(link_msg) = LinkMessage::from_message(&parsed) else {
@@ -806,7 +815,8 @@ where
         .next()
         .await
         .context("link closed during handshake")??;
-    let parsed = Message::parse(&frame).map_err(|e| anyhow::anyhow!("malformed link line: {e}"))?;
+    let parsed = Message::parse_with(&frame, &LINK_LIMITS)
+        .map_err(|e| anyhow::anyhow!("malformed link line: {e}"))?;
     LinkMessage::from_message(&parsed).context("unrecognised link message")
 }
 
@@ -893,7 +903,7 @@ where
             .next()
             .await
             .context("link closed during TS6 handshake")??;
-        let Ok(parsed) = Message::parse(&frame) else {
+        let Ok(parsed) = Message::parse_with(&frame, &LINK_LIMITS) else {
             continue;
         };
         match ts6::parse_ts6(&parsed) {
@@ -993,7 +1003,7 @@ async fn ts6_link_writer<W>(
 {
     while let Some(bytes) = rx.recv().await {
         let body = &bytes[..bytes.len().saturating_sub(2)]; // strip CRLF
-        let Ok(parsed) = Message::parse(body) else {
+        let Ok(parsed) = Message::parse_with(body, &LINK_LIMITS) else {
             continue;
         };
         let Some(msg) = LinkMessage::from_message(&parsed) else {
@@ -1039,7 +1049,7 @@ where
             return Ok(());
         };
         let frame = frame?;
-        let Ok(parsed) = Message::parse(&frame) else {
+        let Ok(parsed) = Message::parse_with(&frame, &LINK_LIMITS) else {
             continue;
         };
         match ts6::parse_ts6(&parsed) {

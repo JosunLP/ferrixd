@@ -2,10 +2,12 @@
 
 ferrixd ships two opt-in vendor extensions for modern clients:
 
-- **`ferrix.chat/calls`** — voice and video calls: 1:1 calls between two
-  users and calls in channels. The server never touches media; it relays and
-  polices the signalling, keeps the authoritative state of every call, hands
-  out STUN/TURN (and SFU) credentials and enforces moderation.
+- **`ferrix.chat/calls`** — voice and video calls with screen sharing: 1:1
+  calls between two users and calls in channels, across
+  [linked servers](/guide/federation) too, end-to-end encrypted when every
+  participant's client can do it. The server never touches media; it relays
+  and polices the signalling, keeps the authoritative state of every call,
+  hands out STUN/TURN (and SFU) credentials and enforces moderation.
 - **`ferrix.chat/e2ee`** *(experimental)* — a key directory for
   Signal/OMEMO-style end-to-end encryption. The server brokers **public**
   prekey bundles and stores ciphertext it cannot read.
@@ -22,6 +24,8 @@ stun_urls = ["stun:turn.example.org:3478"]
 turn_urls = ["turn:turn.example.org:3478", "turns:turn.example.org:5349"]
 turn_secret_env = "FERRIXD_TURN_SECRET"   # coturn static-auth-secret
 require_account = true
+screen_share = true        # allow sharing screens (default)
+e2ee = "optional"          # end-to-end encrypted media: off | optional | required
 
 # Channel calls through a LiveKit SFU (optional; without it small channel
 # calls use a peer-to-peer mesh).
@@ -45,17 +49,18 @@ All settings are in the [configuration reference](/reference/config#calls-option
 configured and the mesh otherwise.
 
 ::: info Encryption
-WebRTC media is always encrypted in transit (DTLS-SRTP). That is
-**transport** encryption: with an SFU the SFU sees the media it forwards,
-and a TURN relay forwards ciphertext. Calls are **not** end-to-end
-encrypted; the web client says so in its call preview.
+WebRTC media is always encrypted in transit (DTLS-SRTP). On top of that,
+calls are **end-to-end encrypted** when the clients can do it (see
+[End-to-end encrypted media](#end-to-end-encrypted-media)): then neither
+ferrixd, nor the SFU, nor a TURN relay can see or hear the media — they
+only ever handle ciphertext.
 :::
 
 ### Discovery — `CALL INFO`
 
 ```
 CALL INFO
-:irc.example.org CALL INFO :{"version":2,"group":true,"groupMode":"sfu","maxParticipants":25,"meshMaxParticipants":4,"ringTimeout":45,"reconnectGrace":30,"requireAccount":true,"relayOnly":false,"maxBitrateKbps":0,"startLevel":"member","moderateLevel":"op","privacy":"all"}
+:irc.example.org CALL INFO :{"version":2,"group":true,"groupMode":"sfu","maxParticipants":25,"meshMaxParticipants":4,"ringTimeout":45,"reconnectGrace":30,"requireAccount":true,"relayOnly":false,"maxBitrateKbps":0,"startLevel":"member","moderateLevel":"op","privacy":"all","screenShare":true,"e2ee":"optional"}
 ```
 
 The capability is advertised as `ferrix.chat/calls=version=2`. `INFO` and
@@ -89,7 +94,7 @@ another's IP address, at the cost of relaying all media.
 | `+ferrix.chat/call-id` | a client-chosen id, 1–64 of `[A-Za-z0-9_-]`, on every frame |
 | `+ferrix.chat/call-data` | the payload (SDP, ICE candidate) as base64url JSON — or one chunk of it |
 | `+ferrix.chat/call-seq` | `i/n`: chunk `i` of `n` |
-| `+ferrix.chat/call-media` | `audio`/`video` on an offer; `audio=on,video=off` on a `media` frame |
+| `+ferrix.chat/call-media` | `audio`/`video` on an offer; `audio=on,video=off,screen=<stream id>\|off` on a `media` frame |
 | `+ferrix.chat/call-reason` | why a call ended (on `hangup`/`reject`) |
 | any other client tags | relayed untouched |
 
@@ -99,10 +104,11 @@ another's IP address, at the cost of relaying all media.
 | `ringing` | callee | a device of the callee is ringing |
 | `answer` | callee | accept (first chunk of the SDP answer); also renegotiation |
 | `candidate` | both | an ICE candidate |
-| `media` | both | the sender turned its microphone or camera on/off |
+| `media` | both | the sender turned its microphone, camera or screen share on/off |
+| `key` | both | an end-to-end media key, wrapped for the recipient (channel calls through an SFU) |
 | `part` | both | a further chunk of the previous frame's payload |
-| `reject` | callee | decline (`call-reason=busy` when already in a call) |
-| `hangup` | both | end the call |
+| `reject` | callee | decline (`call-reason=busy` when already in a call, `e2ee` when the call cannot be encrypted as required) |
+| `hangup` | both | end the call (`call-reason=e2ee`: see below) |
 
 An SDP offer is larger than the IRCv3 client-tag limit, so the payload is
 split into chunks of ≤ 3000 characters: the first chunk rides on the frame's
@@ -156,8 +162,8 @@ to both parties. Reasons: `unanswered` (rang `ring_timeout_secs` without
 answer), `timeout` (`max_duration_secs`), `gone` (a party disconnected
 before the call was answered), `lost` (did not come back within the grace
 period), `disabled` (calls were switched off), `answered-elsewhere`,
-`rejected-elsewhere`. Frames to users on linked servers are routed like any
-`TAGMSG`.
+`rejected-elsewhere`. Calls to users on [linked servers](#across-linked-servers)
+work the same way.
 
 #### Who may call you — `CALL PRIVACY`
 
@@ -185,10 +191,10 @@ are rung for it.
 
 | Command | Who | Reply / effect |
 | --- | --- | --- |
-| `CALL START <#channel> [audio\|video]` | `start_level` | `CALL STARTED <#channel> <id> <media> <nick>` to all members, then `JOINED` for the starter |
-| `CALL JOIN <id\|#channel> [audio\|video]` | members | `CALL JOINED <id> <#channel> :<json>` to the joiner, `PARTICIPANT … JOIN` to the others |
+| `CALL START <#channel> [audio\|video] [e2ee] [key=<public key>]` | `start_level` | `CALL STARTED <#channel> <id> <media> <nick>` to all members, then `JOINED` for the starter |
+| `CALL JOIN <id\|#channel> [audio\|video] [key=<public key>]` | members | `CALL JOINED <id> <#channel> :<json>` to the joiner, `PARTICIPANT … JOIN` to the others |
 | `CALL LEAVE <id\|#channel>` | participants | `CALL LEFT <id> left`; `PARTICIPANT … LEAVE` to the others |
-| `CALL STATE <id> audio=on,video=off[,conn=ok\|poor\|reconnecting]` | participants | `PARTICIPANT … UPDATE` to everyone (only when something changed) |
+| `CALL STATE <id> audio=on,video=off[,screen=on\|off][,conn=ok\|poor\|reconnecting][,key=<public key>]` | participants | `PARTICIPANT … UPDATE` to everyone (only when something changed) |
 | `CALL LIST <#channel>` | members | `CALL ACTIVE <#channel> <id> <media> <count> <started-by> <started-at>` per call, then `CALL ENDLIST <#channel>` |
 | `CALL WHO <id\|#channel>` | members | `CALL PARTICIPANT <id> <nick> STATE <flags>` each, then `CALL ENDWHO <id>` |
 | `CALL INVITE <id\|#channel> <nick>` | participants | `:<you> CALL INVITE <id> <#channel> <media>` rings every capable device of `<nick>` (who must be on the channel); `CALL INVITED <id> <nick>` to you |
@@ -201,18 +207,20 @@ are rung for it.
 Levels are `member`, `voice` (`+v` or `+o`) and `op` (`+o`); IRC operators
 count as `op`. In a moderated (`+m`) channel those who may not speak join
 muted. Participant flags look like
-`audio=on,video=off,muted=no,conn=ok,sid=alice~42` — `muted=yes` means a
-moderator withholds the participant's audio (it cannot turn its microphone
-on until unmuted), `conn=lost` that its connection dropped and it may still
-come back, `sid` is its media identity (the SFU participant identity).
+`audio=on,video=off,muted=no,conn=ok,screen=off,sid=alice~1hb42,key=BKx…` —
+`muted=yes` means a moderator withholds the participant's audio (it cannot
+turn its microphone on until unmuted), `conn=lost` that its connection
+dropped and it may still come back, `screen=on` that it shares its screen,
+`sid` is its media identity (the SFU participant identity, unique across
+the network) and `key` its public key for end-to-end encryption.
 
 `JOINED` carries everything the client needs:
 
 ```json
 {
-  "channel": "#rust", "media": "video", "mode": "sfu",
-  "self": {"nick": "alice", "sid": "alice~42", "audio": true, "video": true, "muted": false, "conn": "ok"},
-  "participants": [{"nick": "bob", "sid": "bob~7", "audio": true, "video": false, "muted": false, "conn": "ok"}],
+  "channel": "#rust", "media": "video", "mode": "sfu", "e2ee": true,
+  "self": {"nick": "alice", "sid": "alice~1hb42", "audio": true, "video": true, "muted": false, "conn": "ok", "screen": false, "key": "BKx…"},
+  "participants": [{"nick": "bob", "sid": "bob~2lf7", "audio": true, "video": false, "muted": false, "conn": "ok", "screen": true, "key": "BPq…"}],
   "startedBy": "alice", "startedAt": 1767225600000, "capacity": 25,
   "ice": {"iceServers": […]},
   "sfu": {"url": "wss://sfu.example.org", "token": "<join token>"}
@@ -223,7 +231,9 @@ come back, `sid` is its media identity (the SFU participant identity).
 participant's view current. A call ends — `CALL ENDED <#channel> <id> <reason>`
 to every member — when its last participant leaves (`empty`), a
 moderator ends it (`ended`), it lasts longer than `max_duration_secs`
-(`timeout`) or calls are disabled (`disabled`). A participant who parts the
+(`timeout`), calls are disabled (`disabled`), or — across linked servers —
+it lost to an older call started in the same channel at the same time
+(`replaced`). A participant who parts the
 channel or quits leaves the call; one whose connection drops is shown as
 `conn=lost` and removed after `reconnect_grace_secs` unless it sends
 `CALL JOIN` again from a new connection, which resumes its place (keeping a
@@ -236,7 +246,8 @@ Errors are `FAIL CALL <code> <subcommand> …`: `INVALID_PARAMS`,
 (channel calls disabled), `NOT_PERMITTED`, `ALREADY_ACTIVE` (with the
 running call's id), `CALL_FULL`, `BANNED_FROM_CALL`, `NOT_IN_CALL`,
 `ALREADY_IN_CALL`, `USER_NOT_ON_CHANNEL`, `CALL_UNAVAILABLE`, `MUTED`,
-`CALL_LIMIT`, `RATE_LIMITED`, `SFU_UNAVAILABLE`.
+`CALL_LIMIT`, `RATE_LIMITED`, `SFU_UNAVAILABLE`, `E2EE_REQUIRED` (an
+end-to-end encrypted call joined without `key=`).
 
 #### Mesh signalling
 
@@ -268,17 +279,111 @@ The SFU decides what it forwards; set its own TURN/ports according to the
 The web client's CSP already allows `wss:` connections; the SFU's URL must
 be reachable from the browsers.
 
+### Screen sharing
+
+A participant shares a screen (or a window, or a tab) as an additional video
+track; `screen_share = false` forbids it.
+
+- **1:1 and mesh calls:** the screen travels in a stream of its own on the
+  existing peer connection(s). The sharer tells its peers which stream it is
+  with a `media` frame, `+ferrix.chat/call-media=audio=on,video=on,screen=<stream id>`
+  (`screen=off` when it stops), so they can show it apart from the camera.
+- **SFU calls:** the client publishes the track with the LiveKit source
+  `screen_share`; the join token allows it (and moderation withholds it like
+  the camera).
+- In channel calls the sharer also sends `CALL STATE <id> screen=on|off`,
+  so every participant sees `screen=on` in its flags. With
+  `screen_share = false` the server refuses `screen=on` with
+  `FAIL CALL CALL_NOT_ALLOWED` and the SFU token does not grant the source.
+
+The web client shows a shared screen whole, above the participants.
+
+### End-to-end encrypted media
+
+`e2ee = "optional"` (the default) lets clients encrypt calls end to end;
+`"required"` makes every call encrypted (clients that cannot encrypt cannot
+take part); `"off"` leaves media with transport encryption only. Clients see
+the setting in `CALL INFO` (`"e2ee"`).
+
+Every participant makes a fresh ECDH P-256 key pair for each call and
+publishes the public half (raw point, base64url) through the server:
+
+| Call | Where the public key travels |
+| --- | --- |
+| 1:1 | in the JSON of the SDP payload of `offer` and `answer`: `{"type":"offer","sdp":"…","key":"<public key>"}` |
+| channel | `key=` on `CALL START`/`JOIN` (also `CALL STATE … key=`); the server hands it out in `JOINED` (`"key"`) and in the participant flags (`key=`) |
+
+A channel call is end-to-end encrypted when it was started with the `e2ee`
+option (or the policy is `required`): `JOINED` says `"e2ee":true`, and a
+`JOIN` without `key=` fails with `E2EE_REQUIRED`. A 1:1 call is encrypted when
+both sides announced a key; if only one did, it continues with transport
+encryption only — unless the policy is `required`, in which case the client
+hangs up with `call-reason=e2ee`.
+
+Each pair of participants derives a shared secret with ECDH; HKDF-SHA-256
+(salt: both public keys, sorted and joined with `.`) turns it into keys:
+
+- **1:1 and mesh calls** — one peer connection per pair: the media key of
+  each direction is `HKDF(info = "ferrix.chat/call-media|<sender's public key>|<call id>")`.
+- **SFU calls** — every participant picks a random 32-byte media key and
+  hands it to every other participant in a `key` frame (to their nick, with
+  the call's id), wrapped with AES-256-GCM under
+  `HKDF(info = "ferrix.chat/call-key|<call id>")`:
+
+  ```json
+  {"from": "alice~1hb42", "to": "bob~2lf7", "idx": 0, "iv": "<base64url>", "ct": "<base64url>"}
+  ```
+
+  with `<call id>|<from>|<to>|<idx>` as additional data. When someone
+  leaves, everyone still in the call picks a new key (the next `idx`), hands
+  it out and switches to it a moment later, so the leaver cannot follow the
+  rest of the call. The web client feeds the keys to LiveKit's frame
+  encryption (one key per participant identity).
+
+Media frames are encrypted with AES-GCM in an encoded-transform worker
+(WebRTC Encoded Transform, or Chrome's encoded streams): `header | ciphertext | iv (12 bytes) | 0x01`, where the header —
+1 byte of audio, 10 bytes of a VP8 key frame, 3 of a delta frame — stays
+readable for the packetizer and is authenticated. Clients prefer VP8. A
+client never sends unencrypted frames on a link meant to be encrypted, and
+drops frames that do not decrypt.
+
+The server cannot read the media, but it could hand out a key of its own (a
+man in the middle). The **safety code** shows that: SHA-256 over every
+participant's public key, sorted, shown as six groups of five digits. It is
+the same for everyone in the call exactly when nobody's key was swapped —
+compare it out of band (the web client shows it on the lock in the call
+header). It changes whenever someone joins or leaves.
+
+### Across linked servers
+
+Calls work across [linked servers](/guide/federation):
+
+- **1:1 calls** — frames to a user on another server are routed there; that
+  server tracks the call too and binds it to the device that answers, so the
+  same device rules apply on both sides. A refused call comes back as
+  `reject` with `call-reason=unavailable`.
+- **Channel calls** are replicated: each server is authoritative for its own
+  participants and mirrors the rest (`SCALL`, `SCALLP`, `SCALLEND`,
+  `SCALLMOD`, `SCALLINV` in the [S2S protocol](/reference/s2s-protocol#calls)).
+  Members on every server see the call, join it, are moderated, invited and
+  muted as on one server; mesh signalling and media keys are routed to the
+  device a remote participant joined from. If two servers start a call in
+  the same channel at once, the older one wins everywhere and the other
+  ends with `replaced`. When a link splits, the participants behind it leave
+  with reason `split`.
+- With an SFU, all servers of a network must use the same LiveKit
+  deployment (`[calls.sfu]`), since participants of one call meet in one
+  room.
+
 ### Limits
 
-- Call state lives on the server the participants are connected to. 1:1
-  calls work across [linked servers](/guide/federation) (frames are routed
-  like any `TAGMSG`, without device binding on the far side); **channel
-  calls are local to one server** — members on other servers of a network
-  do not see them.
 - Mesh calls grow with the square of the participants; keep
   `mesh_max_participants` small (4 is the default) and configure an SFU for
   bigger calls.
-- No recording, screen sharing or end-to-end encrypted media.
+- End-to-end encryption needs WebRTC encoded transforms (current Chrome,
+  Edge, Safari, Firefox). The safety code proves nobody was swapped in only
+  when participants compare it.
+- No recording.
 
 ## End-to-end encryption key directory
 

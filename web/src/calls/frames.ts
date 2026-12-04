@@ -15,9 +15,9 @@ export const DATA_TAG = '+ferrix.chat/call-data';
 export const SEQ_TAG = '+ferrix.chat/call-seq';
 export const MEDIA_TAG = '+ferrix.chat/call-media';
 
-export type FrameKind = 'offer' | 'ringing' | 'answer' | 'candidate' | 'reject' | 'hangup' | 'media' | 'part';
+export type FrameKind = 'offer' | 'ringing' | 'answer' | 'candidate' | 'reject' | 'hangup' | 'media' | 'key' | 'part';
 
-export const FRAME_KINDS: readonly FrameKind[] = ['offer', 'ringing', 'answer', 'candidate', 'reject', 'hangup', 'media', 'part'];
+export const FRAME_KINDS: readonly FrameKind[] = ['offer', 'ringing', 'answer', 'candidate', 'reject', 'hangup', 'media', 'key', 'part'];
 
 /** Base64url characters per chunk (well inside the client-tag budget). */
 export const CHUNK = 3000;

@@ -111,6 +111,14 @@ export function previewDialog(calls: CallManager, target: PreviewTarget): void {
   };
 
   const selects = deviceSelects(calls, async () => refresh());
+  // Starting a channel call: encrypt it end to end (when the server leaves
+  // the choice to us and this browser can).
+  const e2eeToggle = h('input', { type: 'checkbox', id: 'pv-e2ee', checked: calls.preferE2ee.peek() });
+  e2eeToggle.addEventListener('change', () => (calls.preferE2ee.value = e2eeToggle.checked));
+  const e2eeField =
+    target.kind === 'start' && calls.e2eeAvailable() && calls.info.peek()?.e2ee !== 'required'
+      ? h('div', { class: 'field inline' }, e2eeToggle, h('label', { for: 'pv-e2ee' }, t('call.e2eeStart')))
+      : null;
   const camToggle = h('input', { type: 'checkbox', id: 'pv-cam', checked: target.video });
   const micToggle = h('input', { type: 'checkbox', id: 'pv-mic', checked: true });
   camToggle.addEventListener('change', () => {
@@ -154,7 +162,8 @@ export function previewDialog(calls: CallManager, target: PreviewTarget): void {
     h('div', { class: 'field inline' }, micToggle, h('label', { for: 'pv-mic' }, t('call.withMicrophone'))),
     h('div', { class: 'field inline' }, camToggle, h('label', { for: 'pv-cam' }, t('call.withCamera'))),
     ...selects.fields,
-    h('p', { class: 'muted small' }, t('call.encryption')),
+    e2eeField,
+    h('p', { class: 'muted small' }, t(calls.e2eeAvailable() ? 'call.encryption' : 'call.encryptionTransport')),
     h('div', { class: 'row end' }, h('button', { type: 'button', onclick: () => dialog.close() }, t('chat.cancel')), go),
   );
   dialog.append(form);
@@ -343,6 +352,17 @@ interface TileView {
   avatar: HTMLElement;
 }
 
+/** A shared screen, shown whole (not cropped) above the people. */
+function screenView(): TileView {
+  const video = h('video', { autoplay: true, playsinline: true });
+  video.muted = true;
+  const label = h('span', { class: 'tile-name' });
+  const state = h('span', { class: 'tile-state' });
+  const avatar = h('span', { hidden: true });
+  const root = h('li', { class: 'tile screen has-video' }, video, h('div', { class: 'tile-caption' }, label, state));
+  return { root, video, label, state, avatar };
+}
+
 function tileView(tile: Tile): TileView {
   const video = h('video', { autoplay: true, playsinline: true });
   video.muted = tile.self;
@@ -365,9 +385,12 @@ export function callPanel(scope: Scope, calls: CallManager, chat: Chat): HTMLEle
   const status = h('span', { class: 'call-status', role: 'status' });
   const grid = h('ul', { class: 'tiles', 'aria-label': t('nav.members') });
   const views = new Map<string, TileView>();
+  const screens = new Map<string, TileView>();
+  const lock = h('span', { class: 'call-lock', role: 'img' });
 
   const mic = h('button', { type: 'button', class: 'icon-button ctl', 'aria-label': t('call.mute'), 'aria-keyshortcuts': 'Alt+M', onclick: () => void calls.toggleAudio() });
   const cam = h('button', { type: 'button', class: 'icon-button ctl', 'aria-label': t('call.camOn'), 'aria-keyshortcuts': 'Alt+V', onclick: () => void calls.toggleVideo() });
+  const screen = h('button', { type: 'button', class: 'icon-button ctl', 'aria-label': t('call.screenShare'), onclick: () => void calls.toggleScreen() }, icon('monitor'));
   const devices = h('button', { type: 'button', class: 'icon-button ctl', 'aria-label': t('call.devices'), title: t('call.devices'), onclick: () => devicesDialog(calls) }, icon('sliders'));
   const people = h('button', { type: 'button', class: 'icon-button ctl', 'aria-label': t('call.participants', { count: 0 }), 'aria-controls': 'call-people', onclick: () => (showPeople.value = !showPeople.peek()) }, icon('users'));
   const hangup = h('button', { type: 'button', class: 'icon-button ctl hangup', 'aria-label': t('call.hangup'), onclick: () => calls.hangup() }, icon('phone'));
@@ -394,10 +417,10 @@ export function callPanel(scope: Scope, calls: CallManager, chat: Chat): HTMLEle
   const panel = h(
     'section',
     { class: 'call-panel', 'aria-label': t('call.connected') },
-    h('header', { class: 'call-head' }, h('div', { class: 'titles' }, title, status), shrink),
+    h('header', { class: 'call-head' }, h('div', { class: 'titles' }, title, h('span', { class: 'call-sub' }, lock, status)), shrink),
     grid,
     peoplePanel,
-    h('div', { class: 'call-controls', role: 'toolbar', 'aria-label': t('call.devices') }, mic, cam, devices, people, hangup),
+    h('div', { class: 'call-controls', role: 'toolbar', 'aria-label': t('call.devices') }, mic, cam, screen, devices, people, hangup),
   );
 
   const call = computed<ActiveCall | null>(() => calls.call.value);
@@ -417,6 +440,18 @@ export function callPanel(scope: Scope, calls: CallManager, chat: Chat): HTMLEle
     hangup.title = hangup.getAttribute('aria-label') ?? '';
     people.hidden = c.kind !== 'group';
     inviteForm.hidden = c.kind !== 'group';
+    screen.hidden = !calls.screenAvailable();
+  });
+  // End-to-end encryption: a lock, and the safety code to compare.
+  scope.effect(() => {
+    const c = call.value;
+    const code = calls.safety.value;
+    const on = !!c?.e2ee;
+    lock.replaceChildren(icon(on ? 'lock' : 'unlock'));
+    lock.classList.toggle('on', on);
+    const label = on ? (code ? `${t('call.e2eeOn')}. ${t('call.safetyCode', { code })}` : t('call.e2eeOn')) : t('call.e2eeOff');
+    lock.setAttribute('aria-label', label);
+    lock.title = label;
   });
   scope.effect(() => {
     const local = calls.local.value;
@@ -431,6 +466,10 @@ export function callPanel(scope: Scope, calls: CallManager, chat: Chat): HTMLEle
     cam.setAttribute('aria-label', local.video ? t('call.camOff') : t('call.camOn'));
     cam.title = `${cam.getAttribute('aria-label')} (Alt+V)`;
     cam.classList.toggle('off', !local.video);
+    screen.setAttribute('aria-pressed', String(local.screen));
+    screen.setAttribute('aria-label', local.screen ? t('call.screenStop') : t('call.screenShare'));
+    screen.title = screen.getAttribute('aria-label') ?? '';
+    screen.classList.toggle('active', local.screen);
   });
   scope.effect(() => {
     const small = minimized.value;
@@ -488,7 +527,33 @@ export function callPanel(scope: Scope, calls: CallManager, chat: Chat): HTMLEle
       view.state.replaceChildren(...(tile.audio && !tile.muted ? [] : [icon('micOff')]), ...(tile.conn === 'ok' || tile.conn === 'connected' ? [] : [icon('alert')]));
       view.root.setAttribute('aria-label', [view.label.textContent, ...flags].join(', '));
     }
+    // Shared screens, ahead of the people.
+    for (const [sid, view] of screens) {
+      if (!tiles.get(sid)?.screen) {
+        view.root.remove();
+        screens.delete(sid);
+      }
+    }
+    for (const tile of tiles.values()) {
+      if (!tile.screen) continue;
+      let view = screens.get(tile.sid);
+      if (!view) {
+        view = screenView();
+        screens.set(tile.sid, view);
+      }
+      if (view.video.srcObject !== tile.screen) {
+        try {
+          view.video.srcObject = tile.screen;
+        } catch {
+          /* not a real MediaStream (tests) */
+        }
+      }
+      view.label.textContent = tile.self ? t('call.screenYours') : t('call.screenOf', { nick: tile.nick });
+      view.root.setAttribute('aria-label', view.label.textContent);
+      if (grid.firstChild !== view.root) grid.prepend(view.root);
+    }
     grid.dataset.count = String(Math.min(tiles.size, 9));
+    grid.classList.toggle('sharing', screens.size > 0);
   });
   scope.effect(() => {
     const output = calls.devices.value.audioOutput;
@@ -544,7 +609,7 @@ export function callPanel(scope: Scope, calls: CallManager, chat: Chat): HTMLEle
   // Outcomes and problems as toasts.
   scope.effect(() => {
     const ended = calls.ended.value;
-    if (ended) chat.toast(tr(`call.ended.${ended.reason}`, { peer: ended.peer }), ['hangup', 'left', 'empty', 'answered-elsewhere', 'rejected-elsewhere', 'moved'].includes(ended.reason) ? 'info' : 'error');
+    if (ended) chat.toast(tr(`call.ended.${ended.reason}`, { peer: ended.peer }), ['hangup', 'left', 'empty', 'answered-elsewhere', 'rejected-elsewhere', 'moved', 'replaced'].includes(ended.reason) ? 'info' : 'error');
   });
   scope.effect(() => {
     const problem = calls.problem.value;
