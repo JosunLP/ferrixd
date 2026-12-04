@@ -1071,7 +1071,12 @@ async fn ctl_drain_wait(
 // verify-backup — isolated restore test
 // ---------------------------------------------------------------------------
 
-fn cmd_verify_backup(file: &Path, scratch: Option<&Path>, keep: bool, json: bool) -> Result<ExitCode> {
+fn cmd_verify_backup(
+    file: &Path,
+    scratch: Option<&Path>,
+    keep: bool,
+    json: bool,
+) -> Result<ExitCode> {
     if !file.is_file() {
         anyhow::bail!("{} is not a file", file.display());
     }

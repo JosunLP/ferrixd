@@ -1084,7 +1084,10 @@ impl LinkConfig {
 
 /// A SHA-256 fingerprint as ferrixd prints and compares them.
 fn is_fingerprint(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// A UTC timestamp — a TOML offset datetime or an RFC 3339 string ending in
@@ -1984,7 +1987,10 @@ mod tests {
     fn incomplete_or_malformed_pins_reject_the_whole_config() {
         let cases = [
             (format!("next_fingerprint = \"{NEW}\"\n"), "rotation_ends"),
-            ("rotation_ends = \"2030-01-01T00:00:00Z\"\n".to_owned(), "without next_fingerprint"),
+            (
+                "rotation_ends = \"2030-01-01T00:00:00Z\"\n".to_owned(),
+                "without next_fingerprint",
+            ),
             (
                 "next_fingerprint = \"XYZ\"\nrotation_ends = \"2030-01-01T00:00:00Z\"\n".to_owned(),
                 "64 lowercase hex",
@@ -1999,7 +2005,11 @@ mod tests {
             assert!(err.contains(needle), "{extra}: {err}");
         }
         // Local times and nonsense are parse errors.
-        for stamp in ["2030-01-01T00:00:00", "\"tomorrow\"", "\"2030-01-01T00:00:00+02:00\""] {
+        for stamp in [
+            "2030-01-01T00:00:00",
+            "\"tomorrow\"",
+            "\"2030-01-01T00:00:00+02:00\"",
+        ] {
             assert!(
                 parse(&link(&format!(
                     "next_fingerprint = \"{NEW}\"\nrotation_ends = {stamp}\n"
@@ -2008,11 +2018,10 @@ mod tests {
                 "{stamp}"
             );
         }
-        let bad_current = parse(
-            "[[links]]\nname = \"p\"\nfingerprint = \"a1b2c3\"\npassword = \"pw\"\n",
-        )
-        .unwrap_err()
-        .to_string();
+        let bad_current =
+            parse("[[links]]\nname = \"p\"\nfingerprint = \"a1b2c3\"\npassword = \"pw\"\n")
+                .unwrap_err()
+                .to_string();
         assert!(bad_current.contains("ferrixd fingerprint"), "{bad_current}");
         // Two links may not share a pin (inbound matching must be unambiguous).
         let shared = parse(&format!(

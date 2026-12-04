@@ -4876,10 +4876,8 @@ fn empty_dir(tag: &str) -> std::path::PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "ferrixd-it-{tag}-{}-{nanos:x}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("ferrixd-it-{tag}-{}-{nanos:x}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
     dir
@@ -4952,7 +4950,10 @@ async fn online_backup_restores_accounts_founders_and_guaranteed_messages() {
     for i in 0..10 {
         bob.send(&format!("PRIVMSG #proj :before-{i}")).await;
         let got = alice.expect(&format!("before-{i}")).await;
-        sent.push((format!("before-{i}"), msgid_of(&got, &format!("before-{i}"))));
+        sent.push((
+            format!("before-{i}"),
+            msgid_of(&got, &format!("before-{i}")),
+        ));
     }
 
     // Writes keep coming while the backup runs.
@@ -5009,14 +5010,22 @@ async fn online_backup_restores_accounts_founders_and_guaranteed_messages() {
     let verdict = ferrixd::backup::verify(&backup, Some(&live_dir), false).unwrap();
     assert_eq!(verdict["ok"], true, "{verdict}");
     assert_eq!(verdict["guaranteed"]["retrievable"], true, "{verdict}");
-    assert_eq!(std::fs::read(&backup).unwrap(), before, "verify modified the backup");
+    assert_eq!(
+        std::fs::read(&backup).unwrap(),
+        before,
+        "verify modified the backup"
+    );
 
     // Restore into an empty data directory and start a server on it.
     let restore_dir = empty_dir("backup-restore");
     let restored_db = restore_dir.join("ferrixd.db");
     std::fs::copy(&backup, &restored_db).unwrap();
     let restored = persistent_context(&restored_db);
-    assert_eq!(restored.server.link_count(), 0, "a restore test must not federate");
+    assert_eq!(
+        restored.server.link_count(),
+        0,
+        "a restore test must not federate"
+    );
 
     // Someone else creates the channel first: the founder still gets ops.
     let mut dave = Conn::spawn(restored.clone(), 11004);
@@ -5059,7 +5068,9 @@ async fn drain_waits_for_persistence_and_the_last_message_survives_a_restart() {
     let db = dir.join("ferrixd.db");
     let ctx = persistent_context(&db);
     let mut alice = Conn::spawn(ctx.clone(), 11011);
-    alice.register_caps("alice", "echo-message message-tags").await;
+    alice
+        .register_caps("alice", "echo-message message-tags")
+        .await;
     alice.send("JOIN #d").await;
     alice.expect("366").await;
     alice.send("PRIVMSG #d :last words").await;
@@ -5138,14 +5149,9 @@ async fn drain_status_names_a_delayed_sqlite_write_instead_of_completing() {
         ctx.server.drain_status()["phase"] == "flushing_persistence"
     })
     .await;
-    let waiting = ferrixd::control::execute(
-        &ctx.server,
-        "drain-wait",
-        &["1".to_owned()],
-        opts,
-    )
-    .await
-    .unwrap();
+    let waiting = ferrixd::control::execute(&ctx.server, "drain-wait", &["1".to_owned()], opts)
+        .await
+        .unwrap();
     assert_eq!(waiting["complete"], false, "{waiting}");
     assert_eq!(waiting["timed_out"], true, "{waiting}");
     assert_eq!(waiting["waiting_for"], "persistence", "{waiting}");
@@ -5337,15 +5343,6 @@ async fn search_and_chathistory_share_one_visibility_rule() {
     ctx.server.history.flush_barrier().unwrap().await.unwrap();
     assert_visibility("carol (after PART)", &mut carol, "carol", &["dm-cd"]).await;
 
-    // Switching accounts switches rights: dave re-authenticates as bob and
-    // sees bob's conversations, none of dave's — and gains no channel.
-    dave.send("AUTHENTICATE PLAIN").await;
-    dave.expect("AUTHENTICATE +").await;
-    dave.send(&format!("AUTHENTICATE {}", plain_payload("bob", "pw-bob")))
-        .await;
-    dave.expect("903").await;
-    assert_visibility("dave after switching to bob", &mut dave, "dave", &["dm-ab"]).await;
-
     // A second device of bob's account is the same user with the same rights.
     ctx.server
         .set_multiclient_policy(ferrixd::config::MulticlientConfig {
@@ -5357,6 +5354,19 @@ async fn search_and_chathistory_share_one_visibility_rule() {
     bob_laptop.sync().await;
     let all_bob = ["pub-before", "pub-member", "pub-after", "sec-msg", "dm-ab"];
     assert_visibility("bob's second device", &mut bob_laptop, "bob", &all_bob).await;
+    // (Off again: a connection switching *into* bob's account below must not
+    // turn into one more of bob's devices.)
+    ctx.server
+        .set_multiclient_policy(ferrixd::config::MulticlientConfig::default());
+
+    // Switching accounts switches rights: dave re-authenticates as bob and
+    // sees bob's conversations, none of dave's — and gains no channel.
+    dave.send("AUTHENTICATE PLAIN").await;
+    dave.expect("AUTHENTICATE +").await;
+    dave.send(&format!("AUTHENTICATE {}", plain_payload("bob", "pw-bob")))
+        .await;
+    dave.expect("903").await;
+    assert_visibility("dave after switching to bob", &mut dave, "dave", &["dm-ab"]).await;
 
     // The same rule after a restart, from the persisted history and index.
     let restarted = persistent_context(&db);
@@ -5439,7 +5449,10 @@ async fn link_handshake(
             .await
             .expect("a refused handshake should end promptly")
             .unwrap();
-        assert!(outcome.is_err(), "the dial ended without linking or failing");
+        assert!(
+            outcome.is_err(),
+            "the dial ended without linking or failing"
+        );
         return false;
     }
     assert!(leaf.server.squit_link("hub.test", "test").is_some());

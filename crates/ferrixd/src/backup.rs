@@ -177,13 +177,20 @@ pub async fn take(server: &Server, file: &str) -> Result<Value, String> {
     let mut report = result.map_err(|e| format!("backup failed: {e}"))?;
     report["backup"] = json!(file);
     report["millis"] = json!(started.elapsed().as_millis() as u64);
-    info!(event = "backup.taken", file, guaranteed_row, "online backup taken");
+    info!(
+        event = "backup.taken",
+        file, guaranteed_row, "online backup taken"
+    );
     Ok(report)
 }
 
 /// Count, locate the guaranteed and high-water rows, and write the manifest
 /// table into the (closed-to-the-server) copy.
-fn stamp_manifest(copy: &Connection, manifest: &mut Value, guaranteed_row: u64) -> rusqlite::Result<()> {
+fn stamp_manifest(
+    copy: &Connection,
+    manifest: &mut Value,
+    guaranteed_row: u64,
+) -> rusqlite::Result<()> {
     let row_of = |sql: &str, bound: i64| -> rusqlite::Result<Option<(i64, String)>> {
         copy.query_row(sql, params![bound], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()
@@ -315,7 +322,8 @@ pub fn verify(file: &Path, scratch_parent: Option<&Path>, keep: bool) -> Result<
     let manifest = read_manifest(file)?;
     let dir = scratch_dir(scratch_parent)?;
     let db = dir.join("ferrixd.db");
-    std::fs::copy(file, &db).with_context(|| format!("copying {} to {}", file.display(), db.display()))?;
+    std::fs::copy(file, &db)
+        .with_context(|| format!("copying {} to {}", file.display(), db.display()))?;
     let report = verify_restored(&db, manifest);
     if !keep {
         let _ = std::fs::remove_dir_all(&dir);
@@ -379,7 +387,9 @@ fn verify_restored(db: &Path, manifest: Option<Value>) -> Result<Value> {
         .map(|(name, founder)| format!("{name} (founder {founder})"))
         .collect();
     for orphan in &orphaned {
-        problems.push(format!("registered channel without its founder account: {orphan}"));
+        problems.push(format!(
+            "registered channel without its founder account: {orphan}"
+        ));
     }
 
     // 5. The guaranteed messages are retrievable by their original msgids.
@@ -394,10 +404,12 @@ fn verify_restored(db: &Path, manifest: Option<Value>) -> Result<Value> {
     let mut guaranteed = json!(null);
     match (&manifest, guaranteed_row, &guaranteed_msgid) {
         (None, _, _) => warnings.push(
-            "no manifest: not taken with `ferrixd ctl backup`, the recovery point is unknown".to_owned(),
+            "no manifest: not taken with `ferrixd ctl backup`, the recovery point is unknown"
+                .to_owned(),
         ),
         (Some(_), None, _) | (Some(_), _, None) => {
-            guaranteed = json!({"row": null, "note": "no messages were persisted when the backup started"});
+            guaranteed =
+                json!({"row": null, "note": "no messages were persisted when the backup started"});
         }
         (Some(_), Some(row), Some(msgid)) => {
             let found: Option<String> = connection
@@ -429,9 +441,10 @@ fn verify_restored(db: &Path, manifest: Option<Value>) -> Result<Value> {
         }
     }
 
-    let uploads = manifest
-        .as_ref()
-        .map_or_else(|| json!({"status": "not_checked"}), |m| m["uploads"].clone());
+    let uploads = manifest.as_ref().map_or_else(
+        || json!({"status": "not_checked"}),
+        |m| m["uploads"].clone(),
+    );
     Ok(json!({
         "ok": problems.is_empty(),
         "integrity": integrity,
