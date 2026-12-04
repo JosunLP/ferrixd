@@ -360,35 +360,18 @@ impl Bans {
     /// Apply a decision replicated from another server (an `SCALLMOD`
     /// record): the later decision per identity wins (a ban over an unban
     /// at the same instant). A new identity past [`MAX_BAN_BYTES_MERGED`]
-    /// displaces the oldest lifted bans; if that is not enough the decision
-    /// is dropped and logged (only a flood can get there).
+    /// is dropped and logged (only a flood can get there). No decision is
+    /// ever evicted to make room: dropping a lifted ban would let an older
+    /// copy of the ban from across a split come back.
     pub fn apply(&mut self, key: &str, banned: bool, at: u64) {
-        if !self.decisions.contains_key(key) {
-            let need = Self::cost(key);
-            let mut total = self.bytes();
-            if total + need > MAX_BAN_BYTES_MERGED {
-                let mut lifted: Vec<(u64, String)> = self
-                    .decisions
-                    .iter()
-                    .filter(|(_, (b, _))| !*b)
-                    .map(|(k, (_, t))| (*t, k.clone()))
-                    .collect();
-                lifted.sort_unstable();
-                for (_, old) in lifted {
-                    if total + need <= MAX_BAN_BYTES_MERGED {
-                        break;
-                    }
-                    total -= Self::cost(&old);
-                    self.decisions.remove(&old);
-                }
-                if total + need > MAX_BAN_BYTES_MERGED {
-                    tracing::warn!(
-                        event = "calls.ban_limit",
-                        "dropping a replicated call ban decision: the call's ban list is full"
-                    );
-                    return;
-                }
-            }
+        if !self.decisions.contains_key(key)
+            && self.bytes() + Self::cost(key) > MAX_BAN_BYTES_MERGED
+        {
+            tracing::warn!(
+                event = "calls.ban_limit",
+                "dropping a replicated call ban decision: the call's ban list is full"
+            );
+            return;
         }
         self.decide(key, banned, at);
     }
@@ -953,33 +936,33 @@ impl Calls {
             GroupMode::Sfu => config.max_participants,
             GroupMode::Mesh => config.max_participants.min(config.mesh_max_participants),
         };
-        match self.by_channel.entry(channel.to_owned()) {
-            dashmap::mapref::entry::Entry::Occupied(e) => Err(Some(e.get().clone())),
-            dashmap::mapref::entry::Entry::Vacant(e) => {
-                // The SID keeps ids unique network-wide.
-                let id = format!("g{}{}", origin.to_ascii_lowercase(), random_hex(8));
-                let now = now_millis();
-                let call = GroupCall {
-                    id: id.clone(),
-                    channel: channel.to_owned(),
-                    display: display.to_owned(),
-                    video,
-                    mode,
-                    room: format!("ferrix-{id}"),
-                    started_by: started_by.to_owned(),
-                    started_ms: now,
-                    participants: Vec::new(),
-                    banned: Bans::default(),
-                    capacity,
-                    e2ee,
-                    origin: origin.to_owned(),
-                    adopted_ms: now,
-                };
-                e.insert(id.clone());
-                self.groups.insert(id, call.clone());
-                Ok(call)
-            }
+        let mut index = self.by_channel.entry(channel.to_owned()).or_default();
+        // An entry whose call is gone is stale (never reported as active).
+        if !index.is_empty() && self.groups.contains_key(index.as_str()) {
+            return Err(Some(index.clone()));
         }
+        // The SID keeps ids unique network-wide.
+        let id = format!("g{}{}", origin.to_ascii_lowercase(), random_hex(8));
+        let now = now_millis();
+        let call = GroupCall {
+            id: id.clone(),
+            channel: channel.to_owned(),
+            display: display.to_owned(),
+            video,
+            mode,
+            room: format!("ferrix-{id}"),
+            started_by: started_by.to_owned(),
+            started_ms: now,
+            participants: Vec::new(),
+            banned: Bans::default(),
+            capacity,
+            e2ee,
+            origin: origin.to_owned(),
+            adopted_ms: now,
+        };
+        index.clone_from(&id);
+        self.groups.insert(id, call.clone());
+        Ok(call)
     }
 
     /// The channel call with this id.
@@ -1014,11 +997,16 @@ impl Calls {
         if renamed.is_none() {
             return; // the call already ended: drop its stale entry only
         }
-        self.by_channel.insert(new_folded.to_owned(), id.clone());
-        // A teardown that ran between the rename and this insert has missed
-        // the entry: never leave an index entry for an ended call.
-        if !self.groups.contains_key(&id) {
-            self.by_channel.remove_if(new_folded, |_, v| *v == id);
+        // Check that the call is still live under the new name's index
+        // lock: a teardown removes the call first and then this entry, which
+        // needs the same lock — so it either ended before (nothing is
+        // installed) or removes the entry installed here after.
+        let mut index = self.by_channel.entry(new_folded.to_owned()).or_default();
+        if self.groups.contains_key(&id) {
+            index.clone_from(&id);
+        } else if index.is_empty() {
+            drop(index);
+            self.by_channel.remove_if(new_folded, |_, v| v.is_empty());
         }
     }
 
@@ -1271,6 +1259,15 @@ impl Calls {
         nick: &str,
         may_speak: bool,
     ) -> Option<(String, String)> {
+        Some(self.sfu_minter()?.join(room, sid, nick, may_speak))
+    }
+
+    /// The SFU settings and secret as they are now, to mint join tokens
+    /// with later: a seat change checks with this that it can admit the
+    /// device before it changes anything, and a `REHASH` in between cannot
+    /// then fail it halfway. `None` without a usable SFU.
+    #[must_use]
+    pub fn sfu_minter(&self) -> Option<SfuMinter> {
         let (sfu, screen) = {
             let config = self.config.read();
             (config.sfu.clone()?, config.screen_share)
@@ -1278,29 +1275,13 @@ impl Calls {
         let secret = std::env::var(&sfu.api_secret_env)
             .ok()
             .filter(|s| !s.is_empty())?;
-        let now = now_unix();
-        let sources: Vec<String> = publish_sources(may_speak, screen)
-            .into_iter()
-            .map(str::to_ascii_lowercase)
-            .collect();
-        let claims = json!({
-            "iss": sfu.api_key,
-            "sub": sid,
-            "jti": sid,
-            "name": nick,
-            "nbf": now.saturating_sub(5),
-            "exp": now.saturating_add(sfu.token_ttl_secs),
-            "video": {
-                "room": room,
-                "roomJoin": true,
-                "canPublish": true,
-                "canSubscribe": true,
-                "canPublishData": false,
-                "canUpdateOwnMetadata": false,
-                "canPublishSources": sources,
-            },
-        });
-        Some((sfu.url, jwt_hs256(&secret, &claims)))
+        Some(SfuMinter {
+            url: sfu.url,
+            api_key: sfu.api_key,
+            ttl_secs: sfu.token_ttl_secs,
+            secret,
+            screen,
+        })
     }
 
     /// The room-service request for `method` on `room`: `(url, bearer
@@ -2723,6 +2704,58 @@ pub fn end_direct_if(
     tracing::debug!(event = "calls.ended", call = %id, reason, "call ended");
 }
 
+/// Mints SFU join tokens from a snapshot of the SFU settings (see
+/// [`Calls::sfu_minter`]).
+pub struct SfuMinter {
+    url: String,
+    api_key: String,
+    ttl_secs: u64,
+    secret: String,
+    screen: bool,
+}
+
+impl std::fmt::Debug for SfuMinter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never print the secret.
+        f.debug_struct("SfuMinter")
+            .field("url", &self.url)
+            .field("api_key", &self.api_key)
+            .field("ttl_secs", &self.ttl_secs)
+            .field("screen", &self.screen)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SfuMinter {
+    /// A join token for SFU room `room`: `(client url, token)`.
+    #[must_use]
+    pub fn join(&self, room: &str, sid: &str, nick: &str, may_speak: bool) -> (String, String) {
+        let now = now_unix();
+        let sources: Vec<String> = publish_sources(may_speak, self.screen)
+            .into_iter()
+            .map(str::to_ascii_lowercase)
+            .collect();
+        let claims = json!({
+            "iss": self.api_key,
+            "sub": sid,
+            "jti": sid,
+            "name": nick,
+            "nbf": now.saturating_sub(5),
+            "exp": now.saturating_add(self.ttl_secs),
+            "video": {
+                "room": room,
+                "roomJoin": true,
+                "canPublish": true,
+                "canSubscribe": true,
+                "canPublishData": false,
+                "canUpdateOwnMetadata": false,
+                "canPublishSources": sources,
+            },
+        });
+        (self.url.clone(), jwt_hs256(&self.secret, &claims))
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
@@ -2971,6 +3004,12 @@ mod tests {
             admin_url,
             "https://sfu.test/twirp/livekit.RoomService/RemoveParticipant"
         );
+        // A snapshot keeps minting after a rehash drops the SFU.
+        let minter = calls.sfu_minter().unwrap();
+        calls.set_config(CallsConfig::default());
+        assert!(calls.sfu_minter().is_none());
+        assert_eq!(minter.join("ferrix-g1", "alice~2", "alice", true).0, url);
+        assert!(!format!("{minter:?}").contains(&std::env::var("PATH").unwrap()));
     }
 
     #[test]
@@ -3142,6 +3181,56 @@ mod tests {
             merged.merge(&side);
         }
         assert_eq!(merged.active().len(), 120);
+        // A full list drops a new replicated decision rather than evicting a
+        // lifted ban, which an older copy of the ban could then restore.
+        let mut full = Bans::default();
+        full.apply("a:lifted", false, 1);
+        let mut i = 0u64;
+        while full.bytes() + Bans::cost(&format!("a:{i:0>200}")) <= MAX_BAN_BYTES_MERGED {
+            full.apply(&format!("a:{i:0>200}"), true, i);
+            i += 1;
+        }
+        full.apply("a:newcomer", true, 99);
+        assert!(!full.contains("a:newcomer"));
+        full.apply("a:lifted", true, 0); // the older ban from across a split
+        assert!(!full.contains("a:lifted"));
+    }
+
+    #[test]
+    fn a_stale_channel_index_entry_does_not_block_a_new_call() {
+        let calls = Calls::default();
+        let first = calls
+            .start_group("#room", "#Room", false, false, "alice", "1AA")
+            .unwrap();
+        assert_eq!(
+            calls
+                .start_group("#room", "#Room", false, false, "bob", "1AA")
+                .err(),
+            Some(Some(first.id.clone()))
+        );
+        // The call is gone but its index entry is still there (as in the
+        // window of a teardown racing a rename).
+        calls.groups.remove(&first.id);
+        let second = calls
+            .start_group("#room", "#Room", false, false, "bob", "1AA")
+            .unwrap();
+        assert_ne!(second.id, first.id);
+        assert_eq!(calls.channel_call("#room").unwrap().id, second.id);
+        // A rename of an ended call installs nothing under the new name.
+        calls.end_group(&second.id);
+        calls
+            .by_channel
+            .insert("#room".to_owned(), second.id.clone());
+        calls.rename_channel("#room", "#hall", "#Hall");
+        assert!(calls.by_channel.get("#room").is_none());
+        assert!(calls.by_channel.get("#hall").is_none());
+        // A live call moves with its channel.
+        let third = calls
+            .start_group("#room", "#Room", false, false, "bob", "1AA")
+            .unwrap();
+        calls.rename_channel("#room", "#hall", "#Hall");
+        assert!(calls.channel_call("#room").is_none());
+        assert_eq!(calls.channel_call("#hall").unwrap().id, third.id);
     }
 
     #[test]

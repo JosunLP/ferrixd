@@ -937,25 +937,22 @@ impl Session {
                 return;
             }
         }
-        if call.mode == GroupMode::Sfu
-            && self
-                .server
-                .calls
-                .sfu_join(
-                    &call.room,
-                    &participant.sid,
-                    &participant.nick,
-                    !participant.muted,
-                )
-                .is_none()
-        {
-            self.call_error(
-                "SFU_UNAVAILABLE",
-                &["JOIN", id],
-                "The media server is not available",
-            );
-            return;
-        }
+        // The SFU credentials as they are now: the token for the seat is
+        // minted from these after the join, so a `REHASH` in between cannot
+        // fail it once the seat (perhaps another device's) has changed.
+        let minter = if call.mode == GroupMode::Sfu {
+            let Some(minter) = self.server.calls.sfu_minter() else {
+                self.call_error(
+                    "SFU_UNAVAILABLE",
+                    &["JOIN", id],
+                    "The media server is not available",
+                );
+                return;
+            };
+            Some(minter)
+        } else {
+            None
+        };
         let joined = match self.server.calls.join_group(id, participant) {
             Ok(joined) => joined,
             Err(err) => {
@@ -987,28 +984,9 @@ impl Session {
                 .collect::<Vec<_>>(),
             "ice": self.server.calls.ice_servers(self.account().as_deref()),
         });
-        if call.mode == GroupMode::Sfu {
-            match self
-                .server
-                .calls
-                .sfu_join(&call.room, &p.sid, &p.nick, !p.muted)
-            {
-                Some((url, token)) => {
-                    info["sfu"] = serde_json::json!({ "url": url, "token": token })
-                }
-                None => {
-                    let seat = p.sid.clone();
-                    crate::calls::remove_participant_if(&self.server, id, &key, "error", |q| {
-                        q.sid == seat
-                    });
-                    self.call_error(
-                        "SFU_UNAVAILABLE",
-                        &["JOIN", id],
-                        "The media server is not available",
-                    );
-                    return;
-                }
-            }
+        if let Some(minter) = &minter {
+            let (url, token) = minter.join(&call.room, &p.sid, &p.nick, !p.muted);
+            info["sfu"] = serde_json::json!({ "url": url, "token": token });
         }
         // The seat is ours: only now tell the device it moved away from.
         if let Some(old) = joined.replaced {
