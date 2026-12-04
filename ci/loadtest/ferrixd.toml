@@ -1,0 +1,21 @@
+# Server configuration for `loadtest traffic` runs (CI smoke profile and
+# local measurements). Plaintext on loopback only; limits raised so the
+# generator's many loopback clients are not throttled as one abuser.
+[server]
+name = "loadtest.ferrixd.local"
+network = "loadtest"
+tls_bind = "127.0.0.1:16697"
+plain_bind = "127.0.0.1:16667"
+
+[tls]
+self_signed_dev = true
+dev_hostnames = ["localhost"]
+
+[limits]
+max_clients_per_ip = 200000
+max_channels = 100
+
+# History is persisted (write-behind SQLite), as in production. The path is
+# relative to the working directory the server is started from.
+[persistence]
+path = "loadtest-history.db"

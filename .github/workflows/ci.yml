@@ -165,6 +165,50 @@ jobs:
             irctest/irctest.xml
             irctest/failures.txt
 
+  # Active message load with end-to-end latency (loadtest/README.md). The
+  # `ci` profile is a smoke run: it gates on lost deliveries only — no
+  # latency thresholds until repeated runs on a comparable runner exist.
+  loadtest:
+    name: loadtest (ci profile)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            loadtest
+      - name: Build
+        run: |
+          cargo build --release -p ferrixd
+          cargo build --release --manifest-path loadtest/Cargo.toml
+      - name: Unit tests
+        run: cargo test --release --manifest-path loadtest/Cargo.toml
+      - name: Run the ci profile
+        run: |
+          mkdir -p loadtest-run && cd loadtest-run
+          ../target/release/ferrixd -c ../ci/loadtest/ferrixd.toml --log warn &
+          SERVER=$!
+          for _ in $(seq 50); do
+            (echo > /dev/tcp/127.0.0.1/16667) 2>/dev/null && break
+            sleep 0.2
+          done
+          status=0
+          ../loadtest/target/release/loadtest traffic 127.0.0.1:16667 --profile ci \
+            --server-pid "$SERVER" --server-config ../ci/loadtest/ferrixd.toml \
+            --host-label "github-actions ubuntu-latest" \
+            --out loadtest-report.json --fail-on-loss || status=$?
+          kill "$SERVER"
+          exit "$status"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: loadtest-report
+          path: loadtest-run/loadtest-report.json
+
   supply-chain:
     name: cargo-deny
     runs-on: ubuntu-latest
