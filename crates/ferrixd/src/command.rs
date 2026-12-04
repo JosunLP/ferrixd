@@ -522,8 +522,8 @@ static HELP_TOPICS: &[(&str, &[&str])] = &[
     (
         "CALL",
         &[
-            "CALL ICE",
-            "Get STUN/TURN servers for calls (ferrix.chat/calls).",
+            "CALL ICE|INFO|PRIVACY|START|JOIN|LEAVE|STATE|LIST|WHO|INVITE ...",
+            "Voice/video calls (ferrix.chat/calls); moderators: KICK|BAN|UNBAN|MUTE|UNMUTE|END.",
         ],
     ),
     (
@@ -2671,7 +2671,7 @@ impl Session {
         let Some(tagstr) = client_tag_string(msg) else {
             return; // no client tags to relay — nothing to do
         };
-        if !self.call_policy(msg, target) {
+        if self.call_policy(msg, target) == calls::CallVerdict::Done {
             return;
         }
         let (nick, user, host) = self.identity();

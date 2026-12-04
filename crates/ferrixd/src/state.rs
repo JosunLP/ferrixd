@@ -3055,6 +3055,28 @@ impl Server {
     pub fn deliver_tagmsg(&self, origin_sid: &str, source: &str, target: &str, tags: &str) {
         let source_nick = source.split('!').next().unwrap_or(source);
         let (account, bot) = self.remote_source_meta(source_nick);
+        // Call signalling only ever goes to a user, and only to connections
+        // that negotiated `ferrix.chat/calls` (never as chat to others).
+        let call_frame = tags
+            .split(';')
+            .any(|t| t.split('=').next() == Some(crate::calls::CALL_TAG));
+        if call_frame {
+            if self.is_channel(target) {
+                return;
+            }
+            if let Some(client) = self.find_client(&self.fold(target)) {
+                let event =
+                    crate::deliver::Event::new(format!(":{source} TAGMSG {}", client.nick()))
+                        .with_client_tags(tags.to_owned())
+                        .with_time(format_server_time(now_millis()))
+                        .with_account(account)
+                        .with_bot(bot);
+                for conn in crate::calls::call_connections(&client, true, None) {
+                    conn.send_direct(event.render_for(conn.own_caps()));
+                }
+                return;
+            }
+        }
         if self.is_channel(target) {
             let folded = self.fold(target);
             let Some(channel) = self.find_channel(&folded) else {
@@ -3828,6 +3850,12 @@ impl Server {
         self.find_client(folded_nick)
             .map(|c| c.hostmask())
             .or_else(|| self.find_remote_user(folded_nick).map(|u| u.hostmask()))
+    }
+
+    /// Look up a local client by its stable id.
+    #[must_use]
+    pub fn client_by_id(&self, id: u64) -> Option<Arc<ClientEntry>> {
+        self.by_id.get(&id).map(|c| c.clone())
     }
 
     /// Look up a client by (already-folded) nickname.

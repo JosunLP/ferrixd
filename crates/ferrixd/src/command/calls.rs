@@ -1,27 +1,96 @@
-//! Call signalling policy (`ferrix.chat/calls`), `CALL ICE`, and the E2EE
-//! key directory command `KEYS` (`ferrix.chat/e2ee`).
+//! Call signalling (`ferrix.chat/calls`): the `TAGMSG` policy for 1:1
+//! calls and mesh channel calls, the `CALL` command, and the E2EE key
+//! directory command `KEYS` (`ferrix.chat/e2ee`).
 //!
 //! A child module of [`crate::command`]; see [`crate::calls`] and
 //! [`crate::e2ee`] for the state behind them.
 
 use super::*;
+use crate::calls::{
+    Binding, CALL_ID_TAG, CALL_TAG, Call, GroupMode, JoinError, Participant, Privacy, Role,
+};
+use crate::config::ChannelLevel;
 use crate::e2ee::{DeviceRecord, PublishError};
 
-/// The client tag carrying the call frame kind.
-const CALL_TAG: &str = "+ferrix.chat/call";
-/// The client tag carrying the call id.
-const CALL_ID_TAG: &str = "+ferrix.chat/call-id";
+/// What the `TAGMSG` handler should do after the call policy ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CallVerdict {
+    /// Not a call frame (or calls are off): relay as an ordinary `TAGMSG`.
+    Relay,
+    /// A call frame the policy delivered itself, or refused.
+    Done,
+}
 
 impl Session {
-    /// Police a call-signalling `TAGMSG`. Returns whether it may be relayed.
+    /// This user's call identity (see [`crate::calls::party_key`]).
+    fn call_key(&self) -> String {
+        crate::calls::party_key(&self.server, self.account().as_deref(), &self.entry.nick())
+    }
+
+    /// This connection's binding.
+    fn call_binding(&self) -> Binding {
+        Binding {
+            user: self.entry.id,
+            conn: self.conn.id,
+        }
+    }
+
+    fn call_fail(&self, code: &str, context: &[&str], text: &str) {
+        self.fail("TAGMSG", code, context, text);
+    }
+
+    /// Whether `dest` accepts calls (and call invitations) from this user:
+    /// its `CALL PRIVACY`, and its `SILENCE` list. Refusals look exactly like
+    /// an unreachable user, so nobody learns they were blocked.
+    fn call_permitted(&self, dest: &Arc<state::ClientEntry>) -> bool {
+        let (nick, user, host) = self.identity();
+        if dest.silences(&format!("{nick}!{user}@{host}")) {
+            return false;
+        }
+        match self.server.calls.privacy(dest.id) {
+            Privacy::All => true,
+            Privacy::Accounts => self.account().is_some(),
+            Privacy::Nobody => false,
+            Privacy::Channels => {
+                let mine = self.entry.data.lock().channels.clone();
+                let theirs = dest.data.lock().channels.clone();
+                mine.iter().any(|c| theirs.contains(c))
+            }
+        }
+    }
+
+    /// Deliver this call frame to `dest`'s calls-capable connections (only
+    /// `only`, when bound). Returns how many got it.
+    fn relay_call_frame(
+        &self,
+        msg: &Message<'_>,
+        dest: &Arc<state::ClientEntry>,
+        only: Option<u64>,
+    ) -> usize {
+        let Some(tagstr) = client_tag_string(msg) else {
+            return 0;
+        };
+        let (nick, user, host) = self.identity();
+        let event = Event::new(format!(":{nick}!{user}@{host} TAGMSG {}", dest.nick()))
+            .with_client_tags(tagstr)
+            .with_time(state::format_server_time(state::now_millis()))
+            .with_account(self.account());
+        let conns = crate::calls::call_connections(dest, true, only);
+        for conn in &conns {
+            conn.send_direct(event.render_for(conn.own_caps()));
+        }
+        conns.len()
+    }
+
+    /// Police (and for local users deliver) a call-signalling `TAGMSG`.
     /// Frames without the call tag, and every frame while `[calls]` is off,
-    /// pass untouched.
-    pub(super) fn call_policy(&mut self, msg: &Message<'_>, target: &str) -> bool {
+    /// are relayed as ordinary `TAGMSG`s.
+    pub(super) fn call_policy(&mut self, msg: &Message<'_>, target: &str) -> CallVerdict {
         let Some(kind) = msg.tag(CALL_TAG) else {
-            return true;
+            return CallVerdict::Relay;
         };
         if !self.server.cap_available(Cap::Calls) {
-            return true;
+            return CallVerdict::Relay;
         }
         let kind = kind.map(|v| v.to_string()).unwrap_or_default();
         let call_id = msg
@@ -30,117 +99,1104 @@ impl Session {
             .map(|v| v.to_string())
             .unwrap_or_default();
         if !crate::calls::KINDS.contains(&kind.as_str()) || !crate::calls::valid_call_id(&call_id) {
-            self.fail(
-                "TAGMSG",
-                "INVALID_CALL",
-                &[target],
-                "Malformed call signalling frame",
-            );
-            return false;
+            self.call_fail("INVALID_CALL", &[target], "Malformed call signalling frame");
+            return CallVerdict::Done;
         }
         if self.server.is_channel(target) {
-            self.fail(
-                "TAGMSG",
+            self.call_fail(
                 "CALL_NOT_ALLOWED",
                 &[target],
-                "Calls are 1:1 only",
+                "Call frames go to a user; use CALL for channel calls",
             );
-            return false;
+            return CallVerdict::Done;
         }
         let config = self.server.calls.config();
         if config.require_account && self.account().is_none() {
-            self.fail(
-                "TAGMSG",
+            self.call_fail(
                 "ACCOUNT_REQUIRED",
                 &[target],
                 "You must be logged in to place calls",
             );
-            return false;
+            return CallVerdict::Done;
         }
-        let me = self.server.fold(&self.entry.nick());
-        // A call id belongs to the two users it was offered between; nobody
-        // else may signal on it (or end the server's tracking of it).
-        if !self.server.calls.is_party(&call_id, &me) {
-            self.fail(
-                "TAGMSG",
+        crate::calls::ensure_sweeper(&self.server);
+        if let Some(group) = self.server.calls.group(&call_id) {
+            self.mesh_frame(msg, target, &group);
+            return CallVerdict::Done;
+        }
+        let key = self.call_key();
+        let me = self.call_binding();
+        let folded_target = self.server.fold(target);
+        let dest = self.server.find_client(&folded_target);
+        let tracked = self.server.calls.call(&call_id);
+
+        let Some(call) = tracked else {
+            if self.server.calls.is_ended(&call_id) {
+                if !matches!(kind.as_str(), "hangup" | "reject") {
+                    self.call_fail("CALL_ENDED", &[target, &call_id], "That call has ended");
+                }
+                return CallVerdict::Done;
+            }
+            if kind != "offer" {
+                // Not tracked here: a call with a user on a linked server.
+                return if dest.is_some() {
+                    self.call_fail("NO_SUCH_CALL", &[target, &call_id], "No such call");
+                    CallVerdict::Done
+                } else {
+                    CallVerdict::Relay
+                };
+            }
+            return self.call_offer(msg, target, &call_id, &key, me, dest.as_ref());
+        };
+
+        let Some(role) = self.server.calls.role(&call_id, &key) else {
+            self.call_fail(
                 "CALL_NOT_ALLOWED",
-                &[target],
+                &[target, &call_id],
                 "That call belongs to other users",
             );
-            return false;
+            return CallVerdict::Done;
+        };
+        // The frame must be addressed to the other party.
+        let peer_matches = match role {
+            Role::Caller => {
+                folded_target == call.callee
+                    || dest
+                        .as_ref()
+                        .is_some_and(|d| Some(d.id) == call.callee_user)
+            }
+            Role::Callee => dest.as_ref().is_some_and(|d| d.id == call.caller_at.user),
+        };
+        if !peer_matches {
+            self.call_fail(
+                "CALL_NOT_ALLOWED",
+                &[target, &call_id],
+                "That call is with someone else",
+            );
+            return CallVerdict::Done;
         }
-        match kind.as_str() {
-            "offer" => {
-                if !self.server.calls.allow_offer(self.entry.id) {
-                    self.fail(
-                        "TAGMSG",
-                        "RATE_LIMITED",
-                        &[target],
-                        "Too many call offers, try again later",
+        // A call lives on one device per side. Another device of the same
+        // user may take over only once the bound one is gone (a reconnect).
+        let bound = match role {
+            Role::Caller => Some(call.caller_at),
+            Role::Callee => call.callee_at,
+        };
+        if let Some(bound) = bound
+            && bound.conn != me.conn
+        {
+            if crate::calls::binding_alive(&self.server, bound) {
+                self.call_fail(
+                    "CALL_NOT_ALLOWED",
+                    &[target, &call_id],
+                    "This call is taking place on another device",
+                );
+                return CallVerdict::Done;
+            }
+            self.server.calls.rebind(&call_id, role, me);
+        }
+        let call = self.server.calls.call(&call_id).unwrap_or(call);
+
+        match (kind.as_str(), role) {
+            ("offer", _) | ("media", _) | ("candidate", _) | ("ringing", Role::Callee) => {
+                if kind == "offer" && !call.established {
+                    self.call_fail(
+                        "CALL_NOT_ALLOWED",
+                        &[target, &call_id],
+                        "The call has not been answered yet",
                     );
-                    return false;
+                    return CallVerdict::Done;
                 }
-                let callee = self.server.fold(target);
-                match self.server.calls.offered(&call_id, me, callee) {
-                    Some(true) => spawn_call_watchdog(self.server.clone(), call_id),
-                    Some(false) => {} // renegotiation: the watchdog already runs
-                    None => {
-                        self.fail(
-                            "TAGMSG",
-                            "CALL_NOT_ALLOWED",
-                            &[target],
-                            "That call belongs to other users",
-                        );
-                        return false;
+                self.deliver_to_peer(msg, &call, role, dest.as_ref());
+                CallVerdict::Done
+            }
+            ("answer", Role::Callee) => {
+                match self.server.calls.answer(&call_id, me) {
+                    Ok(first) => {
+                        self.deliver_to_peer(msg, &call, role, dest.as_ref());
+                        if first {
+                            // Stop the other devices ringing.
+                            crate::calls::server_frame(
+                                &self.server,
+                                &self.entry,
+                                None,
+                                Some(self.conn.id),
+                                "hangup",
+                                &call_id,
+                                Some("answered-elsewhere"),
+                            );
+                            tracing::debug!(event = "calls.answered", call = %call_id, "call answered");
+                        }
                     }
+                    Err(_) => self.call_fail(
+                        "CALL_NOT_ALLOWED",
+                        &[target, &call_id],
+                        "The call was already answered on another device",
+                    ),
                 }
+                CallVerdict::Done
             }
-            "answer" => {
-                self.server.calls.answered(&call_id, &me);
+            ("answer", Role::Caller) => {
+                // The answer to a renegotiation the callee started.
+                if call.established {
+                    self.deliver_to_peer(msg, &call, role, dest.as_ref());
+                } else {
+                    self.call_fail(
+                        "CALL_NOT_ALLOWED",
+                        &[target, &call_id],
+                        "You cannot answer your own call",
+                    );
+                }
+                CallVerdict::Done
             }
-            "reject" | "hangup" => {
-                self.server.calls.ended_by(&call_id, &me);
+            ("reject", Role::Callee) if !call.established => {
+                self.deliver_to_peer(msg, &call, role, dest.as_ref());
+                self.server.calls.end(&call_id);
+                crate::calls::server_frame(
+                    &self.server,
+                    &self.entry,
+                    None,
+                    Some(self.conn.id),
+                    "hangup",
+                    &call_id,
+                    Some("rejected-elsewhere"),
+                );
+                CallVerdict::Done
             }
-            _ => {}
+            ("reject" | "hangup", _) => {
+                self.deliver_to_peer(msg, &call, role, dest.as_ref());
+                self.server.calls.end(&call_id);
+                if role == Role::Callee {
+                    crate::calls::server_frame(
+                        &self.server,
+                        &self.entry,
+                        None,
+                        Some(self.conn.id),
+                        "hangup",
+                        &call_id,
+                        Some("ended"),
+                    );
+                }
+                if call.callee_user.is_none() {
+                    return CallVerdict::Relay; // the callee is on a linked server
+                }
+                CallVerdict::Done
+            }
+            _ => {
+                self.call_fail(
+                    "CALL_NOT_ALLOWED",
+                    &[target, &call_id],
+                    "Unexpected call frame",
+                );
+                CallVerdict::Done
+            }
         }
-        true
     }
 
-    /// `CALL ICE` — the STUN/TURN configuration for this client, as JSON:
-    /// `:server CALL ICE :{"iceServers":[…],"ttl":…}`.
+    /// Send a frame of a tracked 1:1 call to the other party: its bound
+    /// device, or every ringing device of an unanswered callee. A callee on a
+    /// linked server is reached by the ordinary relay (the caller's
+    /// `hangup` is handled by the caller of this function).
+    fn deliver_to_peer(
+        &self,
+        msg: &Message<'_>,
+        call: &Call,
+        role: Role,
+        dest: Option<&Arc<state::ClientEntry>>,
+    ) {
+        match role {
+            Role::Callee => {
+                if let Some(caller) = self.server.client_by_id(call.caller_at.user) {
+                    self.relay_call_frame(msg, &caller, Some(call.caller_at.conn));
+                }
+            }
+            Role::Caller => match (call.callee_at, dest) {
+                (Some(at), _) => {
+                    if let Some(callee) = self.server.client_by_id(at.user) {
+                        self.relay_call_frame(msg, &callee, Some(at.conn));
+                    }
+                }
+                (None, Some(dest)) => {
+                    self.relay_call_frame(msg, dest, None);
+                }
+                (None, None) => {
+                    // Remote callee: route like any TAGMSG.
+                    if let (Some(tagstr), Some(remote)) = (
+                        client_tag_string(msg),
+                        self.server.find_remote_user(&call.callee),
+                    ) {
+                        let (nick, user, host) = self.identity();
+                        self.server.send_tagmsg_towards(
+                            &remote.server_sid,
+                            &format!("{nick}!{user}@{host}"),
+                            &remote.nick,
+                            &tagstr,
+                        );
+                    }
+                }
+            },
+        }
+    }
+
+    /// A new 1:1 call.
+    fn call_offer(
+        &mut self,
+        msg: &Message<'_>,
+        target: &str,
+        call_id: &str,
+        key: &str,
+        me: Binding,
+        dest: Option<&Arc<state::ClientEntry>>,
+    ) -> CallVerdict {
+        if !self.server.calls.allow_offer(self.entry.id) {
+            self.call_fail(
+                "RATE_LIMITED",
+                &[target, call_id],
+                "Too many call offers, try again later",
+            );
+            return CallVerdict::Done;
+        }
+        if !self.server.calls.has_capacity() {
+            self.call_fail(
+                "CALL_LIMIT",
+                &[target, call_id],
+                "Too many calls on this server, try again later",
+            );
+            return CallVerdict::Done;
+        }
+        let folded_target = self.server.fold(target);
+        let remote = dest.is_none() && self.server.find_remote_user(&folded_target).is_some();
+        let reachable = match dest {
+            Some(dest) => {
+                dest.id != self.entry.id
+                    && self.call_permitted(dest)
+                    && !crate::calls::call_connections(dest, true, None).is_empty()
+            }
+            None => remote,
+        };
+        if !reachable {
+            self.call_fail(
+                "CALL_UNAVAILABLE",
+                &[target, call_id],
+                "That user cannot be called right now",
+            );
+            return CallVerdict::Done;
+        }
+        let callee_key = dest.map(|d| {
+            let account = d.data.lock().account.clone();
+            crate::calls::party_key(&self.server, account.as_deref(), &d.nick())
+        });
+        let call = Call {
+            caller: self.server.fold(&self.entry.nick()),
+            callee: folded_target,
+            caller_key: key.to_owned(),
+            callee_key,
+            caller_at: me,
+            callee_user: dest.map(|d| d.id),
+            callee_at: None,
+            established: false,
+            started_ms: state::now_millis(),
+            lost_since: None,
+        };
+        if !self.server.calls.offer(call_id, call) {
+            self.call_fail(
+                "CALL_NOT_ALLOWED",
+                &[target, call_id],
+                "That call id is taken",
+            );
+            return CallVerdict::Done;
+        }
+        tracing::debug!(event = "calls.offered", call = %call_id, "call offered");
+        match dest {
+            Some(dest) => {
+                self.relay_call_frame(msg, dest, None);
+                CallVerdict::Done
+            }
+            None => CallVerdict::Relay,
+        }
+    }
+
+    /// A signalling frame between two participants of a mesh channel call.
+    fn mesh_frame(&self, msg: &Message<'_>, target: &str, group: &crate::calls::GroupCall) {
+        let me = self.call_binding();
+        let sender_ok = group.mode == GroupMode::Mesh
+            && group
+                .participant_by_user(self.entry.id)
+                .is_some_and(|p| p.at.conn == me.conn);
+        let peer = self
+            .server
+            .find_client(&self.server.fold(target))
+            .and_then(|dest| group.participant_by_user(dest.id).map(|p| (dest, p.at)));
+        match (sender_ok, peer) {
+            (true, Some((dest, at))) => {
+                self.relay_call_frame(msg, &dest, Some(at.conn));
+            }
+            _ => self.call_fail(
+                "CALL_NOT_ALLOWED",
+                &[target, &group.id],
+                "Both sides must take part in that call",
+            ),
+        }
+    }
+
+    // ------------------------------------------------------------- CALL --
+
+    fn call_reply(&self, params: &[&str], trailing: Option<&str>) {
+        let mut line = Line::server(self.server_name()).command("CALL");
+        for p in params {
+            line = line.param(p);
+        }
+        if let Some(t) = trailing {
+            line = line.trailing(t);
+        }
+        self.send(line);
+    }
+
+    fn call_error(&self, code: &str, context: &[&str], text: &str) {
+        self.fail("CALL", code, context, text);
+    }
+
+    /// `CALL <subcommand> …` — see `docs/guide/calls.md`.
     pub(super) fn cmd_call(&mut self, params: &[&str]) {
         if !self.server.cap_available(Cap::Calls) {
             self.numeric(ERR_UNKNOWNCOMMAND, &["CALL"], Some("Unknown command"));
             return;
         }
-        match params.first().map(|s| s.to_ascii_uppercase()).as_deref() {
-            Some("ICE") => {
-                let account = self.account();
-                if self.server.calls.config().require_account && account.is_none() {
-                    self.fail(
-                        "CALL",
-                        "ACCOUNT_REQUIRED",
-                        &["ICE"],
-                        "You must be logged in to place calls",
+        let Some(sub) = params.first().map(|s| s.to_ascii_uppercase()) else {
+            self.need_more_params("CALL");
+            return;
+        };
+        let rest = &params[1..];
+        if rest
+            .iter()
+            .take(2)
+            .any(|p| p.is_empty() || p.starts_with(':') || p.contains(' '))
+        {
+            self.call_error("INVALID_PARAMS", &[&sub], "Malformed parameter");
+            return;
+        }
+        let needs_account = !matches!(sub.as_str(), "INFO" | "PRIVACY");
+        if needs_account && self.server.calls.config().require_account && self.account().is_none() {
+            self.call_error(
+                "ACCOUNT_REQUIRED",
+                &[&sub],
+                "You must be logged in to place calls",
+            );
+            return;
+        }
+        match sub.as_str() {
+            "ICE" => {
+                let ice = self.server.calls.ice_servers(self.account().as_deref());
+                self.call_reply(&["ICE"], Some(&ice.to_string()));
+            }
+            "INFO" => self.call_info(),
+            "PRIVACY" => self.call_privacy(rest),
+            "START" => self.call_start(rest),
+            "JOIN" => self.call_join(rest),
+            "LEAVE" => self.call_leave(rest),
+            "STATE" => self.call_state(rest),
+            "LIST" => self.call_list(rest),
+            "WHO" => self.call_who(rest),
+            "INVITE" => self.call_invite(rest),
+            "KICK" | "BAN" => self.call_kick(rest, sub == "BAN"),
+            "UNBAN" => self.call_unban(rest),
+            "MUTE" | "UNMUTE" => self.call_mute(rest, sub == "MUTE"),
+            "END" => self.call_end(rest),
+            other => self.call_error("INVALID_PARAMS", &[other], "Unknown CALL subcommand"),
+        }
+    }
+
+    /// `CALL INFO` — `CALL INFO :{json}` with the protocol version and what
+    /// this server supports.
+    fn call_info(&self) {
+        let config = self.server.calls.config();
+        let mode = self.server.calls.group_mode();
+        let info = serde_json::json!({
+            "version": crate::calls::PROTOCOL_VERSION,
+            "group": config.group_calls && mode.is_some(),
+            "groupMode": mode.map(GroupMode::as_str),
+            "maxParticipants": config.max_participants,
+            "meshMaxParticipants": config.mesh_max_participants,
+            "ringTimeout": config.ring_timeout_secs,
+            "reconnectGrace": config.reconnect_grace_secs,
+            "requireAccount": config.require_account,
+            "relayOnly": config.relay_only,
+            "maxBitrateKbps": config.max_bitrate_kbps,
+            "startLevel": level_name(config.start_level),
+            "moderateLevel": level_name(config.moderate_level),
+            "privacy": self.server.calls.privacy(self.entry.id).as_str(),
+        });
+        self.call_reply(&["INFO"], Some(&info.to_string()));
+    }
+
+    /// `CALL PRIVACY [all|accounts|channels|none]`.
+    fn call_privacy(&self, rest: &[&str]) {
+        if let Some(value) = rest.first() {
+            let Some(privacy) = Privacy::parse(value) else {
+                self.call_error(
+                    "INVALID_PARAMS",
+                    &["PRIVACY", value],
+                    "Expected all, accounts, channels or none",
+                );
+                return;
+            };
+            self.server.calls.set_privacy(self.entry.id, privacy);
+        }
+        self.call_reply(
+            &["PRIVACY", self.server.calls.privacy(self.entry.id).as_str()],
+            None,
+        );
+    }
+
+    /// The channel (folded), its entry and this user's level in it, or a
+    /// `FAIL` that does not reveal whether a non-member's channel exists.
+    fn call_channel(
+        &self,
+        sub: &str,
+        name: &str,
+    ) -> Option<(String, Arc<state::ChannelEntry>, ChannelLevel)> {
+        let folded = self.server.fold(name);
+        let found = self.server.find_channel(&folded).and_then(|channel| {
+            let prefix = channel
+                .data
+                .lock()
+                .member(self.entry.id)
+                .map(|m| m.prefix)?;
+            Some((channel, prefix))
+        });
+        let Some((channel, prefix)) = found else {
+            self.call_error(
+                "NOT_ON_CHANNEL",
+                &[sub, name],
+                "You are not on that channel",
+            );
+            return None;
+        };
+        let level = if self.entry.data.lock().oper {
+            ChannelLevel::Op
+        } else {
+            crate::calls::level_of(prefix)
+        };
+        Some((folded, channel, level))
+    }
+
+    /// The channel call `id` names (a call id, or a channel's running call)
+    /// when this user is on its channel; with this user's level there.
+    fn call_target(
+        &self,
+        sub: &str,
+        id: Option<&&str>,
+    ) -> Option<(crate::calls::GroupCall, ChannelLevel)> {
+        let Some(&id) = id else {
+            self.need_more_params("CALL");
+            return None;
+        };
+        let call = if self.server.is_channel(id) {
+            self.server.calls.channel_call(&self.server.fold(id))
+        } else {
+            self.server.calls.group(id)
+        };
+        let Some(call) = call else {
+            self.call_error("NO_SUCH_CALL", &[sub, id], "No such call");
+            return None;
+        };
+        let (_, _, level) = self.call_channel(sub, &call.display)?;
+        Some((call, level))
+    }
+
+    /// `CALL START <#channel> [audio|video]` — start the channel's call and
+    /// join it.
+    fn call_start(&mut self, rest: &[&str]) {
+        let Some(&name) = rest.first() else {
+            self.need_more_params("CALL");
+            return;
+        };
+        let video = match rest.get(1).map(|m| m.to_ascii_lowercase()).as_deref() {
+            None | Some("audio") => false,
+            Some("video") => true,
+            Some(_) => {
+                self.call_error(
+                    "INVALID_PARAMS",
+                    &["START", name],
+                    "Media must be audio or video",
+                );
+                return;
+            }
+        };
+        let config = self.server.calls.config();
+        if !config.group_calls {
+            self.call_error(
+                "CALL_NOT_ALLOWED",
+                &["START", name],
+                "Channel calls are disabled",
+            );
+            return;
+        }
+        let Some((folded, channel, level)) = self.call_channel("START", name) else {
+            return;
+        };
+        if channel_hides_members(&channel) {
+            self.call_error(
+                "CALL_NOT_ALLOWED",
+                &["START", name],
+                "Calls would reveal the members of this channel",
+            );
+            return;
+        }
+        if level < config.start_level {
+            self.call_error(
+                "NOT_PERMITTED",
+                &["START", name],
+                "You may not start calls in this channel",
+            );
+            return;
+        }
+        if let Some(existing) = self.server.calls.channel_call(&folded) {
+            self.call_error(
+                "ALREADY_ACTIVE",
+                &["START", name, &existing.id],
+                "This channel already has a call; join it",
+            );
+            return;
+        }
+        if !self.server.calls.allow_offer(self.entry.id) {
+            self.call_error(
+                "RATE_LIMITED",
+                &["START", name],
+                "Too many calls started, try again later",
+            );
+            return;
+        }
+        if !self.server.calls.has_capacity() {
+            self.call_error(
+                "CALL_LIMIT",
+                &["START", name],
+                "Too many calls on this server, try again later",
+            );
+            return;
+        }
+        let display = channel.data.lock().name.clone();
+        let call = match self
+            .server
+            .calls
+            .start_group(&folded, &display, video, &self.entry.nick())
+        {
+            Ok(call) => call,
+            Err(Some(id)) => {
+                self.call_error(
+                    "ALREADY_ACTIVE",
+                    &["START", name, &id],
+                    "This channel already has a call; join it",
+                );
+                return;
+            }
+            Err(None) => {
+                self.call_error(
+                    "SFU_UNAVAILABLE",
+                    &["START", name],
+                    "The media server is not available",
+                );
+                return;
+            }
+        };
+        crate::calls::ensure_sweeper(&self.server);
+        tracing::info!(event = "calls.group_started", call = %call.id, mode = call.mode.as_str(), "channel call started");
+        let nick = self.entry.nick();
+        let line = crate::calls::call_line(
+            &self.server,
+            &["STARTED", &display, &call.id, call.media(), &nick],
+            None,
+        );
+        crate::calls::to_channel_members(&self.server, &folded, &line);
+        self.join_group_call(&call.id, video);
+    }
+
+    /// `CALL JOIN <call-id|#channel> [audio|video]` — join (or resume after
+    /// a reconnect, or move to this device).
+    fn call_join(&mut self, rest: &[&str]) {
+        let Some((call, _)) = self.call_target("JOIN", rest.first()) else {
+            return;
+        };
+        let video = match rest.get(1).map(|m| m.to_ascii_lowercase()).as_deref() {
+            None => call.video,
+            Some("video") => true,
+            _ => false,
+        };
+        self.join_group_call(&call.id, video);
+    }
+
+    fn join_group_call(&mut self, id: &str, video: bool) {
+        let key = self.call_key();
+        let me = self.call_binding();
+        // One channel call at a time: joining another leaves the previous.
+        for other in self.server.calls.groups_of_user(self.entry.id) {
+            if other != id {
+                crate::calls::remove_participant(&self.server, &other, &key, "left");
+            }
+        }
+        let Some(call) = self.server.calls.group(id) else {
+            self.call_error("NO_SUCH_CALL", &["JOIN", id], "No such call");
+            return;
+        };
+        // A moderated channel: those who may not speak listen.
+        let may_speak = self.server.find_channel(&call.channel).is_some_and(|c| {
+            let d = c.data.lock();
+            !d.modes.moderated
+                || d.member(self.entry.id)
+                    .is_some_and(|m| m.prefix.op || m.prefix.voice)
+        });
+        let nick = self.entry.nick();
+        let participant = Participant {
+            key: key.clone(),
+            at: me,
+            nick: nick.clone(),
+            sid: format!("{nick}~{}", self.conn.id),
+            audio: true,
+            video,
+            muted: !may_speak,
+            conn: "ok".to_owned(),
+            lost_since: None,
+        };
+        let joined = match self.server.calls.join_group(id, participant) {
+            Ok(joined) => joined,
+            Err(err) => {
+                let (code, text) = match err {
+                    JoinError::NoSuchCall => ("NO_SUCH_CALL", "No such call"),
+                    JoinError::Full => ("CALL_FULL", "The call is full"),
+                    JoinError::Banned => ("BANNED_FROM_CALL", "You were removed from this call"),
+                };
+                self.call_error(code, &["JOIN", id], text);
+                return;
+            }
+        };
+        if let Some(old) = joined.replaced {
+            crate::calls::to_binding(
+                &self.server,
+                old,
+                &crate::calls::call_line(&self.server, &["LEFT", id, "moved"], None),
+            );
+            if call.mode == GroupMode::Sfu {
+                crate::calls::sfu_request(
+                    &self.server,
+                    "RemoveParticipant",
+                    &call.room,
+                    serde_json::json!({ "room": call.room, "identity": format!("{}~{}", joined.participant.nick, old.conn) }),
+                );
+            }
+        }
+        let p = &joined.participant;
+        let call = self.server.calls.group(id).unwrap_or(call);
+        let mut info = serde_json::json!({
+            "channel": call.display,
+            "media": call.media(),
+            "mode": call.mode.as_str(),
+            "self": p.to_json(),
+            "startedBy": call.started_by,
+            "startedAt": call.started_ms,
+            "capacity": call.capacity,
+            "participants": call
+                .participants
+                .iter()
+                .filter(|q| q.key != p.key)
+                .map(Participant::to_json)
+                .collect::<Vec<_>>(),
+            "ice": self.server.calls.ice_servers(self.account().as_deref()),
+        });
+        if call.mode == GroupMode::Sfu {
+            match self
+                .server
+                .calls
+                .sfu_join(&call.room, &p.sid, &p.nick, !p.muted)
+            {
+                Some((url, token)) => {
+                    info["sfu"] = serde_json::json!({ "url": url, "token": token })
+                }
+                None => {
+                    crate::calls::remove_participant(&self.server, id, &key, "error");
+                    self.call_error(
+                        "SFU_UNAVAILABLE",
+                        &["JOIN", id],
+                        "The media server is not available",
                     );
                     return;
                 }
-                let ice = self.server.calls.ice_servers(account.as_deref());
-                self.send(
-                    Line::server(self.server_name())
-                        .command("CALL")
-                        .param("ICE")
-                        .trailing(&ice.to_string()),
-                );
             }
-            Some(other) => self.fail(
-                "CALL",
-                "INVALID_PARAMS",
-                &[other],
-                "Unknown CALL subcommand",
-            ),
-            None => self.need_more_params("CALL"),
         }
+        self.call_reply(&["JOINED", id, &call.display], Some(&info.to_string()));
+        crate::calls::announce_participant(&self.server, &call, p, "JOIN", "");
+    }
+
+    /// `CALL LEAVE <call-id|#channel>`.
+    fn call_leave(&mut self, rest: &[&str]) {
+        let Some(&id) = rest.first() else {
+            self.need_more_params("CALL");
+            return;
+        };
+        let call = if self.server.is_channel(id) {
+            self.server.calls.channel_call(&self.server.fold(id))
+        } else {
+            self.server.calls.group(id)
+        };
+        let key = self.call_key();
+        let mine = call.filter(|c| {
+            c.participant(&key)
+                .is_some_and(|p| p.at.conn == self.conn.id)
+        });
+        match mine {
+            Some(call) => {
+                crate::calls::remove_participant(&self.server, &call.id, &key, "left");
+            }
+            None => self.call_error("NOT_IN_CALL", &["LEAVE", id], "You are not in that call"),
+        }
+    }
+
+    /// `CALL STATE <call-id> audio=on|off,video=on|off,conn=ok|poor|reconnecting`.
+    fn call_state(&mut self, rest: &[&str]) {
+        let (Some(&id), Some(&flags)) = (rest.first(), rest.get(1)) else {
+            self.need_more_params("CALL");
+            return;
+        };
+        let key = self.call_key();
+        let conn = self.conn.id;
+        let mut refused_audio = false;
+        let mut bad = false;
+        let updated = self
+            .server
+            .calls
+            .with_group(id, |g| {
+                let p = g
+                    .participants
+                    .iter_mut()
+                    .find(|p| p.key == key && p.at.conn == conn)?;
+                let before = p.flags();
+                for pair in flags.split(',') {
+                    match pair.split_once('=') {
+                        Some(("audio", v @ ("on" | "off"))) => {
+                            let on = v == "on";
+                            if on && p.muted {
+                                refused_audio = true;
+                            } else {
+                                p.audio = on;
+                            }
+                        }
+                        Some(("video", v @ ("on" | "off"))) => p.video = v == "on",
+                        Some(("conn", v @ ("ok" | "poor" | "reconnecting"))) => {
+                            p.conn = v.to_owned()
+                        }
+                        _ => bad = true,
+                    }
+                }
+                Some((p.flags() != before, p.clone()))
+            })
+            .flatten();
+        let Some((changed, updated)) = updated else {
+            self.call_error("NOT_IN_CALL", &["STATE", id], "You are not in that call");
+            return;
+        };
+        if bad {
+            self.call_error("INVALID_PARAMS", &["STATE", id], "Unknown state flag");
+        }
+        if refused_audio {
+            self.call_error("MUTED", &["STATE", id], "A moderator has muted you");
+        }
+        if changed && let Some(call) = self.server.calls.group(id) {
+            crate::calls::announce_participant(&self.server, &call, &updated, "UPDATE", "");
+        }
+    }
+
+    /// `CALL LIST <#channel>` — `CALL ACTIVE <#channel> <id> <media> <count>
+    /// <started-by> <started-at>` per call, then `CALL ENDLIST <#channel>`.
+    fn call_list(&mut self, rest: &[&str]) {
+        let Some(&name) = rest.first() else {
+            self.need_more_params("CALL");
+            return;
+        };
+        let Some((folded, channel, _)) = self.call_channel("LIST", name) else {
+            return;
+        };
+        let display = channel.data.lock().name.clone();
+        if let Some(call) = self.server.calls.channel_call(&folded) {
+            self.call_reply(
+                &[
+                    "ACTIVE",
+                    &display,
+                    &call.id,
+                    call.media(),
+                    &call.participants.len().to_string(),
+                    &call.started_by,
+                    &(call.started_ms / 1000).to_string(),
+                ],
+                None,
+            );
+        }
+        self.call_reply(&["ENDLIST", &display], None);
+    }
+
+    /// `CALL WHO <call-id|#channel>` — `CALL PARTICIPANT <id> <nick> STATE
+    /// <flags>` each, then `CALL ENDWHO <id>`.
+    fn call_who(&mut self, rest: &[&str]) {
+        let Some((call, _)) = self.call_target("WHO", rest.first()) else {
+            return;
+        };
+        for p in &call.participants {
+            self.call_reply(
+                &["PARTICIPANT", &call.id, &p.nick, "STATE", &p.flags()],
+                None,
+            );
+        }
+        self.call_reply(&["ENDWHO", &call.id], None);
+    }
+
+    /// `CALL INVITE <call-id|#channel> <nick>` — ring a channel member.
+    fn call_invite(&mut self, rest: &[&str]) {
+        let Some((call, _)) = self.call_target("INVITE", rest.first()) else {
+            return;
+        };
+        let Some(&nick) = rest.get(1) else {
+            self.need_more_params("CALL");
+            return;
+        };
+        if call.participant_by_user(self.entry.id).is_none() {
+            self.call_error(
+                "NOT_IN_CALL",
+                &["INVITE", &call.id],
+                "Join the call to invite others",
+            );
+            return;
+        }
+        if !self.server.calls.allow_invite(self.entry.id) {
+            self.call_error(
+                "RATE_LIMITED",
+                &["INVITE", &call.id],
+                "Too many invitations, try again later",
+            );
+            return;
+        }
+        let dest = self
+            .server
+            .find_client(&self.server.fold(nick))
+            .filter(|dest| {
+                self.server
+                    .find_channel(&call.channel)
+                    .is_some_and(|c| c.data.lock().has_member(dest.id))
+            });
+        let Some(dest) = dest else {
+            self.call_error(
+                "USER_NOT_ON_CHANNEL",
+                &["INVITE", &call.id, nick],
+                "They are not on the channel",
+            );
+            return;
+        };
+        if call.participant_by_user(dest.id).is_some() {
+            self.call_error(
+                "ALREADY_IN_CALL",
+                &["INVITE", &call.id, nick],
+                "They are already in the call",
+            );
+            return;
+        }
+        let conns = crate::calls::call_connections(&dest, false, None);
+        if !self.call_permitted(&dest) || conns.is_empty() {
+            self.call_error(
+                "CALL_UNAVAILABLE",
+                &["INVITE", &call.id, nick],
+                "That user cannot be called right now",
+            );
+            return;
+        }
+        let (me, user, host) = self.identity();
+        let line = Line::user(&me, &user, &host)
+            .command("CALL")
+            .param("INVITE")
+            .param(&call.id)
+            .param(&call.display)
+            .param(call.media())
+            .build();
+        for conn in conns {
+            conn.send_direct(line.clone());
+        }
+        self.call_reply(&["INVITED", &call.id, &dest.nick()], None);
+    }
+
+    /// The participant `nick` of `call`, for a moderator acting on it.
+    fn moderated(
+        &self,
+        sub: &str,
+        call: &crate::calls::GroupCall,
+        level: ChannelLevel,
+        nick: Option<&&str>,
+    ) -> Option<Participant> {
+        if level < self.server.calls.config().moderate_level {
+            self.call_error(
+                "NOT_PERMITTED",
+                &[sub, &call.id],
+                "You may not moderate this call",
+            );
+            return None;
+        }
+        let Some(&nick) = nick else {
+            self.need_more_params("CALL");
+            return None;
+        };
+        let folded = self.server.fold(nick);
+        let found = call
+            .participants
+            .iter()
+            .find(|p| self.server.fold(&p.nick) == folded)
+            .cloned();
+        if found.is_none() {
+            self.call_error(
+                "NOT_IN_CALL",
+                &[sub, &call.id, nick],
+                "They are not in that call",
+            );
+        }
+        found
+    }
+
+    /// `CALL KICK|BAN <call-id|#channel> <nick> [:reason]`.
+    fn call_kick(&mut self, rest: &[&str], ban: bool) {
+        let sub = if ban { "BAN" } else { "KICK" };
+        let Some((call, level)) = self.call_target(sub, rest.first()) else {
+            return;
+        };
+        let Some(target) = self.moderated(sub, &call, level, rest.get(1)) else {
+            return;
+        };
+        if ban {
+            self.server
+                .calls
+                .with_group(&call.id, |g| g.banned.insert(target.key.clone()));
+        }
+        let reason = rest.get(2).copied().unwrap_or("");
+        let me = self.entry.nick();
+        crate::calls::to_binding(
+            &self.server,
+            target.at,
+            &crate::calls::call_line(&self.server, &["KICKED", &call.id, &me], Some(reason)),
+        );
+        crate::calls::remove_participant(
+            &self.server,
+            &call.id,
+            &target.key,
+            if ban { "banned" } else { "kicked" },
+        );
+        tracing::info!(event = "calls.moderated", call = %call.id, action = sub, "call participant removed");
+    }
+
+    /// `CALL UNBAN <call-id|#channel> <nick>` — lift a ban (by the nick's
+    /// current identity).
+    fn call_unban(&mut self, rest: &[&str]) {
+        let Some((call, level)) = self.call_target("UNBAN", rest.first()) else {
+            return;
+        };
+        if level < self.server.calls.config().moderate_level {
+            self.call_error(
+                "NOT_PERMITTED",
+                &["UNBAN", &call.id],
+                "You may not moderate this call",
+            );
+            return;
+        }
+        let Some(&nick) = rest.get(1) else {
+            self.need_more_params("CALL");
+            return;
+        };
+        let key = self
+            .server
+            .find_client(&self.server.fold(nick))
+            .map_or_else(
+                || format!("n:{}", self.server.fold(nick)),
+                |d| {
+                    let account = d.data.lock().account.clone();
+                    crate::calls::party_key(&self.server, account.as_deref(), &d.nick())
+                },
+            );
+        self.server
+            .calls
+            .with_group(&call.id, |g| g.banned.remove(&key));
+        self.call_reply(&["UNBANNED", &call.id, nick], None);
+    }
+
+    /// `CALL MUTE|UNMUTE <call-id|#channel> <nick>` — withhold (or allow
+    /// again) a participant's audio. Unmuting never turns a microphone on:
+    /// it only lets the participant do so.
+    fn call_mute(&mut self, rest: &[&str], mute: bool) {
+        let sub = if mute { "MUTE" } else { "UNMUTE" };
+        let Some((call, level)) = self.call_target(sub, rest.first()) else {
+            return;
+        };
+        let Some(target) = self.moderated(sub, &call, level, rest.get(1)) else {
+            return;
+        };
+        let updated = self
+            .server
+            .calls
+            .with_group(&call.id, |g| {
+                g.participants
+                    .iter_mut()
+                    .find(|p| p.key == target.key)
+                    .map(|p| {
+                        p.muted = mute;
+                        if mute {
+                            p.audio = false;
+                        }
+                        p.clone()
+                    })
+            })
+            .flatten();
+        let Some(updated) = updated else {
+            return;
+        };
+        let me = self.entry.nick();
+        crate::calls::to_binding(
+            &self.server,
+            updated.at,
+            &crate::calls::call_line(
+                &self.server,
+                &[if mute { "MUTED" } else { "UNMUTED" }, &call.id, &me],
+                None,
+            ),
+        );
+        crate::calls::announce_participant(&self.server, &call, &updated, "UPDATE", "");
+        if call.mode == GroupMode::Sfu {
+            let mut sources = vec!["CAMERA"];
+            if !mute {
+                sources.push("MICROPHONE");
+            }
+            crate::calls::sfu_request(
+                &self.server,
+                "UpdateParticipant",
+                &call.room,
+                serde_json::json!({
+                    "room": call.room,
+                    "identity": updated.sid,
+                    "permission": {
+                        "canSubscribe": true,
+                        "canPublish": true,
+                        "canPublishData": false,
+                        "canPublishSources": sources,
+                    },
+                }),
+            );
+        }
+        tracing::info!(event = "calls.moderated", call = %call.id, action = sub, "call participant audio changed");
+    }
+
+    /// `CALL END <call-id|#channel>` — end the call for everyone.
+    fn call_end(&mut self, rest: &[&str]) {
+        let Some((call, level)) = self.call_target("END", rest.first()) else {
+            return;
+        };
+        if level < self.server.calls.config().moderate_level {
+            self.call_error(
+                "NOT_PERMITTED",
+                &["END", &call.id],
+                "You may not end this call",
+            );
+            return;
+        }
+        crate::calls::finish_group(&self.server, &call.id, "ended");
     }
 
     /// `KEYS <subcommand> …` — the E2EE key directory:
@@ -353,28 +1409,11 @@ impl Session {
     }
 }
 
-/// End a call that is still tracked after `max_duration_secs` with a server
-/// `hangup` to both (local) parties. A call whose hangup the server never
-/// saw (the other side is remote) gets a harmless extra hangup for an id the
-/// clients have already forgotten; either way the entry is freed.
-fn spawn_call_watchdog(server: Arc<state::Server>, call_id: String) {
-    let after = server.calls.max_duration();
-    tokio::spawn(async move {
-        tokio::time::sleep(after).await;
-        let Some(call) = server.calls.ended(&call_id) else {
-            return;
-        };
-        let tags =
-            format!("{CALL_TAG}=hangup;{CALL_ID_TAG}={call_id};+ferrix.chat/call-reason=timeout");
-        for party in [&call.caller, &call.callee] {
-            if let Some(dest) = server.find_client(party)
-                && dest.caps().has(Cap::MessageTags)
-            {
-                let event = Event::new(format!(":{} TAGMSG {}", server.info.name, dest.nick()))
-                    .with_client_tags(tags.clone())
-                    .with_time(state::format_server_time(state::now_millis()));
-                deliver::to_client(&dest, &event);
-            }
-        }
-    });
+/// The config name of a channel level.
+fn level_name(level: ChannelLevel) -> &'static str {
+    match level {
+        ChannelLevel::Member => "member",
+        ChannelLevel::Voice => "voice",
+        ChannelLevel::Op => "op",
+    }
 }
