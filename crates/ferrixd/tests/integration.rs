@@ -3573,7 +3573,6 @@ async fn direct_calls_ring_every_device_and_bind_to_one() {
         });
     let mut config = ctx.server.calls.config();
     config.offers_per_minute = 50;
-    config.ring_timeout_secs = 1;
     ctx.server.calls.set_config(config);
 
     let mut alice = Conn::spawn(ctx.clone(), 9890);
@@ -3635,7 +3634,11 @@ async fn direct_calls_ring_every_device_and_bind_to_one() {
     phone.expect("FAIL TAGMSG CALL_ENDED").await;
     assert_eq!(ctx.server.calls.active_count(), 0);
 
-    // Nobody answers: the call stops ringing everywhere.
+    // Nobody answers: the call stops ringing everywhere. (Only this part
+    // runs with a short ring timeout, so slow machines cannot trip the rest.)
+    let mut config = ctx.server.calls.config();
+    config.ring_timeout_secs = 1;
+    ctx.server.calls.set_config(config);
     alice
         .send("@+ferrix.chat/call=offer;+ferrix.chat/call-id=d2 TAGMSG bob")
         .await;
@@ -3643,6 +3646,9 @@ async fn direct_calls_ring_every_device_and_bind_to_one() {
     alice.expect("call-reason=unanswered").await;
     phone.expect("call-reason=unanswered").await;
     laptop.expect("call-reason=unanswered").await;
+    let mut config = ctx.server.calls.config();
+    config.ring_timeout_secs = 3600;
+    ctx.server.calls.set_config(config);
 
     // Rejecting on one device stops the others.
     alice
