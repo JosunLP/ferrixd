@@ -12,6 +12,8 @@ Read live at scrape time.
 | --- | --- |
 | `ferrixd_clients` | Currently connected clients |
 | `ferrixd_channels` | Currently existing channels |
+| `ferrixd_draining` | 1 while a drain refuses new connections |
+| `ferrixd_persist_pending` | Operations accepted for persistence but not yet committed (only with `[persistence]`) |
 
 ## Counters
 
@@ -25,6 +27,9 @@ Monotonic since process start.
 | `ferrixd_sendq_drops_total` | SendQ-overflow disconnects | a client is dropped with `SendQ exceeded` |
 | `ferrixd_flood_disconnects_total` | Excess-flood disconnects | the token bucket kills a client (`Excess Flood`) |
 | `ferrixd_registration_timeouts_total` | Registration-timeout disconnects | an unregistered connection exceeds `registration_timeout_secs` |
+| `ferrixd_persist_enqueued_total` | Operations accepted for persistence | a message, redaction, rename or DM erasure is queued (only with `[persistence]`) |
+| `ferrixd_persist_committed_total` | Operations committed to the database | the writer's transaction commits |
+| `ferrixd_persist_failed_total` | Operations given up on after retries (lost) | the writer exhausts its ~16 s of retries |
 
 The three disconnect counters correspond one-to-one to the
 [DoS controls](/internals/security#dos-controls) and to identically-worded

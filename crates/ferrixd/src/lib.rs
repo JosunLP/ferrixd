@@ -7,6 +7,7 @@
 pub mod account;
 pub mod acme;
 pub mod admin;
+pub mod backup;
 pub mod bot;
 pub mod calls;
 pub mod cap;

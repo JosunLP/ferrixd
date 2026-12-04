@@ -43,6 +43,18 @@ pub fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+/// Drain phases (`Server::drain_status`).
+const DRAIN_SERVING: u8 = 0;
+/// Waiting for clients to leave (or the grace period to end).
+const DRAIN_CLIENTS: u8 = 1;
+/// Waiting for the persistence queue to commit.
+const DRAIN_PERSISTENCE: u8 = 2;
+/// Every step done; the process shuts down after [`DRAIN_LINGER`].
+const DRAIN_COMPLETE: u8 = 3;
+/// How long a completed drain keeps the process (and its control socket)
+/// alive, so a waiting `ferrixd ctl drain --wait` receives the verdict.
+const DRAIN_LINGER: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Milliseconds since the Unix epoch, or 0 if the clock is before it.
 #[must_use]
 pub fn now_millis() -> u64 {
@@ -389,6 +401,13 @@ pub struct Server {
     /// Set by `ferrixd ctl drain`: new connections are refused while the
     /// existing ones are asked to move elsewhere.
     draining: AtomicBool,
+    /// Where a drain stands (`DRAIN_*`), for `ctl drain-status`.
+    drain_phase: std::sync::atomic::AtomicU8,
+    /// `failed` persistence operations when the drain began, so the drain
+    /// reports only failures that happened during it.
+    drain_failed_base: AtomicU64,
+    /// Wakes `ctl drain-wait` callers when the drain phase changes.
+    drain_changed: tokio::sync::Notify,
     /// The SQLite database path, when persistence is on (`ctl backup`).
     persistence_path: OnceLock<PathBuf>,
     /// Set by `RESTART`: after the graceful shutdown the process re-executes
@@ -536,6 +555,9 @@ impl Server {
             services: crate::service::ServiceRegistry::default(),
             restart: AtomicBool::new(false),
             draining: AtomicBool::new(false),
+            drain_phase: std::sync::atomic::AtomicU8::new(DRAIN_SERVING),
+            drain_failed_base: AtomicU64::new(0),
+            drain_changed: tokio::sync::Notify::new(),
             persistence_path: OnceLock::new(),
             links: DashMap::new(),
             remote_routes: DashMap::new(),
@@ -1191,12 +1213,21 @@ impl Server {
     }
 
     /// Begin a drain for a rolling restart: refuse new connections, tell every
-    /// local client, then shut down once they have gone — or after `grace`.
-    /// Returns `false` if a drain was already under way.
+    /// local client, wait for them to leave (or disconnect them after
+    /// `grace`), wait until every operation accepted for persistence is
+    /// committed, then shut down. Returns `false` if a drain was already under
+    /// way. [`Server::drain_status`] reports each step.
     pub fn start_drain(self: &Arc<Self>, grace: std::time::Duration) -> bool {
         if self.draining.swap(true, Ordering::SeqCst) {
             return false;
         }
+        self.drain_failed_base.store(
+            self.history
+                .persist_progress()
+                .map_or(0, |p| p.failed.load(Ordering::SeqCst)),
+            Ordering::SeqCst,
+        );
+        self.set_drain_phase(DRAIN_CLIENTS);
         tracing::warn!(
             event = "server.drain",
             grace_secs = grace.as_secs(),
@@ -1221,10 +1252,121 @@ impl Server {
             for entry in server.by_id.iter() {
                 entry.request_kill("Server restarting");
             }
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            // Disconnects record QUIT events in channel history: wait for the
+            // connections to be torn down before the final flush.
+            let gone_by = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while tokio::time::Instant::now() < gone_by && server.client_count() > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            server.set_drain_phase(DRAIN_PERSISTENCE);
+            // The queue is FIFO: once this barrier is acknowledged, everything
+            // accepted before it is committed (or, after the writer's retries,
+            // counted as failed). Re-check in case a straggler enqueued more.
+            loop {
+                match server.history.flush_barrier() {
+                    Some(barrier) => {
+                        if barrier.await.is_err() {
+                            tracing::error!(
+                                event = "server.drain",
+                                "the persistence writer stopped before the drain could flush it"
+                            );
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+                if server
+                    .history
+                    .persist_progress()
+                    .is_none_or(|p| p.pending() == 0)
+                {
+                    break;
+                }
+            }
+            server.set_drain_phase(DRAIN_COMPLETE);
+            tracing::warn!(event = "server.drain", "drain complete; shutting down");
+            // Give `ctl drain-wait` a moment to answer before the process exits.
+            tokio::time::sleep(DRAIN_LINGER).await;
             server.request_shutdown();
         });
         true
+    }
+
+    fn set_drain_phase(&self, phase: u8) {
+        self.drain_phase.store(phase, Ordering::SeqCst);
+        self.drain_changed.notify_waiters();
+    }
+
+    /// Whether a drain has finished every step (the process is about to exit).
+    #[must_use]
+    pub fn drain_complete(&self) -> bool {
+        self.drain_phase.load(Ordering::SeqCst) == DRAIN_COMPLETE
+    }
+
+    /// Wait until the drain completes or `timeout` elapses; returns whether it
+    /// completed.
+    pub async fn wait_for_drain(&self, timeout: std::time::Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let changed = self.drain_changed.notified();
+            if self.drain_complete() {
+                return true;
+            }
+            // Phases advance on their own schedule; also re-check periodically.
+            let tick = std::time::Duration::from_millis(250);
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let _ = tokio::time::timeout(tick.min(deadline - now), changed).await;
+        }
+    }
+
+    /// A machine-readable drain report: are new connections accepted, how
+    /// many clients remain, is everything accepted for persistence committed,
+    /// and — while draining — which step is still open. No nicknames or
+    /// channel names.
+    #[must_use]
+    pub fn drain_status(&self) -> serde_json::Value {
+        let phase = self.drain_phase.load(Ordering::SeqCst);
+        let clients = self.client_count();
+        let persistence = match self.history.persist_progress() {
+            Some(p) => {
+                let failed = p.failed.load(Ordering::SeqCst);
+                let base = self.drain_failed_base.load(Ordering::SeqCst);
+                serde_json::json!({
+                    "enabled": true,
+                    "enqueued": p.enqueued.load(Ordering::SeqCst),
+                    "committed": p.committed.load(Ordering::SeqCst),
+                    "pending": p.pending(),
+                    "failed": failed,
+                    "failed_during_drain": if phase == DRAIN_SERVING { 0 } else { failed.saturating_sub(base) },
+                    "retrying": p.retrying.load(Ordering::SeqCst),
+                    "settled": p.pending() == 0,
+                })
+            }
+            None => serde_json::json!({"enabled": false, "pending": 0, "settled": true}),
+        };
+        let phase_name = match phase {
+            DRAIN_CLIENTS => "disconnecting_clients",
+            DRAIN_PERSISTENCE => "flushing_persistence",
+            DRAIN_COMPLETE => "complete",
+            _ => "serving",
+        };
+        let waiting_for = match phase {
+            DRAIN_CLIENTS => Some("clients"),
+            DRAIN_PERSISTENCE => Some("persistence"),
+            _ => None,
+        };
+        serde_json::json!({
+            "accepting_connections": !self.is_draining(),
+            "draining": self.is_draining(),
+            "phase": phase_name,
+            "waiting_for": waiting_for,
+            "clients": clients,
+            "persistence": persistence,
+            "complete": phase == DRAIN_COMPLETE,
+        })
     }
 
     /// Record the SQLite database path (persistence on).

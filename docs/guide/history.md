@@ -99,6 +99,35 @@ The trade-off: an unclean crash can lose the last instants of unflushed
 history. On graceful shutdown (Ctrl-C / SIGTERM) the queue is drained with
 a 2-second grace period.
 
+### Durability promise
+
+Every write (a message, a redaction, a rename, an account's DM erasure)
+goes through the same queue, and the server tracks each one:
+
+| State | Meaning |
+| --- | --- |
+| **accepted** | queued for persistence. For a message this is the moment the server assigns its `msgid` and delivers it — a client that saw the msgid (live or as an `echo-message`) saw an accepted message. |
+| **committed** | the writer's SQLite transaction containing it has committed. It survives a crash from here on. |
+| **failed** | the writer gave up after retrying for ~16 s (the database stayed locked or unwritable). It is lost and counted in `ferrixd_persist_failed_total`. |
+
+`accepted − committed − failed` is the backlog still at risk
+(`ferrixd_persist_pending`). A locked database (an external `sqlite3`
+shell, a slow disk) delays commits but does not drop them: the writer
+waits up to 5 s per attempt and retries with back-off.
+
+What each operation guarantees:
+
+- **`ferrixd ctl drain`** shuts down only after every accepted operation is
+  committed or failed — see [`drain --wait`](/guide/deployment#graceful-drain).
+- **`ferrixd ctl backup`** waits until every operation accepted *before the
+  backup started* is committed, then copies. The copy states this point as
+  its *guaranteed* row/msgid; messages accepted while the copy runs may or
+  may not be in it — never fewer than guaranteed. See
+  [Deployment → Backup](/guide/deployment#backup).
+- **SIGTERM / Ctrl-C** waits up to 2 s for the queue.
+- **A crash or `kill -9`** loses what was accepted but not committed —
+  normally a few milliseconds of traffic.
+
 ### Retention on disk
 
 The on-disk table is pruned at startup to the most recent **100,000 rows**;
