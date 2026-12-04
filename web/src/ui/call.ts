@@ -273,36 +273,54 @@ export function ringingView(scope: Scope, calls: CallManager): HTMLElement {
   const host = h('div', { class: 'ringing-host' });
   let tone: { stop(): void } | null = null;
   const notified = new Set<string>();
+  // Cards are kept per call id and only added or removed, never rebuilt or
+  // moved: another call ending must not take the focus from this card's
+  // buttons.
+  const cards = new Map<string, HTMLElement>();
+  const makeCard = (ring: (typeof calls.ringing.value)[number]): HTMLElement => {
+    const text =
+      ring.kind === 'group'
+        ? t('call.invited', { nick: ring.from, channel: ring.channel ?? '' })
+        : t(ring.video ? 'call.incomingVideo' : 'call.incoming', { nick: ring.from });
+    const accept = h('button', { type: 'button', class: 'accept', onclick: () => void calls.accept(ring.id, false) }, icon('phone'), t('call.accept'));
+    const card = h(
+      'div',
+      { class: 'ringing card', role: 'alertdialog', 'aria-live': 'assertive', 'aria-label': text },
+      h('span', { class: `avatar c${nickColour(ring.from)}`, 'aria-hidden': 'true' }, ring.from.slice(0, 1).toUpperCase()),
+      h('p', {}, text),
+      h(
+        'div',
+        { class: 'row' },
+        accept,
+        h('button', { type: 'button', class: 'accept', onclick: () => void calls.accept(ring.id, true) }, icon('video'), t('call.acceptVideo')),
+        h('button', { type: 'button', class: 'decline', onclick: () => calls.reject(ring.id) }, icon('phone'), t('call.decline')),
+      ),
+    );
+    if (!notified.has(ring.id)) {
+      notified.add(ring.id);
+      queueMicrotask(() => accept.focus());
+      notify(text, ring.id);
+    }
+    return card;
+  };
   scope.effect(() => {
     const list = calls.ringing.value;
-    host.replaceChildren(
-      ...list.map((ring) => {
-        const text =
-          ring.kind === 'group'
-            ? t('call.invited', { nick: ring.from, channel: ring.channel ?? '' })
-            : t(ring.video ? 'call.incomingVideo' : 'call.incoming', { nick: ring.from });
-        const accept = h('button', { type: 'button', class: 'accept', onclick: () => void calls.accept(ring.id, false) }, icon('phone'), t('call.accept'));
-        const card = h(
-          'div',
-          { class: 'ringing card', role: 'alertdialog', 'aria-live': 'assertive', 'aria-label': text },
-          h('span', { class: `avatar c${nickColour(ring.from)}`, 'aria-hidden': 'true' }, ring.from.slice(0, 1).toUpperCase()),
-          h('p', {}, text),
-          h(
-            'div',
-            { class: 'row' },
-            accept,
-            h('button', { type: 'button', class: 'accept', onclick: () => void calls.accept(ring.id, true) }, icon('video'), t('call.acceptVideo')),
-            h('button', { type: 'button', class: 'decline', onclick: () => calls.reject(ring.id) }, icon('phone'), t('call.decline')),
-          ),
-        );
-        if (!notified.has(ring.id)) {
-          notified.add(ring.id);
-          queueMicrotask(() => accept.focus());
-          notify(text, ring.id);
-        }
-        return card;
-      }),
-    );
+    const live = new Set(list.map((r) => r.id));
+    for (const [id, card] of cards) {
+      if (!live.has(id)) {
+        card.remove();
+        cards.delete(id);
+      }
+    }
+    list.forEach((ring, index) => {
+      let card = cards.get(ring.id);
+      if (!card) {
+        card = makeCard(ring);
+        cards.set(ring.id, card);
+      }
+      const at = host.children[index] ?? null;
+      if (at !== card) host.insertBefore(card, at);
+    });
     if (list.length && !tone) tone = ringTone();
     if (!list.length && tone) {
       tone.stop();

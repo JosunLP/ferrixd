@@ -977,7 +977,7 @@ where
 
     // Loop prevention applies to bridged links too: the network stays a tree.
     let (tx, rx) = mpsc::channel::<Bytes>(LINK_SENDQ);
-    let handle = LinkHandle::new(sid.clone(), name.clone(), peer_desc, tx);
+    let handle = LinkHandle::new(sid.clone(), name.clone(), peer_desc, tx).bridged();
     if let Err(reason) = server.try_register_link(handle.clone()) {
         let _ = writer
             .send(Line::bare().command("ERROR").trailing(&reason).build())

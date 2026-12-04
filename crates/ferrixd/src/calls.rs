@@ -662,6 +662,10 @@ pub struct Calls {
     by_channel: DashMap<String, String>,
     privacy: DashMap<u64, Privacy>,
     sweeper: AtomicBool,
+    /// One lane per SFU participant: room-service updates for a seat are
+    /// sent one at a time, each re-checked against the state when its turn
+    /// comes, so a stale permission can never overtake a newer one.
+    sfu_lanes: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
 }
 
 fn allow(window: &DashMap<u64, VecDeque<u64>>, id: u64, limit: usize) -> bool {
@@ -772,21 +776,31 @@ impl Calls {
     /// Whether `id` belongs to a call that ended recently.
     #[must_use]
     pub fn is_ended(&self, id: &str) -> bool {
-        self.ended.contains_key(id)
+        let now = now_millis();
+        self.ended
+            .get(id)
+            .is_some_and(|at| now.saturating_sub(*at) < TOMBSTONE_MS)
     }
 
-    fn tombstone(&self, id: &str) {
+    /// Forget tombstones older than [`TOMBSTONE_MS`]. Runs on every new
+    /// tombstone and on every sweep, so ids expire even when no other call
+    /// ends.
+    fn prune_tombstones(&self) {
         let now = now_millis();
         self.ended
             .retain(|_, at| now.saturating_sub(*at) < TOMBSTONE_MS);
-        self.ended.insert(id.to_owned(), now);
+    }
+
+    fn tombstone(&self, id: &str) {
+        self.prune_tombstones();
+        self.ended.insert(id.to_owned(), now_millis());
     }
 
     // ------------------------------------------------------------ 1:1 calls --
 
     /// Track a new 1:1 call. `false` if the id is taken (or recently used).
     pub fn offer(&self, id: &str, call: Call) -> bool {
-        if self.ended.contains_key(id) || self.groups.contains_key(id) {
+        if self.is_ended(id) || self.groups.contains_key(id) {
             return false;
         }
         match self.active.entry(id.to_owned()) {
@@ -1126,7 +1140,7 @@ impl Calls {
             known.banned.merge(&call.banned);
             return Adopted::Known;
         }
-        if self.ended.contains_key(&call.id) {
+        if self.is_ended(&call.id) {
             return Adopted::Known;
         }
         // Decide and install under the channel index's entry lock, the same
@@ -1946,7 +1960,15 @@ pub fn on_link_invite(
     ) else {
         return;
     };
-    if call.participant_by_user(dest.id).is_some() || !remote_may_call(server, &from, &dest) {
+    // The invitee may have parted before the inviting server learned of
+    // it: only ring a current member of the call's channel.
+    let member = server
+        .find_channel(&call.channel)
+        .is_some_and(|c| c.data.lock().has_member(dest.id));
+    if !member
+        || call.participant_by_user(dest.id).is_some()
+        || !remote_may_call(server, &from, &dest)
+    {
         return;
     }
     let line = Line::user(&from.nick, &from.user, &from.host)
@@ -2145,17 +2167,59 @@ pub fn sfu_request(server: &Server, method: &str, room: &str, body: Value) {
     let weak = Arc::downgrade(&arc);
     let method = method.to_owned();
     let room = room.to_owned();
+    // Requests about one participant share a lane (see `Calls::sfu_lanes`).
+    let lane = body
+        .get("identity")
+        .and_then(Value::as_str)
+        .map(|identity| format!("{room}\0{identity}"));
+    let lock = lane.as_ref().map(|key| {
+        Arc::clone(
+            &server
+                .calls
+                .sfu_lanes
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    });
     tokio::spawn(async move {
+        let turn = match &lock {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
+        sfu_send(&weak, &method, &room, &body, lane.is_some()).await;
+        drop(turn);
+        if let (Some(key), Some(server)) = (lane, weak.upgrade()) {
+            // Forget an idle lane (only the map and we still hold it).
+            server
+                .calls
+                .sfu_lanes
+                .remove_if(&key, |_, l| Arc::strong_count(l) <= 2);
+        }
+    });
+}
+
+/// One room-service request with its retries (see [`sfu_request`]). With
+/// `recheck` the request is checked against the current state before every
+/// attempt, the first one included: it waited for its lane, and a newer
+/// decision may have replaced it meanwhile.
+async fn sfu_send(
+    weak: &std::sync::Weak<Server>,
+    method: &str,
+    room: &str,
+    body: &Value,
+    recheck: bool,
+) {
+    {
         let body_text = body.to_string();
         for attempt in 0..=SFU_RETRY_SECS.len() {
             let Some(server) = weak.upgrade() else {
                 return;
             };
-            if attempt > 0 && !sfu_still_wanted(&server, &method, &room, &body) {
+            if (attempt > 0 || recheck) && !sfu_still_wanted(&server, method, room, body) {
                 tracing::debug!(event = "calls.sfu_retry_dropped", %method, "a newer decision replaced a failed SFU request");
                 return;
             }
-            let Some((url, token)) = server.calls.sfu_admin(&method, &room) else {
+            let Some((url, token)) = server.calls.sfu_admin(method, room) else {
                 return;
             };
             drop(server);
@@ -2190,7 +2254,7 @@ pub fn sfu_request(server: &Server, method: &str, room: &str, body: Value) {
             };
             tokio::time::sleep(Duration::from_secs(delay)).await;
         }
-    });
+    }
 }
 
 // ------------------------------------------------------------- sweeper --
@@ -2368,6 +2432,7 @@ pub fn inbound_frame(
 
 /// One sweeper pass (also called directly by tests).
 pub fn sweep(server: &Server) {
+    server.calls.prune_tombstones();
     let config = server.calls.config();
     let now = now_millis();
     let max_ms = config.max_duration_secs.saturating_mul(1000);
@@ -2940,6 +3005,21 @@ mod tests {
         let mirror = GroupCall::from_link_state(&call.id, "#room", &call.link_state()).unwrap();
         assert!(mirror.e2ee && mirror.video && mirror.origin == "1AA");
         assert_eq!(mirror.started_ms, call.started_ms);
+    }
+
+    #[test]
+    fn tombstones_expire_by_age_without_another_call_ending() {
+        let calls = Calls::default();
+        calls.tombstone("c-fresh");
+        assert!(calls.is_ended("c-fresh"));
+        // An old tombstone no longer counts, and a sweep forgets it.
+        calls
+            .ended
+            .insert("c-old".to_owned(), now_millis() - TOMBSTONE_MS - 1);
+        assert!(!calls.is_ended("c-old"));
+        calls.prune_tombstones();
+        assert!(!calls.ended.contains_key("c-old"));
+        assert!(calls.ended.contains_key("c-fresh"));
     }
 
     #[test]

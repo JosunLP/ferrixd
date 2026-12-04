@@ -14,8 +14,10 @@
  *   leaves, so they cannot follow the rest of the call.
  *
  * The server could still swap public keys (a man in the middle); the safety
- * code — a digest of every public key in the call — shows that: all
- * participants see the same code exactly when nobody was swapped.
+ * code — a shortened digest of the sorted set of public keys in the call —
+ * reveals that: if everyone sees the same code, everyone saw the same set
+ * of keys (barring a collision of the shortened digest). It does not say
+ * which participant owns which key; that binding rests on the signalling.
  */
 
 /** A media key handed to another participant (the `key` frame payload). */

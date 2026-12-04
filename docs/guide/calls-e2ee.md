@@ -364,7 +364,7 @@ Each pair of participants derives a shared secret with ECDH; HKDF-SHA-256
 Media frames are encrypted with AES-GCM in an encoded-transform worker
 (WebRTC Encoded Transform, or Chrome's encoded streams): `header | ciphertext | iv (12 bytes) | 0x01`, where the header —
 1 byte of audio, 10 bytes of a VP8 key frame, 3 of a delta frame — stays
-readable for the packetizer and is authenticated. Clients prefer VP8. A
+readable for the packetizer and is authenticated. Encrypted mesh and 1:1 video is limited to VP8 (whose header this assumes). A
 client never sends unencrypted frames on a link meant to be encrypted, and
 drops frames that do not decrypt.
 
@@ -374,7 +374,8 @@ participant's public key, sorted, shown as six groups of five digits. It is
 a fingerprint of the keys: when it matches for everyone, they saw the same
 keys (a shortened hash, so a match is overwhelming evidence, not a
 mathematical proof) — compare it out of band (the web client shows it on the lock in the call
-header). It changes whenever someone joins or leaves.
+header). It covers the set of keys, not which participant holds which.
+It changes whenever someone joins or leaves.
 
 ### Across linked servers
 
@@ -403,8 +404,9 @@ Calls work across [linked servers](/guide/federation):
   `mesh_max_participants` small (4 is the default) and configure an SFU for
   bigger calls.
 - End-to-end encryption needs WebRTC encoded transforms (current Chrome,
-  Edge, Safari, Firefox). The safety code proves nobody was swapped in only
-  when participants compare it.
+  Edge, Safari, Firefox). The safety code only helps when participants
+  compare it, and it checks the set of keys (with the small collision risk
+  of a shortened digest), not which participant holds which key.
 - No recording.
 
 ## End-to-end encryption key directory

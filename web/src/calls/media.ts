@@ -58,22 +58,41 @@ export function mediaError(err: unknown): MediaError {
   }
 }
 
+/** getUserMedia constraints for the chosen devices. */
+function constraints(audio: boolean, video: boolean, choice: DeviceChoice): MediaStreamConstraints {
+  return {
+    audio: audio
+      ? { echoCancellation: true, noiseSuppression: true, autoGainControl: true, ...(choice.audioInput ? { deviceId: { exact: choice.audioInput } } : {}) }
+      : false,
+    video: video
+      ? { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 }, ...(choice.videoInput ? { deviceId: { exact: choice.videoInput } } : {}) }
+      : false,
+  };
+}
+
+const overconstrained = (err: unknown): boolean => (err as { name?: string }).name === 'OverconstrainedError';
+
 /** Open microphone and/or camera. */
 export async function capture(audio: boolean, video: boolean, choice: DeviceChoice = {}): Promise<MediaStream> {
   if (typeof window !== 'undefined' && !window.isSecureContext) throw new MediaError('insecure', 'insecure context');
   if (!mediaSupported()) throw new MediaError('unsupported', 'WebRTC is not supported');
-  const audioConstraint: MediaTrackConstraints | boolean = audio
-    ? { echoCancellation: true, noiseSuppression: true, autoGainControl: true, ...(choice.audioInput ? { deviceId: { exact: choice.audioInput } } : {}) }
-    : false;
-  const videoConstraint: MediaTrackConstraints | boolean = video
-    ? { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 }, ...(choice.videoInput ? { deviceId: { exact: choice.videoInput } } : {}) }
-    : false;
   try {
-    return await navigator.mediaDevices.getUserMedia({ audio: audioConstraint, video: videoConstraint });
+    return await navigator.mediaDevices.getUserMedia(constraints(audio, video, choice));
   } catch (err) {
-    // A remembered device that is gone: fall back to the default one.
-    if ((err as { name?: string }).name === 'OverconstrainedError' && (choice.audioInput || choice.videoInput)) {
-      return capture(audio, video, {});
+    if (!overconstrained(err)) throw mediaError(err);
+    // A remembered device that is gone: fall back to the default for that
+    // one input only — first the camera (keeping the chosen microphone),
+    // then the microphone (keeping the chosen camera). If neither alone
+    // helps, report the error instead of silently switching both.
+    const attempts: DeviceChoice[] = [];
+    if (video && choice.videoInput) attempts.push({ audioInput: choice.audioInput });
+    if (audio && choice.audioInput) attempts.push({ videoInput: choice.videoInput });
+    for (const attempt of attempts) {
+      try {
+        return await navigator.mediaDevices.getUserMedia(constraints(audio, video, attempt));
+      } catch (retry) {
+        if (!overconstrained(retry)) throw mediaError(retry);
+      }
     }
     throw mediaError(err);
   }

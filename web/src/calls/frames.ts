@@ -67,11 +67,14 @@ export function decodePayload(chunks: string[]): unknown {
   return JSON.parse(new TextDecoder().decode(fromBase64url(chunks.join(''))));
 }
 
-/** The tag sets (in order) for one frame with an optional payload. */
+/** The tag sets (in order) for one frame with an optional payload. A
+ * payload that would need more than {@link MAX_CHUNKS} chunks — more than a
+ * receiver accepts — yields no frames at all (the caller reports it). */
 export function frameTags(kind: Exclude<FrameKind, 'part'>, callId: string, payload?: unknown, extra: Tags = {}): Tags[] {
   const base: Tags = { [CALL_TAG]: kind, [CALL_ID_TAG]: callId, ...extra };
   if (payload === undefined) return [base];
   const chunks = encodePayload(payload);
+  if (chunks.length > MAX_CHUNKS) return [];
   return chunks.map((chunk, i) => ({
     ...(i === 0 ? base : { [CALL_TAG]: 'part', [CALL_ID_TAG]: callId }),
     [DATA_TAG]: chunk,
@@ -110,13 +113,15 @@ export class Reassembler {
     if (frame.kind !== 'part') {
       if (data === undefined || !seq) return { frame, payload: undefined };
       const total = Number(seq[2]);
-      if (total < 1 || total > MAX_CHUNKS) return null;
+      // A payload starts with chunk 1 of 1..MAX_CHUNKS.
+      if (Number(seq[1]) !== 1 || total < 1 || total > MAX_CHUNKS) return null;
       const entry: Pending = { kind: frame.kind, tags: frame.tags, total, chunks: [data], at: Date.now() };
       this.pending.set(key, entry);
       return this.complete(key, entry, frame);
     }
     const entry = this.pending.get(key);
-    if (!entry || !seq || data === undefined || Number(seq[1]) !== entry.chunks.length + 1) return null;
+    // Each continuation is the next chunk of the same total.
+    if (!entry || !seq || data === undefined || Number(seq[1]) !== entry.chunks.length + 1 || Number(seq[2]) !== entry.total) return null;
     entry.chunks.push(data);
     return this.complete(key, entry, frame);
   }

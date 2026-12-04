@@ -36,7 +36,7 @@ describe('accessibility', () => {
     chat.select('#rust');
     const scope = new Scope();
     const el = appView(scope, { chat, calls, network: 'Test', canUpload: () => true, uploadTarget: () => null, logout: () => undefined });
-    feed('@+ferrix.chat/call=offer;+ferrix.chat/call-id=c9;+ferrix.chat/call-data=e30;+ferrix.chat/call-seq=1/1 :carol!u@h TAGMSG me');
+    feed('@+ferrix.chat/call=offer;+ferrix.chat/call-id=c9;+ferrix.chat/call-data=eyJ0eXBlIjoib2ZmZXIiLCJzZHAiOiJ2PTAifQ;+ferrix.chat/call-seq=1/1 :carol!u@h TAGMSG me');
     await calls.joinGroup('g1', false);
     feed(':srv CALL JOINED g1 #rust :{"channel":"#rust","media":"video","mode":"mesh","self":{"nick":"me","sid":"me~1","audio":true,"video":false,"muted":false,"conn":"ok"},"participants":[{"nick":"bob","sid":"bob~2","audio":true,"video":true,"muted":false,"conn":"ok"}],"ice":{"iceServers":[]}}');
     expect(el.querySelector('.call-panel')?.hasAttribute('hidden')).toBe(false);

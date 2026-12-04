@@ -697,6 +697,11 @@ impl CallsConfig {
         if self.max_participants < 2 || self.mesh_max_participants < 2 {
             return bad("max_participants and mesh_max_participants must be at least 2");
         }
+        // Mirrors on linked servers clamp a call's capacity to this bound;
+        // the origin must use the same one, or the two disagree on "full".
+        if self.max_participants > 1000 || self.mesh_max_participants > 1000 {
+            return bad("max_participants and mesh_max_participants must be at most 1000");
+        }
         if self.group_media == GroupMedia::Sfu && self.sfu.is_none() {
             return bad("group_media = \"sfu\" needs a [calls.sfu] section");
         }
@@ -1129,13 +1134,68 @@ where
             )));
         }
     };
-    let utc = text.ends_with('Z') || text.ends_with("+00:00");
-    match crate::state::parse_server_time(&text) {
-        Some(ms) if utc => Ok(Some(ms)),
-        _ => Err(D::Error::custom(format!(
+    parse_utc_strict(&text).map(Some).ok_or_else(|| {
+        D::Error::custom(format!(
             "{text:?} is not a UTC timestamp like 2026-12-31T00:00:00Z"
-        ))),
+        ))
+    })
+}
+
+/// Strictly parse `YYYY-MM-DDTHH:MM:SS[.f…](Z|+00:00)` into epoch
+/// milliseconds: every field in range (no hour 24, no 31 February), and a
+/// fraction of any length kept to the millisecond rather than dropped.
+fn parse_utc_strict(text: &str) -> Option<u64> {
+    let body = text
+        .strip_suffix('Z')
+        .or_else(|| text.strip_suffix('z'))
+        .or_else(|| text.strip_suffix("+00:00"))?;
+    let (clock, fraction) = match body.split_once('.') {
+        Some((clock, fraction)) => (clock, Some(fraction)),
+        None => (body, None),
+    };
+    let b = clock.as_bytes();
+    if b.len() != 19
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't' | b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
     }
+    let num = |range: std::ops::Range<usize>| -> Option<u32> {
+        let part = clock.get(range)?;
+        part.bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| part.parse().ok())
+            .flatten()
+    };
+    let (year, month, day) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let (hour, min, sec) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if day == 0 || day > days_in_month || hour > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+    let millis = match fraction {
+        None => 0,
+        Some(f) if !f.is_empty() && f.bytes().all(|c| c.is_ascii_digit()) => {
+            let mut digits: String = f.chars().take(3).collect();
+            while digits.len() < 3 {
+                digits.push('0');
+            }
+            digits.parse::<u64>().ok()?
+        }
+        Some(_) => return None,
+    };
+    let whole = crate::state::parse_server_time(&format!("{}Z", clock.replace(['t', ' '], "T")))?;
+    Some(whole + millis)
 }
 
 /// The S2S wire protocol for a link.
@@ -1994,6 +2054,18 @@ mod tests {
         let end = peer.rotation_ends_ms.unwrap();
         assert_eq!(native.links[0].rotation_ends_ms, Some(end));
         assert_eq!(end, 1_893_456_000_000);
+        // Short fractions keep their value; long ones are cut to the ms.
+        for (stamp, ms) in [
+            ("\"2030-01-01T00:00:00.1Z\"", 100),
+            ("\"2030-01-01T00:00:00.25+00:00\"", 250),
+            ("2030-01-01T00:00:00.123456Z", 123),
+        ] {
+            let parsed = parse(&link(&format!(
+                "next_fingerprint = \"{NEW}\"\nrotation_ends = {stamp}\n"
+            )))
+            .unwrap();
+            assert_eq!(parsed.links[0].rotation_ends_ms, Some(end + ms), "{stamp}");
+        }
         // During the transition: both pins, nothing else.
         assert_eq!(peer.pin_match(OLD, end - 1), Some(PinMatch::Current));
         assert_eq!(peer.pin_match(NEW, end - 1), Some(PinMatch::Next));
@@ -2003,6 +2075,37 @@ mod tests {
         assert!(!peer.accepts(OLD, end));
         assert!(peer.accepts(NEW, end));
         assert!(!peer.accepts(OTHER, end));
+    }
+
+    #[test]
+    fn call_limits_and_relay_policy_are_validated() {
+        let ok = CallsConfig::default();
+        assert!(ok.validate().is_ok());
+        assert!(!ok.group_calls, "channel calls are opt-in");
+        // Mirrors clamp capacity to 1000: the origin may not exceed it.
+        let big = CallsConfig {
+            max_participants: 1001,
+            ..CallsConfig::default()
+        };
+        assert!(big.validate().is_err());
+        let edge = CallsConfig {
+            max_participants: 1000,
+            ..CallsConfig::default()
+        };
+        assert!(edge.validate().is_ok());
+        let guests = CallsConfig {
+            relay_only: true,
+            require_account: false,
+            turn_urls: vec!["turn:t".into()],
+            turn_secret_env: Some("X".into()),
+            ..CallsConfig::default()
+        };
+        assert!(guests.validate().is_err());
+        let empty_secret = CallsConfig {
+            turn_secret_env: Some("  ".into()),
+            ..CallsConfig::default()
+        };
+        assert!(empty_secret.validate().is_err());
     }
 
     #[test]
@@ -2029,6 +2132,10 @@ mod tests {
         // Local times and nonsense are parse errors.
         for stamp in [
             "2030-01-01T00:00:00",
+            "\"2030-01-01T24:00:00Z\"",
+            "\"2030-02-30T00:00:00Z\"",
+            "\"2030-01-01T00:60:00Z\"",
+            "\"2030-01-01T00:00:00.Z\"",
             "\"tomorrow\"",
             "\"2030-01-01T00:00:00+02:00\"",
         ] {

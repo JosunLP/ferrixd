@@ -46,6 +46,8 @@ export interface SessionDescription {
 export class PeerLink {
   readonly pc: RTCPeerConnection;
   private makingOffer = false;
+  /** An answer is being applied (see `handle`). */
+  private settingRemoteAnswer = false;
   private ignoreOffer = false;
   private queued: RTCIceCandidateInit[] = [];
   private restartTimer: ReturnType<typeof setTimeout> | undefined;
@@ -91,7 +93,7 @@ export class PeerLink {
   }
 
   /** Route every sender and receiver through the frame encryption, and
-   * prefer VP8 (whose header the encryption leaves readable). */
+   * limit video to VP8 (whose header the encryption leaves readable). */
   private secure(): void {
     const crypto = this.options.crypto;
     if (!crypto) return;
@@ -161,10 +163,18 @@ export class PeerLink {
       return;
     }
     const description = payload as SessionDescription;
-    const collision = description.type === 'offer' && (this.makingOffer || this.pc.signalingState !== 'stable');
+    // "Perfect negotiation": while an answer is still being applied the
+    // state reads have-local-offer, but an offer arriving then is no glare.
+    const readyForOffer = !this.makingOffer && (this.pc.signalingState === 'stable' || this.settingRemoteAnswer);
+    const collision = description.type === 'offer' && !readyForOffer;
     this.ignoreOffer = !this.options.polite && collision;
     if (this.ignoreOffer) return;
-    await this.pc.setRemoteDescription(description as RTCSessionDescriptionInit);
+    this.settingRemoteAnswer = description.type === 'answer';
+    try {
+      await this.pc.setRemoteDescription(description as RTCSessionDescriptionInit);
+    } finally {
+      this.settingRemoteAnswer = false;
+    }
     this.secure();
     await this.flushCandidates();
     if (description.type === 'offer') {
@@ -273,14 +283,19 @@ function describe(desc: RTCSessionDescription | null): SessionDescription {
   return desc ? { type: desc.type, sdp: desc.sdp } : { type: 'rollback' };
 }
 
-/** Put VP8 first in a video transceiver's codec preferences. */
+/** Restrict an encrypted video transceiver to VP8 (plus the repair
+ * formats). The frame encryption keeps a fixed VP8-sized header readable;
+ * with H.264 that prefix would end inside the Annex B data, and ciphertext
+ * that looks like a start code would break the packetizer. Merely putting
+ * VP8 first would leave H.264 negotiable. */
 function preferVp8(t: RTCRtpTransceiver): void {
   const codecs = typeof RTCRtpReceiver.getCapabilities === 'function' ? RTCRtpReceiver.getCapabilities('video')?.codecs : undefined;
   if (!codecs?.length || typeof t.setCodecPreferences !== 'function') return;
   const vp8 = codecs.filter((c) => c.mimeType.toLowerCase() === 'video/vp8');
   if (!vp8.length) return;
+  const repair = codecs.filter((c) => ['video/rtx', 'video/red', 'video/ulpfec', 'video/flexfec-03'].includes(c.mimeType.toLowerCase()));
   try {
-    t.setCodecPreferences([...vp8, ...codecs.filter((c) => !vp8.includes(c))]);
+    t.setCodecPreferences([...vp8, ...repair]);
   } catch {
     /* keep the browser's order */
   }

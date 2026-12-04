@@ -89,14 +89,29 @@ export class SfuSession {
       .on(lk.RoomEvent.Reconnecting, () => this.events.onState('reconnecting'))
       .on(lk.RoomEvent.Reconnected, () => this.events.onState('connected'))
       .on(lk.RoomEvent.Disconnected, () => this.events.onState('disconnected'));
-    if (encryption) await (room as unknown as { setE2EEEnabled(on: boolean): Promise<void> }).setE2EEEnabled(true);
-    await room.connect(url, token);
-    if (this.closed) {
-      // Hung up while connecting: do not stay in the room.
+    // Disposing the room (not only disconnecting it) also ends its E2EE
+    // worker, which would otherwise live until the page closes.
+    const abandon = (): never => {
       room.removeAllListeners();
-      void room.disconnect();
+      void room.dispose();
+      if (this.room === room) this.room = null;
       throw new Error('disconnected');
+    };
+    try {
+      if (encryption) await (room as unknown as { setE2EEEnabled(on: boolean): Promise<void> }).setE2EEEnabled(true);
+      // Hung up while encryption was set up: do not join at all.
+      if (this.closed) abandon();
+      await room.connect(url, token);
+    } catch (err) {
+      if (!this.closed) {
+        room.removeAllListeners();
+        void room.dispose();
+        if (this.room === room) this.room = null;
+      }
+      throw err;
     }
+    // Hung up while connecting: do not stay in the room.
+    if (this.closed) abandon();
     this.events.onState('connected');
     for (const track of local?.getTracks() ?? []) await this.publish(track, track.kind === 'video' ? 'camera' : 'microphone');
   }
@@ -199,7 +214,7 @@ export class SfuSession {
     this.closed = true;
     // Its late events (`Disconnected` above all) are no news to anyone.
     this.room?.removeAllListeners();
-    void this.room?.disconnect();
+    void this.room?.dispose();
     this.room = null;
     this.keys = null;
     this.pendingKeys = [];

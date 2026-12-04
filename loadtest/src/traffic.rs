@@ -89,6 +89,8 @@ struct Params {
     duration: Duration,
     /// Slow receivers (`slow-receivers`), spread over the channel.
     slow: usize,
+    /// The ids chosen as slow receivers (see [`Params::pick_slow`]).
+    slow_ids: std::collections::HashSet<usize>,
     /// Pause a slow receiver takes after every line.
     slow_delay: Duration,
     /// Clients per channel that never reconnect (`reconnect-replay`).
@@ -120,6 +122,7 @@ impl Params {
             rate: 0.5,
             duration: Duration::from_secs(30),
             slow: 0,
+            slow_ids: std::collections::HashSet::new(),
             slow_delay: Duration::from_millis(50),
             stable_per_channel: 0,
             prefill: 0,
@@ -165,7 +168,34 @@ impl Params {
                 p.drain = Duration::from_secs(5);
             }
         }
+        p.pick_slow();
         p
+    }
+
+    /// Choose exactly `slow` slow receivers, spread evenly over the clients
+    /// that may be one (never a sender, never a churning client). `false`
+    /// when there are not enough such clients.
+    fn pick_slow(&mut self) -> bool {
+        let eligible: Vec<usize> = (0..self.clients)
+            .filter(|&id| {
+                let slot = self.slot(id);
+                slot >= self.senders_per_channel
+                    && !(self.profile == Profile::ReconnectReplay
+                        && slot >= self.stable_per_channel)
+            })
+            .collect();
+        self.slow_ids.clear();
+        if self.slow > eligible.len() {
+            return false;
+        }
+        if let Some(stride) = eligible.len().checked_div(self.slow) {
+            for i in 0..self.slow {
+                if let Some(&id) = eligible.get(i * stride + stride - 1) {
+                    self.slow_ids.insert(id);
+                }
+            }
+        }
+        true
     }
 
     fn channels(&self) -> usize {
@@ -194,15 +224,8 @@ impl Params {
         if self.profile == Profile::ReconnectReplay && slot >= self.stable_per_channel {
             return Role::Churn;
         }
-        // Spread the slow receivers over the id space, never a sender.
-        if let Some(stride) = self.clients.checked_div(self.slow) {
-            let stride = stride.max(1);
-            if id % stride == stride - 1
-                && id / stride < self.slow
-                && slot >= self.senders_per_channel
-            {
-                return Role::Slow;
-            }
+        if self.slow_ids.contains(&id) {
+            return Role::Slow;
         }
         Role::Normal
     }
@@ -352,7 +375,16 @@ fn parse_args(args: &[String]) -> Params {
     }
     p.src_ips = p.src_ips.max(1);
     p.clients = p.clients.max(2);
-    if p.rate <= 0.0 {
+    // A rate must give every sender a finite, non-zero send period.
+    if !(p.rate.is_finite() && p.rate > 0.0) || !(1.0 / p.rate).is_finite() || 1.0 / p.rate < 1e-6 {
+        eprintln!("--rate must be a positive number of messages per second (at most 1000000)");
+        usage();
+    }
+    if !p.pick_slow() {
+        eprintln!(
+            "--slow {} needs that many clients that are neither senders nor churning",
+            p.slow
+        );
         usage();
     }
     p
@@ -484,10 +516,20 @@ pub async fn run(args: &[String]) -> i32 {
     let remaining = params.duration.saturating_sub(started.elapsed());
     tokio::time::sleep(remaining).await;
     shared.sending.store(false, Ordering::SeqCst);
+    let mut senders_failed = 0u64;
     for sender in senders {
-        let _ = sender.await;
+        if sender.await.is_err() {
+            senders_failed += 1;
+        }
     }
     let measured = started.elapsed();
+    // CPU and memory cover the measured phase only, the same interval the
+    // averages divide by.
+    let resources = sampler.finish(measured);
+    if senders_failed > 0 {
+        eprintln!("traffic: {senders_failed} sender task(s) failed");
+    }
+    let setup_failed = setup_failed + senders_failed;
 
     // 5. Let stragglers arrive, then stop.
     let drain_until = Instant::now() + params.drain;
@@ -501,7 +543,6 @@ pub async fn run(args: &[String]) -> i32 {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let resources = sampler.finish(measured);
     shared.stopping.store(true, Ordering::SeqCst);
     for task in tasks {
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
@@ -818,10 +859,18 @@ async fn prefill(
         "traffic: writing {} history line(s) per channel",
         params.prefill
     );
-    let per_sender = params.prefill.div_ceil(params.senders_per_channel.max(1));
+    // Split each channel's history over the writers actually in it (with
+    // `--stable 1` a channel may have fewer than `--senders`).
+    let mut per_channel: HashMap<usize, usize> = HashMap::new();
+    for &id in writers.keys() {
+        *per_channel.entry(params.channel_of(id)).or_default() += 1;
+    }
     let mut jobs = Vec::new();
     for (&id, writer) in writers {
         let channel = params.channel_of(id);
+        let per_sender = params
+            .prefill
+            .div_ceil(per_channel.get(&channel).copied().unwrap_or(1).max(1));
         let writer = writer.clone();
         jobs.push(tokio::spawn(async move {
             for seq in 0..per_sender {
@@ -1238,6 +1287,20 @@ mod tests {
             .collect();
         assert_eq!(slow.len(), p.slow);
         assert!(slow.iter().all(|&id| !p.is_sender(id)));
+        // With 100 clients in one channel of 20 senders, a stride over all
+        // ids would land on senders; the pick counts eligible clients only.
+        let mut q = Params::defaults(addr, Profile::SlowReceivers);
+        q.clients = 100;
+        q.channel_size = 0;
+        assert!(q.pick_slow());
+        assert_eq!(
+            (0..q.clients)
+                .filter(|&id| q.role(id) == Role::Slow)
+                .count(),
+            q.slow
+        );
+        q.slow = 81;
+        assert!(!q.pick_slow());
         let r = Params::defaults(addr, Profile::ReconnectReplay);
         let churn = (0..r.clients)
             .filter(|&id| r.role(id) == Role::Churn)

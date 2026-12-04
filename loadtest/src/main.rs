@@ -168,16 +168,13 @@ async fn client(
             break;
         }
         if line.contains(" 433 ") || line.contains(" 432 ") {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "nick rejected",
-            ));
+            return Err(std::io::Error::other("nick rejected"));
         }
     }
 
     // Optionally join a bucketed channel and wait for end-of-names (366).
-    if chan_bucket > 0 {
-        wr.write_all(format!("JOIN #load{}\r\n", id / chan_bucket).as_bytes())
+    if let Some(bucket) = id.checked_div(chan_bucket) {
+        wr.write_all(format!("JOIN #load{bucket}\r\n").as_bytes())
             .await?;
         loop {
             line.clear();

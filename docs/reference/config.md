@@ -304,11 +304,11 @@ Voice/video calls (`ferrix.chat/calls`): 1:1 and channel calls.
 | `ring_timeout_secs` | int | `45` | an unanswered 1:1 call ends (`unanswered`) after this |
 | `reconnect_grace_secs` | int | `30` | how long a dropped participant keeps its place and may resume |
 | `group_calls` | bool | `false` | allow channel calls (opt-in since 1.5) |
-| `max_participants` | int | `25` | most participants per channel call (≥ 2) |
+| `max_participants` | int | `25` | most participants per channel call (2–1000) |
 | `max_concurrent_calls` | int | `500` | most calls (1:1 and channel) this server tracks at once |
 | `max_bitrate_kbps` | int | `0` | per-track send bitrate cap handed to clients; `0` leaves it to the browser |
 | `group_media` | `"auto"` \| `"sfu"` \| `"mesh"` | `"auto"` | how channel calls carry media; `auto` = the SFU when `[calls.sfu]` is set and its secret environment variable is non-empty, else mesh |
-| `mesh_max_participants` | int | `4` | most participants of a mesh call (≥ 2) |
+| `mesh_max_participants` | int | `4` | most participants of a mesh call (2–1000) |
 | `start_level` | `"member"` \| `"voice"` \| `"op"` | `"member"` | who may start a channel call |
 | `moderate_level` | `"member"` \| `"voice"` \| `"op"` | `"op"` | who may mute, kick, ban participants and end a channel call |
 | `screen_share` | bool | `true` | allow participants to share their screen (the SFU token grants the screen-share sources only then) |

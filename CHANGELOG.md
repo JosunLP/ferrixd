@@ -91,7 +91,7 @@ through an overlap of two pins. Every new feature is **off by default**.
 - New `[calls]` settings: `relay_only` (TURN only for 1:1 and mesh calls,
   hides IP addresses; needs `require_account`), `invites_per_minute`,
   `ring_timeout_secs`, `reconnect_grace_secs`, `group_calls` (channel calls,
-  off by default), `max_participants`, `max_concurrent_calls`,
+  off by default), `max_participants` (2–1000), `max_concurrent_calls`,
   `max_bitrate_kbps`, `group_media`, `mesh_max_participants`, `start_level`,
   `moderate_level`, `[calls.sfu]`. `CALL INFO` tells clients what the server
   supports.

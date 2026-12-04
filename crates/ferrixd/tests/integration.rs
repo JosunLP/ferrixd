@@ -3977,9 +3977,25 @@ async fn sfu_calls_get_tokens_and_moderation_reaches_the_sfu() {
         .await
         .unwrap()
         .unwrap();
+    // Read the whole request: the headers, then `Content-Length` bytes.
     let mut request = Vec::new();
     let mut buf = [0u8; 4096];
-    while !String::from_utf8_lossy(&request).contains("canPublishSources") {
+    loop {
+        let text = String::from_utf8_lossy(&request).to_string();
+        if let Some(end) = text.find("\r\n\r\n") {
+            let length = text[..end]
+                .lines()
+                .find_map(|l| {
+                    let (name, value) = l.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap();
+            if request.len() >= end + 4 + length {
+                break;
+            }
+        }
         let n = tokio::time::timeout(Duration::from_secs(3), sock.read(&mut buf))
             .await
             .unwrap()
@@ -5006,6 +5022,21 @@ async fn online_backup_restores_accounts_founders_and_guaranteed_messages() {
     assert_eq!(report["uploads"]["status"], "not_applicable", "{report}");
     let manifest = ferrixd::backup::read_manifest(&backup).unwrap().unwrap();
     assert_eq!(manifest["guaranteed_through"]["msgid"], guaranteed_msgid);
+    // The guarantee reaches the last message sent before the backup (it
+    // may reach further: writes kept coming while it ran).
+    let last_before = &sent.last().unwrap().1;
+    let last_row: i64 = rusqlite::Connection::open(&backup)
+        .unwrap()
+        .query_row(
+            "SELECT id FROM history WHERE msgid = ?1",
+            [last_before],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        last_row <= guaranteed_row,
+        "recovery point {guaranteed_row} stops before {last_before} (row {last_row})"
+    );
 
     // The offline restore test agrees, without touching the backup.
     let before = std::fs::read(&backup).unwrap();
@@ -5217,7 +5248,12 @@ async fn expect_any(conn: &mut Conn, needles: &[&str]) -> String {
 fn markers_in(text: &str) -> (std::collections::BTreeSet<String>, usize) {
     let mut found = std::collections::BTreeSet::new();
     let mut lines = 0;
-    for line in text.lines().filter(|l| l.contains(" :vis ")) {
+    // Every message record counts, marked or not: a foreign result must not
+    // be filtered out before it is counted.
+    for line in text
+        .lines()
+        .filter(|l| l.contains(" PRIVMSG ") || l.contains(" NOTICE "))
+    {
         lines += 1;
         for marker in VIS_MARKERS {
             if line.ends_with(&format!(" :vis {marker}")) {

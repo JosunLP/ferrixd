@@ -248,9 +248,18 @@ pub struct LinkHandle {
     /// Fired to ask the link's read loop to stop (operator `SQUIT`). Shared with
     /// the loop, which selects on it alongside the socket.
     shutdown: Arc<Notify>,
+    /// A TS6 bridge: it cannot carry ferrix extensions such as call frames.
+    pub ts6: bool,
 }
 
 impl LinkHandle {
+    /// Mark the handle as a TS6 bridge.
+    #[must_use]
+    pub fn bridged(mut self) -> Self {
+        self.ts6 = true;
+        self
+    }
+
     /// Create a handle wrapping the writer channel.
     #[must_use]
     pub fn new(sid: String, name: String, description: String, tx: mpsc::Sender<Bytes>) -> Self {
@@ -260,6 +269,7 @@ impl LinkHandle {
             description,
             tx,
             shutdown: Arc::new(Notify::new()),
+            ts6: false,
         }
     }
 
@@ -2688,6 +2698,15 @@ impl Server {
         self.links
             .contains_key(owner.value())
             .then(|| owner.clone())
+    }
+
+    /// Whether server `sid` is reached over a native ferrix link, which
+    /// carries extensions such as call frames (a TS6 bridge does not).
+    #[must_use]
+    pub fn route_is_native(&self, sid: &str) -> bool {
+        self.route_for(sid)
+            .and_then(|peer| self.links.get(&peer).map(|l| !l.ts6))
+            .unwrap_or(false)
     }
 
     /// Send bytes towards `sid`, following the route through an intermediate

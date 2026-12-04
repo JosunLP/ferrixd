@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { CHUNK, Reassembler, decodePayload, encodePayload, frameTags, parseFlags, readFrame } from '../src/calls/frames';
+import { CHUNK, MAX_CHUNKS, Reassembler, decodePayload, encodePayload, frameTags, parseFlags, readFrame } from '../src/calls/frames';
 import { parse } from '../src/irc/message';
 import { fakeCalls } from './helpers';
 
@@ -35,6 +35,25 @@ describe('call frames', () => {
     expect(readFrame({ '+ferrix.chat/call': 'bogus', '+ferrix.chat/call-id': 'x' }, 'a')).toBeNull();
     expect(parseFlags('audio=on,video=off,sid=a~1')).toEqual({ audio: 'on', video: 'off', sid: 'a~1' });
   });
+
+  it('checks both fields of every chunk sequence', () => {
+    const tags = frameTags('offer', 'c1', { s: 'x'.repeat(7000) });
+    const total = tags.length;
+    const r = new Reassembler();
+    // A first frame must be chunk 1.
+    expect(r.push(readFrame({ ...tags[0]!, '+ferrix.chat/call-seq': `2/${total}` }, 'bob')!)).toBeNull();
+    // A continuation must keep the total.
+    expect(r.push(readFrame(tags[0]!, 'bob')!)).toBeNull();
+    expect(r.push(readFrame({ ...tags[1]!, '+ferrix.chat/call-seq': `2/${total + 1}` }, 'bob')!)).toBeNull();
+    let done: ReturnType<Reassembler['push']> = null;
+    for (const t of tags.slice(1)) done = r.push(readFrame(t, 'bob')!);
+    expect(done?.payload).toEqual({ s: 'x'.repeat(7000) });
+  });
+
+  it('refuses to send a payload larger than any receiver accepts', () => {
+    expect(frameTags('offer', 'c1', { s: 'x'.repeat(CHUNK * MAX_CHUNKS) })).toEqual([]);
+    expect(frameTags('offer', 'c1', { s: 'x'.repeat(CHUNK) }).length).toBeGreaterThan(1);
+  });
 });
 
 describe('call manager', () => {
@@ -45,6 +64,14 @@ describe('call manager', () => {
     expect(frames(sent).some((m) => m.tags['+ferrix.chat/call'] === 'ringing' && m.params[0] === 'bob')).toBe(true);
     feed('@+ferrix.chat/call=hangup;+ferrix.chat/call-id=c1;+ferrix.chat/call-reason=answered-elsewhere :srv TAGMSG me');
     expect(calls.ringing.peek()).toEqual([]);
+  });
+
+  it('does not ring for an offer without an SDP', () => {
+    const { calls, feed, sent } = fakeCalls();
+    feed('@+ferrix.chat/call=offer;+ferrix.chat/call-id=c9 :bob!u@h TAGMSG me');
+    feed(...frameTags('offer', 'c8', { type: 'answer', sdp: 'v=0' }).map((t) => `@${Object.entries(t).map(([k, v]) => `${k}=${v}`).join(';')} :bob!u@h TAGMSG me`));
+    expect(calls.ringing.peek()).toEqual([]);
+    expect(frames(sent).some((m) => m.tags['+ferrix.chat/call'] === 'ringing')).toBe(false);
   });
 
   it('accepts a call, answers the offer and hangs up', async () => {

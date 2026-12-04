@@ -96,8 +96,12 @@ caveats:
   call you can mute (Alt+M), switch the camera (Alt+V), change devices and
   the speaker, share your screen, invite channel members and — as a
   moderator — mute, remove or ban participants. Calls are end-to-end
-  encrypted when every participant's browser supports it: a lock in the
-  call header shows it, with a safety code to compare. Speakers are highlighted, weak connections marked,
+  encrypted when the server's policy allows it (`e2ee` not `"off"`),
+  encryption is chosen for the call (always for 1:1 calls the browsers
+  can encrypt; for a channel call when it is started with encryption, or
+  the server requires it), and every participant's browser supports it.
+  The lock in the call header shows whether the current call is encrypted,
+  with a safety code to compare. Speakers are highlighted, weak connections marked,
   and a dropped connection rejoins the call automatically. Incoming calls
   ring on every open device (with a system notification when the tab is in
   the background) and stop ringing when one device answers. Settings let

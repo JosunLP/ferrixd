@@ -287,12 +287,6 @@ export class CallManager {
     const text = msg.params.at(-1) ?? '';
     const call = this.call.peek();
     const callId = context.find((c) => c === call?.id) ?? context[1];
-    if (command === 'TAGMSG') {
-      if (call && call.status === 'outgoing' && callId === call.id) {
-        this.finish(code === 'CALL_UNAVAILABLE' ? 'unavailable' : code === 'RATE_LIMITED' ? 'rateLimited' : 'error');
-      }
-      return;
-    }
     const known: Record<string, string> = {
       ACCOUNT_REQUIRED: 'accountRequired',
       NOT_PERMITTED: 'notPermitted',
@@ -311,6 +305,16 @@ export class CallManager {
       CALL_NOT_ALLOWED: 'notAllowed',
       RELAY_UNAVAILABLE: 'relayUnavailable',
     };
+    if (command === 'TAGMSG') {
+      if (call && call.status === 'outgoing' && callId === call.id) {
+        this.finish(code === 'CALL_UNAVAILABLE' ? 'unavailable' : code === 'RATE_LIMITED' ? 'rateLimited' : 'error');
+      } else if (!call || callId !== call.id) {
+        // Not about the running call (or no call id at all): still tell the
+        // user — the chat view leaves call failures to us.
+        this.problem.value = known[code] ?? 'failed';
+      }
+      return;
+    }
     const sub = context[0] ?? '';
     if (code === 'ALREADY_ACTIVE' && sub === 'START' && context[2] && call?.kind === 'group' && call.status === 'connecting') {
       // Someone was faster: join theirs (the attempt stays "connecting").
@@ -349,8 +353,9 @@ export class CallManager {
       case 'offer':
         if (ours) {
           void this.directDescription(frame.callId, 'offer', payload);
-        } else {
-          this.incomingOffer(frame, payload as SessionDescription);
+        } else if (isOffer(payload)) {
+          // Types are erased at runtime: only a real SDP offer may ring.
+          this.incomingOffer(frame, payload);
         }
         break;
       case 'answer':
@@ -1097,8 +1102,13 @@ export class CallManager {
       return;
     }
     if (tile.self || this.client.fold(tile.nick) !== this.client.fold(from)) return;
+    // The unwrap is asynchronous: remember which session and call asked,
+    // and drop the result if the user moved on or the sender's key changed.
+    const epoch = this.epoch;
+    const sfu = this.sfu;
     const raw = await this.keys.unwrap(pub, payload);
-    if (raw) await this.sfu?.setKey(payload.from, raw, payload.idx);
+    if (epoch !== this.epoch || sfu !== this.sfu || this.pubkeys.get(payload.from) !== pub || !this.tiles.peek().has(payload.from)) return;
+    if (raw) await sfu?.setKey(payload.from, raw, payload.idx);
     else this.problem.value = 'e2eeFailed';
   }
 
@@ -1536,20 +1546,42 @@ export class CallManager {
   // ----- plumbing -------------------------------------------------------------
 
   private sendFrames(nick: string, frames: Tags[]): void {
+    if (!frames.length) {
+      // The payload is larger than any receiver accepts: say so, and do not
+      // leave a 1:1 call waiting for an answer that cannot come.
+      this.problem.value = 'tooLarge';
+      const call = this.call.peek();
+      if (call?.kind === 'direct' && call.status !== 'connected' && call.status !== 'reconnecting') this.hangup('error');
+      return;
+    }
     for (const tags of frames) this.client.send('TAGMSG', [nick], tags);
   }
 
   private fetchIce(): Promise<IceConfig> {
     if (this.ice && this.ice.until > Date.now()) return Promise.resolve(this.ice.config);
     return new Promise((resolve) => {
-      const timer = setTimeout(() => resolve({}), 5000);
-      this.iceWaiters.push((ice) => {
+      const waiter = (ice: IceConfig): void => {
         clearTimeout(timer);
         resolve(ice);
-      });
+      };
+      // On timeout, drop the waiter too: repeated attempts without a reply
+      // must not pile up callbacks.
+      const timer = setTimeout(() => {
+        const at = this.iceWaiters.indexOf(waiter);
+        if (at >= 0) this.iceWaiters.splice(at, 1);
+        resolve({});
+      }, 5000);
+      this.iceWaiters.push(waiter);
       this.client.send('CALL', ['ICE']);
     });
   }
+}
+
+/** Whether an untrusted payload is an SDP offer (`{type: 'offer', sdp}`). */
+function isOffer(payload: unknown): payload is SessionDescription {
+  if (typeof payload !== 'object' || payload === null) return false;
+  const { type, sdp } = payload as { type?: unknown; sdp?: unknown };
+  return type === 'offer' && typeof sdp === 'string' && sdp.length > 0;
 }
 
 type ParticipantInfo = Omit<Tile, 'self' | 'speaking' | 'stream' | 'screen'> & { screen?: boolean; key?: string };

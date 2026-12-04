@@ -114,7 +114,7 @@ impl Session {
         if config.require_account && self.account().is_none() {
             self.call_fail(
                 "ACCOUNT_REQUIRED",
-                &[target],
+                &[target, &call_id],
                 "You must be logged in to place calls",
             );
             return CallVerdict::Done;
@@ -252,8 +252,22 @@ impl Session {
                 CallVerdict::Done
             }
             ("reject", Role::Callee) if !call.established => {
+                // Another device may answer meanwhile: end the call only if
+                // it is still ringing, in one step with that check.
+                if self
+                    .server
+                    .calls
+                    .end_if(&call_id, |c| !c.established)
+                    .is_none()
+                {
+                    self.call_fail(
+                        "CALL_NOT_ALLOWED",
+                        &[target, &call_id],
+                        "The call was already answered on another device",
+                    );
+                    return CallVerdict::Done;
+                }
                 self.deliver_to_peer(msg, &call, role, dest.as_ref());
-                self.server.calls.end(&call_id);
                 crate::calls::server_frame(
                     &self.server,
                     &self.entry,
@@ -377,7 +391,13 @@ impl Session {
             return CallVerdict::Done;
         }
         let folded_target = self.server.fold(target);
-        let remote = dest.is_none() && self.server.find_remote_user(&folded_target).is_some();
+        // A user behind a TS6 bridge cannot be rung: the bridge drops call
+        // frames, so the call would only wait for its ring timeout.
+        let remote = dest.is_none()
+            && self
+                .server
+                .find_remote_user(&folded_target)
+                .is_some_and(|u| self.server.route_is_native(&u.server_sid));
         let reachable = match dest {
             Some(dest) => {
                 dest.id != self.entry.id
