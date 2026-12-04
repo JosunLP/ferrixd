@@ -5078,8 +5078,11 @@ async fn online_backup_restores_accounts_founders_and_guaranteed_messages() {
     let writer = {
         let stop = stop.clone();
         tokio::spawn(async move {
+            // At most 80, so the 10 `before-*` messages stay within the
+            // 100-line `CHATHISTORY LATEST` window checked after restore
+            // however slowly the backup runs.
             let mut i = 0u32;
-            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) && i < 80 {
                 carol.send(&format!("PRIVMSG #proj :during-{i}")).await;
                 i += 1;
                 tokio::time::sleep(Duration::from_millis(2)).await;
