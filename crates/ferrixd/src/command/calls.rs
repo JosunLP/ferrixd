@@ -197,7 +197,7 @@ impl Session {
         let call = self.server.calls.call(&call_id).unwrap_or(call);
 
         match (kind.as_str(), role) {
-            ("offer", _) | ("media", _) | ("candidate", _) | ("ringing", Role::Callee) => {
+            ("offer" | "media" | "candidate" | "part", _) | ("ringing", Role::Callee) => {
                 if kind == "offer" && !call.established {
                     self.call_fail(
                         "CALL_NOT_ALLOWED",

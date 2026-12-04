@@ -48,6 +48,7 @@ as the server offers them:
 | logins and sign-up | accounts; `REGISTER` is open unless you close it, `[account_registration]` for e-mail verification |
 | attachments and voice messages | `[filehost]` (logged-in users only) |
 | the same conversations on phone and laptop | `[multiclient]` (ideally with `always_on = true`) |
+| voice and video calls | `[calls]` with STUN/TURN; an SFU (`[calls.sfu]`) for channel calls beyond a few people |
 
 ### Endpoints
 
@@ -88,6 +89,17 @@ caveats:
 - **Files and voice**: attach, paste or drop files, record voice messages
   (Ogg/Opus where the browser can) — uploaded to `[filehost]` with your
   account; image, audio and video links are previewed inline.
+- **Calls**: voice and video calls with users (phone and camera buttons in
+  a direct conversation) and in channels (start or join from the channel
+  header; everyone on the channel sees a running call). A preview lets you
+  check camera and microphone and pick devices before joining; during a
+  call you can mute (Alt+M), switch the camera (Alt+V), change devices and
+  the speaker, invite channel members and — as a moderator — mute, remove
+  or ban participants. Speakers are highlighted, weak connections marked,
+  and a dropped connection rejoins the call automatically. Incoming calls
+  ring on every open device (with a system notification when the tab is in
+  the background) and stop ringing when one device answers. Settings let
+  you choose who may call you. See [Calls](/guide/calls-e2ee#calls).
 - **Mobile-first**: single-pane layout with drawers and edge swipes on
   phones, safe-area insets, the composer stays above the on-screen keyboard,
   44 px touch targets.

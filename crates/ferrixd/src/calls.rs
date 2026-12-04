@@ -6,7 +6,7 @@
 //!
 //! - **1:1 calls** are WebRTC between the two browsers (TURN as relay
 //!   fallback). Signalling travels as `TAGMSG` with client tags —
-//!   `+ferrix.chat/call=offer|ringing|answer|candidate|reject|hangup|media`
+//!   `+ferrix.chat/call=offer|ringing|answer|candidate|reject|hangup|media|part`
 //!   plus a `+ferrix.chat/call-id` on every frame; the payload (SDP, ICE
 //!   candidates) rides in further client tags the server does not interpret.
 //!   Frames only reach connections that negotiated the capability, a call is
@@ -17,7 +17,7 @@
 //!   [`crate::config::SfuConfig`]) or, for small calls without one, a mesh of
 //!   1:1 WebRTC connections signalled like 1:1 calls.
 //!
-//! See `docs/guide/calls.md` for the wire protocol.
+//! See `docs/guide/calls-e2ee.md` for the wire protocol.
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
@@ -57,6 +57,7 @@ pub const KINDS: &[&str] = &[
     "reject",
     "hangup",
     "media",
+    "part",
 ];
 
 /// How long an ended call id is remembered (late frames get `CALL_ENDED`).
