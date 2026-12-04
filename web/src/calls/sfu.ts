@@ -51,12 +51,27 @@ export class SfuSession {
   private closed = false;
   /** Joined the room and published the initial tracks. */
   private connected = false;
-  /** Tracks set (or cleared) before that: applied once connected. */
-  private readonly deferred = new Map<'microphone' | 'camera' | 'screen', MediaStreamTrack | null>();
+  /** Tracks set (or cleared) before that, applied once connected: the
+   * latest wish per source, and the callers waiting for its outcome. */
+  private readonly deferred = new Map<
+    'microphone' | 'camera' | 'screen',
+    { track: MediaStreamTrack | null; waiters: { resolve: () => void; reject: (err: unknown) => void }[] }
+  >();
 
   constructor(private readonly events: SfuEvents) {}
 
   async connect(url: string, token: string, local: MediaStream | null, options: SfuOptions = {}): Promise<void> {
+    try {
+      await this.join(url, token, local, options);
+    } catch (err) {
+      // Never joined: wishes waiting for the room have nothing to apply to.
+      for (const { waiters } of this.deferred.values()) for (const w of waiters) w.resolve();
+      this.deferred.clear();
+      throw err;
+    }
+  }
+
+  private async join(url: string, token: string, local: MediaStream | null, options: SfuOptions): Promise<void> {
     const lk = (this.lk = await import('livekit-client'));
     this.maxBitrateKbps = options.maxBitrateKbps;
     let encryption: { keyProvider: InstanceType<typeof lk.BaseKeyProvider>; worker: Worker } | undefined;
@@ -129,9 +144,16 @@ export class SfuSession {
     // unmute, a camera switched on): never lost, and never failing the join
     // (a grant revoked again meanwhile refuses the microphone).
     while (this.deferred.size && !this.closed) {
-      const [kind, track] = this.deferred.entries().next().value!;
+      const [kind, { track, waiters }] = this.deferred.entries().next().value!;
       this.deferred.delete(kind);
-      await this.put(kind, track).catch(() => undefined);
+      // Its callers learn the outcome (and may retry, e.g. a microphone
+      // whose grant reaches the SFU only after the unmute).
+      try {
+        await this.put(kind, track);
+        for (const w of waiters) w.resolve();
+      } catch (err) {
+        for (const w of waiters) w.reject(err);
+      }
     }
   }
 
@@ -210,9 +232,14 @@ export class SfuSession {
 
   private async put(kind: 'microphone' | 'camera' | 'screen', track: MediaStreamTrack | null): Promise<void> {
     if (!this.connected) {
-      // Not in the room yet: `connect` applies the latest wish when it is.
-      if (!this.closed) this.deferred.set(kind, track);
-      return;
+      if (this.closed) return;
+      // Not in the room yet: `connect` applies the latest wish when it is,
+      // and settles this promise (and those of wishes it replaced) then.
+      const waiters = this.deferred.get(kind)?.waiters ?? [];
+      return new Promise<void>((resolve, reject) => {
+        waiters.push({ resolve, reject });
+        this.deferred.set(kind, { track, waiters });
+      });
     }
     const pub = this.publication(kind);
     if (!track) {
@@ -247,6 +274,8 @@ export class SfuSession {
     this.room = null;
     this.keys = null;
     this.pendingKeys = [];
+    // Hung up: nothing is left to publish.
+    for (const { waiters } of this.deferred.values()) for (const w of waiters) w.resolve();
     this.deferred.clear();
     this.streams.clear();
     this.screens.clear();

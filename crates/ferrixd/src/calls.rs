@@ -339,7 +339,7 @@ impl Bans {
     /// replaces, so a moderator's decision always overrides the one they
     /// saw. `None` — and nothing changes — when the identity is new and
     /// the call's decisions are at their size limit ([`MAX_BAN_BYTES`]), or
-    /// when no later time exists.
+    /// when no later time that peers accept ([`MAX_DECISION_AT`]) exists.
     pub fn ban(&mut self, key: &str, at: u64) -> Option<u64> {
         self.local(key, true, at)
     }
@@ -361,6 +361,11 @@ impl Bans {
             None if self.bytes() + Self::cost(key) > MAX_BAN_BYTES => return None,
             None => at,
         };
+        // Never record a time peers would reject: the decision would not
+        // replicate.
+        if at > MAX_DECISION_AT {
+            return None;
+        }
         self.decide(key, banned, at);
         Some(at)
     }
@@ -3222,6 +3227,15 @@ mod tests {
         last.apply("a:erin", true, u64::MAX);
         assert_eq!(last.unban("a:erin", 1), None);
         assert!(last.contains("a:erin"));
+        // Nor one past the latest time a peer accepts: from the maximum a
+        // peer sent there is no later time to replicate…
+        let mut edge = Bans::default();
+        edge.apply("a:erin", true, MAX_DECISION_AT);
+        assert_eq!(edge.unban("a:erin", 1), None);
+        assert!(edge.contains("a:erin"));
+        // …just below it there is, and peers accept it.
+        edge.apply("a:finn", true, MAX_DECISION_AT - 1);
+        assert_eq!(edge.unban("a:finn", 1), Some(MAX_DECISION_AT));
     }
 
     #[test]
