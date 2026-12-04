@@ -29,7 +29,7 @@ Monotonic since process start.
 | `ferrixd_registration_timeouts_total` | Registration-timeout disconnects | an unregistered connection exceeds `registration_timeout_secs` |
 | `ferrixd_persist_enqueued_total` | Operations accepted for persistence | a message, redaction, rename or DM erasure is queued (only with `[persistence]`) |
 | `ferrixd_persist_committed_total` | Operations committed to the database | the writer's transaction commits |
-| `ferrixd_persist_failed_total` | Operations given up on after retries (lost) | the writer exhausts its ~16 s of retries |
+| `ferrixd_persist_failed_total` | Operations given up on after retries (lost) | the writer exhausts its retries (about a minute), or hits a non-transient error (e.g. a corrupt file) |
 
 The three disconnect counters correspond one-to-one to the
 [DoS controls](/internals/security#dos-controls) and to identically-worded

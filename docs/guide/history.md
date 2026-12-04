@@ -108,7 +108,7 @@ goes through the same queue, and the server tracks each one:
 | --- | --- |
 | **accepted** | queued for persistence. For a message this is the moment the server assigns its `msgid` and delivers it — a client that saw the msgid (live or as an `echo-message`) saw an accepted message. |
 | **committed** | the writer's SQLite transaction containing it has committed. It survives a crash from here on. |
-| **failed** | the writer gave up after retrying for ~16 s (the database stayed locked or unwritable). It is lost and counted in `ferrixd_persist_failed_total`. |
+| **failed** | the writer gave up after retrying for about a minute (9 attempts, each waiting up to 5 s on a lock, with back-off in between) (the database stayed locked or unwritable), or at once on an error retrying cannot fix (a corrupt file). It is lost and counted in `ferrixd_persist_failed_total`. |
 
 `accepted − committed − failed` is the backlog still at risk
 (`ferrixd_persist_pending`). A locked database (an external `sqlite3`

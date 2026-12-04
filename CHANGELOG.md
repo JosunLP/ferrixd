@@ -99,8 +99,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - The history writer no longer drops a batch on the first SQLite error. It
-  waits on locks (5 s busy timeout) and retries with back-off for about
-  16 s before it gives up and counts the batch as failed.
+  waits on locks (5 s busy timeout) and retries with back-off for about a
+  minute before it gives up and counts the batch as failed. Errors retrying
+  cannot fix (a corrupt file) fail the batch at once.
 - `[[links]]` pins are now validated when the config is loaded. Each pin
   must be 64 lowercase hex digits, and no two links may pin the same
   certificate. One invalid block fails the whole `REHASH`.

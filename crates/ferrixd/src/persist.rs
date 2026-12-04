@@ -253,7 +253,11 @@ fn write_with_retry(
                 return Ok(row);
             }
             Err(err) => {
-                let Some(&delay) = RETRY_BACKOFF_MS.get(attempt) else {
+                let delay = RETRY_BACKOFF_MS
+                    .get(attempt)
+                    .copied()
+                    .filter(|_| is_transient(&err));
+                let Some(delay) = delay else {
                     progress.retrying.store(false, Ordering::SeqCst);
                     return Err(err);
                 };
@@ -264,6 +268,23 @@ fn write_with_retry(
             }
         }
     }
+}
+
+/// Errors worth waiting out (another connection holds the lock, or the
+/// disk is briefly full or failing); anything else — a corrupt file, a
+/// schema problem — fails the same way on every attempt.
+fn is_transient(err: &rusqlite::Error) -> bool {
+    use rusqlite::ErrorCode;
+    matches!(
+        err.sqlite_error_code(),
+        Some(
+            ErrorCode::DatabaseBusy
+                | ErrorCode::DatabaseLocked
+                | ErrorCode::SystemIoFailure
+                | ErrorCode::DiskFull
+                | ErrorCode::CannotOpen
+        )
+    )
 }
 
 fn write_batch(connection: &Connection, batch: &[PersistItem]) -> rusqlite::Result<Option<u64>> {
