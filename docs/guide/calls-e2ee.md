@@ -4,8 +4,10 @@ ferrixd ships two opt-in vendor extensions for modern clients:
 
 - **`ferrix.chat/calls`** — voice and video calls with screen sharing: 1:1
   calls between two users and calls in channels, across
-  [linked servers](/guide/federation) too, end-to-end encrypted when every
-  participant's client can do it. The server never touches media; it relays
+  [linked servers](/guide/federation) too, optionally end-to-end encrypted
+  (when the server's [`e2ee` policy](#end-to-end-encrypted-media) allows or requires
+  it, the call is started encrypted, and every participant's client can do
+  it). The server never touches media; it relays
   and polices the signalling, keeps the authoritative state of every call,
   hands out STUN/TURN (and SFU) credentials and enforces moderation.
 - **`ferrix.chat/e2ee`** *(experimental)* — a key directory for

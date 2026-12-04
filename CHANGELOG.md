@@ -122,8 +122,10 @@ through an overlap of two pins. Every new feature is **off by default**.
   selection, speaking indicators, connection quality, invitations,
   moderation, ringing on every device with notifications, automatic rejoin
   after a reconnect and a privacy setting. The LiveKit client is loaded only
-  when an SFU call starts. Calls are end-to-end encrypted when every
-  participant's browser can do it (a lock with the safety code in the call
+  when an SFU call starts. Calls can be end-to-end encrypted — when the
+  server's `[calls] e2ee` policy permits it, encryption is chosen for the
+  call (or required by the server) and every participant's browser can do
+  it (a lock with the safety code in the call
   header; a switch when starting a channel call), and a screen can be
   shared and is shown whole above the participants.
 
