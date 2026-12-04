@@ -1260,28 +1260,17 @@ impl Server {
             }
             server.set_drain_phase(DRAIN_PERSISTENCE);
             // The queue is FIFO: once this barrier is acknowledged, everything
-            // accepted before it is committed (or, after the writer's retries,
-            // counted as failed). Re-check in case a straggler enqueued more.
-            loop {
-                match server.history.flush_barrier() {
-                    Some(barrier) => {
-                        if barrier.await.is_err() {
-                            tracing::error!(
-                                event = "server.drain",
-                                "the persistence writer stopped before the drain could flush it"
-                            );
-                            break;
-                        }
-                    }
-                    None => break,
-                }
-                if server
-                    .history
-                    .persist_progress()
-                    .is_none_or(|p| p.pending() == 0)
-                {
-                    break;
-                }
+            // accepted before it (every local client's last message included)
+            // is committed or, after the writer's retries, counted as failed.
+            // One barrier is enough: waiting for `pending() == 0` could spin
+            // forever while a linked server keeps delivering traffic.
+            if let Some(barrier) = server.history.flush_barrier()
+                && barrier.await.is_err()
+            {
+                tracing::error!(
+                    event = "server.drain",
+                    "the persistence writer stopped before the drain could flush it"
+                );
             }
             server.set_drain_phase(DRAIN_COMPLETE);
             tracing::warn!(event = "server.drain", "drain complete; shutting down");

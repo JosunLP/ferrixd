@@ -177,11 +177,7 @@ impl Params {
     }
 
     fn channel_of(&self, id: usize) -> usize {
-        if self.channel_size == 0 {
-            0
-        } else {
-            id / self.channel_size
-        }
+        id.checked_div(self.channel_size).unwrap_or(0)
     }
 
     /// Position within the channel.
@@ -198,9 +194,9 @@ impl Params {
         if self.profile == Profile::ReconnectReplay && slot >= self.stable_per_channel {
             return Role::Churn;
         }
-        if self.slow > 0 {
-            // Spread the slow receivers over the id space, never a sender.
-            let stride = (self.clients / self.slow).max(1);
+        // Spread the slow receivers over the id space, never a sender.
+        if let Some(stride) = self.clients.checked_div(self.slow) {
+            let stride = stride.max(1);
             if id % stride == stride - 1
                 && id / stride < self.slow
                 && slot >= self.senders_per_channel
@@ -612,6 +608,37 @@ fn load_stamp(line: &str) -> Option<u64> {
     body.split_ascii_whitespace().nth(2)?.parse().ok()
 }
 
+/// What one bounded read produced.
+enum Polled {
+    /// A complete line (with its line ending).
+    Line(String),
+    /// Nothing complete within the poll interval; keep polling.
+    Idle,
+    /// The connection is gone.
+    Closed,
+}
+
+/// Read the next line, waiting at most 200 ms so callers can check for the
+/// end of the run. Unlike `read_line`, a poll that times out mid-line keeps
+/// the bytes read so far in `partial` (`read_until` appends in place), so no
+/// line is ever torn or lost.
+async fn poll_line(reader: &mut Reader, partial: &mut Vec<u8>) -> Polled {
+    match tokio::time::timeout(
+        Duration::from_millis(200),
+        reader.read_until(b'\n', partial),
+    )
+    .await
+    {
+        Err(_) => Polled::Idle,
+        Ok(Ok(0) | Err(_)) => Polled::Closed,
+        Ok(Ok(_)) => {
+            let line = String::from_utf8_lossy(partial).into_owned();
+            partial.clear();
+            Polled::Line(line)
+        }
+    }
+}
+
 /// A counted receiver: read everything, time load lines, answer PINGs.
 async fn receive(
     shared: Arc<Shared>,
@@ -624,22 +651,21 @@ async fn receive(
         return;
     };
     let mut samples: Vec<u32> = Vec::new();
-    let mut line = String::new();
+    let mut partial = Vec::new();
     loop {
         if shared.stopping.load(Ordering::SeqCst) {
             break;
         }
-        line.clear();
-        match tokio::time::timeout(Duration::from_millis(200), reader.read_line(&mut line)).await {
-            Err(_) => continue,
-            Ok(Ok(0)) | Ok(Err(_)) => {
+        let line = match poll_line(&mut reader, &mut partial).await {
+            Polled::Idle => continue,
+            Polled::Closed => {
                 if !shared.stopping.load(Ordering::SeqCst) {
                     group.disconnects.fetch_add(1, Ordering::SeqCst);
                 }
                 break;
             }
-            Ok(Ok(_)) => {}
-        }
+            Polled::Line(line) => line,
+        };
         if let Some(token) = line.strip_prefix("PING ") {
             let _ = writer
                 .lock()
@@ -745,13 +771,12 @@ async fn idle(
     writer: Arc<tokio::sync::Mutex<OwnedWriteHalf>>,
     mut until: Option<std::pin::Pin<&mut tokio::sync::futures::Notified<'_>>>,
 ) {
-    let mut line = String::new();
+    let mut partial = Vec::new();
     loop {
         if shared.stopping.load(Ordering::SeqCst) {
             return;
         }
-        line.clear();
-        let read = tokio::time::timeout(Duration::from_millis(200), reader.read_line(&mut line));
+        let read = poll_line(&mut reader, &mut partial);
         let result = match until.as_mut() {
             Some(signal) => tokio::select! {
                 () = signal.as_mut() => {
@@ -763,14 +788,14 @@ async fn idle(
             None => read.await,
         };
         match result {
-            Err(_) => continue,
-            Ok(Ok(0)) | Ok(Err(_)) => {
+            Polled::Idle => continue,
+            Polled::Closed => {
                 if !shared.stopping.load(Ordering::SeqCst) {
                     shared.churn_disconnects.fetch_add(1, Ordering::SeqCst);
                 }
                 return;
             }
-            Ok(Ok(_)) => {
+            Polled::Line(line) => {
                 if let Some(token) = line.strip_prefix("PING ") {
                     let _ = writer
                         .lock()
@@ -1055,7 +1080,7 @@ fn server_config(path: Option<&PathBuf>) -> Value {
             (k.trim() == key).then(|| v.trim().trim_matches('"').to_owned())
         })
     };
-    let persistence = lines.iter().any(|l| *l == "[persistence]");
+    let persistence = lines.contains(&"[persistence]");
     json!({
         "known": true,
         "path": path.display().to_string(),

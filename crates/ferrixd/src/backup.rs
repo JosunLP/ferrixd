@@ -39,6 +39,9 @@ pub const MANIFEST_VERSION: u32 = 1;
 /// accepted before giving up.
 const BARRIER_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How many messages the restore test loads at least.
+const DEFAULT_LOAD_LIMIT: usize = 100_000;
+
 /// Open the SQLite persistence for `server`: load recent history, attach the
 /// write-behind queue, the search index, channel registrations and
 /// self-registered accounts. The one implementation behind `ferrixd run`,
@@ -157,18 +160,24 @@ pub async fn take(server: &Server, file: &str) -> Result<Value, String> {
         "persist_failed_total": failed,
     });
     let result = tokio::task::spawn_blocking(move || -> rusqlite::Result<Value> {
-        let src = Connection::open_with_flags(&source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        src.backup(
-            rusqlite::MAIN_DB,
-            &target,
-            None::<fn(rusqlite::backup::Progress)>,
-        )?;
-        drop(src);
-        let copy = Connection::open(&target)?;
-        // A self-contained file: no -wal/-shm siblings to forget.
-        copy.pragma_update(None, "journal_mode", "DELETE")?;
-        stamp_manifest(&copy, &mut manifest, guaranteed_row)?;
-        drop(copy);
+        let copied = (|| -> rusqlite::Result<()> {
+            let src = Connection::open_with_flags(&source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            src.backup(
+                rusqlite::MAIN_DB,
+                &target,
+                None::<fn(rusqlite::backup::Progress)>,
+            )?;
+            drop(src);
+            let copy = Connection::open(&target)?;
+            // A self-contained file: no -wal/-shm siblings to forget.
+            copy.pragma_update(None, "journal_mode", "DELETE")?;
+            stamp_manifest(&copy, &mut manifest, guaranteed_row)
+        })();
+        if let Err(e) = copied {
+            // Never leave a half-written file that looks like a backup.
+            let _ = std::fs::remove_file(&target);
+            return Err(e);
+        }
         manifest["bytes"] = json!(std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0));
         Ok(manifest)
     })
@@ -275,7 +284,7 @@ pub fn read_manifest(file: &Path) -> Result<Option<Value>> {
 }
 
 /// A server identity for the isolated restore test: no listeners, no links.
-fn isolated_server() -> Arc<Server> {
+fn isolated_server(history_len: usize) -> Arc<Server> {
     Server::new(crate::state::ServerInfo {
         name: "restore-test.invalid".to_owned(),
         sid: "0RT".to_owned(),
@@ -287,7 +296,7 @@ fn isolated_server() -> Arc<Server> {
         casemapping: crate::casemap::CaseMapping::Rfc1459,
         chantypes: "#&".to_owned(),
         motd: Vec::new(),
-        history_len: 100_000,
+        history_len,
         history_max_targets: 1_000_000,
         max_channels: 50,
         cloak_key: None,
@@ -352,13 +361,30 @@ fn verify_restored(db: &Path, manifest: Option<Value>) -> Result<Value> {
         return Ok(json!({"ok": false, "integrity": integrity, "problems": problems}));
     }
 
-    // 2. Boot an isolated server on it, exactly as `ferrixd run` would.
-    let server = isolated_server();
+    // 2. Boot an isolated server on it, exactly as `ferrixd run` would. Load
+    // at least everything from the guaranteed row on, so the retrieval check
+    // below cannot fail just because the message fell outside the window.
+    let guaranteed_row = manifest
+        .as_ref()
+        .and_then(|m| m["guaranteed_through"]["row"].as_i64());
+    let load_limit = {
+        let connection = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        // A database the server never wrote to has no history table yet.
+        let newer: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM history WHERE id >= ?1",
+                params![guaranteed_row.unwrap_or(i64::MAX)],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        usize::try_from(newer).unwrap_or(0).max(DEFAULT_LOAD_LIMIT)
+    };
+    let server = isolated_server(load_limit);
     attach_persistence(
         &server,
         &PersistenceConfig {
             path: db.to_path_buf(),
-            load_limit: 100_000,
+            load_limit,
             search: true,
             search_max_results: 100,
         },
@@ -398,9 +424,6 @@ fn verify_restored(db: &Path, manifest: Option<Value>) -> Result<Value> {
     let guaranteed_msgid = manifest
         .as_ref()
         .and_then(|m| m["guaranteed_through"]["msgid"].as_str().map(str::to_owned));
-    let guaranteed_row = manifest
-        .as_ref()
-        .and_then(|m| m["guaranteed_through"]["row"].as_i64());
     let mut guaranteed = json!(null);
     match (&manifest, guaranteed_row, &guaranteed_msgid) {
         (None, _, _) => warnings.push(
@@ -479,7 +502,8 @@ mod tests {
         {
             let (_, _sink) = crate::persist::open(&db.display().to_string(), 10).unwrap();
         }
-        // Let the writer thread settle; the schema is created synchronously.
+        // `open` returns before its writer thread has necessarily created the
+        // schema; `verify` must cope either way.
         let report = verify(&db, Some(&dir), false).unwrap();
         assert_eq!(report["ok"], true, "{report}");
         assert_eq!(report["manifest"], Value::Null);

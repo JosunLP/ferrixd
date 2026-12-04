@@ -302,9 +302,11 @@ ferrixd ctl drain --wait --timeout 120
 Draining refuses new connections (they get an `ERROR` asking them to try
 another server), tells every connected client the server is restarting,
 waits up to `[control] shutdown_grace_secs` for them to leave, disconnects
-the rest, then waits until **every operation accepted for persistence is
-committed** — an empty server can still have history writes in flight —
-and only then shuts down. Your service manager then starts the new binary.
+the rest, then waits until **every operation accepted for persistence up
+to that point is committed** — an empty server can still have history
+writes in flight — and only then shuts down. Messages a linked server keeps
+relaying after that point are not waited for (they are the peer's to keep),
+so `persistence.settled` may read `false` while `complete` is `true`. Your service manager then starts the new binary.
 
 With `--wait` the command returns only when it is safe to stop the
 process:
@@ -335,8 +337,9 @@ process:
 
 `phase` runs `serving` → `disconnecting_clients` → `flushing_persistence`
 → `complete`. The same facts are metrics without per-user labels
-(`ferrixd_draining`, `ferrixd_clients`, `ferrixd_persist_pending`). For Docker: rebuild/pull the image, `docker compose up
--d`. Watch `ferrixd_clients` recover and skim the log for anything new.
+(`ferrixd_draining`, `ferrixd_clients`, `ferrixd_persist_pending`).
+
+For Docker: rebuild/pull the image, `docker compose up -d`. Watch `ferrixd_clients` recover and skim the log for anything new.
 
 ## Pre-flight checklist
 

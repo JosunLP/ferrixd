@@ -39,7 +39,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   decision table in the CHATHISTORY reference and a table-driven
   integration test that also covers restarts, second devices and account
   switches.
-
 - **Channel calls and a complete call experience** (`ferrix.chat/calls`,
   now `version=2`; #58). Channels get audio/video calls with the new
   `CALL START|JOIN|LEAVE|STATE|LIST|WHO|INVITE` subcommands: one call per
