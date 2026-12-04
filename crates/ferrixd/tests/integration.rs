@@ -3991,7 +3991,7 @@ async fn sfu_calls_get_tokens_and_moderation_reaches_the_sfu() {
     );
     assert!(request.contains("Authorization: Bearer ey"), "{request}");
     assert!(
-        request.contains(r#""canPublishSources":["CAMERA"]"#),
+        request.contains(r#""canPublishSources":["CAMERA","SCREEN_SHARE"]"#),
         "{request}"
     );
     sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
@@ -4628,4 +4628,226 @@ async fn inbound_links_follow_rehashed_link_config() {
         .expect("refused dial should end promptly");
     assert!(refused.is_err(), "a peer removed by REHASH must be refused");
     assert!(hub.server.direct_link("leaf.test").is_none());
+}
+
+/// Two linked servers with calls on: `hub` (1HB, accepting) and `leaf`
+/// (2LF, dialling), plus a client context for each.
+async fn linked_call_servers(tag: &str) -> (LinkNode, LinkNode, ConnContext, ConnContext) {
+    use tokio::net::TcpListener;
+    let hub = LinkNode::new("hub.test", "1HB", tag);
+    let leaf = LinkNode::new("leaf.test", "2LF", tag);
+    hub.write_config_and_rehash(&format!(
+        "[[links]]\nname = \"leaf.test\"\nfingerprint = \"{}\"\npassword = \"s3cret\"\n",
+        leaf.fingerprint
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hub_addr = listener.local_addr().unwrap();
+    let hub_tls = ferrixd::tls::SharedServerTls::new(
+        ferrixd::tls::build_server_config(&hub.tls_config()).unwrap(),
+    );
+    tokio::spawn(ferrixd::link::run_link_listener(
+        listener,
+        hub_tls,
+        hub.server.clone(),
+    ));
+    let leaf_client = ferrixd::tls::build_link_client_config(&leaf.tls_config()).unwrap();
+    let to_hub = ferrixd::config::LinkConfig {
+        name: "hub.test".to_owned(),
+        connect: Some(hub_addr),
+        fingerprint: hub.fingerprint.clone(),
+        password: "s3cret".to_owned(),
+        protocol: ferrixd::config::LinkProtocol::Ferrix,
+    };
+    tokio::spawn(ferrixd::link::connect_now(
+        to_hub,
+        leaf.server.clone(),
+        leaf_client,
+    ));
+    wait_for("the servers to link", || {
+        hub.server.direct_link("leaf.test").is_some()
+            && leaf.server.direct_link("hub.test").is_some()
+    })
+    .await;
+    let mut ctxs = Vec::new();
+    for node in [&hub, &leaf] {
+        node.server.calls.set_config(ferrixd::config::CallsConfig {
+            enabled: true,
+            group_media: ferrixd::config::GroupMedia::Mesh,
+            offers_per_minute: 50,
+            ..Default::default()
+        });
+        for account in ["alice", "bob", "carol"] {
+            node.server.accounts.set_password(account, "pw").unwrap();
+        }
+        ctxs.push(ConnContext {
+            server: node.server.clone(),
+            ..test_context()
+        });
+    }
+    let leaf_ctx = ctxs.pop().unwrap();
+    let hub_ctx = ctxs.pop().unwrap();
+    (hub, leaf, hub_ctx, leaf_ctx)
+}
+
+#[tokio::test]
+async fn channel_calls_span_linked_servers() {
+    let (hub, leaf, hub_ctx, leaf_ctx) = linked_call_servers("calls").await;
+    let mut alice = Conn::spawn(hub_ctx.clone(), 9950);
+    tagged_login(&mut alice, "alice").await;
+    let mut bob = Conn::spawn(leaf_ctx.clone(), 9951);
+    tagged_login(&mut bob, "bob").await;
+    let mut carol = Conn::spawn(leaf_ctx.clone(), 9952);
+    tagged_login(&mut carol, "carol").await;
+    alice.send("JOIN #room").await;
+    alice.expect("366").await;
+    for c in [&mut bob, &mut carol] {
+        c.send("JOIN #room").await;
+        c.expect("366").await;
+    }
+    alice.expect("carol!").await;
+
+    // Started on the hub, visible to members on the leaf.
+    alice
+        .send("CALL START #room audio e2ee key=AliceKey1")
+        .await;
+    let joined = alice.expect("CALL JOINED").await;
+    assert!(joined.contains(r#""e2ee":true"#), "{joined}");
+    let id = hub.server.calls.group_ids().pop().unwrap();
+    bob.expect(&format!("CALL STARTED #room {id} audio alice"))
+        .await;
+    wait_for("the leaf to mirror alice", || {
+        leaf.server
+            .calls
+            .group(&id)
+            .is_some_and(|c| c.participants.len() == 1)
+    })
+    .await;
+
+    // Joining on the leaf: bob sees alice (with her key), alice sees bob.
+    bob.send(&format!("CALL JOIN {id} audio key=BobKey2")).await;
+    let joined = bob.expect("CALL JOINED").await;
+    assert!(
+        joined.contains(r#""nick":"alice""#) && joined.contains(r#""key":"AliceKey1""#),
+        "{joined}"
+    );
+    let line = alice.expect(&format!("PARTICIPANT {id} bob JOIN")).await;
+    assert!(line.contains("key=BobKey2"), "{line}");
+
+    // Mesh signalling and media keys cross the link to the bound device …
+    bob.send(&format!(
+        "@+ferrix.chat/call=offer;+ferrix.chat/call-id={id};+ferrix.chat/call-data=eA TAGMSG alice"
+    ))
+    .await;
+    alice.expect("+ferrix.chat/call=offer").await;
+    alice
+        .send(&format!(
+            "@+ferrix.chat/call=key;+ferrix.chat/call-id={id};+ferrix.chat/call-data=a2V5 TAGMSG bob"
+        ))
+        .await;
+    bob.expect("+ferrix.chat/call=key").await;
+    // … but not from someone outside the call.
+    carol
+        .send(&format!(
+            "@+ferrix.chat/call=offer;+ferrix.chat/call-id={id} TAGMSG alice"
+        ))
+        .await;
+    carol.expect("FAIL TAGMSG CALL_NOT_ALLOWED").await;
+
+    // Screen sharing state travels too.
+    bob.send(&format!("CALL STATE {id} screen=on")).await;
+    let line = alice.expect(&format!("PARTICIPANT {id} bob UPDATE")).await;
+    assert!(line.contains("screen=on"), "{line}");
+
+    // Inviting a member of the other server rings it there.
+    alice.send(&format!("CALL INVITE {id} carol")).await;
+    alice.expect(&format!("CALL INVITED {id} carol")).await;
+    carol.expect(&format!("CALL INVITE {id} #room audio")).await;
+
+    // Moderation reaches participants on the other server.
+    alice.send(&format!("CALL MUTE {id} bob")).await;
+    bob.expect(&format!("CALL MUTED {id} alice")).await;
+    let line = alice.expect(&format!("PARTICIPANT {id} bob UPDATE")).await;
+    assert!(line.contains("muted=yes"), "{line}");
+    alice.send(&format!("CALL BAN {id} bob :bye")).await;
+    bob.expect(&format!("CALL KICKED {id} alice :bye")).await;
+    alice
+        .expect(&format!("PARTICIPANT {id} bob LEAVE reason=banned"))
+        .await;
+    bob.send(&format!("CALL JOIN {id}")).await;
+    bob.expect("FAIL CALL BANNED_FROM_CALL").await;
+
+    // A netsplit takes the other server's participants out of the call.
+    carol.send(&format!("CALL JOIN {id} audio")).await;
+    carol.expect("CALL JOINED").await;
+    alice.expect(&format!("PARTICIPANT {id} carol JOIN")).await;
+    assert!(leaf.server.squit_link("hub.test", "test").is_some());
+    alice
+        .expect(&format!("PARTICIPANT {id} carol LEAVE reason=split"))
+        .await;
+    assert_eq!(hub.server.calls.group(&id).unwrap().participants.len(), 1);
+}
+
+#[tokio::test]
+async fn direct_calls_to_another_server_bind_to_one_device() {
+    let (hub, leaf, hub_ctx, leaf_ctx) = linked_call_servers("direct").await;
+    leaf.server
+        .set_multiclient_policy(ferrixd::config::MulticlientConfig {
+            enabled: true,
+            ..Default::default()
+        });
+    let mut alice = Conn::spawn(hub_ctx.clone(), 9960);
+    tagged_login(&mut alice, "alice").await;
+    let mut phone = Conn::spawn(leaf_ctx.clone(), 9961);
+    tagged_login(&mut phone, "bob").await;
+    let mut laptop = Conn::spawn(leaf_ctx.clone(), 9962);
+    tagged_login(&mut laptop, "bob").await;
+    wait_for("bob to be known on the hub", || {
+        hub.server.find_remote_user("bob").is_some()
+    })
+    .await;
+
+    // Both of bob's devices ring; the phone answers, the laptop stops.
+    alice
+        .send(
+            "@+ferrix.chat/call=offer;+ferrix.chat/call-id=x1;+ferrix.chat/call-data=eA TAGMSG bob",
+        )
+        .await;
+    phone.expect("call-id=x1").await;
+    laptop.expect("call-id=x1").await;
+    assert!(leaf.server.calls.call("x1").is_some());
+    phone
+        .send("@+ferrix.chat/call=answer;+ferrix.chat/call-id=x1 TAGMSG alice")
+        .await;
+    alice.expect("+ferrix.chat/call=answer").await;
+    laptop.expect("call-reason=answered-elsewhere").await;
+    laptop
+        .send("@+ferrix.chat/call=candidate;+ferrix.chat/call-id=x1 TAGMSG alice")
+        .await;
+    laptop.expect("FAIL TAGMSG CALL_NOT_ALLOWED").await;
+
+    // Alice's renegotiation reaches only the phone.
+    alice
+        .send("@+ferrix.chat/call=offer;+ferrix.chat/call-id=x1;+ferrix.chat/call-media=video TAGMSG bob")
+        .await;
+    phone.expect("call-media=video").await;
+    let quiet = laptop.sync().await;
+    assert!(!quiet.contains("call-media=video"), "{quiet}");
+
+    // Hanging up ends it on both servers.
+    phone
+        .send("@+ferrix.chat/call=hangup;+ferrix.chat/call-id=x1 TAGMSG alice")
+        .await;
+    alice.expect("+ferrix.chat/call=hangup").await;
+    wait_for("both servers to forget the call", || {
+        hub.server.calls.call("x1").is_none() && leaf.server.calls.call("x1").is_none()
+    })
+    .await;
+
+    // A callee who takes no calls is reported unavailable across the link.
+    phone.send("CALL PRIVACY none").await;
+    phone.expect("CALL PRIVACY none").await;
+    alice
+        .send("@+ferrix.chat/call=offer;+ferrix.chat/call-id=x2 TAGMSG bob")
+        .await;
+    alice.expect("call-reason=unavailable").await;
 }

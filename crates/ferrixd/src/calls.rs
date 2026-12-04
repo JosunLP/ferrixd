@@ -58,6 +58,7 @@ pub const KINDS: &[&str] = &[
     "hangup",
     "media",
     "part",
+    "key",
 ];
 
 /// How long an ended call id is remembered (late frames get `CALL_ENDED`).
@@ -104,8 +105,11 @@ pub struct Call {
     pub caller_key: String,
     /// The callee's identity, when the callee is local.
     pub callee_key: Option<String>,
-    /// The caller's device.
+    /// The caller's device (meaningless when the caller is remote).
     pub caller_at: Binding,
+    /// The caller's network uid when it is a user of another server (this
+    /// server then tracks the call for its local callee).
+    pub caller_remote: Option<String>,
     /// The local callee's user id (every device of it rings).
     pub callee_user: Option<u64>,
     /// The device that answered.
@@ -132,8 +136,12 @@ pub enum Role {
 pub struct Participant {
     /// Identity ([`party_key`]): a reconnecting device takes its place.
     pub key: String,
-    /// Where it is reached.
+    /// Where it is reached (meaningless for a remote participant).
     pub at: Binding,
+    /// The user's network-wide id.
+    pub uid: String,
+    /// Connected to another server, which is authoritative for it.
+    pub remote: bool,
     /// Current nick (display).
     pub nick: String,
     /// The SFU identity (unique per join).
@@ -142,6 +150,8 @@ pub struct Participant {
     pub audio: bool,
     /// Sending video.
     pub video: bool,
+    /// Sharing its screen.
+    pub screen: bool,
     /// Audio withheld by a moderator (or a moderated channel).
     pub muted: bool,
     /// Connection quality the client reports (`ok`, `poor`,
@@ -149,33 +159,99 @@ pub struct Participant {
     pub conn: String,
     /// Since when its connection has been gone (ms), if it is.
     pub lost_since: Option<u64>,
+    /// Its public key for end-to-end media encryption, as its client
+    /// published it (opaque to the server).
+    pub pubkey: Option<String>,
+    /// When it joined (ms). If one identity joins on two servers at once,
+    /// the later join wins everywhere.
+    pub joined_ms: u64,
+}
+
+/// A valid E2EE call public key: 1–200 base64url characters.
+#[must_use]
+pub fn valid_pubkey(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 200
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 impl Participant {
-    /// The `PARTICIPANT` flags token: `audio=on,video=off,muted=no,conn=ok,sid=…`.
+    /// The `PARTICIPANT` flags token:
+    /// `audio=on,video=off,muted=no,conn=ok,screen=off,sid=…[,key=…]`.
     #[must_use]
     pub fn flags(&self) -> String {
         let on = |b: bool| if b { "on" } else { "off" };
-        format!(
-            "audio={},video={},muted={},conn={},sid={}",
+        let mut flags = format!(
+            "audio={},video={},muted={},conn={},screen={},sid={}",
             on(self.audio),
             on(self.video),
             if self.muted { "yes" } else { "no" },
             self.conn,
+            on(self.screen),
             self.sid
-        )
+        );
+        if let Some(key) = &self.pubkey {
+            flags.push_str(",key=");
+            flags.push_str(key);
+        }
+        flags
     }
 
     /// The participant as JSON (for `JOINED`).
     #[must_use]
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut value = json!({
             "nick": self.nick,
             "sid": self.sid,
             "audio": self.audio,
             "video": self.video,
+            "screen": self.screen,
             "muted": self.muted,
             "conn": self.conn,
+        });
+        if let Some(key) = &self.pubkey {
+            value["key"] = json!(key);
+        }
+        value
+    }
+
+    /// The participant as an `SCALLP` record.
+    #[must_use]
+    pub fn to_link_json(&self) -> Value {
+        let mut value = self.to_json();
+        value["party"] = json!(self.key);
+        value["joined"] = json!(self.joined_ms);
+        value
+    }
+
+    /// A remote participant from an `SCALLP` record of user `uid`.
+    #[must_use]
+    pub fn from_link_json(uid: &str, value: &Value) -> Option<Self> {
+        let text = |k: &str| value.get(k).and_then(Value::as_str).map(str::to_owned);
+        let flag = |k: &str| value.get(k).and_then(Value::as_bool).unwrap_or(false);
+        let key = text("party").filter(|k| k.len() <= 128)?;
+        let nick = text("nick").filter(|n| !n.is_empty() && n.len() <= 64)?;
+        let sid = text("sid").filter(|s| !s.is_empty() && s.len() <= 128)?;
+        let conn = text("conn")
+            .filter(|c| matches!(c.as_str(), "ok" | "poor" | "reconnecting" | "lost"))
+            .unwrap_or_else(|| "ok".to_owned());
+        Some(Self {
+            key,
+            at: Binding { user: 0, conn: 0 },
+            uid: uid.to_owned(),
+            remote: true,
+            nick,
+            sid,
+            audio: flag("audio"),
+            video: flag("video"),
+            screen: flag("screen"),
+            muted: flag("muted"),
+            conn,
+            lost_since: None,
+            pubkey: text("key").filter(|k| valid_pubkey(k)),
+            joined_ms: value.get("joined").and_then(Value::as_u64).unwrap_or(0),
         })
     }
 }
@@ -225,6 +301,11 @@ pub struct GroupCall {
     pub banned: HashSet<String>,
     /// Most participants.
     pub capacity: usize,
+    /// Participants encrypt their media end to end (a client contract: the
+    /// server only announces it and relays the encrypted key frames).
+    pub e2ee: bool,
+    /// The SID of the server that started it.
+    pub origin: String,
 }
 
 impl GroupCall {
@@ -240,11 +321,100 @@ impl GroupCall {
         self.participants.iter().find(|p| p.key == key)
     }
 
-    /// The participant reached on this user entry.
+    /// The (local) participant reached on this user entry.
     #[must_use]
     pub fn participant_by_user(&self, user: u64) -> Option<&Participant> {
-        self.participants.iter().find(|p| p.at.user == user)
+        self.participants
+            .iter()
+            .find(|p| !p.remote && p.at.user == user)
     }
+
+    /// The remote participant that is user `uid`.
+    #[must_use]
+    pub fn participant_by_uid(&self, uid: &str) -> Option<&Participant> {
+        self.participants.iter().find(|p| p.uid == uid)
+    }
+
+    /// The call as an `SCALL` state record.
+    #[must_use]
+    pub fn link_state(&self) -> Value {
+        let mut banned: Vec<&String> = self.banned.iter().collect();
+        banned.sort();
+        json!({
+            "display": self.display,
+            "media": self.media(),
+            "mode": self.mode.as_str(),
+            "e2ee": self.e2ee,
+            "startedBy": self.started_by,
+            "startedAt": self.started_ms,
+            "capacity": self.capacity,
+            "origin": self.origin,
+            "banned": banned,
+        })
+    }
+
+    /// A mirrored call from an `SCALL` record.
+    #[must_use]
+    pub fn from_link_state(id: &str, channel: &str, state: &Value) -> Option<Self> {
+        let text = |k: &str| state.get(k).and_then(Value::as_str);
+        let mode = match text("mode")? {
+            "sfu" => GroupMode::Sfu,
+            "mesh" => GroupMode::Mesh,
+            _ => return None,
+        };
+        let banned = state
+            .get("banned")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .take(1000)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(Self {
+            id: id.to_owned(),
+            channel: channel.to_owned(),
+            display: text("display").unwrap_or(channel).to_owned(),
+            video: text("media") == Some("video"),
+            mode,
+            room: format!("ferrix-{id}"),
+            started_by: text("startedBy").unwrap_or("*").to_owned(),
+            started_ms: state.get("startedAt").and_then(Value::as_u64)?,
+            participants: Vec::new(),
+            banned,
+            capacity: state
+                .get("capacity")
+                .and_then(Value::as_u64)
+                .map_or(2, |c| usize::try_from(c).unwrap_or(usize::MAX))
+                .clamp(2, 1000),
+            e2ee: state.get("e2ee").and_then(Value::as_bool).unwrap_or(false),
+            origin: text("origin").unwrap_or("").to_owned(),
+        })
+    }
+}
+
+/// What mirroring a remote channel call did.
+#[derive(Debug, Clone)]
+pub enum Adopted {
+    /// New here; it displaced this (younger) local call of the same channel.
+    New(Option<GroupCall>),
+    /// Already known (its bans were merged).
+    Known,
+    /// The channel already has an older call, which wins.
+    Lost(GroupCall),
+}
+
+/// What a remote participant record did.
+#[derive(Debug, Clone)]
+pub enum Upserted {
+    /// A new participant; a local device of the same identity it displaced.
+    Joined(Option<Participant>),
+    /// An update of a known one (its previous state).
+    Updated(Participant),
+    /// Ignored: the same identity joined later here.
+    Ignored,
 }
 
 /// Why joining a channel call failed.
@@ -498,6 +668,13 @@ impl Calls {
         }
     }
 
+    /// Mark call `id` answered (by a callee on another server).
+    pub fn mark_established(&self, id: &str) {
+        if let Some(mut call) = self.active.get_mut(id) {
+            call.established = true;
+        }
+    }
+
     /// Move `role` of call `id` to device `at` (a reconnect).
     pub fn rebind(&self, id: &str, role: Role, at: Binding) {
         if let Some(mut call) = self.active.get_mut(id) {
@@ -570,7 +747,9 @@ impl Calls {
         channel: &str,
         display: &str,
         video: bool,
+        e2ee: bool,
         started_by: &str,
+        origin: &str,
     ) -> Result<GroupCall, Option<String>> {
         let config = self.config.read().clone();
         let mode = self.group_mode_of(&config).ok_or(None)?;
@@ -581,7 +760,8 @@ impl Calls {
         match self.by_channel.entry(channel.to_owned()) {
             dashmap::mapref::entry::Entry::Occupied(e) => Err(Some(e.get().clone())),
             dashmap::mapref::entry::Entry::Vacant(e) => {
-                let id = format!("g{}", random_hex(8));
+                // The SID keeps ids unique network-wide.
+                let id = format!("g{}{}", origin.to_ascii_lowercase(), random_hex(8));
                 let call = GroupCall {
                     id: id.clone(),
                     channel: channel.to_owned(),
@@ -594,6 +774,8 @@ impl Calls {
                     participants: Vec::new(),
                     banned: HashSet::new(),
                     capacity,
+                    e2ee,
+                    origin: origin.to_owned(),
                 };
                 e.insert(id.clone());
                 self.groups.insert(id, call.clone());
@@ -636,6 +818,16 @@ impl Calls {
         if call.banned.contains(&participant.key) {
             return Err(JoinError::Banned);
         }
+        // The identity takes part through another server: this join moves
+        // it here (that server drops its participant when it hears of it).
+        if let Some(idx) = call
+            .participants
+            .iter()
+            .position(|p| p.remote && p.key == participant.key)
+        {
+            let old = call.participants.remove(idx);
+            participant.muted |= old.muted;
+        }
         if let Some(existing) = call
             .participants
             .iter_mut()
@@ -650,6 +842,9 @@ impl Calls {
             } else {
                 existing.sid.clone()
             };
+            if replaced.is_none() {
+                participant.joined_ms = existing.joined_ms;
+            }
             *existing = participant.clone();
             return Ok(Joined {
                 participant,
@@ -686,13 +881,85 @@ impl Calls {
         Some(call)
     }
 
-    /// The channel calls a user entry takes part in.
+    /// The channel calls a (local) user entry takes part in.
     #[must_use]
     pub fn groups_of_user(&self, user: u64) -> Vec<String> {
         self.groups
             .iter()
-            .filter(|g| g.participants.iter().any(|p| p.at.user == user))
+            .filter(|g| g.participant_by_user(user).is_some())
             .map(|g| g.key().clone())
+            .collect()
+    }
+
+    /// Mirror a channel call another server announced. Of two calls in one
+    /// channel the older one (then the smaller id) wins on every server.
+    pub fn adopt_group(&self, call: GroupCall) -> Adopted {
+        if let Some(mut known) = self.groups.get_mut(&call.id) {
+            known.banned.extend(call.banned);
+            return Adopted::Known;
+        }
+        if self.ended.contains_key(&call.id) {
+            return Adopted::Known;
+        }
+        let current = self
+            .by_channel
+            .get(&call.channel)
+            .map(|id| id.clone())
+            .and_then(|id| self.group(&id));
+        let displaced = match current {
+            Some(current) if (current.started_ms, &current.id) <= (call.started_ms, &call.id) => {
+                return Adopted::Lost(current);
+            }
+            Some(current) => {
+                self.groups.remove(&current.id);
+                self.tombstone(&current.id);
+                Some(current)
+            }
+            None => None,
+        };
+        self.by_channel
+            .insert(call.channel.clone(), call.id.clone());
+        self.groups.insert(call.id.clone(), call);
+        Adopted::New(displaced)
+    }
+
+    /// Apply a remote participant record to call `id`.
+    pub fn upsert_remote(&self, id: &str, p: Participant) -> Option<Upserted> {
+        let mut call = self.groups.get_mut(id)?;
+        if let Some(existing) = call.participants.iter_mut().find(|q| q.uid == p.uid) {
+            let before = std::mem::replace(existing, p);
+            return Some(Upserted::Updated(before));
+        }
+        if call.banned.contains(&p.key) {
+            return Some(Upserted::Ignored);
+        }
+        // The same identity elsewhere in the call: the later join wins.
+        let mut displaced = None;
+        if let Some(idx) = call.participants.iter().position(|q| q.key == p.key) {
+            let other = &call.participants[idx];
+            if (other.joined_ms, &other.uid) > (p.joined_ms, &p.uid) {
+                return Some(Upserted::Ignored);
+            }
+            let gone = call.participants.remove(idx);
+            if !gone.remote {
+                displaced = Some(gone);
+            }
+        }
+        call.participants.push(p);
+        Some(Upserted::Joined(displaced))
+    }
+
+    /// Every (call id, identity) user `uid` takes part in remotely.
+    #[must_use]
+    pub fn remote_seats(&self, uid: &str) -> Vec<(String, String)> {
+        self.groups
+            .iter()
+            .filter_map(|g| {
+                g.participants
+                    .iter()
+                    .find(|p| p.remote && p.uid == uid)
+                    .map(|p| (g.key().clone(), p.key.clone()))
+            })
             .collect()
     }
 
@@ -753,15 +1020,18 @@ impl Calls {
         nick: &str,
         may_speak: bool,
     ) -> Option<(String, String)> {
-        let sfu = self.config.read().sfu.clone()?;
+        let (sfu, screen) = {
+            let config = self.config.read();
+            (config.sfu.clone()?, config.screen_share)
+        };
         let secret = std::env::var(&sfu.api_secret_env)
             .ok()
             .filter(|s| !s.is_empty())?;
         let now = now_unix();
-        let mut sources = vec!["camera"];
-        if may_speak {
-            sources.push("microphone");
-        }
+        let sources: Vec<String> = publish_sources(may_speak, screen)
+            .into_iter()
+            .map(str::to_ascii_lowercase)
+            .collect();
         let claims = json!({
             "iss": sfu.api_key,
             "sub": sid,
@@ -927,6 +1197,14 @@ pub fn to_channel_members(server: &Server, channel: &str, line: &Bytes) {
     }
 }
 
+/// Send `line` to a local participant's bound device (nothing for a
+/// remote participant: its own server tells it).
+pub fn to_participant(server: &Server, p: &Participant, line: &Bytes) {
+    if !p.remote {
+        to_binding(server, p.at, line);
+    }
+}
+
 /// Send `line` to a participant's bound device.
 pub fn to_binding(server: &Server, at: Binding, line: &Bytes) {
     if let Some(user) = server.client_by_id(at.user) {
@@ -957,18 +1235,35 @@ pub fn announce_participant(
     to_channel_members(server, &call.channel, &line);
 }
 
-/// End channel call `id` and tell the channel why.
-pub fn finish_group(server: &Arc<Server>, id: &str, reason: &str) {
+/// End channel call `id` and tell the channel why. With `propagate` the
+/// end is announced to the other servers (`SCALLEND`); calls that end the
+/// same way everywhere (empty, too long) or only here (calls switched off
+/// on this server) are not.
+pub fn finish_group(server: &Server, id: &str, reason: &str, propagate: bool) {
     let Some(call) = server.calls.end_group(id) else {
         return;
     };
+    announce_end(server, &call, reason);
+    if propagate {
+        server.propagate_to_links(
+            &crate::s2s::LinkMessage::CallEnd {
+                id: call.id.clone(),
+                reason: reason.to_owned(),
+            }
+            .to_line(),
+        );
+    }
+}
+
+/// Tell this server's side of an ended call (and the SFU) it is over.
+fn announce_end(server: &Server, call: &GroupCall, reason: &str) {
     let line = call_line(server, &["ENDED", &call.display, &call.id, reason], None);
     to_channel_members(server, &call.channel, &line);
     // Participants no longer in the channel still need to hear it.
     for p in &call.participants {
-        to_binding(server, p.at, &line);
+        to_participant(server, p, &line);
     }
-    if call.mode == GroupMode::Sfu {
+    if call.mode == GroupMode::Sfu && call.participants.iter().any(|p| !p.remote) {
         sfu_request(
             server,
             "DeleteRoom",
@@ -980,9 +1275,10 @@ pub fn finish_group(server: &Arc<Server>, id: &str, reason: &str) {
 }
 
 /// Remove participant `key` from channel call `id` (reason as in
-/// `PARTICIPANT … LEAVE reason=…`); ends the call when it empties.
+/// `PARTICIPANT … LEAVE reason=…`); ends the call when it empties. A local
+/// participant is told it left and the other servers hear of it.
 pub fn remove_participant(
-    server: &Arc<Server>,
+    server: &Server,
     id: &str,
     key: &str,
     reason: &str,
@@ -990,24 +1286,468 @@ pub fn remove_participant(
     let (gone, empty) = server.calls.leave_group(id, key)?;
     if let Some(call) = server.calls.group(id) {
         announce_participant(server, &call, &gone, "LEAVE", reason);
-        to_binding(
-            server,
-            gone.at,
-            &call_line(server, &["LEFT", id, reason], None),
-        );
-        if call.mode == GroupMode::Sfu {
-            sfu_request(
+        if !gone.remote {
+            to_binding(
                 server,
-                "RemoveParticipant",
-                &call.room,
-                json!({ "room": call.room, "identity": gone.sid }),
+                gone.at,
+                &call_line(server, &["LEFT", id, reason], None),
             );
+            publish_leave(server, id, &gone, reason);
+            if call.mode == GroupMode::Sfu {
+                sfu_request(
+                    server,
+                    "RemoveParticipant",
+                    &call.room,
+                    json!({ "room": call.room, "identity": gone.sid }),
+                );
+            }
         }
     }
     if empty {
-        finish_group(server, id, "empty");
+        finish_group(server, id, "empty", false);
     }
     Some(gone)
+}
+
+// ----------------------------------------------------------- federation --
+//
+// Channel calls are mirrored on every server of a network. Each server is
+// authoritative for its own users' participation and announces it
+// (`SCALLP`); the call itself (`SCALL`) is announced by the server that
+// started it and in every burst. A moderator's action on a participant of
+// another server travels as `SCALLMOD` and is applied by that server.
+
+/// Announce channel call `call` to the other servers.
+pub fn publish_group(server: &Server, call: &GroupCall) {
+    server.propagate_to_links(&group_sync(call).to_line());
+}
+
+fn group_sync(call: &GroupCall) -> crate::s2s::LinkMessage {
+    crate::s2s::LinkMessage::CallSync {
+        id: call.id.clone(),
+        channel: call.channel.clone(),
+        state: call.link_state().to_string(),
+    }
+}
+
+/// Announce a local participant's (new) state to the other servers.
+pub fn publish_participant(server: &Server, id: &str, p: &Participant) {
+    if p.remote {
+        return;
+    }
+    server.propagate_to_links(&participant_sync(id, p).to_line());
+}
+
+fn participant_sync(id: &str, p: &Participant) -> crate::s2s::LinkMessage {
+    crate::s2s::LinkMessage::CallParticipant {
+        id: id.to_owned(),
+        uid: p.uid.clone(),
+        joined: true,
+        data: p.to_link_json().to_string(),
+    }
+}
+
+fn publish_leave(server: &Server, id: &str, p: &Participant, reason: &str) {
+    server.propagate_to_links(
+        &crate::s2s::LinkMessage::CallParticipant {
+            id: id.to_owned(),
+            uid: p.uid.clone(),
+            joined: false,
+            data: reason.to_owned(),
+        }
+        .to_line(),
+    );
+}
+
+/// Ask the server of remote participant `target` to apply a moderation
+/// `action` (or, for `BAN`/`UNBAN`, tell every server about the ban).
+pub fn publish_moderation(
+    server: &Server,
+    call_id: &str,
+    source_uid: &str,
+    action: &str,
+    target_uid: &str,
+    key: &str,
+    reason: &str,
+) {
+    server.propagate_to_links(
+        &crate::s2s::LinkMessage::CallModerate {
+            id: call_id.to_owned(),
+            source: source_uid.to_owned(),
+            action: action.to_owned(),
+            target: target_uid.to_owned(),
+            key: key.to_owned(),
+            reason: reason.to_owned(),
+        }
+        .to_line(),
+    );
+}
+
+/// The calls (and our side of their participants) a new peer gets in its
+/// burst: every call, and the participants it does not already route.
+pub fn burst(server: &Server, peer_sid: &str) -> Vec<Bytes> {
+    let mut out = Vec::new();
+    for id in server.calls.group_ids() {
+        let Some(call) = server.calls.group(&id) else {
+            continue;
+        };
+        if crate::casemap::is_local_channel(&call.channel) {
+            continue;
+        }
+        out.push(group_sync(&call).to_line());
+        for p in &call.participants {
+            let via_peer = p.remote
+                && server
+                    .remote_user_by_uid(&p.uid)
+                    .and_then(|u| server.route_for(&u.server_sid))
+                    .is_some_and(|route| route == peer_sid);
+            if !via_peer {
+                out.push(participant_sync(&id, p).to_line());
+            }
+        }
+    }
+    out
+}
+
+/// `SCALL` from `peer_sid`.
+pub fn on_link_sync(
+    server: &Server,
+    peer_sid: &str,
+    id: &str,
+    channel: &str,
+    state: &str,
+    raw: &Bytes,
+) {
+    if !valid_call_id(id) || !server.is_channel(channel) {
+        return;
+    }
+    let Ok(state) = serde_json::from_str::<Value>(state) else {
+        return;
+    };
+    let Some(call) = GroupCall::from_link_state(id, &server.fold(channel), &state) else {
+        return;
+    };
+    ensure_sweeper(server);
+    match server.calls.adopt_group(call.clone()) {
+        Adopted::Known => {}
+        Adopted::Lost(ours) => {
+            // Our (older) call wins: make sure the peer learns of it.
+            server.send_to_link(peer_sid, group_sync(&ours).to_line());
+            for p in &ours.participants {
+                if !p.remote {
+                    server.send_to_link(peer_sid, participant_sync(&ours.id, p).to_line());
+                }
+            }
+        }
+        Adopted::New(displaced) => {
+            if let Some(old) = displaced {
+                announce_end(server, &old, "replaced");
+            }
+            let line = call_line(
+                server,
+                &[
+                    "STARTED",
+                    &call.display,
+                    &call.id,
+                    call.media(),
+                    &call.started_by,
+                ],
+                None,
+            );
+            to_channel_members(server, &call.channel, &line);
+            server.forward_to_links(peer_sid, raw);
+        }
+    }
+}
+
+/// `SCALLEND` from `peer_sid`.
+pub fn on_link_end(server: &Server, peer_sid: &str, id: &str, reason: &str, raw: &Bytes) {
+    let reason = if reason.is_empty() || reason.len() > 32 || reason.contains(' ') {
+        "ended"
+    } else {
+        reason
+    };
+    if let Some(call) = server.calls.end_group(id) {
+        announce_end(server, &call, reason);
+        server.forward_to_links(peer_sid, raw);
+    }
+}
+
+/// `SCALLP` from `peer_sid`.
+pub fn on_link_participant(
+    server: &Server,
+    peer_sid: &str,
+    id: &str,
+    uid: &str,
+    joined: bool,
+    data: &str,
+    raw: &Bytes,
+) {
+    if !server.remote_uid_authorized(peer_sid, uid) {
+        tracing::warn!(%peer_sid, %uid, "rejecting SCALLP with unauthorised origin");
+        return;
+    }
+    let Some(call) = server.calls.group(id) else {
+        return;
+    };
+    if !joined {
+        let reason = if data.is_empty() || data.len() > 32 || data.contains([' ', ',']) {
+            "left"
+        } else {
+            data
+        };
+        let Some(p) = call.participant_by_uid(uid).filter(|p| p.remote).cloned() else {
+            return;
+        };
+        remove_participant(server, id, &p.key, reason);
+        server.forward_to_links(peer_sid, raw);
+        return;
+    }
+    let Some(p) = serde_json::from_str::<Value>(data)
+        .ok()
+        .and_then(|v| Participant::from_link_json(uid, &v))
+    else {
+        return;
+    };
+    match server.calls.upsert_remote(id, p.clone()) {
+        None | Some(Upserted::Ignored) => return,
+        Some(Upserted::Joined(displaced)) => {
+            if let Some(local) = displaced {
+                // The identity moved to a device on another server.
+                announce_participant(server, &call, &local, "LEAVE", "moved");
+                to_binding(
+                    server,
+                    local.at,
+                    &call_line(server, &["LEFT", id, "moved"], None),
+                );
+            }
+            announce_participant(server, &call, &p, "JOIN", "");
+        }
+        Some(Upserted::Updated(before)) => {
+            if before.flags() != p.flags() || before.nick != p.nick {
+                announce_participant(server, &call, &p, "UPDATE", "");
+            }
+        }
+    }
+    server.forward_to_links(peer_sid, raw);
+}
+
+/// `SCALLMOD` from `peer_sid`.
+#[allow(clippy::too_many_arguments)]
+pub fn on_link_moderate(
+    server: &Server,
+    peer_sid: &str,
+    id: &str,
+    source: &str,
+    action: &str,
+    target: &str,
+    key: &str,
+    reason: &str,
+    raw: &Bytes,
+) {
+    let Some(by) = server.remote_user_by_uid(source) else {
+        return;
+    };
+    if !server.remote_uid_authorized(peer_sid, source) {
+        tracing::warn!(%peer_sid, %source, "rejecting SCALLMOD with unauthorised origin");
+        return;
+    }
+    let Some(call) = server.calls.group(id) else {
+        return;
+    };
+    match action {
+        "BAN" => {
+            server
+                .calls
+                .with_group(id, |g| g.banned.insert(key.to_owned()));
+        }
+        "UNBAN" => {
+            server.calls.with_group(id, |g| g.banned.remove(key));
+        }
+        _ => {}
+    }
+    let local = call
+        .participants
+        .iter()
+        .find(|p| !p.remote && (p.uid == target || p.key == key))
+        .cloned();
+    if let Some(p) = local {
+        match action {
+            "MUTE" | "UNMUTE" => apply_mute(server, &call, &p, action == "MUTE", &by.nick),
+            "KICK" | "BAN" => apply_kick(server, &call, &p, action == "BAN", &by.nick, reason),
+            _ => {}
+        }
+    }
+    server.forward_to_links(peer_sid, raw);
+}
+
+/// `SCALLINV` from `peer_sid`: ring a local user (or pass it on).
+pub fn on_link_invite(
+    server: &Server,
+    peer_sid: &str,
+    source: &str,
+    target: &str,
+    id: &str,
+    raw: &Bytes,
+) {
+    if !server.remote_uid_authorized(peer_sid, source) {
+        tracing::warn!(%peer_sid, %source, "rejecting SCALLINV with unauthorised origin");
+        return;
+    }
+    if !server.owns_local_uid(target) {
+        if let Some(user) = server.remote_user_by_uid(target) {
+            server.send_towards(&user.server_sid, raw.clone());
+        }
+        return;
+    }
+    let (Some(call), Some(from), Some(dest)) = (
+        server.calls.group(id),
+        server.remote_user_by_uid(source),
+        server.client_by_uid(target),
+    ) else {
+        return;
+    };
+    if call.participant_by_user(dest.id).is_some() || !remote_may_call(server, &from, &dest) {
+        return;
+    }
+    let line = Line::user(&from.nick, &from.user, &from.host)
+        .command("CALL")
+        .param("INVITE")
+        .param(&call.id)
+        .param(&call.display)
+        .param(call.media())
+        .build();
+    for conn in call_connections(&dest, false, None) {
+        conn.send_direct(line.clone());
+    }
+}
+
+/// Whether a user of another server may ring local user `dest`: its
+/// `CALL PRIVACY` and `SILENCE` list.
+#[must_use]
+pub fn remote_may_call(
+    server: &Server,
+    from: &crate::state::RemoteUser,
+    dest: &Arc<ClientEntry>,
+) -> bool {
+    if dest.silences(&format!("{}!{}@{}", from.nick, from.user, from.host)) {
+        return false;
+    }
+    match server.calls.privacy(dest.id) {
+        Privacy::All => true,
+        Privacy::Accounts => from.account.is_some(),
+        Privacy::Nobody => false,
+        Privacy::Channels => {
+            let theirs = dest.data.lock().channels.clone();
+            theirs.iter().any(|c| {
+                server
+                    .find_channel(c)
+                    .is_some_and(|ch| ch.data.lock().remote_members.contains_key(&from.uid))
+            })
+        }
+    }
+}
+
+/// A remote user left the network (quit, killed, netsplit): it leaves
+/// every channel call here.
+pub fn remote_user_gone(server: &Server, uid: &str, split: bool) {
+    for (id, key) in server.calls.remote_seats(uid) {
+        remove_participant(server, &id, &key, if split { "split" } else { "lost" });
+    }
+}
+
+/// Withhold (or allow again) local participant `p`'s audio; `by` is the
+/// moderator's nick.
+pub fn apply_mute(server: &Server, call: &GroupCall, p: &Participant, mute: bool, by: &str) {
+    let updated = server
+        .calls
+        .with_group(&call.id, |g| {
+            g.participants
+                .iter_mut()
+                .find(|q| q.key == p.key && !q.remote)
+                .map(|q| {
+                    q.muted = mute;
+                    if mute {
+                        q.audio = false;
+                    }
+                    q.clone()
+                })
+        })
+        .flatten();
+    let Some(updated) = updated else {
+        return;
+    };
+    to_binding(
+        server,
+        updated.at,
+        &call_line(
+            server,
+            &[if mute { "MUTED" } else { "UNMUTED" }, &call.id, by],
+            None,
+        ),
+    );
+    announce_participant(server, call, &updated, "UPDATE", "");
+    publish_participant(server, &call.id, &updated);
+    if call.mode == GroupMode::Sfu {
+        sfu_request(
+            server,
+            "UpdateParticipant",
+            &call.room,
+            json!({
+                "room": call.room,
+                "identity": updated.sid,
+                "permission": {
+                    "canSubscribe": true,
+                    "canPublish": true,
+                    "canPublishData": false,
+                    "canPublishSources": publish_sources(!mute, server.calls.config().screen_share),
+                },
+            }),
+        );
+    }
+}
+
+/// The SFU sources a participant may publish (room-service spelling).
+#[must_use]
+pub fn publish_sources(may_speak: bool, screen: bool) -> Vec<&'static str> {
+    let mut sources = vec!["CAMERA"];
+    if screen {
+        sources.push("SCREEN_SHARE");
+    }
+    if may_speak {
+        sources.push("MICROPHONE");
+        if screen {
+            sources.push("SCREEN_SHARE_AUDIO");
+        }
+    }
+    sources
+}
+
+/// Remove local participant `p` (and with `ban` keep it out).
+pub fn apply_kick(
+    server: &Server,
+    call: &GroupCall,
+    p: &Participant,
+    ban: bool,
+    by: &str,
+    reason: &str,
+) {
+    if ban {
+        server
+            .calls
+            .with_group(&call.id, |g| g.banned.insert(p.key.clone()));
+    }
+    to_binding(
+        server,
+        p.at,
+        &call_line(server, &["KICKED", &call.id, by], Some(reason)),
+    );
+    remove_participant(
+        server,
+        &call.id,
+        &p.key,
+        if ban { "banned" } else { "kicked" },
+    );
 }
 
 /// Fire-and-forget a room-service call to the SFU (moderation enforcement,
@@ -1051,11 +1791,14 @@ pub fn sfu_request(server: &Server, method: &str, room: &str, body: Value) {
 /// Start the once-a-second call sweeper for `server` (idempotent): ring
 /// timeouts, maximum duration, lost devices, members who left the channel,
 /// empty calls and the global switch.
-pub fn ensure_sweeper(server: &Arc<Server>) {
+pub fn ensure_sweeper(server: &Server) {
+    let Some(server) = server.arc() else {
+        return;
+    };
     if !server.calls.claim_sweeper() {
         return;
     }
-    let weak = Arc::downgrade(server);
+    let weak = Arc::downgrade(&server);
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1069,8 +1812,155 @@ pub fn ensure_sweeper(server: &Arc<Server>) {
     });
 }
 
+/// Send a server-generated call frame to a user of another server.
+pub fn remote_server_frame(
+    server: &Server,
+    user: &crate::state::RemoteUser,
+    kind: &str,
+    call_id: &str,
+    reason: &str,
+) {
+    let msg = crate::s2s::LinkMessage::TagMessage {
+        source: server.info.name.clone(),
+        target: user.nick.clone(),
+        tags: format!("{CALL_TAG}={kind};{CALL_ID_TAG}={call_id};{REASON_TAG}={reason}"),
+    };
+    server.send_towards(&user.server_sid, msg.to_line());
+}
+
+/// The value of client tag `key` in a raw tag string (call ids and kinds
+/// need no unescaping).
+fn tag_value<'a>(tags: &'a str, key: &str) -> Option<&'a str> {
+    tags.split(';').find_map(|t| {
+        let (k, v) = t.split_once('=').unwrap_or((t, ""));
+        (k == key).then_some(v)
+    })
+}
+
+/// Which connections of local user `dest` a call frame from another server
+/// (`source`: `nick!user@host`, or a server name) reaches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Inbound {
+    /// None: not a call `dest` takes part in, or refused.
+    Drop,
+    /// Every calls-capable connection (a call ringing on every device).
+    All,
+    /// Only the connection the call is bound to.
+    Only(u64),
+}
+
+/// Police a call frame arriving from another server for local user `dest`,
+/// tracking 1:1 calls placed by remote users so they bind to one device
+/// here exactly like local calls.
+pub fn inbound_frame(
+    server: &Server,
+    source: &str,
+    dest: &Arc<ClientEntry>,
+    tags: &str,
+) -> Inbound {
+    let kind = tag_value(tags, CALL_TAG).unwrap_or("");
+    let Some(id) = tag_value(tags, CALL_ID_TAG).filter(|id| valid_call_id(id)) else {
+        return Inbound::Drop;
+    };
+    if !KINDS.contains(&kind) {
+        return Inbound::Drop;
+    }
+    let from_server = !source.contains('!');
+    let nick = server.fold(source.split('!').next().unwrap_or(source));
+
+    // A channel call: mesh signalling and media keys between participants.
+    if let Some(call) = server.calls.group(id) {
+        let Some(p) = call.participant_by_user(dest.id) else {
+            return Inbound::Drop;
+        };
+        let sender_in = call
+            .participants
+            .iter()
+            .any(|q| q.remote && server.fold(&q.nick) == nick);
+        return if sender_in && (call.mode == GroupMode::Mesh || kind == "key") {
+            Inbound::Only(p.at.conn)
+        } else {
+            Inbound::Drop
+        };
+    }
+
+    let dest_nick = dest.nick();
+    let dest_account = dest.data.lock().account.clone();
+    let dest_key = party_key(server, dest_account.as_deref(), &dest_nick);
+    if let Some(call) = server.calls.call(id) {
+        let peer_ok = from_server
+            || match server.calls.role(id, &dest_key) {
+                Some(Role::Caller) => nick == call.callee,
+                Some(Role::Callee) => nick == call.caller,
+                None => false,
+            };
+        if !peer_ok {
+            return Inbound::Drop;
+        }
+        return match server.calls.role(id, &dest_key) {
+            Some(Role::Caller) => {
+                match kind {
+                    "answer" => server.calls.mark_established(id),
+                    "hangup" | "reject" => {
+                        server.calls.end(id);
+                    }
+                    _ => {}
+                }
+                Inbound::Only(call.caller_at.conn)
+            }
+            Some(Role::Callee) => {
+                let target = call
+                    .callee_at
+                    .map_or(Inbound::All, |at| Inbound::Only(at.conn));
+                if kind == "hangup" {
+                    server.calls.end(id);
+                    // Stop every device ringing, or end it on the bound one.
+                    return target;
+                }
+                target
+            }
+            None => Inbound::Drop,
+        };
+    }
+    if server.calls.is_ended(id) || from_server || kind != "offer" {
+        return Inbound::Drop;
+    }
+
+    // A new call from a user of another server.
+    let Some(from) = server.find_remote_user(&nick) else {
+        return Inbound::Drop;
+    };
+    let config = server.calls.config();
+    let refused = (config.require_account && from.account.is_none())
+        || !remote_may_call(server, &from, dest)
+        || !server.calls.has_capacity()
+        || call_connections(dest, true, None).is_empty();
+    if refused {
+        remote_server_frame(server, &from, "reject", id, "unavailable");
+        return Inbound::Drop;
+    }
+    let call = Call {
+        caller: nick.clone(),
+        callee: server.fold(&dest_nick),
+        caller_key: party_key(server, from.account.as_deref(), &from.nick),
+        callee_key: Some(dest_key),
+        caller_at: Binding { user: 0, conn: 0 },
+        caller_remote: Some(from.uid.clone()),
+        callee_user: Some(dest.id),
+        callee_at: None,
+        established: false,
+        started_ms: now_millis(),
+        lost_since: None,
+    };
+    if !server.calls.offer(id, call) {
+        return Inbound::Drop;
+    }
+    ensure_sweeper(server);
+    Inbound::All
+}
+
 /// One sweeper pass (also called directly by tests).
-pub fn sweep(server: &Arc<Server>) {
+pub fn sweep(server: &Server) {
     let config = server.calls.config();
     let now = now_millis();
     let max_ms = config.max_duration_secs.saturating_mul(1000);
@@ -1091,7 +1981,10 @@ pub fn sweep(server: &Arc<Server>) {
         {
             Some("unanswered")
         } else {
-            let caller_ok = binding_alive(server, call.caller_at);
+            let caller_ok = match &call.caller_remote {
+                Some(uid) => server.remote_user_by_uid(uid).is_some(),
+                None => binding_alive(server, call.caller_at),
+            };
             let callee_ok = match (call.callee_at, call.callee_user) {
                 (Some(at), _) => binding_alive(server, at),
                 (None, Some(user)) => server.client_by_id(user).is_some(),
@@ -1123,15 +2016,20 @@ pub fn sweep(server: &Arc<Server>) {
             continue;
         };
         if !config.enabled || !config.group_calls {
-            finish_group(server, &id, "disabled");
+            // Only this server stops taking part; the call goes on elsewhere.
+            for p in call.participants.iter().filter(|p| !p.remote) {
+                remove_participant(server, &id, &p.key, "disabled");
+            }
+            finish_group(server, &id, "disabled", false);
             continue;
         }
         if now.saturating_sub(call.started_ms) >= max_ms {
-            finish_group(server, &id, "timeout");
+            finish_group(server, &id, "timeout", false);
             continue;
         }
         let channel = server.find_channel(&call.channel);
-        for p in &call.participants {
+        // Remote participants are their own servers' business.
+        for p in call.participants.iter().filter(|p| !p.remote) {
             let member = channel
                 .as_ref()
                 .is_some_and(|c| c.data.lock().has_member(p.at.user));
@@ -1168,6 +2066,7 @@ pub fn sweep(server: &Arc<Server>) {
                     .flatten();
                 if let Some(updated) = changed {
                     announce_participant(server, &call, &updated, "UPDATE", "");
+                    publish_participant(server, &id, &updated);
                 }
                 continue;
             }
@@ -1185,6 +2084,7 @@ pub fn sweep(server: &Arc<Server>) {
                         .flatten();
                     if let Some(updated) = updated {
                         announce_participant(server, &call, &updated, "UPDATE", "");
+                        publish_participant(server, &id, &updated);
                     }
                 }
                 Some(since) if now.saturating_sub(since) >= grace_ms => {
@@ -1193,10 +2093,13 @@ pub fn sweep(server: &Arc<Server>) {
                 Some(_) => {}
             }
         }
+        // A mirrored call may briefly have no participants before the
+        // first SCALLP arrives.
         if let Some(call) = server.calls.group(&id)
             && call.participants.is_empty()
+            && now.saturating_sub(call.started_ms) >= 30_000
         {
-            finish_group(server, &id, "empty");
+            finish_group(server, &id, "empty", false);
         }
     }
 }
@@ -1208,7 +2111,19 @@ pub fn end_direct(server: &Server, id: &str, reason: &str, except: Option<u64>) 
     let Some(call) = server.calls.end(id) else {
         return;
     };
-    if let Some(user) = server.client_by_id(call.caller_at.user) {
+    // A party on another server is told through the link.
+    if let Some(uid) = &call.caller_remote {
+        if let Some(user) = server.remote_user_by_uid(uid) {
+            remote_server_frame(server, &user, "hangup", id, reason);
+        }
+    } else if call.callee_user.is_none()
+        && let Some(user) = server.find_remote_user(&call.callee)
+    {
+        remote_server_frame(server, &user, "hangup", id, reason);
+    }
+    if call.caller_remote.is_some() {
+        // No local caller device.
+    } else if let Some(user) = server.client_by_id(call.caller_at.user) {
         server_frame(
             server,
             &user,
@@ -1244,7 +2159,7 @@ pub fn end_direct(server: &Server, id: &str, reason: &str, except: Option<u64>) 
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
 
@@ -1252,13 +2167,18 @@ mod tests {
         Participant {
             key: key.to_owned(),
             at: Binding { user: conn, conn },
+            uid: format!("1AA{conn}"),
+            remote: false,
             nick: key.to_owned(),
             sid: format!("{key}~{conn}"),
             audio: true,
             video: false,
+            screen: false,
             muted: false,
             conn: "ok".to_owned(),
             lost_since: None,
+            pubkey: None,
+            joined_ms: 10,
         }
     }
 
@@ -1269,6 +2189,7 @@ mod tests {
             caller_key: format!("a:{caller}"),
             callee_key: Some(format!("a:{callee}")),
             caller_at: Binding { user: 1, conn: 1 },
+            caller_remote: None,
             callee_user: Some(2),
             callee_at: None,
             established: false,
@@ -1338,12 +2259,14 @@ mod tests {
             mesh_max_participants: 2,
             ..CallsConfig::default()
         });
-        let call = calls.start_group("#room", "#Room", true, "alice").unwrap();
+        let call = calls
+            .start_group("#room", "#Room", true, false, "alice", "1AA")
+            .unwrap();
         assert_eq!(call.mode, GroupMode::Mesh);
         assert_eq!(call.capacity, 2);
         assert_eq!(
             calls
-                .start_group("#room", "#Room", false, "bob")
+                .start_group("#room", "#Room", false, false, "bob", "1AA")
                 .unwrap_err(),
             Some(call.id.clone()),
             "one call per channel"
@@ -1382,7 +2305,11 @@ mod tests {
         assert!(empty);
         assert!(calls.end_group(&id).is_some());
         assert!(calls.channel_call("#room").is_none());
-        assert!(calls.start_group("#room", "#Room", false, "bob").is_ok());
+        assert!(
+            calls
+                .start_group("#room", "#Room", false, false, "bob", "1AA")
+                .is_ok()
+        );
     }
 
     #[test]
@@ -1445,7 +2372,7 @@ mod tests {
         assert_eq!(claims["video"]["room"], "ferrix-g1");
         assert_eq!(
             claims["video"]["canPublishSources"],
-            json!(["camera"]),
+            json!(["camera", "screen_share"]),
             "muted: no microphone"
         );
         let secret = std::env::var("PATH").unwrap();
@@ -1504,5 +2431,91 @@ mod tests {
         let ice = calls.ice_servers(Some("alice"));
         assert_eq!(ice["iceTransportPolicy"], "relay");
         assert_eq!(ice["iceServers"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn remote_records_round_trip_and_validate() {
+        let mut p = participant("a:alice", 3);
+        p.screen = true;
+        p.pubkey = Some("BPk_x-1".to_owned());
+        let back = Participant::from_link_json("2BB7", &p.to_link_json()).unwrap();
+        assert!(back.remote && back.screen && back.uid == "2BB7" && back.key == "a:alice");
+        assert_eq!(back.pubkey.as_deref(), Some("BPk_x-1"));
+        assert_eq!(back.flags(), p.flags());
+        assert!(p.flags().contains("screen=on,sid=a:alice~3,key=BPk_x-1"));
+        // Garbage is refused, not trusted.
+        assert!(Participant::from_link_json("2BB7", &json!({"nick": "x"})).is_none());
+        let mut bad = p.to_link_json();
+        bad["key"] = json!("has spaces");
+        assert!(
+            Participant::from_link_json("2BB7", &bad)
+                .unwrap()
+                .pubkey
+                .is_none()
+        );
+
+        let calls = Calls::default();
+        let call = calls
+            .start_group("#room", "#Room", true, true, "alice", "1AA")
+            .unwrap();
+        assert!(call.id.starts_with("g1aa"));
+        let mirror = GroupCall::from_link_state(&call.id, "#room", &call.link_state()).unwrap();
+        assert!(mirror.e2ee && mirror.video && mirror.origin == "1AA");
+        assert_eq!(mirror.started_ms, call.started_ms);
+    }
+
+    #[test]
+    fn the_older_of_two_channel_calls_wins_everywhere() {
+        let calls = Calls::default();
+        let ours = calls
+            .start_group("#room", "#Room", false, false, "alice", "1AA")
+            .unwrap();
+        let mut theirs = ours.clone();
+        theirs.id = "g2bbolder".to_owned();
+        theirs.started_ms = ours.started_ms - 1;
+        match calls.adopt_group(theirs.clone()) {
+            Adopted::New(Some(displaced)) => assert_eq!(displaced.id, ours.id),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(calls.channel_call("#room").unwrap().id, "g2bbolder");
+        assert!(matches!(calls.adopt_group(theirs.clone()), Adopted::Known));
+        let mut younger = theirs;
+        younger.id = "g3ccyounger".to_owned();
+        younger.started_ms += 5;
+        assert!(matches!(calls.adopt_group(younger), Adopted::Lost(_)));
+    }
+
+    #[test]
+    fn one_identity_on_two_servers_keeps_the_later_join() {
+        let calls = Calls::default();
+        let call = calls
+            .start_group("#room", "#Room", false, false, "alice", "1AA")
+            .unwrap();
+        let mut local = participant("a:bob", 4);
+        local.joined_ms = 100;
+        calls.join_group(&call.id, local).unwrap();
+        // An older join elsewhere is ignored …
+        let mut remote = participant("a:bob", 9);
+        remote.remote = true;
+        remote.uid = "2BB9".to_owned();
+        remote.joined_ms = 50;
+        assert!(matches!(
+            calls.upsert_remote(&call.id, remote.clone()),
+            Some(Upserted::Ignored)
+        ));
+        // … a later one displaces the local device.
+        remote.joined_ms = 200;
+        match calls.upsert_remote(&call.id, remote.clone()) {
+            Some(Upserted::Joined(Some(gone))) => assert_eq!(gone.at.conn, 4),
+            other => panic!("{other:?}"),
+        }
+        let call = calls.group(&call.id).unwrap();
+        assert_eq!(call.participants.len(), 1);
+        assert!(call.participants[0].remote);
+        assert_eq!(calls.remote_seats("2BB9").len(), 1);
+        // A local join takes the place back.
+        let back = calls.join_group(&call.id, participant("a:bob", 5)).unwrap();
+        assert!(!back.resumed);
+        assert_eq!(calls.group(&call.id).unwrap().participants.len(), 1);
     }
 }

@@ -387,6 +387,35 @@ where
                     server.forward_to_links(peer_sid, &raw);
                 }
             }
+            LinkMessage::CallSync { id, channel, state } => {
+                crate::calls::on_link_sync(server, peer_sid, &id, &channel, &state, &raw);
+            }
+            LinkMessage::CallEnd { id, reason } => {
+                crate::calls::on_link_end(server, peer_sid, &id, &reason, &raw);
+            }
+            LinkMessage::CallParticipant {
+                id,
+                uid,
+                joined,
+                data,
+            } => {
+                crate::calls::on_link_participant(server, peer_sid, &id, &uid, joined, &data, &raw);
+            }
+            LinkMessage::CallModerate {
+                id,
+                source,
+                action,
+                target,
+                key,
+                reason,
+            } => {
+                crate::calls::on_link_moderate(
+                    server, peer_sid, &id, &source, &action, &target, &key, &reason, &raw,
+                );
+            }
+            LinkMessage::CallInvite { source, target, id } => {
+                crate::calls::on_link_invite(server, peer_sid, &source, &target, &id, &raw);
+            }
             LinkMessage::AccountDrop {
                 account,
                 updated_ms,

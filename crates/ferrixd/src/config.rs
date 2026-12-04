@@ -633,6 +633,39 @@ pub struct CallsConfig {
     /// The selective forwarding unit for channel calls.
     #[serde(default)]
     pub sfu: Option<SfuConfig>,
+    /// Whether participants may share their screen.
+    #[serde(default = "default_true_cfg")]
+    pub screen_share: bool,
+    /// End-to-end encryption of call media: `off` (never), `optional`
+    /// (clients encrypt whenever every participant can; the default) or
+    /// `required` (clients that cannot encrypt may not take part).
+    #[serde(default)]
+    pub e2ee: MediaE2ee,
+}
+
+/// The end-to-end media encryption policy (`[calls] e2ee`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaE2ee {
+    /// Media is only transport-encrypted.
+    Off,
+    /// Encrypted whenever every participant's client can.
+    #[default]
+    Optional,
+    /// Always; clients that cannot encrypt may not join.
+    Required,
+}
+
+impl MediaE2ee {
+    /// Wire name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Optional => "optional",
+            Self::Required => "required",
+        }
+    }
 }
 
 impl CallsConfig {
@@ -693,6 +726,8 @@ impl Default for CallsConfig {
             start_level: ChannelLevel::default(),
             moderate_level: default_moderate_level(),
             sfu: None,
+            screen_share: true,
+            e2ee: MediaE2ee::default(),
         }
     }
 }

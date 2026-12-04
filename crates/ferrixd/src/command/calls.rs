@@ -121,7 +121,7 @@ impl Session {
         }
         crate::calls::ensure_sweeper(&self.server);
         if let Some(group) = self.server.calls.group(&call_id) {
-            self.mesh_frame(msg, target, &group);
+            self.mesh_frame(msg, &kind, target, &group);
             return CallVerdict::Done;
         }
         let key = self.call_key();
@@ -165,7 +165,10 @@ impl Session {
                         .as_ref()
                         .is_some_and(|d| Some(d.id) == call.callee_user)
             }
-            Role::Callee => dest.as_ref().is_some_and(|d| d.id == call.caller_at.user),
+            Role::Callee => match &call.caller_remote {
+                Some(_) => folded_target == call.caller,
+                None => dest.as_ref().is_some_and(|d| d.id == call.caller_at.user),
+            },
         };
         if !peer_matches {
             self.call_fail(
@@ -276,9 +279,6 @@ impl Session {
                         Some("ended"),
                     );
                 }
-                if call.callee_user.is_none() {
-                    return CallVerdict::Relay; // the callee is on a linked server
-                }
                 CallVerdict::Done
             }
             _ => {
@@ -305,7 +305,20 @@ impl Session {
     ) {
         match role {
             Role::Callee => {
-                if let Some(caller) = self.server.client_by_id(call.caller_at.user) {
+                if let Some(uid) = &call.caller_remote {
+                    // The caller is on a linked server.
+                    if let (Some(tagstr), Some(remote)) =
+                        (client_tag_string(msg), self.server.remote_user_by_uid(uid))
+                    {
+                        let (nick, user, host) = self.identity();
+                        self.server.send_tagmsg_towards(
+                            &remote.server_sid,
+                            &format!("{nick}!{user}@{host}"),
+                            &remote.nick,
+                            &tagstr,
+                        );
+                    }
+                } else if let Some(caller) = self.server.client_by_id(call.caller_at.user) {
                     self.relay_call_frame(msg, &caller, Some(call.caller_at.conn));
                 }
             }
@@ -391,6 +404,7 @@ impl Session {
             caller_key: key.to_owned(),
             callee_key,
             caller_at: me,
+            caller_remote: None,
             callee_user: dest.map(|d| d.id),
             callee_at: None,
             established: false,
@@ -415,27 +429,48 @@ impl Session {
         }
     }
 
-    /// A signalling frame between two participants of a mesh channel call.
-    fn mesh_frame(&self, msg: &Message<'_>, target: &str, group: &crate::calls::GroupCall) {
+    /// A frame between two participants of a channel call: mesh signalling,
+    /// or (in any mode) an encrypted media key.
+    fn mesh_frame(
+        &self,
+        msg: &Message<'_>,
+        kind: &str,
+        target: &str,
+        group: &crate::calls::GroupCall,
+    ) {
         let me = self.call_binding();
-        let sender_ok = group.mode == GroupMode::Mesh
+        let sender_ok = (group.mode == GroupMode::Mesh || kind == "key")
             && group
                 .participant_by_user(self.entry.id)
                 .is_some_and(|p| p.at.conn == me.conn);
-        let peer = self
+        let folded = self.server.fold(target);
+        let local = self
             .server
-            .find_client(&self.server.fold(target))
+            .find_client(&folded)
             .and_then(|dest| group.participant_by_user(dest.id).map(|p| (dest, p.at)));
-        match (sender_ok, peer) {
-            (true, Some((dest, at))) => {
-                self.relay_call_frame(msg, &dest, Some(at.conn));
-            }
-            _ => self.call_fail(
-                "CALL_NOT_ALLOWED",
-                &[target, &group.id],
-                "Both sides must take part in that call",
-            ),
+        if let (true, Some((dest, at))) = (sender_ok, &local) {
+            self.relay_call_frame(msg, dest, Some(at.conn));
+            return;
         }
+        let remote = self
+            .server
+            .find_remote_user(&folded)
+            .filter(|u| group.participant_by_uid(&u.uid).is_some_and(|p| p.remote));
+        if let (true, Some(remote), Some(tagstr)) = (sender_ok, remote, client_tag_string(msg)) {
+            let (nick, user, host) = self.identity();
+            self.server.send_tagmsg_towards(
+                &remote.server_sid,
+                &format!("{nick}!{user}@{host}"),
+                &remote.nick,
+                &tagstr,
+            );
+            return;
+        }
+        self.call_fail(
+            "CALL_NOT_ALLOWED",
+            &[target, &group.id],
+            "Both sides must take part in that call",
+        );
     }
 
     // ------------------------------------------------------------- CALL --
@@ -524,6 +559,8 @@ impl Session {
             "startLevel": level_name(config.start_level),
             "moderateLevel": level_name(config.moderate_level),
             "privacy": self.server.calls.privacy(self.entry.id).as_str(),
+            "screenShare": config.screen_share,
+            "e2ee": config.e2ee.as_str(),
         });
         self.call_reply(&["INFO"], Some(&info.to_string()));
     }
@@ -623,6 +660,21 @@ impl Session {
             }
         };
         let config = self.server.calls.config();
+        // `CALL START #chan video e2ee [key=…]`: the participants encrypt
+        // their media end to end (the server policy may force either way).
+        let wants_e2ee = rest.iter().skip(2).any(|o| o.eq_ignore_ascii_case("e2ee"));
+        let e2ee = match config.e2ee {
+            crate::config::MediaE2ee::Off => false,
+            crate::config::MediaE2ee::Optional => wants_e2ee,
+            crate::config::MediaE2ee::Required => true,
+        };
+        let pubkey = match join_key(rest.get(2..).unwrap_or_default()) {
+            Ok(key) => key,
+            Err(()) => {
+                self.call_error("INVALID_PARAMS", &["START", name], "Malformed key");
+                return;
+            }
+        };
         if !config.group_calls {
             self.call_error(
                 "CALL_NOT_ALLOWED",
@@ -675,11 +727,14 @@ impl Session {
             return;
         }
         let display = channel.data.lock().name.clone();
-        let call = match self
-            .server
-            .calls
-            .start_group(&folded, &display, video, &self.entry.nick())
-        {
+        let call = match self.server.calls.start_group(
+            &folded,
+            &display,
+            video,
+            e2ee,
+            &self.entry.nick(),
+            &self.server.info.sid,
+        ) {
             Ok(call) => call,
             Err(Some(id)) => {
                 self.call_error(
@@ -707,7 +762,8 @@ impl Session {
             None,
         );
         crate::calls::to_channel_members(&self.server, &folded, &line);
-        self.join_group_call(&call.id, video);
+        crate::calls::publish_group(&self.server, &call);
+        self.join_group_call(&call.id, video, pubkey);
     }
 
     /// `CALL JOIN <call-id|#channel> [audio|video]` — join (or resume after
@@ -721,10 +777,17 @@ impl Session {
             Some("video") => true,
             _ => false,
         };
-        self.join_group_call(&call.id, video);
+        let pubkey = match join_key(rest.get(2..).unwrap_or_default()) {
+            Ok(key) => key,
+            Err(()) => {
+                self.call_error("INVALID_PARAMS", &["JOIN", &call.id], "Malformed key");
+                return;
+            }
+        };
+        self.join_group_call(&call.id, video, pubkey);
     }
 
-    fn join_group_call(&mut self, id: &str, video: bool) {
+    fn join_group_call(&mut self, id: &str, video: bool, pubkey: Option<String>) {
         let key = self.call_key();
         let me = self.call_binding();
         // One channel call at a time: joining another leaves the previous.
@@ -748,13 +811,23 @@ impl Session {
         let participant = Participant {
             key: key.clone(),
             at: me,
+            uid: self.server.local_uid(self.entry.id),
+            remote: false,
             nick: nick.clone(),
-            sid: format!("{nick}~{}", self.conn.id),
+            // Unique network-wide: the server's SID and the connection.
+            sid: format!(
+                "{nick}~{}{}",
+                self.server.info.sid.to_ascii_lowercase(),
+                self.conn.id
+            ),
             audio: true,
             video,
+            screen: false,
             muted: !may_speak,
             conn: "ok".to_owned(),
             lost_since: None,
+            pubkey,
+            joined_ms: state::now_millis(),
         };
         let joined = match self.server.calls.join_group(id, participant) {
             Ok(joined) => joined,
@@ -789,6 +862,7 @@ impl Session {
             "channel": call.display,
             "media": call.media(),
             "mode": call.mode.as_str(),
+            "e2ee": call.e2ee,
             "self": p.to_json(),
             "startedBy": call.started_by,
             "startedAt": call.started_ms,
@@ -823,6 +897,7 @@ impl Session {
         }
         self.call_reply(&["JOINED", id, &call.display], Some(&info.to_string()));
         crate::calls::announce_participant(&self.server, &call, p, "JOIN", "");
+        crate::calls::publish_participant(&self.server, id, p);
     }
 
     /// `CALL LEAVE <call-id|#channel>`.
@@ -858,6 +933,8 @@ impl Session {
         let key = self.call_key();
         let conn = self.conn.id;
         let mut refused_audio = false;
+        let mut refused_screen = false;
+        let screen_allowed = self.server.calls.config().screen_share;
         let mut bad = false;
         let updated = self
             .server
@@ -866,7 +943,7 @@ impl Session {
                 let p = g
                     .participants
                     .iter_mut()
-                    .find(|p| p.key == key && p.at.conn == conn)?;
+                    .find(|p| !p.remote && p.key == key && p.at.conn == conn)?;
                 let before = p.flags();
                 for pair in flags.split(',') {
                     match pair.split_once('=') {
@@ -879,6 +956,17 @@ impl Session {
                             }
                         }
                         Some(("video", v @ ("on" | "off"))) => p.video = v == "on",
+                        Some(("screen", v @ ("on" | "off"))) => {
+                            let on = v == "on";
+                            if on && !screen_allowed {
+                                refused_screen = true;
+                            } else {
+                                p.screen = on;
+                            }
+                        }
+                        Some(("key", v)) if crate::calls::valid_pubkey(v) => {
+                            p.pubkey = Some(v.to_owned());
+                        }
                         Some(("conn", v @ ("ok" | "poor" | "reconnecting"))) => {
                             p.conn = v.to_owned()
                         }
@@ -898,8 +986,16 @@ impl Session {
         if refused_audio {
             self.call_error("MUTED", &["STATE", id], "A moderator has muted you");
         }
+        if refused_screen {
+            self.call_error(
+                "CALL_NOT_ALLOWED",
+                &["STATE", id],
+                "Screen sharing is disabled on this server",
+            );
+        }
         if changed && let Some(call) = self.server.calls.group(id) {
             crate::calls::announce_participant(&self.server, &call, &updated, "UPDATE", "");
+            crate::calls::publish_participant(&self.server, id, &updated);
         }
     }
 
@@ -971,14 +1067,40 @@ impl Session {
             );
             return;
         }
-        let dest = self
-            .server
-            .find_client(&self.server.fold(nick))
-            .filter(|dest| {
+        let folded = self.server.fold(nick);
+        let dest = self.server.find_client(&folded).filter(|dest| {
+            self.server
+                .find_channel(&call.channel)
+                .is_some_and(|c| c.data.lock().has_member(dest.id))
+        });
+        if dest.is_none()
+            && let Some(remote) = self.server.find_remote_user(&folded).filter(|u| {
                 self.server
                     .find_channel(&call.channel)
-                    .is_some_and(|c| c.data.lock().has_member(dest.id))
-            });
+                    .is_some_and(|c| c.data.lock().remote_members.contains_key(&u.uid))
+            })
+        {
+            // Its server rings it (and applies its privacy settings).
+            if call.participant_by_uid(&remote.uid).is_some() {
+                self.call_error(
+                    "ALREADY_IN_CALL",
+                    &["INVITE", &call.id, nick],
+                    "They are already in the call",
+                );
+                return;
+            }
+            self.server.send_towards(
+                &remote.server_sid,
+                crate::s2s::LinkMessage::CallInvite {
+                    source: self.server.local_uid(self.entry.id),
+                    target: remote.uid.clone(),
+                    id: call.id.clone(),
+                }
+                .to_line(),
+            );
+            self.call_reply(&["INVITED", &call.id, &remote.nick], None);
+            return;
+        }
         let Some(dest) = dest else {
             self.call_error(
                 "USER_NOT_ON_CHANNEL",
@@ -1063,24 +1185,38 @@ impl Session {
         let Some(target) = self.moderated(sub, &call, level, rest.get(1)) else {
             return;
         };
-        if ban {
-            self.server
-                .calls
-                .with_group(&call.id, |g| g.banned.insert(target.key.clone()));
-        }
         let reason = rest.get(2).copied().unwrap_or("");
         let me = self.entry.nick();
-        crate::calls::to_binding(
-            &self.server,
-            target.at,
-            &crate::calls::call_line(&self.server, &["KICKED", &call.id, &me], Some(reason)),
-        );
-        crate::calls::remove_participant(
-            &self.server,
-            &call.id,
-            &target.key,
-            if ban { "banned" } else { "kicked" },
-        );
+        if target.remote {
+            // Its own server removes it; every server records a ban.
+            if ban {
+                self.server
+                    .calls
+                    .with_group(&call.id, |g| g.banned.insert(target.key.clone()));
+            }
+            crate::calls::publish_moderation(
+                &self.server,
+                &call.id,
+                &self.server.local_uid(self.entry.id),
+                sub,
+                &target.uid,
+                &target.key,
+                reason,
+            );
+        } else {
+            crate::calls::apply_kick(&self.server, &call, &target, ban, &me, reason);
+            if ban {
+                crate::calls::publish_moderation(
+                    &self.server,
+                    &call.id,
+                    &self.server.local_uid(self.entry.id),
+                    "BAN",
+                    "*",
+                    &target.key,
+                    reason,
+                );
+            }
+        }
         tracing::info!(event = "calls.moderated", call = %call.id, action = sub, "call participant removed");
     }
 
@@ -1102,19 +1238,27 @@ impl Session {
             self.need_more_params("CALL");
             return;
         };
-        let key = self
-            .server
-            .find_client(&self.server.fold(nick))
-            .map_or_else(
-                || format!("n:{}", self.server.fold(nick)),
-                |d| {
-                    let account = d.data.lock().account.clone();
-                    crate::calls::party_key(&self.server, account.as_deref(), &d.nick())
-                },
-            );
+        let folded = self.server.fold(nick);
+        let account = match self.server.find_client(&folded) {
+            Some(d) => d.data.lock().account.clone(),
+            None => self
+                .server
+                .find_remote_user(&folded)
+                .and_then(|u| u.account),
+        };
+        let key = crate::calls::party_key(&self.server, account.as_deref(), nick);
         self.server
             .calls
             .with_group(&call.id, |g| g.banned.remove(&key));
+        crate::calls::publish_moderation(
+            &self.server,
+            &call.id,
+            &self.server.local_uid(self.entry.id),
+            "UNBAN",
+            "*",
+            &key,
+            "",
+        );
         self.call_reply(&["UNBANNED", &call.id, nick], None);
     }
 
@@ -1129,56 +1273,18 @@ impl Session {
         let Some(target) = self.moderated(sub, &call, level, rest.get(1)) else {
             return;
         };
-        let updated = self
-            .server
-            .calls
-            .with_group(&call.id, |g| {
-                g.participants
-                    .iter_mut()
-                    .find(|p| p.key == target.key)
-                    .map(|p| {
-                        p.muted = mute;
-                        if mute {
-                            p.audio = false;
-                        }
-                        p.clone()
-                    })
-            })
-            .flatten();
-        let Some(updated) = updated else {
-            return;
-        };
-        let me = self.entry.nick();
-        crate::calls::to_binding(
-            &self.server,
-            updated.at,
-            &crate::calls::call_line(
+        if target.remote {
+            crate::calls::publish_moderation(
                 &self.server,
-                &[if mute { "MUTED" } else { "UNMUTED" }, &call.id, &me],
-                None,
-            ),
-        );
-        crate::calls::announce_participant(&self.server, &call, &updated, "UPDATE", "");
-        if call.mode == GroupMode::Sfu {
-            let mut sources = vec!["CAMERA"];
-            if !mute {
-                sources.push("MICROPHONE");
-            }
-            crate::calls::sfu_request(
-                &self.server,
-                "UpdateParticipant",
-                &call.room,
-                serde_json::json!({
-                    "room": call.room,
-                    "identity": updated.sid,
-                    "permission": {
-                        "canSubscribe": true,
-                        "canPublish": true,
-                        "canPublishData": false,
-                        "canPublishSources": sources,
-                    },
-                }),
+                &call.id,
+                &self.server.local_uid(self.entry.id),
+                sub,
+                &target.uid,
+                &target.key,
+                "",
             );
+        } else {
+            crate::calls::apply_mute(&self.server, &call, &target, mute, &self.entry.nick());
         }
         tracing::info!(event = "calls.moderated", call = %call.id, action = sub, "call participant audio changed");
     }
@@ -1196,7 +1302,7 @@ impl Session {
             );
             return;
         }
-        crate::calls::finish_group(&self.server, &call.id, "ended");
+        crate::calls::finish_group(&self.server, &call.id, "ended", true);
     }
 
     /// `KEYS <subcommand> …` — the E2EE key directory:
@@ -1415,5 +1521,14 @@ fn level_name(level: ChannelLevel) -> &'static str {
         ChannelLevel::Member => "member",
         ChannelLevel::Voice => "voice",
         ChannelLevel::Op => "op",
+    }
+}
+
+/// The `key=<public key>` option of `CALL START`/`JOIN`, if any.
+fn join_key(options: &[&str]) -> Result<Option<String>, ()> {
+    match options.iter().find_map(|o| o.strip_prefix("key=")) {
+        None => Ok(None),
+        Some(key) if crate::calls::valid_pubkey(key) => Ok(Some(key.to_owned())),
+        Some(_) => Err(()),
     }
 }
