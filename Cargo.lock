@@ -390,7 +390,7 @@ checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
 
 [[package]]
 name = "ferrix-protocol"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "memchr",
  "smallvec",
@@ -399,7 +399,7 @@ dependencies = [
 
 [[package]]
 name = "ferrixd"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "anyhow",
  "argon2",
@@ -831,9 +831,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.18"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkg-config"

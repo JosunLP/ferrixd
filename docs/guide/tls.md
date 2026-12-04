@@ -1,8 +1,17 @@
 # TLS Certificates
 
 TLS is ferrixd's primary transport — the `[tls]` section is required, and
-the server won't start without either a real certificate or an explicit
-opt-in to a development self-signed one.
+the server won't start without a real certificate, built-in ACME, or an
+explicit opt-in to a development self-signed one. One certificate serves
+every TLS listener: the IRC port, `wss://`, the S2S link listener, the
+`[web]` port and (with `tls = true`) the admin dashboard.
+
+| Option | Use it for |
+| --- | --- |
+| [A: certificate files](#option-a-real-certificates-production) | production with certbot or any other ACME client |
+| [B: built-in ACME](#option-b-built-in-acme-automatic-certificates) | production without an external ACME client |
+| [C: self-signed](#option-c-self-signed-development) | development (`ferrixd run --dev`) |
+| [D: pinned self-signed](#option-d-pinned-self-signed-small-private-networks) | private networks and S2S links |
 
 ## Option A: real certificates (production)
 
@@ -40,16 +49,15 @@ Two operational notes:
    installs a renewed pair on its own; set it to `0` to turn the watch off.
    A pair that fails to load (say, the key was replaced but not yet the
    certificate) is reported once and ignored until the files change again —
-   the current certificate stays armed. `REHASH` reloads the certificate and
-   key for every TLS listener (client, `wss://`, and the S2S link
-   listener) and rebuilds the TLS client configuration used for **all**
-   outbound links, without dropping the process or any live connection: only
-   handshakes started after the reload use the new material. Point your
-   certbot deploy hook at a `REHASH` (e.g. send the operator command, or
-   trigger it however you drive the server) instead of a full restart. If
-   the new PEM is unreadable or malformed the reload fails and the
-   **previous** certificate stays armed, so a botched renewal never leaves
-   the listener without a certificate. An established outbound link keeps the
+   the current certificate stays armed. To apply a renewal at once, run
+   `ferrixd ctl reload-certs` (or `REHASH`) from your deploy hook. Either
+   way the certificate and key are reloaded for every TLS listener (client,
+   `wss://`, `[web]`, `[admin]` and the S2S link listener) and the TLS
+   client configuration used for **all** outbound links is rebuilt, without
+   dropping the process or any live connection: only handshakes started
+   after the reload use the new material. If the new PEM is unreadable or
+   malformed the reload fails and the **previous** certificate stays armed,
+   so a botched renewal never leaves the listener without a certificate. An established outbound link keeps the
    certificate it handshook with until it reconnects; the next (re)connect —
    whether the auto-dial reconnect loop after a drop, an operator `CONNECT`,
    or a `SQUIT` + `CONNECT` — presents the reloaded certificate automatically.
@@ -63,7 +71,7 @@ ferrixd check
 `check` builds the actual TLS configuration, so an unreadable key, a
 mismatched pair, or a malformed PEM fails here with a precise error.
 
-## Option D: built-in ACME (automatic certificates)
+## Option B: built-in ACME (automatic certificates)
 
 ferrixd can obtain and renew its own certificate from Let's Encrypt (or any
 RFC 8555 CA) — no certbot, no deploy hook:
@@ -107,7 +115,7 @@ Watch the expiry in Prometheus: `ferrixd_tls_cert_not_after_seconds`
 ferrixd_tls_cert_not_after_seconds - time() < 14 * 86400
 ```
 
-## Option B: self-signed (development)
+## Option C: self-signed (development)
 
 ```toml
 [tls]
@@ -122,7 +130,7 @@ comment says the same thing.
 
 If `cert`/`key` are set, `self_signed_dev` is ignored.
 
-## Option C: pinned self-signed (small private networks)
+## Option D: pinned self-signed (small private networks)
 
 Between "real CA" and "ephemeral throwaway" there is a third, perfectly
 sound setup for private networks: a **stable** self-signed certificate that
@@ -181,9 +189,16 @@ gateway process:
 
 ```toml
 [server]
-wss_bind = "0.0.0.0:8443"  # secure: terminates TLS with the [tls] cert below
-ws_bind  = "127.0.0.1:8080" # plaintext: loopback-only unless allow_plain_nonlocal
+wss_bind = "0.0.0.0:7443"  # secure: terminates TLS with the [tls] cert below
+ws_bind  = "127.0.0.1:7080" # plaintext: loopback-only unless allow_plain_nonlocal
 ```
+
+::: tip Serving the web client too?
+The [`[web]`](/guide/web-client) listener also accepts IRC over WebSocket
+(at `/irc`, with `irc = true`, the default), next to the web client and
+uploads, on one HTTPS port. If you run `[web]`, you usually don't need
+`wss_bind` at all. Don't put both on the same port.
+:::
 
 `wss_bind` uses the same certificate as `tls_bind` (and picks up a
 `REHASH`-triggered certificate swap the same way). Each IRC line is one

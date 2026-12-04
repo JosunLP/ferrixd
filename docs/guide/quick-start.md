@@ -101,6 +101,44 @@ With a client that speaks IRCv3 (most do), try:
 The server replays recent channel history in a `batch`, each message carrying
 the same `msgid` it had when delivered live.
 
+## 6. Try the web client (optional)
+
+ferrixd serves its own browser client. `--dev` does not enable it, so stop
+the dev server from step 2 first (`Ctrl-C` — the new one needs the same
+port 6697) and use a
+three-section config instead. Fetch the client bundle first:
+
+```sh
+mkdir -p web
+curl -fsSL https://github.com/josunlp/ferrixd/releases/latest/download/ferrixd-web.tar.gz \
+  | tar -xz -C web
+# …or from a source checkout: (cd web && npm ci && npm run build), root = "web/dist"
+```
+
+```toml
+# web-dev.toml
+[server]
+name = "localhost"
+tls_bind = "127.0.0.1:6697"
+
+[tls]
+self_signed_dev = true
+
+[web]
+bind = "127.0.0.1:8443"
+client = true
+root = "web"
+```
+
+```sh
+ferrixd -c web-dev.toml
+```
+
+Open `https://localhost:8443/`, accept the self-signed certificate warning,
+and join as a guest. Reconnect your terminal clients from step 4 (same
+port, 6697) to chat with the browser. For a real deployment, see
+[Web Client & Admin](/guide/web-client).
+
 ## Next steps
 
 - [Installation](/guide/installation) — put a release binary on a real host.
@@ -109,3 +147,7 @@ the same `msgid` it had when delivered live.
 - [TLS Certificates](/guide/tls) — real certs, or `gen-cert` for pinned
   self-signed setups.
 - [Accounts & SASL](/guide/accounts) — give users durable identities.
+- [Web Client & Admin](/guide/web-client) — serve the browser client and
+  the admin dashboard.
+- [Production Deployment](/guide/deployment) — systemd or Docker, backups,
+  rolling restarts.

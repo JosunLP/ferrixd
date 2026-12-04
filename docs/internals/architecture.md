@@ -31,10 +31,14 @@ ferrixd/
 ├── crates/
 │   ├── ferrix-protocol/   # zero-copy IRC/IRCv3 message model, parser, encoder
 │   └── ferrixd/           # the daemon
+├── web/                   # web client + admin dashboard (TypeScript, bQuery, Vite)
+├── examples/plugins/      # example plugins (LLM assistant)
+├── ci/                    # irctest controller + baseline, IRCv3 draft-spec pins
+├── docs/                  # this documentation (VitePress)
 ├── fuzz/                  # cargo-fuzz harness for the parser (nightly)
 ├── loadtest/              # connection-density load generator (excluded crate)
 ├── scripts/               # install/update/uninstall (sh + PowerShell)
-└── .github/workflows/     # CI + release build matrix
+└── .github/workflows/     # CI, docs, spec-watch + release build matrix
 ```
 
 ### `ferrix-protocol`: the parser in a padded cell
@@ -48,8 +52,10 @@ crate**, where it can be fuzzed and audited in isolation:
 - **Total** — malformed frames return `Result::Err`, never panic. The
   fuzz harness (`cargo +nightly fuzz run parse_message`) enforces this
   continuously.
-- **Budgeted** — tags (8,191 B) and body (512 B) have separate length
-  budgets, per IRCv3.
+- **Budgeted** — tags and body (512 B) have separate length budgets, per
+  IRCv3: the parser's own ceiling for tags is the 8,191-byte IRCv3 total,
+  and the daemon holds client input to the 4,094-byte client limit
+  (`[limits] max_tag_bytes`).
 
 ### `ferrixd`: the daemon
 
@@ -57,14 +63,16 @@ Module map (all under `crates/ferrixd/src/`):
 
 | Area          | Modules                                                                                                         |
 | ------------- | --------------------------------------------------------------------------------------------------------------- |
-| Boot & I/O    | `cli`, `config`, `tls`, `codec`, `listener`, `connection`                                                       |
-| Core model    | `state` (registries), `session` (per-connection), `command` (dispatch + handlers), `casemap`, `wire`, `numeric` |
+| Boot & I/O    | `cli`, `config`, `tls` (+ `acme`), `codec`, `listener`, `connection`, `websocket`                               |
+| Core model    | `state` (registries), `session` (per-connection), `command` (dispatch + handlers, with `command/` submodules for accounts, calls, RFC 2812 and search), `casemap`, `wire`, `numeric` |
 | IRCv3         | `cap`, `deliver` (per-recipient tagging), `batch`/multiline handling                                            |
-| Identity      | `account` (Argon2), `sasl`, `scram`, `cloak`, `mask` (glob matching)                                            |
-| Durability    | `history`, `persist` (SQLite write-behind), `chanreg`                                                           |
-| Federation    | `s2s` (protocol), `link` (transport)                                                                            |
-| Extensibility | `plugin` (WASM host)                                                                                            |
-| Ops           | `metrics`                                                                                                       |
+| Identity      | `account` (Argon2), `sasl`, `scram`, `verify` + `mail` (e-mail verification, SMTP), `nickhold`, `cloak`, `mask` (glob matching) |
+| Durability    | `history`, `persist` (SQLite write-behind), `search` (FTS5), `chanreg`                                          |
+| Web           | `httpd` (the HTTP(S) server), `web` (client, `/irc`, `/config.json`), `filehost` (uploads, local/S3), `admin` (dashboard API) |
+| Real-time     | `calls` (call signalling, TURN credentials), `e2ee` (key directory)                                              |
+| Federation    | `s2s` (protocol), `link` (transport), `ts6` (TS6 bridge), `service` (RFC 2812 services)                          |
+| Extensibility | `plugin` (WASM host), `pluginpkg` (manifests), `bot` (bot pseudo-clients), `netclient` (shared outbound TLS for SMTP, ACME, S3 and plugin HTTP) |
+| Ops           | `metrics`, `control` (`ferrixd ctl` socket), `overrides` (runtime switches), `logctl`, `dnsbl`                   |
 
 ## Concurrency model
 

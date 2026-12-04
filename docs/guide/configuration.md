@@ -36,11 +36,19 @@ key  = "/etc/ferrixd/privkey.pem"
 ```
 
 That's everything a working TLS-only server needs. Everything else on this
-page is opt-in.
+page is opt-in — and every feature added since 1.0 (the web client,
+uploads, calls, multiclient, …) is **off** until you configure it.
+
+::: tip Where to start
+Most servers need only four more sections: `[persistence]` (history and
+registrations survive restarts), `[[operators]]` (someone can moderate),
+`[control]` (backups and graceful restarts) and `[metrics]`. Add `[web]`
+when you want a browser client.
+:::
 
 ## Section by section
 
-### `[server]` — identity and listeners
+### `[server]` — identity and listeners {#server-identity-and-listeners}
 
 ```toml
 [server]
@@ -67,6 +75,19 @@ tls_bind = "0.0.0.0:6697"
 icon = "https://examplenet.org/icon.svg"
 ```
 
+- `description` is the free-text line shown in `LINKS` and `WHOIS` (default:
+  the network name).
+- `chantypes` (default `"#&"`) chooses the channel prefixes users may
+  create: `#` network-wide, `&` local to this server, `+` modeless. See
+  [Channels](/guide/channels#local-and-modeless-channels).
+- `password` sets a connection password (`PASS`) for private servers.
+- `sts` advertises an IRCv3 strict-transport-security policy, so capable
+  clients upgrade to TLS and stay there:
+
+```toml
+sts = { port = 6697, duration = 2592000, preload = false }
+```
+
 **Plaintext**, if you really need it, is loopback-only by design:
 
 ```toml
@@ -78,8 +99,8 @@ plain_bind = "127.0.0.1:6667"
 **WebSockets** let browser clients connect natively (no gateway):
 
 ```toml
-wss_bind = "0.0.0.0:443"        # secure; terminates TLS with the [tls] cert
-ws_bind  = "127.0.0.1:8080"     # plaintext; loopback-only (same rule as plain_bind)
+wss_bind = "0.0.0.0:7443"       # secure; terminates TLS with the [tls] cert
+ws_bind  = "127.0.0.1:7080"     # plaintext; loopback-only (same rule as plain_bind)
 ```
 
 `wss_bind` is the browser-facing form and reuses the `[tls]` certificate (and
@@ -103,7 +124,7 @@ sid = "42F"                     # unique server id across the network
 link_bind = "0.0.0.0:6666"      # inbound S2S listener (omit for connect-only)
 ```
 
-### `[tls]` — certificates
+### `[tls]` — certificates {#tls-certificates}
 
 ```toml
 [tls]
@@ -114,11 +135,24 @@ key  = "/etc/ferrixd/privkey.pem"
 # dev_hostnames = ["localhost", "irc.example.test"]
 ```
 
-`cert`/`key` must be set together. If neither is set, `self_signed_dev`
-must be `true`. Full details, Let's Encrypt notes, and the built-in
-`gen-cert` helper: [TLS Certificates](/guide/tls).
+`cert`/`key` must be set together. If neither is set, either `[tls.acme]`
+must be configured or `self_signed_dev` must be `true`. The files are
+watched and reloaded automatically when they change (`reload_interval_secs`,
+default 60). To let ferrixd obtain and renew its own certificate instead:
 
-### `[limits]` — budgets and DoS controls
+```toml
+[tls.acme]
+domains = ["irc.example.org"]
+contact = ["mailto:admin@example.org"]
+dir = "/var/lib/ferrixd/acme"
+http_bind = "0.0.0.0:80"        # must be reachable as port 80 of every domain
+accept_terms = true
+```
+
+Full details, Let's Encrypt notes, ACME and the built-in `gen-cert` helper:
+[TLS Certificates](/guide/tls).
+
+### `[limits]` — budgets and DoS controls {#limits-budgets-and-dos-controls}
 
 Every limit has a sensible default; the section is optional. The interesting
 knobs:
@@ -144,7 +178,7 @@ default to the IRCv3 values — leave them alone unless you know why you're
 changing them. The full table with all defaults:
 [Limits & Defaults](/reference/limits).
 
-### `[[accounts]]` — seed accounts for SASL
+### `[[accounts]]` — seed accounts for SASL {#accounts-seed-accounts-for-sasl}
 
 ```toml
 [[accounts]]
@@ -158,7 +192,7 @@ belongs in development only. Users can also self-register at runtime with
 `REGISTER`, and those accounts persist if `[persistence]` is enabled. All of
 this: [Accounts & SASL](/guide/accounts).
 
-### `[[operators]]` — IRC operators
+### `[[operators]]` — IRC operators {#operators-irc-operators}
 
 ```toml
 [[operators]]
@@ -167,9 +201,12 @@ password_hash = "$argon2id$…"
 ```
 
 Grants access to `OPER`, and through it `KILL`, K/D/G-lines, `WALLOPS`,
-`CHGHOST`, and `REHASH`. See [Operators & Moderation](/guide/operators).
+`CHGHOST`, `REHASH`, `CONNECT`/`SQUIT` and `DIE`/`RESTART`. The same
+credential logs in to the [admin dashboard](/guide/web-client#admin-dashboard).
+Restrict a block with `hosts = ["*!*@203.0.113.7"]`. See
+[Operators & Moderation](/guide/operators).
 
-### `[[bans]]` — startup K-lines
+### `[[bans]]` — startup K-lines {#bans-startup-k-lines}
 
 ```toml
 [[bans]]
@@ -179,7 +216,7 @@ reason = "Banned network"
 
 Matched at registration; reloadable with `REHASH`.
 
-### `[[webirc]]` — trusted WEBIRC gateways
+### `[[webirc]]` — trusted WEBIRC gateways {#webirc-trusted-webirc-gateways}
 
 Let a web/IRC gateway present a client's real host and IP (so users behind it
 are seen and moderated by their own address, not the gateway's):
@@ -195,7 +232,7 @@ A `WEBIRC` is honoured only as the connection's first command, from an
 allow-listed source, with a matching secret (compared in constant time); the
 spoofed IP is then re-checked against D-lines. Reloadable with `REHASH`.
 
-### `[persistence]` — SQLite durability
+### `[persistence]` — SQLite durability {#persistence-sqlite-durability}
 
 ```toml
 [persistence]
@@ -203,12 +240,13 @@ path = "/var/lib/ferrixd/ferrixd.db"
 load_limit = 5000               # recent messages loaded into RAM at startup
 ```
 
-One file, three jobs: chathistory rows, registered channels, and
-self-registered accounts all live here and survive restarts — including
-`msgid` continuity. Omit the section for in-memory-only operation.
-Details: [Message History](/guide/history).
+One file for everything durable: chathistory rows (with a full-text search
+index), registered channels, self-registered accounts and the E2EE key
+directory all live here and survive restarts — including `msgid`
+continuity. Omit the section for in-memory-only operation. Details:
+[Message History](/guide/history).
 
-### `[metrics]` — Prometheus endpoint
+### `[metrics]` — Prometheus endpoint {#metrics-prometheus-endpoint}
 
 ```toml
 [metrics]
@@ -218,7 +256,7 @@ bind = "127.0.0.1:9090"         # scrape http://127.0.0.1:9090/metrics
 Bind it to loopback (or a private interface) — there is no auth on the
 endpoint. Metric catalogue: [Metrics](/reference/metrics).
 
-### `[plugins]` — WASM plugin host
+### `[plugins]` — WASM plugin host {#plugins-wasm-plugin-host}
 
 ```toml
 [plugins]
@@ -226,9 +264,11 @@ dir = "/etc/ferrixd/plugins"    # every *.wasm in here is loaded at startup
 fuel = 5000000                  # per-call instruction budget
 ```
 
-See [WASM Plugins](/guide/plugins).
+Capabilities a plugin may use (`[plugins.grants]`), its settings
+(`[plugins.config.<name>]`), allowed HTTP hosts and bot identities are
+configured per plugin. See [WASM Plugins](/guide/plugins).
 
-### `[[links]]` — S2S peers
+### `[[links]]` — S2S peers {#links-s2s-peers}
 
 ```toml
 [[links]]
@@ -240,14 +280,167 @@ password = "shared-link-secret"
 
 See [Federation](/guide/federation) for the full linking walkthrough.
 
+## Platform features
+
+Everything in this section is optional. All of it is off until configured,
+with one exception: account self-registration (`REGISTER`) is **open** by
+default, without verification — see
+[`[account_registration]`](#account-registration-who-may-register) to
+require e-mail verification, or close it with
+`ferrixd ctl set registration off`.
+
+### `[control]` — `ferrixd ctl` {#control-ferrixd-ctl}
+
+```toml
+[control]
+socket = "/run/ferrixd/ctl.sock"    # mode 0600 — whoever can open it is admin
+# bind = "127.0.0.1:6699"           # Windows/containers: loopback TCP…
+# token_env = "FERRIXD_CTL_TOKEN"   # …with a token from this env variable
+```
+
+Lets you administer the running server from its shell: `ferrixd ctl status`,
+`rehash`, `kill`, `bans add …`, an online `backup`, a graceful `drain` for
+restarts, and runtime switches. See the
+[CLI reference](/reference/cli#ferrixd-ctl).
+
+### `[web]` and `[admin]` — browser client and dashboard {#web-and-admin-browser-client-and-dashboard}
+
+```toml
+[web]
+bind = "0.0.0.0:8443"               # HTTPS with the [tls] certificate
+client = true                       # serve the web client from `root`
+root = "/usr/share/ferrixd/web"     # the extracted ferrixd-web.tar.gz
+# irc = true                        # IRC over WebSocket at /irc (default)
+# public_url = "https://chat.example.org"  # behind a reverse proxy
+
+[admin]
+bind = "127.0.0.1:8080"             # loopback unless tls = true
+overrides = "/var/lib/ferrixd/overrides.json"
+```
+
+One port serves the web client, IRC over WebSocket and file uploads; the
+dashboard stays on loopback. See [Web Client & Admin](/guide/web-client).
+
+### `[filehost]` — uploads {#filehost-uploads}
+
+```toml
+[filehost]
+enabled = true                      # needs [web]
+quota_bytes = 524288000             # 500 MiB per account
+retention_days = 30
+
+[filehost.storage]
+kind = "local"                      # or "s3"
+path = "/var/lib/ferrixd/uploads"
+```
+
+Authenticated users can share files and voice messages
+(`soju.im/FILEHOST`). See [File Uploads](/guide/uploads).
+
+### `[account_registration]` — who may register {#account-registration-who-may-register}
+
+```toml
+[account_registration]
+verification = "smtp"               # none | smtp | command
+max_per_ip_per_hour = 5
+
+[account_registration.smtp]
+host = "smtp.example.org"
+password_env = "FERRIXD_SMTP_PASSWORD"
+username = "irc@example.org"
+from = "irc@example.org"
+```
+
+`REGISTER` is open by default; with verification, a new account must be
+confirmed with an e-mailed code. Registration can be closed at runtime
+(`ferrixd ctl set registration off`). See
+[Accounts → Self-registration](/guide/accounts#self-registration-register).
+
+### `[multiclient]` and `[nicks]` — identity comfort {#multiclient-and-nicks-identity-comfort}
+
+```toml
+[multiclient]
+enabled = true                      # several devices share one user
+always_on = true                    # stay present (away) like a bouncer
+rejoin = true
+
+[nicks]
+reserve_account_nicks = true        # an account's name is its owner's nick
+delay_secs = 60                     # RFC 2811 nick delay after netsplits
+```
+
+See [Accounts → multiclient](/guide/accounts#several-devices-one-user-multiclient)
+and [nick protection](/guide/accounts#nick-protection).
+
+### `[calls]` and `[e2ee]` — real-time extras {#calls-and-e2ee-real-time-extras}
+
+```toml
+[calls]
+enabled = true
+stun_urls = ["stun:turn.example.org:3478"]
+turn_urls = ["turn:turn.example.org:3478"]
+turn_secret_env = "FERRIXD_TURN_SECRET"   # coturn static-auth-secret
+
+[e2ee]
+enabled = true                      # experimental key directory
+```
+
+See [Calls & E2EE](/guide/calls-e2ee).
+
+### `[dnsbl]` — DNS blocklists {#dnsbl-dns-blocklists}
+
+```toml
+[[dnsbl.lists]]
+zone = "dnsbl.dronebl.org"
+action = "reject"                   # reject | mark | ban
+```
+
+See [Operators → DNS blocklists](/guide/operators#dns-blocklists).
+
+### `[logging]` — log format {#logging-log-format}
+
+```toml
+[logging]
+format = "json"                     # full | compact | pretty | json
+filter = "info"
+```
+
+See [Observability](/guide/observability#logging-tracing).
+
+### `[[services]]` — RFC 2812 services {#services-rfc-2812-services}
+
+```toml
+[[services]]
+name = "stats"
+password = "long-random-secret"
+hosts = ["127.0.0.1"]
+```
+
+Lets an external helper register with `SERVICE` instead of as a user. See
+[IRC Commands → Services](/reference/commands#services).
+
+## Secrets in the environment
+
+Fields that hold third-party secrets name an **environment variable**
+instead of containing the value: `password_env` (SMTP), `turn_secret_env`
+(TURN), `access_key_env`/`secret_key_env` (S3), `token_env` (control TCP)
+and `"$env:NAME"` values in `[plugins.config]`. Set them in the service
+unit (`Environment=`/`EnvironmentFile=`) or the container environment, and
+the config file itself can be world-readable. Link passwords, WEBIRC and
+service passwords and `cloak_key` still live in the file — keep it
+`0640 root:ferrixd`.
+
 ## Reloading without restarting
 
-`REHASH` (oper-only) re-reads the config file and applies the reloadable
-subset — **accounts, operators, bans, the MOTD, WEBIRC gateways, the
-connection password, and the TLS certificate/key** — without dropping a
-single connection. Listener bind addresses and limits still require a
-restart. See [what `REHASH` reloads](/reference/config#what-rehash-reloads)
-and [Operators & Moderation](/guide/operators#rehash).
+`REHASH` (oper-only, or `ferrixd ctl rehash`) re-reads the config file and
+applies the reloadable subset — accounts, operators, bans, the MOTD, WEBIRC
+gateways, services, the connection password, registration, nick, DNSBL,
+multiclient, call, E2EE and upload-limit settings, plugin grants, link
+definitions and the TLS certificate/key — without dropping a single
+connection. Listener bind addresses, `[limits]`, `[persistence]`, `[web]`,
+`[admin]`, `[control]` and the plugins themselves still require a restart.
+See [what `REHASH` reloads](/reference/config#what-rehash-reloads) and
+[Operators & Moderation](/guide/operators#rehash).
 
 ## Validating in CI
 

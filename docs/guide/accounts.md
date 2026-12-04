@@ -5,13 +5,19 @@ gives a user a stable identity: it shows up in `account-tag` and
 `extended-join`, drives account extbans (`~a:`), grants an unforgeable
 cloak, and is what channel registration hangs off.
 
-There are two ways accounts come to exist:
+There are three ways accounts come to exist:
 
 1. **Seeded from the config** — `[[accounts]]` tables, the operator-managed
    way.
 2. **Self-registered at runtime** — the `REGISTER` command
-   (`draft/account-registration`), persisted to SQLite when
-   `[persistence]` is enabled.
+   (`draft/account-registration`, also offered by the
+   [web client](/guide/web-client)'s sign-up form), persisted to SQLite
+   when `[persistence]` is enabled.
+3. **Created by an administrator at runtime** —
+   `ferrixd ctl account create <name> <password> [email]` or the
+   [admin dashboard](/guide/web-client#admin-dashboard). These are
+   self-managed accounts like registered ones: their owners can change
+   them with `ACCOUNT`.
 
 ## Seeding accounts in the config
 
@@ -30,10 +36,12 @@ password = "change-me"
 ```
 
 Generate hashes with the built-in helper (prompts without echo; `--confirm`
-prompts twice):
+prompts twice). Use `--toml` for an account: it prints `password_hash` **and**
+the `scram` line that SASL SCRAM-SHA-256 needs (see
+[below](#scram-sha-256)):
 
 ```sh
-ferrixd hash-password
+ferrixd hash-password --toml
 ```
 
 Config accounts are reloadable at runtime with

@@ -4,8 +4,10 @@ Everything you need to hack on ferrixd.
 
 ## Toolchain
 
-The workspace pins its Rust version in `rust-toolchain.toml`; with
-`rustup`, the right compiler is selected automatically:
+`rust-toolchain.toml` selects the current **stable** toolchain (with
+`rustfmt` and `clippy`); with `rustup`, it is installed automatically. The
+minimum supported Rust version is **1.95** (`rust-version` in
+`Cargo.toml`), and CI builds on exactly that toolchain too:
 
 ```sh
 git clone https://github.com/josunlp/ferrixd
@@ -25,13 +27,25 @@ cargo run -p ferrixd -- run --dev
 
 ## The quality gates
 
-Exactly what CI runs — all four must pass:
+The Rust gates CI runs — all must pass:
 
 ```sh
 cargo test                                # unit + integration tests
 cargo clippy --all-targets -- -D warnings # lints are errors
 cargo fmt --check                         # formatting
 cargo deny check                          # license/advisory/dependency audit
+```
+
+CI additionally checks the MSRV (`cargo check` on Rust 1.95), builds and
+tests the web client, builds the example plugin for `wasm32` and inspects it
+with `ferrixd plugin inspect`, and runs the irctest conformance suite. The
+web client's gates, from `web/` (Node 24):
+
+```sh
+npm ci
+npm run typecheck   # tsc --noEmit
+npm test            # vitest: protocol, SCRAM, chat model, accessibility
+npm run build       # → web/dist
 ```
 
 Two lint policies deserve a call-out, because they're unusual and
@@ -49,9 +63,10 @@ non-negotiable:
 - **Conformance**: capabilities are implemented against the IRCv3 spec
   text, and CI runs the [irctest](https://github.com/progval/irctest)
   suite (`not implementation-specific and not deprecated`) against a
-  release build with ferrixd's controller (`ci/irctest/ferrixd.py`). New
-  failures beyond `ci/irctest/expected-failures.txt` fail the job; see
-  `ci/irctest/README.md` to run it locally.
+  release build with ferrixd's controller (`ci/irctest/ferrixd.py`). The
+  expected-failures baseline (`ci/irctest/expected-failures.txt`) is empty,
+  so any failure fails the job; see `ci/irctest/README.md` to run it
+  locally (install `faketime` so the time-dependent tests run quickly).
 - **Spec drift**: `ci/ircv3-drafts.toml` pins every implemented draft spec;
   the weekly `spec-watch` workflow reports upstream changes and likely
   ratifications ([policy](/reference/capabilities#draft-specifications-and-ratification)).
@@ -88,17 +103,20 @@ connection), scaling linearly with connection count.
 | ------------------------- | ---------------------------------------------------------------------------------------- |
 | `crates/ferrix-protocol/` | wire model, parser, encoder — dependency-light, fuzz-facing                              |
 | `crates/ferrixd/src/`     | the daemon (module map in [Architecture](/internals/architecture))                       |
+| `web/`                    | web client + admin dashboard (TypeScript, bQuery, Vite); `npm run dev` proxies to a local ferrixd |
+| `examples/plugins/`       | example plugins built for `wasm32` in CI (the LLM assistant)                             |
+| `ci/`                     | irctest controller + baseline, `ircv3-drafts.toml` draft-spec pins                       |
 | `fuzz/`                   | cargo-fuzz targets                                                                       |
 | `loadtest/`               | density load generator (own crate, excluded)                                             |
 | `scripts/`                | installer scripts (POSIX sh — must stay dash/BusyBox/Termux-compatible — and PowerShell) |
 | `docs/`                   | this documentation (VitePress)                                                           |
-| `.github/workflows/`      | `ci.yml` (gates above) and `release.yml` (7-target build matrix)                         |
+| `.github/workflows/`      | `ci.yml` (gates above), `docs.yml` (this site), `spec-watch.yml` (weekly draft check) and `release.yml` (13-target build matrix, web bundle, container image) |
 
 ## Working on the docs
 
 ```sh
 cd docs
-npm install
+npm ci
 npm run dev      # live-reload dev server
 npm run build    # what CI/Pages runs; also checks internal links
 ```
@@ -112,9 +130,12 @@ npm run build    # what CI/Pages runs; also checks internal links
    must equal the crate version — the workflow refuses mismatches. Publishing
    the Release is what triggers the build; a bare tag push does not.
 3. `release.yml` builds all 13 targets (musl statics + BSD/Android via `cross`,
-   native macOS/Windows), generates SHA-256 checksums, attaches them to the
-   release, and pushes a multi-arch container image to ghcr.io. A
-   `workflow_dispatch` run is a dry run: builds everything, publishes nothing.
+   native macOS/Windows) and the web bundle (`ferrixd-web.tar.gz`),
+   generates SHA-256 checksums, attaches them to the release, and pushes a
+   multi-arch container image to ghcr.io. A `workflow_dispatch` run is a dry
+   run: builds everything, publishes nothing.
+
+The full checklist lives in [Releasing](/internals/releasing).
 
 ## Conventions
 

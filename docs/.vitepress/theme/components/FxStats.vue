@@ -28,7 +28,7 @@ const STATS: Stat[] = [
     detail: 'resident, at full load',
   },
   {
-    value: 29,
+    value: 32,
     format: (n) => `${Math.round(n)}`,
     label: 'IRCv3 capabilities',
     detail: 'negotiable via CAP',

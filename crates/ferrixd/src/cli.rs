@@ -665,10 +665,9 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
             .with_context(|| format!("binding link listener on {link_addr}"))?;
         let link_server = params.server.clone();
         let link_tls = shared_tls.clone();
-        let links = config.links.clone();
         tokio::spawn(async move {
             if let Err(err) =
-                crate::link::run_link_listener(link_listener, link_tls, link_server, links).await
+                crate::link::run_link_listener(link_listener, link_tls, link_server).await
             {
                 error!(%err, "S2S link listener exited with error");
             }

@@ -1,8 +1,11 @@
 # IRCv3 Capabilities
 
-ferrixd advertises **29 capabilities** in `CAP LS 302`, plus `sts` when a
-policy is configured, and `soju.im/search`, `ferrix.chat/calls` and
-`ferrix.chat/e2ee` when those features are enabled. They are implemented
+ferrixd implements **32 negotiable capabilities**. 29 of them are always
+advertised in `CAP LS 302`; the other three — `soju.im/search`,
+`ferrix.chat/calls` and `ferrix.chat/e2ee` — only when their feature is
+enabled (search is on by default whenever `[persistence]` is configured).
+`sts` is advertised as well when a policy is configured, but it is not
+negotiable and not counted. They are implemented
 against the [IRCv3 specifications](https://ircv3.net/ircv3.html). Negotiation
 notes:
 

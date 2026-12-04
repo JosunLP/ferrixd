@@ -119,6 +119,13 @@ next reconnect attempt, and stop for links removed from the config;
 `REHASH` does not start a loop for a newly added link — use `CONNECT` to
 dial it.
 
+The inbound link listener (`link_bind`) looks each connecting peer up in
+the **current** `[[links]]` definitions, so `REHASH` governs who may link
+in, too: a peer added to the file and `REHASH`ed can connect in straight
+away, and one removed — or whose fingerprint or password changed — is
+matched against the new settings on its next attempt. A `REHASH` does not
+drop links that are already up; `SQUIT` a removed peer to disconnect it.
+
 ## What happens at link-up
 
 On a successful handshake, each side bursts its state to the other:

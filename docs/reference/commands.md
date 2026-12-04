@@ -113,7 +113,7 @@ All require the oper flag; without it: `481 ERR_NOPRIVILEGES`. Guide:
 | `CHGHOST <nick> <user> <host>` | change a user's displayed user@host (`chghost` cap broadcast; propagated over S2S) |
 | `WALLOPS :<text>` | broadcast to all `+w` users, network-wide |
 | `GLOBOPS :<text>` (`OPERWALL`) | the same broadcast, marked `[GLOBOPS]` |
-| `REHASH` | hot-reload accounts, operators, bans, MOTD, connection password, WEBIRC, link definitions, and TLS certificate/key — no restart, no dropped connections (382) |
+| `REHASH` | hot-reload the reloadable configuration (accounts, operators, bans, MOTD, connection password, WEBIRC, services, link definitions, registration, nicks, DNSBL, multiclient, calls, E2EE, upload limits, plugin grants) and the TLS certificate/key — no restart, no dropped connections (382). Full list: [What `REHASH` reloads](/reference/config#what-rehash-reloads) |
 | `CONNECT <name>` | bring up a configured S2S link at runtime (one attempt); `402 ERR_NOSUCHSERVER` if the name is not a configured `[[links]]` peer |
 | `SQUIT <server> [:reason]` | disconnect a directly-linked peer (by name or SID); the peer and the subtree behind it split off; `402` if not directly linked |
 | `DIE` | graceful shutdown of this server (announced via WALLOPS) |

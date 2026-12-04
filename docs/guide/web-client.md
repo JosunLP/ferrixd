@@ -8,7 +8,15 @@ provides IRC, the browser client, file uploads and administration.
 ## Serving the web client
 
 Download `ferrixd-web.tar.gz` from the release (the container image already
-contains it at `/usr/share/ferrixd/web`) and point `[web]` at it:
+contains it at `/usr/share/ferrixd/web`) and unpack it:
+
+```sh
+mkdir -p /usr/share/ferrixd/web
+curl -fsSL https://github.com/josunlp/ferrixd/releases/latest/download/ferrixd-web.tar.gz \
+  | tar -xz -C /usr/share/ferrixd/web
+```
+
+Then point `[web]` at it:
 
 ```toml
 [web]
@@ -26,7 +34,43 @@ other listeners) and file uploads.
 
 The bundle is plain static files, so it can also be hosted anywhere else
 (any web server, a CDN); users then enter the `wss://` address on the login
-screen.
+screen. When you update ferrixd, unpack the matching bundle too; the
+installable PWA picks up the new version on its next start.
+
+### What the server should offer
+
+The client works against any ferrixd with `[web]`, and lights up features
+as the server offers them:
+
+| For | Enable |
+| --- | --- |
+| history that survives restarts, search | `[persistence]` |
+| logins and sign-up | accounts; `REGISTER` is open unless you close it, `[account_registration]` for e-mail verification |
+| attachments and voice messages | `[filehost]` (logged-in users only) |
+| the same conversations on phone and laptop | `[multiclient]` (ideally with `always_on = true`) |
+
+### Endpoints
+
+| Path | What it is |
+| --- | --- |
+| `/` | the web client (`client = true`) |
+| `/config.json` | discovery for the client: network and server name, version, WebSocket path, upload URL, and whether registration, calls and E2EE are available |
+| `/irc` | IRC over WebSocket (`irc = true`) |
+| `/upload`, `/files/…` | file uploads and downloads (`[filehost]`) |
+
+### Behind a reverse proxy
+
+ferrixd terminates TLS itself and can face the internet directly — that is
+the recommended setup. If you must put it behind nginx, Caddy or similar,
+bind `[web]` to loopback with `tls = false`, set `public_url` to the
+address users see, and pass WebSocket upgrades for `/irc` through. Two
+caveats:
+
+- ferrixd does **not** read `X-Forwarded-For`: every web user then appears
+  to come from the proxy's address. Per-IP limits (`max_clients_per_ip`,
+  registration and login limits), D-lines and host cloaks all see that one
+  address, so raise `max_clients_per_ip` and moderate by account instead.
+- Uploads are capped by the proxy as well (nginx: `client_max_body_size`).
 
 ### Features
 
@@ -83,6 +127,11 @@ credential.
 - **Users** (kill), **Channels** (register, drop), **Accounts** (create,
   set password, delete), **Bans** (K/G/D-lines), **Links** (connect, SQUIT)
   and **Plugins** (revoke grants).
+
+`[admin]` needs no `[control]` section; the dashboard runs the operations
+in-process. It serves `admin.html` from `[admin] root` (default: `[web]
+root`), so it needs the same web bundle on disk even if you do not serve
+the client.
 
 The API behind it (`/api/…`) runs the same operations as
 [`ferrixd ctl`](/reference/cli#ferrixd-ctl) except `drain` and `backup`,

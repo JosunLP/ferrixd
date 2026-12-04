@@ -26,9 +26,20 @@ At runtime:
 OPER admin s3cret
 ```
 
-Success returns `381 RPL_YOUREOPER` and sets user mode `+o`. Failures return
-`491 ERR_NOOPERHOST`. Like accounts, operator blocks are Argon2id-verified in
-constant time and reloadable via `REHASH`.
+Success returns `381 RPL_YOUREOPER` and sets user mode `+o`. An unknown
+name, or a connection that does not match the block's `hosts`, gets
+`491 ERR_NOOPERHOST`; a wrong password gets `464 ERR_PASSWDMISMATCH`. Both
+outcomes are logged (`oper.up` / `oper.failed`). Like accounts, operator
+blocks are Argon2id-verified in constant time and reloadable via `REHASH`.
+
+Restrict each block to the places its human actually connects from:
+
+```toml
+[[operators]]
+name = "admin"
+password_hash = "$argon2id$…"
+hosts = ["*!*@203.0.113.7", "*!*@*.office.example.org"]
+```
 
 An oper can drop the flag with `MODE <nick> -o` (it cannot be set that way —
 only `OPER` grants it).
@@ -49,9 +60,16 @@ oper connection is still a misbehaving connection.
 | `UNDLINE <ip-mask>` | IP mask | lift a D-line |
 | `CHGHOST <nick> <user> <host>` | one user | change displayed user@host |
 | `WALLOPS :<text>` | all `+w` users | operator broadcast |
+| `GLOBOPS :<text>` | all `+w` users | the same broadcast, marked `[GLOBOPS]` |
 | `REHASH` | server | hot-reload config subset + TLS certificate/key |
 | `CONNECT <name>` | S2S link | bring up a configured peer link at runtime |
 | `SQUIT <server> [:reason]` | S2S link | disconnect a directly-linked peer (and its subtree) |
+| `DIE` / `RESTART` | server | graceful shutdown / graceful re-exec of the same binary |
+
+Most of these are also available without an IRC client: through
+[`ferrixd ctl`](/reference/cli#ferrixd-ctl) on the server itself (`kill`,
+`bans add|del`, `rehash`, `connect`, `squit`, …) and through the
+[admin dashboard](/guide/web-client#admin-dashboard).
 
 ### K-lines: banning by mask
 
@@ -161,19 +179,26 @@ dropping connections**, and answers `382 RPL_REHASHING`. What it reloads:
 
 | Reloaded | Not reloaded (restart required) |
 | --- | --- |
-| `[[accounts]]` | listeners (`tls_bind`, `plain_bind`, `link_bind`, `ws_bind`, `wss_bind`) |
-| `[[operators]]` | `[limits]` |
-| `[[bans]]` (K-lines) | `[persistence]`, `[metrics]`, `[plugins]` |
-| `[[webirc]]` | `sid`, `cloak_key`, `casemapping` |
-| `server.motd`, `server.password` | |
-| `[tls]` certificate/key, `[[links]]` definitions | |
+| `[[accounts]]`, `[[operators]]`, `[[bans]]` (K-lines) | listeners (`tls_bind`, `plain_bind`, `link_bind`, `ws_bind`, `wss_bind`) |
+| `[[webirc]]`, `[[services]]` | `[limits]` |
+| `server.motd`, `server.password` | `[persistence]`, `[metrics]` |
+| `[tls]` certificate/key | `[web]`, `[admin]`, `[control]`, `[filehost.storage]` |
+| `[account_registration]`, `[nicks]`, `[dnsbl]`, `[multiclient]` | `[plugins]` — except `grants`, which are re-applied to the running plugins |
+| `[calls]`, `[e2ee]`, `[filehost]` limits | `sid`, `cloak_key`, `casemapping` |
+| `[[links]]` definitions (for `CONNECT`, the existing dial loops and the peers the inbound link listener accepts — a newly added outbound peer gets no dial loop: `CONNECT` it, or restart) | |
+
+Runtime switches set with `ferrixd ctl set` or the dashboard
+(`registration`, `calls`, `e2ee`, `multiclient`) win over the file across a
+`REHASH`; `ferrixd ctl set <switch> default` hands control back to the file.
+The same reload is available as `ferrixd ctl rehash`, and
+`ferrixd ctl reload-certs` reloads only the certificate.
 
 Self-registered (persisted) accounts are re-applied on top of the config
 accounts after a rehash, so a `REHASH` never wipes runtime registrations.
 
 ## Oper visibility
 
-- `WHOIS` on an oper shows the operator numeric.
+- `WHOIS` on an oper shows the operator numeric (`313 RPL_WHOISOPERATOR`).
 - `WALLOPS` reaches users with `+w` set (`MODE <nick> +w`).
 - Failed and successful `OPER` attempts are logged with the connection's
   tracing span — see [Observability](/guide/observability).

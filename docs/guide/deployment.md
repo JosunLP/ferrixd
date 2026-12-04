@@ -7,19 +7,26 @@ network". Two reference setups: **systemd** on a Linux host, and
 ## The shape of a production instance
 
 ```
-                    ┌────────────────────────────────────┐
-   clients ── TLS ──┤ :6697  ferrixd          [metrics]  ├── 127.0.0.1:9090 ── Prometheus
-                    │        (unprivileged user)         │
-   peers ── mTLS ───┤ :6666  (link_bind, firewalled)     │
-                    └───────────────┬────────────────────┘
+                    ┌──────────────────────────────────────┐
+   clients ── TLS ──┤ :6697  ferrixd            [metrics]  ├── 127.0.0.1:9090 ── Prometheus
+   browsers ─ HTTPS ┤ :8443  ([web], optional)  [admin]    ├── 127.0.0.1:8080 ── SSH tunnel
+                    │        (unprivileged user) [control] ├── /run/ferrixd/ctl.sock ── ferrixd ctl
+   peers ── mTLS ───┤ :6666  (link_bind, firewalled)       │
+                    └───────────────┬──────────────────────┘
                                     │
-                        /var/lib/ferrixd/ferrixd.db   (history, channels, accounts)
+                        /var/lib/ferrixd/ferrixd.db   (history, channels, accounts, keys)
+                        /var/lib/ferrixd/uploads/     (uploads, if [filehost] is local)
                         /etc/ferrixd/ferrixd.toml     (config, certs)
 ```
 
-- One static binary, no runtime dependencies.
-- State: **one SQLite file** (if persistence is enabled) — that's the whole
-  backup story.
+- One static binary, no runtime dependencies. The web client is a separate
+  directory of static files (`ferrixd-web.tar.gz` from the release, or
+  already inside the container image).
+- State: **one SQLite file** (if persistence is enabled) holds history,
+  registrations, accounts and E2EE keys. Add the uploads directory (and its
+  `index.db`) if you enable local [file uploads](/guide/uploads), the
+  `overrides` JSON if you use runtime switches, and the ACME directory if
+  ferrixd manages its own certificates.
 - Config + certificates under `/etc/ferrixd`.
 
 ## systemd
@@ -60,7 +67,14 @@ path = "/var/lib/ferrixd/ferrixd.db"
 
 [metrics]
 bind = "127.0.0.1:9090"
+
+[control]                       # for `ferrixd ctl` (backup, drain, …)
+socket = "/run/ferrixd/ctl.sock"
 ```
+
+Optional, as needed: `[web]` + `[filehost]` for the
+[web client and uploads](/guide/web-client), `[admin]` for the dashboard,
+`[tls.acme]` instead of certbot ([TLS](/guide/tls)).
 
 Key readable by the service user, then validate:
 
@@ -84,6 +98,9 @@ Group=ferrixd
 ExecStart=/usr/local/bin/ferrixd -c /etc/ferrixd/ferrixd.toml
 Restart=on-failure
 RestartSec=2
+# Creates /run/ferrixd (owned by ferrixd) for the [control] socket.
+RuntimeDirectory=ferrixd
+RuntimeDirectoryMode=0750
 
 # ferrixd needs nothing beyond its config, its state dir, and sockets:
 NoNewPrivileges=true
@@ -94,9 +111,13 @@ PrivateTmp=true
 PrivateDevices=true
 ProtectKernelTunables=true
 ProtectControlGroups=true
-RestrictAddressFamilies=AF_INET AF_INET6
+# AF_UNIX: the [control] socket (and local logging); AF_INET/6: everything else.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 MemoryDenyWriteExecute=true
 CapabilityBoundingSet=
+# Only if [tls.acme] binds port 80 directly:
+# AmbientCapabilities=CAP_NET_BIND_SERVICE
+# CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 
 [Install]
 WantedBy=multi-user.target
@@ -109,24 +130,40 @@ journalctl -u ferrixd -f
 ```
 
 `MemoryDenyWriteExecute=true` works because the WASM host is an
-interpreter — no JIT pages needed. Ports below 1024 aren't used, so no
-capabilities are required at all.
+interpreter — no JIT pages needed. The default ports are all above 1024, so
+no capabilities are required — unless built-in ACME binds its HTTP-01
+responder to port 80 directly (uncomment the two capability lines, or
+forward port 80 to an unprivileged `http_bind` instead).
+
+The control socket is created mode `0600` and owned by the service user,
+so run `ferrixd ctl` as that user:
+
+```sh
+sudo -u ferrixd ferrixd -c /etc/ferrixd/ferrixd.toml ctl status
+```
 
 ### 4. Certificate renewal
 
-`REHASH` reloads the certificate and key in place — no restart, no dropped
-connections — so a renewal hook just refreshes the PEMs and triggers a
-`REHASH`:
+The simplest option is to let ferrixd do it: [`[tls.acme]`](/guide/tls#option-b-built-in-acme-automatic-certificates)
+obtains and renews certificates itself.
+
+With certbot (or any other ACME client), ferrixd watches the certificate
+and key files (`[tls] reload_interval_secs`, default 60 s) and installs a
+renewed pair on its own — no restart, no dropped connections. A deploy hook
+only has to put the files in place; `ferrixd ctl reload-certs` makes it
+take effect immediately instead of within the minute:
 
 ```sh
-# /etc/letsencrypt/renewal-hooks/deploy/ferrixd
 #!/bin/sh
+# /etc/letsencrypt/renewal-hooks/deploy/ferrixd
 install -o root -g ferrixd -m 640 \
     /etc/letsencrypt/live/irc.example.org/privkey.pem /etc/ferrixd/privkey.pem
 install -o root -g ferrixd -m 644 \
     /etc/letsencrypt/live/irc.example.org/fullchain.pem /etc/ferrixd/fullchain.pem
-# Then REHASH (e.g. via your oper tooling). A bad PEM fails the reload and
-# leaves the previous certificate armed, so the listener never goes dark.
+# Optional — otherwise the file watch picks it up within reload_interval_secs.
+sudo -u ferrixd ferrixd -c /etc/ferrixd/ferrixd.toml ctl reload-certs
+# A bad PEM fails the reload and leaves the previous certificate armed,
+# so the listener never goes dark.
 ```
 
 An established outbound S2S link keeps the certificate it handshook with until
@@ -137,7 +174,16 @@ outbound link, so the reloaded certificate is presented on the next (re)connect
 
 ## Docker Compose
 
-The repository's `docker-compose.yml` is production-usable as-is:
+Release images are published to the GitHub Container Registry for
+`linux/amd64` and `linux/arm64`, with the web client already inside:
+
+```sh
+docker pull ghcr.io/josunlp/ferrixd:latest   # or a version: :1.4.1, :1.4, :1
+```
+
+To use it with the repository's compose file, replace `build: .` with
+`image: ghcr.io/josunlp/ferrixd:1.4.1`. To build locally instead, the
+repository's `docker-compose.yml` is production-usable as-is:
 
 ```sh
 git clone https://github.com/josunlp/ferrixd && cd ferrixd
@@ -152,6 +198,12 @@ What the compose file gives you: the `6697` port mapping, the config
 bind-mount (read-only), a named volume on `/var/lib/ferrixd`, a healthcheck,
 and graceful shutdown on `docker stop` (SIGTERM = Ctrl-C). Add your real
 certificates as extra read-only mounts and reference them from the config.
+For the web client, add a `"8443:8443"` port mapping and a `[web]`
+section (`bind = "0.0.0.0:8443"`, `client = true`; the image's
+`/usr/share/ferrixd/web` is the default `root`). For `ferrixd ctl` inside a
+container, use a `[control] socket` on the data volume
+(`/var/lib/ferrixd/ctl.sock`) and run
+`docker compose exec ferrixd ferrixd ctl status`.
 
 Utility commands run through the same image:
 
@@ -165,9 +217,12 @@ docker run --rm -it ferrixd hash-password
 | Port                     | Who needs it                                          |
 | ------------------------ | ----------------------------------------------------- |
 | `6697/tcp`               | the world (or your users)                             |
+| `8443/tcp` (`[web]`)     | the world, if you serve the web client or uploads     |
+| `80/tcp` (`[tls.acme]`)  | the CA's validation servers, if you use built-in ACME |
 | `6667/tcp`               | **nobody** — keep plaintext off or loopback-only      |
 | `6666/tcp` (`link_bind`) | linked peers only — allowlist their addresses         |
 | `9090/tcp` (metrics)     | Prometheus only — bind loopback/private, never public |
+| `8080/tcp` (`[admin]`)   | **nobody** — loopback only; reach it over SSH         |
 
 ## Backup
 
@@ -182,8 +237,19 @@ ferrixd ctl backup /backup/ferrixd-$(date +%F).db
 server keeps running; without a [`[control]`](/reference/config#control-optional)
 endpoint, `sqlite3 … ".backup …"` does the same from outside.)
 
-The config directory (`/etc/ferrixd`) completes the picture. Restore =
-stop, put both back, start.
+The config directory (`/etc/ferrixd`) completes the picture, plus:
+
+- the **`[admin] overrides`** file (e.g. `/var/lib/ferrixd/overrides.json`)
+  if you use runtime switches — without it, a restored server falls back
+  to the config file's values;
+- the **uploads directory** if you host files locally. Its `index.db` is a
+  live SQLite database in WAL mode, so don't copy it with a plain file
+  copy while the server runs: either stop the server and copy the whole
+  directory, or take an online backup of the index
+  (`sqlite3 /var/lib/ferrixd/uploads/index.db ".backup /backup/uploads-index.db"`)
+  and then copy the upload files.
+
+Restore = stop, put everything back, start.
 
 ## Upgrades
 
@@ -213,9 +279,14 @@ new binary. For Docker: rebuild/pull the image, `docker compose up
 - [ ] `ferrixd check` passes as the service user
 - [ ] TLS: real certs, renewal hook refreshes the PEMs and triggers `REHASH`
 - [ ] `[persistence]` on, database on durable storage, backup cronjob
+      (`ferrixd ctl backup`)
+- [ ] `[control]` socket configured, so you can back up and drain
 - [ ] `[metrics]` on loopback, Prometheus scraping, an alert or two
 - [ ] `[[operators]]` use `password_hash`, one block per human
 - [ ] plaintext listener absent (or loopback with a reason)
 - [ ] `link_bind` firewalled to peers (if federating)
 - [ ] rate limits reviewed for your audience
       ([Limits & Defaults](/reference/limits))
+- [ ] `[admin]` (if used) on loopback or with `tls = true`
+- [ ] `[web]`/`[filehost]` (if used): `public_url` correct, upload quota and
+      retention chosen, storage on durable disk
