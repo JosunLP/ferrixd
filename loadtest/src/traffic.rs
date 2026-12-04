@@ -503,10 +503,11 @@ pub async fn run(args: &[String]) -> i32 {
     let sampler = ResourceSampler::start(params.server_pid);
     shared.sending.store(true, Ordering::SeqCst);
     let started = Instant::now();
+    let deadline = tokio::time::Instant::now() + params.duration;
     let mut senders = Vec::new();
     for (&id, writer) in &writers {
         let (p, s, w) = (params.clone(), shared.clone(), writer.clone());
-        senders.push(tokio::spawn(send_loop(p, s, id, w)));
+        senders.push(tokio::spawn(send_loop(p, s, id, w, deadline)));
     }
     if params.profile == Profile::ReconnectReplay {
         tokio::time::sleep(params.duration / 4).await;
@@ -901,6 +902,7 @@ async fn send_loop(
     shared: Arc<Shared>,
     id: usize,
     writer: Arc<tokio::sync::Mutex<OwnedWriteHalf>>,
+    deadline: tokio::time::Instant,
 ) {
     let channel = params.channel_of(id);
     let (normal, slow) = shared.members.lock().unwrap_or_else(|e| e.into_inner())[channel];
@@ -909,12 +911,24 @@ async fn send_loop(
     let period = Duration::from_secs_f64(1.0 / params.rate);
     // Spread the senders' phases over one period.
     let offset = period.mul_f64((id % 97) as f64 / 97.0);
-    tokio::time::sleep(offset).await;
+    // Every wait ends at the measured deadline: with a slow rate the next
+    // tick may lie far beyond it, and the run must not wait for it.
+    if tokio::time::timeout_at(deadline, tokio::time::sleep(offset))
+        .await
+        .is_err()
+    {
+        return;
+    }
     let mut ticker = tokio::time::interval(period);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut seq = 0u64;
     while shared.sending.load(Ordering::SeqCst) {
-        ticker.tick().await;
+        if tokio::time::timeout_at(deadline, ticker.tick())
+            .await
+            .is_err()
+        {
+            break;
+        }
         if !shared.sending.load(Ordering::SeqCst) {
             break;
         }

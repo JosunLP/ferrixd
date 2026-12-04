@@ -189,6 +189,11 @@ export class CallManager {
   /** What the pending `CALL START`/`JOIN` asked for (a channel or a call
    * id), so a late answer to an abandoned attempt is told apart. */
   private pendingTarget: string | null = null;
+  /** `CALL START`/`JOIN` requests of abandoned attempts whose answer has
+   * not come yet (oldest first). The server answers in order, so the first
+   * answer for such a target belongs to the abandoned request, even when a
+   * new attempt asked for the same channel. */
+  private abandoned: { target: string; id: string }[] = [];
   /** Mesh peers whose frames go through the E2EE transforms. */
   private readonly cryptoPeers = new Set<string>();
   /** Mesh signalling that arrived before frame encryption was ready. */
@@ -268,6 +273,8 @@ export class CallManager {
   /** (Re)connected: refresh what the server supports and resume calls. */
   private welcomed(): void {
     this.ice = null;
+    // Requests on the old connection are never answered.
+    this.abandoned = [];
     if (!this.available()) return;
     this.client.send('CALL', ['INFO']);
     if (this.privacy.peek() !== 'all') this.client.send('CALL', ['PRIVACY', this.privacy.peek()]);
@@ -316,6 +323,16 @@ export class CallManager {
       return;
     }
     const sub = context[0] ?? '';
+    if (sub === 'START' || sub === 'JOIN') {
+      const about = context[1] ?? '';
+      // The answer to an abandoned attempt (the oldest one that asked for
+      // this, or else the oldest one: answers come in order) is not about
+      // the current attempt, even when both asked for the same channel.
+      if (this.takeAbandoned(about, call?.id ?? '') || this.abandoned.shift()) return;
+      const current = this.pendingTarget !== null;
+      if (call?.kind === 'group' && call.status === 'connecting' && !current) return;
+      this.pendingTarget = null;
+    }
     if (code === 'ALREADY_ACTIVE' && sub === 'START' && context[2] && call?.kind === 'group' && call.status === 'connecting') {
       // Someone was faster: join theirs (the attempt stays "connecting").
       this.pendingTarget = context[2];
@@ -328,6 +345,16 @@ export class CallManager {
       return;
     }
     this.problem.value = known[code] ?? text;
+  }
+
+  /** Drop the oldest abandoned request for `about` (a channel or call id;
+   * `id` is the current call's id, ignored when empty), if any. */
+  private takeAbandoned(about: string, id = ''): boolean {
+    const folded = this.client.fold(about);
+    const i = this.abandoned.findIndex((a) => this.client.fold(a.target) === folded || (!!a.id && a.id === about) || (!!id && a.id === id && id === about));
+    if (i < 0) return false;
+    this.abandoned.splice(i, 1);
+    return true;
   }
 
   private serverFrame(frame: Frame): void {
@@ -736,6 +763,9 @@ export class CallManager {
 
   private async joined(id: string, channel: string, info: JoinedInfo | null): Promise<void> {
     const call = this.call.peek();
+    // The answer to an abandoned request for this call (accepted below all
+    // the same when the current attempt asked for the same call).
+    if (!this.takeAbandoned(id)) this.takeAbandoned(channel);
     // Before the first JOINED the attempt has no id yet: it must answer
     // what we asked for (a channel or an id), not an attempt we abandoned.
     const target = this.pendingTarget;
@@ -805,7 +835,12 @@ export class CallManager {
         for (const p of info.participants) void this.sendMediaKey(p.sid, p.nick);
       }
       try {
-        await sfu.connect(info.sfu.url, info.sfu.token, local.stream, { ...(info.ice.maxBitrateKbps ? { maxBitrateKbps: info.ice.maxBitrateKbps } : {}), e2ee });
+        await sfu.connect(info.sfu.url, info.sfu.token, local.stream, {
+          ...(info.ice.maxBitrateKbps ? { maxBitrateKbps: info.ice.maxBitrateKbps } : {}),
+          e2ee,
+          // Muted by a moderator: listen only, until the grant comes back.
+          microphone: !this.local.peek().muted,
+        });
         if (this.screenTrack && this.sfu === sfu) await sfu.setScreen(this.screenTrack);
       } catch {
         if (this.sfu !== sfu) return; // left (or reconnected) meanwhile
@@ -1360,9 +1395,10 @@ export class CallManager {
   }
 
   /** Capture a track of `kind` and send it on every connection. A new
-   * microphone starts muted when `enabled` is false (or a moderator muted
-   * us), before anyone can hear it. */
-  private async addTrack(kind: 'audio' | 'video', enabled = true): Promise<void> {
+   * microphone follows `enabled` (read when it is published, so a mute or
+   * unmute during the capture counts) and a moderator's mute, before
+   * anyone can hear it. */
+  private async addTrack(kind: 'audio' | 'video', enabled: () => boolean = () => true): Promise<void> {
     const epoch = this.epoch;
     const call = this.call.peek();
     let fresh: MediaStream;
@@ -1379,8 +1415,12 @@ export class CallManager {
       return;
     }
     const track = kind === 'audio' ? fresh.getAudioTracks()[0] : fresh.getVideoTracks()[0];
-    if (!track) return;
-    if (kind === 'audio') track.enabled = enabled && !this.local.peek().muted;
+    if (!track) {
+      stopStream(fresh);
+      return;
+    }
+    const wanted = () => kind !== 'audio' || (enabled() && !this.local.peek().muted);
+    track.enabled = wanted();
     const local = this.local.peek();
     const stream = local.stream ?? new MediaStream();
     for (const old of stream.getTracks().filter((t) => t.kind === kind)) {
@@ -1388,16 +1428,33 @@ export class CallManager {
       stream.removeTrack(old);
     }
     stream.addTrack(track);
-    for (const peer of this.peers.values()) {
-      await peer.setTrack(kind, track, stream);
-      if (stale()) return;
-    }
-    await this.sfu?.setTrack(kind, track);
-    if (stale()) return;
-    // A moderator's mute may have arrived meanwhile.
-    if (kind === 'audio' && this.local.peek().muted) track.enabled = false;
+    // Owned by the call from here on: a hangup during publication stops it.
     if (!local.stream) this.setLocal(stream);
-    else this.local.value = { ...this.local.peek(), [kind]: kind === 'audio' ? track.enabled : true };
+    // Not (or no longer) the call's: nobody else would stop it.
+    const abandon = () => {
+      if (this.local.peek().stream?.getTracks().includes(track)) return;
+      track.stop();
+    };
+    try {
+      for (const peer of this.peers.values()) {
+        await peer.setTrack(kind, track, stream);
+        if (stale()) return abandon();
+      }
+      // While a moderator has us muted the SFU refuses a microphone; it is
+      // published on unmute.
+      if (kind !== 'audio' || !this.local.peek().muted) await this.sfu?.setTrack(kind, track);
+    } catch {
+      if (stale()) return abandon();
+      track.stop();
+      stream.removeTrack(track);
+      this.problem.value = 'media';
+      this.local.value = { ...this.local.peek(), [kind]: false };
+      return;
+    }
+    if (stale()) return abandon();
+    // The user (or a moderator) may have muted or unmuted meanwhile.
+    track.enabled = wanted();
+    this.local.value = { ...this.local.peek(), [kind]: kind === 'audio' ? track.enabled : true };
   }
 
   /** Switch the microphone, camera or speaker during a call (or before). */
@@ -1412,7 +1469,7 @@ export class CallManager {
     const live = local.stream?.getTracks().some((t) => t.kind === media && t.readyState === 'live');
     if (this.call.peek() && live) {
       // A replacement microphone keeps the mute state from the first frame.
-      await this.addTrack(media, media === 'audio' ? local.audio : true);
+      await this.addTrack(media, () => media !== 'audio' || this.local.peek().audio);
       this.setSelfTile();
     }
   }
@@ -1423,6 +1480,24 @@ export class CallManager {
     this.local.value = { ...local, muted, audio: muted ? false : local.audio };
     this.setSelfTile();
     if (announce) this.problem.value = muted ? 'mutedByModerator' : 'unmutedByModerator';
+    if (!muted) void this.republishMicrophone();
+  }
+
+  /** After a moderator's unmute, send the microphone to the SFU again (the
+   * server revoked the grant, and with it the publication). The new grant
+   * may reach the SFU a moment after the unmute: retry a few times. */
+  private async republishMicrophone(): Promise<void> {
+    const sfu = this.sfu;
+    for (let attempt = 0; attempt < 5 && sfu && this.sfu === sfu; attempt++) {
+      const track = this.local.peek().stream?.getAudioTracks().find((t) => t.readyState === 'live');
+      if (!track || this.local.peek().muted) return;
+      try {
+        await sfu.setTrack('audio', track);
+        return;
+      } catch {
+        await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
+      }
+    }
   }
 
   /** What we send, as flags; `streamIds` names the screen share's stream
@@ -1500,6 +1575,10 @@ export class CallManager {
     this.cryptoPeers.clear();
     this.heldMesh = [];
     this.wanted = null;
+    if (this.pendingTarget !== null) {
+      this.abandoned.push({ target: this.pendingTarget, id: call?.id ?? '' });
+      if (this.abandoned.length > 16) this.abandoned.shift();
+    }
     this.pendingTarget = null;
     for (const d of this.detectors.values()) d.stop();
     this.detectors.clear();

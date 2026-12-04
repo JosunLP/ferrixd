@@ -32,7 +32,7 @@ use crate::state::{LinkHandle, MemberPrefix, RemoteServer, RemoteUser, Server, n
 use crate::ts6::{self, Ts6In, UidMapper};
 use crate::wire::Line;
 
-const LINK_MAX_LINE: usize = 16_384;
+const LINK_MAX_LINE: usize = crate::state::LINK_LINE_LIMIT;
 
 /// Parse budgets for link lines. A relayed line carries a client's whole
 /// tag budget in its trailing parameter (`STAGMSG`: call signalling with an
@@ -41,6 +41,15 @@ const LINK_MAX_LINE: usize = 16_384;
 const LINK_LIMITS: Limits = Limits {
     max_tag_bytes: Limits::IRCV3_TAG_BYTES,
     max_body_bytes: LINK_MAX_LINE,
+};
+/// What a TS6 peer may send. TS6 servers speak 512-byte RFC lines; this
+/// leaves generous room for them while keeping every line we relay from
+/// the bridge — re-encoded with a source mask, a minted msgid and a server
+/// time — far inside [`LINK_MAX_LINE`], which native peers enforce.
+const TS6_MAX_LINE: usize = 4096;
+const TS6_LIMITS: Limits = Limits {
+    max_tag_bytes: 4096,
+    max_body_bytes: TS6_MAX_LINE,
 };
 const RECONNECT_DELAY: Duration = Duration::from_secs(30);
 const LINK_SENDQ: usize = 4096;
@@ -435,10 +444,11 @@ where
                 action,
                 target,
                 key,
+                at,
                 reason,
             } => {
                 crate::calls::on_link_moderate(
-                    server, peer_sid, &id, &source, &action, &target, &key, &reason, &raw,
+                    server, peer_sid, &id, &source, &action, &target, &key, at, &reason, &raw,
                 );
             }
             LinkMessage::CallInvite { source, target, id } => {
@@ -873,7 +883,7 @@ where
         );
     }
     let (rd, wr) = tokio::io::split(stream);
-    let mut reader = FramedRead::new(rd, IrcCodec::new(LINK_MAX_LINE));
+    let mut reader = FramedRead::new(rd, IrcCodec::new(TS6_MAX_LINE + Limits::IRCV3_TAG_BYTES));
     let mut writer = FramedWrite::new(wr, IrcCodec::new(LINK_MAX_LINE));
 
     // Both ends send eagerly: PASS, CAPAB, SERVER, then SVINFO after the
@@ -922,7 +932,7 @@ where
             .next()
             .await
             .context("link closed during TS6 handshake")??;
-        let Ok(parsed) = Message::parse_with(&frame, &LINK_LIMITS) else {
+        let Ok(parsed) = Message::parse_with(&frame, &TS6_LIMITS) else {
             continue;
         };
         match ts6::parse_ts6(&parsed) {
@@ -1068,7 +1078,7 @@ where
             return Ok(());
         };
         let frame = frame?;
-        let Ok(parsed) = Message::parse_with(&frame, &LINK_LIMITS) else {
+        let Ok(parsed) = Message::parse_with(&frame, &TS6_LIMITS) else {
             continue;
         };
         match ts6::parse_ts6(&parsed) {

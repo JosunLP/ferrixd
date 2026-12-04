@@ -310,15 +310,18 @@ pub enum LinkMessage {
         joined: bool,
         data: String,
     },
-    /// `SCALLMOD <call-id> <source-uid> <action> <target-uid|*> <key> :<reason>`
+    /// `SCALLMOD <call-id> <source> <action> <target-uid|*> <key> <at-ms> :<reason>`
     /// — call moderation (`MUTE`, `UNMUTE`, `KICK`, `BAN`, `UNBAN`); the
-    /// target's server applies it, every server records bans.
+    /// target's server applies it, every server records bans with the
+    /// moderator's decision time `at-ms`. `source` is the moderator's uid,
+    /// or a server's sid for the ban records of a burst.
     CallModerate {
         id: String,
         source: String,
         action: String,
         target: String,
         key: String,
+        at: u64,
         reason: String,
     },
     /// `SCALLINV <source-uid> <target-uid> <call-id>` — ring a user on
@@ -692,6 +695,7 @@ impl LinkMessage {
                 action,
                 target,
                 key,
+                at,
                 reason,
             } => Line::bare()
                 .command("SCALLMOD")
@@ -700,6 +704,7 @@ impl LinkMessage {
                 .param(action)
                 .param(target)
                 .param(key)
+                .param(&at.to_string())
                 .trailing(reason)
                 .build(),
             LinkMessage::CallInvite { source, target, id } => Line::bare()
@@ -941,7 +946,8 @@ impl LinkMessage {
                 action: s(2)?,
                 target: s(3)?,
                 key: s(4)?,
-                reason: s(5).unwrap_or_default(),
+                at: s(5)?.parse().ok()?,
+                reason: s(6).unwrap_or_default(),
             }),
             "SCALLINV" => Some(LinkMessage::CallInvite {
                 source: s(0)?,

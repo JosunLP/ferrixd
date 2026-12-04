@@ -235,6 +235,9 @@ impl RemoteUser {
     }
 }
 
+/// The longest link line (including CRLF) a native peer accepts.
+pub const LINK_LINE_LIMIT: usize = 16_384;
+
 /// A handle to a linked peer server: its identity plus a channel to its writer.
 #[derive(Debug, Clone)]
 pub struct LinkHandle {
@@ -277,6 +280,13 @@ impl LinkHandle {
     /// about a server-local `&` channel serialises to — is never sent.
     pub fn send(&self, bytes: Bytes) {
         if bytes.is_empty() {
+            return;
+        }
+        // A line the peer would reject would close the link: drop it (and
+        // say so) instead. Nothing we originate gets near this; a relay of
+        // an oversized line must not take the link down.
+        if bytes.len() > LINK_LINE_LIMIT {
+            tracing::warn!(event = "link.line_too_long", peer = %self.name, bytes = bytes.len(), "dropping a link line longer than the peer accepts");
             return;
         }
         let _ = self.tx.try_send(bytes);

@@ -278,11 +278,17 @@ impl GroupMode {
     }
 }
 
-/// Encoded bytes the ban decisions of one call may take in its `SCALL`
-/// record. Two servers that banned independently during a split merge to
-/// at most twice this, which still fits a link line (16 KiB) with the rest
-/// of the record.
+/// Bytes of ban decisions (bans and lifted bans) one server lets its own
+/// moderators record for a call. A decision already recorded can always be
+/// changed (ban ↔ unban) — only new identities count against the limit, so
+/// an unban is never lost to make room.
 pub const MAX_BAN_BYTES: usize = 6 * 1024;
+
+/// Bytes of ban decisions a call may hold in all, counting those replicated
+/// from other servers: several servers that banned independently during a
+/// split may together exceed [`MAX_BAN_BYTES`]. Decisions travel one per
+/// `SCALLMOD` record, so no link line limits this.
+pub const MAX_BAN_BYTES_MERGED: usize = 16 * MAX_BAN_BYTES;
 
 /// The ban decisions of a channel call: per identity ([`party_key`]),
 /// whether it is banned and when that was decided. Unbans are kept as
@@ -319,111 +325,101 @@ impl Bans {
         keys
     }
 
-    fn active_bytes(&self) -> usize {
-        self.decisions
-            .iter()
-            .filter(|(_, (banned, _))| *banned)
-            .map(|(k, _)| Self::cost(k))
-            .sum()
+    fn bytes(&self) -> usize {
+        self.decisions.keys().map(|k| Self::cost(k)).sum()
     }
 
-    /// Ban `key` (decided at `at` ms). `false` — and nothing changes — when
-    /// the call's bans are at their size limit ([`MAX_BAN_BYTES`]).
-    pub fn ban(&mut self, key: &str, at: u64) -> bool {
-        if !self.contains(key) && self.active_bytes() + Self::cost(key) > MAX_BAN_BYTES {
-            return false;
+    /// Ban `key` by a local moderator, decided at `at` ms. Returns the time
+    /// recorded (and to replicate): `at`, or just after the decision it
+    /// replaces, so a moderator's decision always overrides the one they
+    /// saw. `None` — and nothing changes — when the identity is new and
+    /// the call's decisions are at their size limit ([`MAX_BAN_BYTES`]).
+    pub fn ban(&mut self, key: &str, at: u64) -> Option<u64> {
+        self.local(key, true, at)
+    }
+
+    /// Lift a ban on `key` (decided at `at` ms) by a local moderator. Always
+    /// recorded for an identity with a decision; for an unknown one only
+    /// while there is room (there is nothing to lift here then, but a
+    /// server across a split may hold a ban). Returns the time recorded,
+    /// as [`Bans::ban`] does.
+    pub fn unban(&mut self, key: &str, at: u64) -> Option<u64> {
+        self.local(key, false, at)
+    }
+
+    fn local(&mut self, key: &str, banned: bool, at: u64) -> Option<u64> {
+        let at = match self.decisions.get(key) {
+            Some(&(_, prev)) => at.max(prev + 1),
+            None if self.bytes() + Self::cost(key) > MAX_BAN_BYTES => return None,
+            None => at,
+        };
+        self.decide(key, banned, at);
+        Some(at)
+    }
+
+    /// Apply a decision replicated from another server (an `SCALLMOD`
+    /// record): the later decision per identity wins (a ban over an unban
+    /// at the same instant). A new identity past [`MAX_BAN_BYTES_MERGED`]
+    /// displaces the oldest lifted bans; if that is not enough the decision
+    /// is dropped and logged (only a flood can get there).
+    pub fn apply(&mut self, key: &str, banned: bool, at: u64) {
+        if !self.decisions.contains_key(key) {
+            let need = Self::cost(key);
+            let mut total = self.bytes();
+            if total + need > MAX_BAN_BYTES_MERGED {
+                let mut lifted: Vec<(u64, String)> = self
+                    .decisions
+                    .iter()
+                    .filter(|(_, (b, _))| !*b)
+                    .map(|(k, (_, t))| (*t, k.clone()))
+                    .collect();
+                lifted.sort_unstable();
+                for (_, old) in lifted {
+                    if total + need <= MAX_BAN_BYTES_MERGED {
+                        break;
+                    }
+                    total -= Self::cost(&old);
+                    self.decisions.remove(&old);
+                }
+                if total + need > MAX_BAN_BYTES_MERGED {
+                    tracing::warn!(
+                        event = "calls.ban_limit",
+                        "dropping a replicated call ban decision: the call's ban list is full"
+                    );
+                    return;
+                }
+            }
         }
-        self.decide(key, true, at);
-        true
-    }
-
-    /// Lift a ban on `key` (decided at `at` ms).
-    pub fn unban(&mut self, key: &str, at: u64) {
-        self.decide(key, false, at);
+        self.decide(key, banned, at);
     }
 
     fn decide(&mut self, key: &str, banned: bool, at: u64) {
         let entry = self.decisions.entry(key.to_owned()).or_insert((banned, at));
-        // Never let an older decision override a newer one.
-        if at >= entry.1 {
+        // Never let an older decision override a newer one; at the same
+        // instant a ban wins.
+        if (at, banned) >= (entry.1, entry.0) {
             *entry = (banned, at);
         }
-        self.prune();
     }
 
-    /// Merge another server's decisions: per identity the later decision
-    /// wins (a ban over an unban at the same instant).
+    /// Merge another server's decisions (see [`Bans::apply`]).
     pub fn merge(&mut self, other: &Bans) {
-        for (key, &(banned, at)) in &other.decisions {
-            match self.decisions.get(key) {
-                Some(&(mine, mine_at)) if (mine_at, mine) >= (at, banned) => {}
-                _ => {
-                    self.decisions.insert(key.clone(), (banned, at));
-                }
-            }
+        for (key, banned, at) in other.records() {
+            self.apply(&key, banned, at);
         }
-        self.prune();
     }
 
-    /// Drop the oldest unban decisions beyond the size limit (active bans
-    /// are never dropped).
-    fn prune(&mut self) {
-        let mut total: usize = self.decisions.keys().map(|k| Self::cost(k)).sum();
-        if total <= MAX_BAN_BYTES {
-            return;
-        }
-        let mut lifted: Vec<(u64, String)> = self
+    /// Every decision as `(key, banned, at)`, sorted by key — what a burst
+    /// sends, one `SCALLMOD` record each.
+    #[must_use]
+    pub fn records(&self) -> Vec<(String, bool, u64)> {
+        let mut list: Vec<(String, bool, u64)> = self
             .decisions
             .iter()
-            .filter(|(_, (banned, _))| !*banned)
-            .map(|(k, (_, at))| (*at, k.clone()))
+            .map(|(k, &(b, at))| (k.clone(), b, at))
             .collect();
-        lifted.sort_unstable();
-        for (_, key) in lifted {
-            if total <= MAX_BAN_BYTES {
-                break;
-            }
-            total -= Self::cost(&key);
-            self.decisions.remove(&key);
-        }
-    }
-
-    /// The decisions as an `SCALL` `bans` value: `[[key, banned, at], …]`.
-    #[must_use]
-    pub fn to_link(&self) -> Value {
-        let mut list: Vec<(&String, &(bool, u64))> = self.decisions.iter().collect();
-        list.sort_unstable_by(|a, b| a.0.cmp(b.0));
-        Value::Array(
-            list.into_iter()
-                .map(|(k, (banned, at))| json!([k, banned, at]))
-                .collect(),
-        )
-    }
-
-    /// Decisions from an `SCALL` `bans` value (malformed entries skipped,
-    /// bounded like local ones).
-    #[must_use]
-    pub fn from_link(value: Option<&Value>) -> Self {
-        let mut bans = Self::default();
-        let mut bytes = 0;
-        for entry in value.and_then(Value::as_array).into_iter().flatten() {
-            let (Some(key), Some(banned), Some(at)) = (
-                entry.get(0).and_then(Value::as_str),
-                entry.get(1).and_then(Value::as_bool),
-                entry.get(2).and_then(Value::as_u64),
-            ) else {
-                continue;
-            };
-            if key.is_empty() || key.len() > 128 || !valid_party_key(key) {
-                continue;
-            }
-            bytes += Self::cost(key);
-            if bytes > 2 * MAX_BAN_BYTES {
-                break;
-            }
-            bans.decisions.insert(key.to_owned(), (banned, at));
-        }
-        bans
+        list.sort_unstable();
+        list
     }
 }
 
@@ -525,7 +521,6 @@ impl GroupCall {
             "startedAt": self.started_ms,
             "capacity": self.capacity,
             "origin": self.origin,
-            "bans": self.banned.to_link(),
         })
     }
 
@@ -538,7 +533,8 @@ impl GroupCall {
             "mesh" => GroupMode::Mesh,
             _ => return None,
         };
-        let banned = Bans::from_link(state.get("bans"));
+        // Ban decisions travel as `SCALLMOD` records of their own.
+        let banned = Bans::default();
         Some(Self {
             id: id.to_owned(),
             channel: channel.to_owned(),
@@ -665,7 +661,9 @@ pub struct Calls {
     /// One lane per SFU participant: room-service updates for a seat are
     /// sent one at a time, each re-checked against the state when its turn
     /// comes, so a stale permission can never overtake a newer one.
-    sfu_lanes: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    /// Each lane counts its outstanding requests (under the map entry's
+    /// lock) and is removed when the last one finishes.
+    sfu_lanes: DashMap<String, (Arc<tokio::sync::Mutex<()>>, usize)>,
 }
 
 fn allow(window: &DashMap<u64, VecDeque<u64>>, id: u64, limit: usize) -> bool {
@@ -905,6 +903,13 @@ impl Calls {
 
     // -------------------------------------------------------- channel calls --
 
+    /// The media mode a new channel call would use now.
+    #[must_use]
+    pub fn new_group_mode(&self) -> Option<GroupMode> {
+        let config = self.config.read().clone();
+        self.group_mode_of(&config)
+    }
+
     fn group_mode_of(&self, config: &CallsConfig) -> Option<GroupMode> {
         let sfu_ready = config.sfu.as_ref().is_some_and(|sfu| {
             std::env::var(&sfu.api_secret_env)
@@ -993,19 +998,27 @@ impl Calls {
     /// A channel was renamed (draft/channel-rename): its call, if any, now
     /// lives under the new name.
     pub fn rename_channel(&self, old_folded: &str, new_folded: &str, display: &str) {
-        let id = if old_folded == new_folded {
-            self.by_channel.get(old_folded).map(|id| id.clone())
-        } else {
-            self.by_channel.remove(old_folded).map(|(_, id)| {
-                self.by_channel.insert(new_folded.to_owned(), id.clone());
-                id
-            })
+        let Some(id) = self.by_channel.get(old_folded).map(|id| id.clone()) else {
+            return;
         };
-        if let Some(id) = id
-            && let Some(mut call) = self.groups.get_mut(&id)
-        {
+        // Rename the call first: a teardown from here on removes the index
+        // entry of the new name.
+        let renamed = self.with_group(&id, |call| {
             new_folded.clone_into(&mut call.channel);
             display.clone_into(&mut call.display);
+        });
+        if old_folded == new_folded {
+            return;
+        }
+        self.by_channel.remove_if(old_folded, |_, v| *v == id);
+        if renamed.is_none() {
+            return; // the call already ended: drop its stale entry only
+        }
+        self.by_channel.insert(new_folded.to_owned(), id.clone());
+        // A teardown that ran between the rename and this insert has missed
+        // the entry: never leave an index entry for an ended call.
+        if !self.groups.contains_key(&id) {
+            self.by_channel.remove_if(new_folded, |_, v| *v == id);
         }
     }
 
@@ -1570,24 +1583,36 @@ pub fn remove_participant_if(
     reason: &str,
     still: impl FnOnce(&Participant) -> bool,
 ) -> Option<Participant> {
+    // A call's media mode and room never change: read them before the
+    // seat goes, so its SFU cleanup is scheduled even if the call ends (a
+    // sweep, the last seat leaving) right after.
+    let media = server.calls.group(id).map(|g| {
+        (
+            g.mode,
+            g.room.clone(),
+            crate::casemap::is_local_channel(&g.channel),
+        )
+    });
     let (gone, empty) = server.calls.leave_group_if(id, key, still)?;
     if let Some(call) = server.calls.group(id) {
         announce_participant(server, &call, &gone, "LEAVE", reason);
-        if !gone.remote {
-            to_binding(
-                server,
-                gone.at,
-                &call_line(server, &["LEFT", id, reason], None),
-            );
+    }
+    if !gone.remote {
+        to_binding(
+            server,
+            gone.at,
+            &call_line(server, &["LEFT", id, reason], None),
+        );
+        if !media.as_ref().is_some_and(|m| m.2) {
             publish_leave(server, id, &gone, reason);
-            if call.mode == GroupMode::Sfu {
-                sfu_request(
-                    server,
-                    "RemoveParticipant",
-                    &call.room,
-                    json!({ "room": call.room, "identity": gone.sid }),
-                );
-            }
+        }
+        if let Some((GroupMode::Sfu, room, _)) = &media {
+            sfu_request(
+                server,
+                "RemoveParticipant",
+                room,
+                json!({ "room": room, "identity": gone.sid }),
+            );
         }
     }
     if empty {
@@ -1688,6 +1713,7 @@ fn publish_leave(server: &Server, id: &str, p: &Participant, reason: &str) {
 
 /// Ask the server of remote participant `target` to apply a moderation
 /// `action` (or, for `BAN`/`UNBAN`, tell every server about the ban).
+#[allow(clippy::too_many_arguments)]
 pub fn publish_moderation(
     server: &Server,
     call_id: &str,
@@ -1695,6 +1721,7 @@ pub fn publish_moderation(
     action: &str,
     target_uid: &str,
     key: &str,
+    at: u64,
     reason: &str,
 ) {
     if is_local_call(server, call_id) {
@@ -1707,6 +1734,7 @@ pub fn publish_moderation(
             action: action.to_owned(),
             target: target_uid.to_owned(),
             key: key.to_owned(),
+            at,
             reason: reason.to_owned(),
         }
         .to_line(),
@@ -1725,6 +1753,21 @@ pub fn burst(server: &Server, peer_sid: &str) -> Vec<Bytes> {
             continue;
         }
         out.push(group_sync(&call).to_line());
+        // Its ban decisions, one record each (with their original times).
+        for (key, banned, at) in call.banned.records() {
+            out.push(
+                crate::s2s::LinkMessage::CallModerate {
+                    id: call.id.clone(),
+                    source: server.info.sid.clone(),
+                    action: if banned { "BAN" } else { "UNBAN" }.to_owned(),
+                    target: "*".to_owned(),
+                    key,
+                    at,
+                    reason: String::new(),
+                }
+                .to_line(),
+            );
+        }
         for p in &call.participants {
             let via_peer = p.remote
                 && server
@@ -1893,32 +1936,39 @@ pub fn on_link_moderate(
     action: &str,
     target: &str,
     key: &str,
+    at: u64,
     reason: &str,
     raw: &Bytes,
 ) {
-    let Some(by) = server.remote_user_by_uid(source) else {
-        return;
-    };
-    if !server.remote_uid_authorized(peer_sid, source) {
+    // A burst's ban records come from a server (its sid), not a user: they
+    // only carry ban decisions, never act on a participant.
+    let from_server = server.route_for(source).as_deref() == Some(peer_sid)
+        && server.remote_user_by_uid(source).is_none();
+    if from_server {
+        if !matches!(action, "BAN" | "UNBAN") || target != "*" {
+            return;
+        }
+    } else if !server.remote_uid_authorized(peer_sid, source) {
         tracing::warn!(%peer_sid, %source, "rejecting SCALLMOD with unauthorised origin");
         return;
     }
     let Some(call) = server.calls.group(id) else {
         return;
     };
-    match action {
-        "BAN" if valid_party_key(key) => {
-            server
-                .calls
-                .with_group(id, |g| g.banned.ban(key, now_millis()));
-        }
-        "UNBAN" if valid_party_key(key) => {
-            server
-                .calls
-                .with_group(id, |g| g.banned.unban(key, now_millis()));
-        }
-        _ => {}
+    // Every replica records the moderator's decision time, so the later
+    // decision wins the same way on every server.
+    if matches!(action, "BAN" | "UNBAN") && valid_party_key(key) {
+        server
+            .calls
+            .with_group(id, |g| g.banned.apply(key, action == "BAN", at));
     }
+    let by = match server.remote_user_by_uid(source) {
+        Some(by) => by.nick,
+        None => {
+            server.forward_to_links(peer_sid, raw);
+            return;
+        }
+    };
     let local = call
         .participants
         .iter()
@@ -1926,8 +1976,18 @@ pub fn on_link_moderate(
         .cloned();
     if let Some(p) = local {
         match action {
-            "MUTE" | "UNMUTE" => apply_mute(server, &call, &p, action == "MUTE", &by.nick),
-            "KICK" | "BAN" => apply_kick(server, &call, &p, action == "BAN", &by.nick, reason),
+            "MUTE" | "UNMUTE" => apply_mute(server, &call, &p, action == "MUTE", &by),
+            "KICK" => apply_kick(server, &call, &p, &by, reason),
+            // Only an effective ban removes the seat: an older ban that lost
+            // to a newer unban leaves the participant in the call.
+            "BAN"
+                if server
+                    .calls
+                    .group(id)
+                    .is_some_and(|g| g.banned.contains(&p.key)) =>
+            {
+                apply_kick(server, &call, &p, &by, reason);
+            }
             _ => {}
         }
     }
@@ -2090,20 +2150,14 @@ pub fn publish_sources(may_speak: bool, screen: bool) -> Vec<&'static str> {
     sources
 }
 
-/// Remove local participant `p` (and with `ban` keep it out).
-pub fn apply_kick(
-    server: &Server,
-    call: &GroupCall,
-    p: &Participant,
-    ban: bool,
-    by: &str,
-    reason: &str,
-) {
-    if ban {
-        server
-            .calls
-            .with_group(&call.id, |g| g.banned.ban(&p.key, now_millis()));
-    }
+/// Remove local participant `p`. A ban is recorded by the caller first
+/// (with the moderator's decision time); the seat leaves as `banned` when
+/// its identity is banned, else as `kicked`.
+pub fn apply_kick(server: &Server, call: &GroupCall, p: &Participant, by: &str, reason: &str) {
+    let ban = server
+        .calls
+        .group(&call.id)
+        .is_some_and(|g| g.banned.contains(&p.key));
     to_binding(
         server,
         p.at,
@@ -2173,13 +2227,13 @@ pub fn sfu_request(server: &Server, method: &str, room: &str, body: Value) {
         .and_then(Value::as_str)
         .map(|identity| format!("{room}\0{identity}"));
     let lock = lane.as_ref().map(|key| {
-        Arc::clone(
-            &server
-                .calls
-                .sfu_lanes
-                .entry(key.clone())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-        )
+        let mut entry = server
+            .calls
+            .sfu_lanes
+            .entry(key.clone())
+            .or_insert_with(|| (Arc::new(tokio::sync::Mutex::new(())), 0));
+        entry.1 += 1;
+        Arc::clone(&entry.0)
     });
     tokio::spawn(async move {
         let turn = match &lock {
@@ -2189,11 +2243,15 @@ pub fn sfu_request(server: &Server, method: &str, room: &str, body: Value) {
         sfu_send(&weak, &method, &room, &body, lane.is_some()).await;
         drop(turn);
         if let (Some(key), Some(server)) = (lane, weak.upgrade()) {
-            // Forget an idle lane (only the map and we still hold it).
-            server
-                .calls
-                .sfu_lanes
-                .remove_if(&key, |_, l| Arc::strong_count(l) <= 2);
+            // The last outstanding request retires the lane.
+            if let dashmap::mapref::entry::Entry::Occupied(mut entry) =
+                server.calls.sfu_lanes.entry(key)
+            {
+                entry.get_mut().1 -= 1;
+                if entry.get().1 == 0 {
+                    entry.remove();
+                }
+            }
         }
     });
 }
@@ -3027,9 +3085,9 @@ mod tests {
         // A ban lifted on one side of a split stays lifted when the other
         // side's older copy comes back, and a later ban wins over an unban.
         let mut a = Bans::default();
-        assert!(a.ban("a:carol", 10));
+        assert_eq!(a.ban("a:carol", 10), Some(10));
         let mut b = a.clone();
-        a.unban("a:carol", 20);
+        assert_eq!(a.unban("a:carol", 20), Some(20));
         b.merge(&a);
         assert!(!b.contains("a:carol"));
         a.merge(&b);
@@ -3037,22 +3095,53 @@ mod tests {
         b.ban("a:carol", 30);
         a.merge(&b);
         assert!(a.contains("a:carol"));
-        // Old decisions never override newer ones.
-        a.unban("a:carol", 25);
+        // Old decisions never override newer ones, wherever they arrive:
+        // a replica applies the moderator's time, not its receipt time.
+        a.apply("a:carol", false, 25);
         assert!(a.contains("a:carol"));
-        // Round trip through the link record.
-        assert_eq!(Bans::from_link(Some(&a.to_link())), a);
-        // The encoded bans stay well inside a link line.
+        // A local moderator's decision lands after the one it replaces,
+        // even within the same millisecond (or behind a skewed clock).
+        assert_eq!(a.unban("a:carol", 30), Some(31));
+        assert!(!a.contains("a:carol"));
+        assert_eq!(a.ban("a:carol", 5), Some(32));
+        assert!(a.contains("a:carol"));
+        let mut c = Bans::default();
+        c.apply("a:dave", false, 50);
+        c.apply("a:dave", true, 40); // an older ban arriving late
+        assert!(!c.contains("a:dave"));
+        // Records carry every decision with its time.
+        let mut d = Bans::default();
+        for (key, banned, at) in a.records() {
+            d.apply(&key, banned, at);
+        }
+        assert_eq!(d, a);
+        // A local moderator cannot grow the list past its limit…
         let mut many = Bans::default();
         let mut refused = false;
         for i in 0..10_000 {
-            if !many.ban(&format!("a:{i:0>100}"), i) {
+            if many.ban(&format!("a:{i:0>100}"), i).is_none() {
                 refused = true;
                 break;
             }
         }
         assert!(refused, "bans past the size limit are refused, not dropped");
-        assert!(many.to_link().to_string().len() <= MAX_BAN_BYTES + 1024);
+        // …but can still lift any recorded ban (no growth), and that unban
+        // is never pruned to make room.
+        assert!(many.unban(&format!("a:{:0>100}", 0), 20_000).is_some());
+        assert!(!many.contains(&format!("a:{:0>100}", 0)));
+        // Replicas of several servers' bans all survive a merge.
+        let mut merged = Bans::default();
+        for server in 0..3u64 {
+            let mut side = Bans::default();
+            for i in 0..40u64 {
+                assert!(
+                    side.ban(&format!("a:s{server}-{i:0>100}"), server * 100 + i)
+                        .is_some()
+                );
+            }
+            merged.merge(&side);
+        }
+        assert_eq!(merged.active().len(), 120);
     }
 
     #[test]

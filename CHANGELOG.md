@@ -144,6 +144,10 @@ through an overlap of two pins. Every new feature is **off by default**.
 - Link lines longer than a classic 512-byte IRC line (a `STAGMSG` with a
   long client tag, a large call state) were silently dropped by the
   receiving server; links now parse lines up to their 16 KiB line limit.
+  TS6 links keep a 4 KiB budget, so a message relayed from one (which gains
+  a source, msgid and time) still fits the next native link, and a line
+  over the limit is dropped (and logged) on send instead of breaking the
+  receiving link.
 
 ## [1.4.1] — 2026-12-03
 

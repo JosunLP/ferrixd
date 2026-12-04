@@ -63,7 +63,22 @@ export function frameCryptoMode(): 'script' | 'legacy' | null {
 
 /** Whether this browser can take part in end-to-end encrypted calls. */
 export function mediaE2eeSupported(): boolean {
-  return frameCryptoMode() !== null;
+  return frameCryptoMode() !== null && vp8Restrictable();
+}
+
+/** Whether encrypted video can be held to VP8 (see `preferVp8` in
+ * peer.ts): without codec preferences, or without VP8, the browser could
+ * negotiate H.264, which the frame encryption breaks. */
+function vp8Restrictable(): boolean {
+  const transceiver = (globalThis as { RTCRtpTransceiver?: { prototype: object } }).RTCRtpTransceiver;
+  const receiver = (globalThis as { RTCRtpReceiver?: { getCapabilities?: (kind: string) => { codecs?: { mimeType: string }[] } | null } }).RTCRtpReceiver;
+  if (!transceiver || !('setCodecPreferences' in transceiver.prototype)) return false;
+  if (typeof receiver?.getCapabilities !== 'function') return false;
+  try {
+    return !!receiver.getCapabilities('video')?.codecs?.some((c) => c.mimeType.toLowerCase() === 'video/vp8');
+  } catch {
+    return false;
+  }
 }
 
 /**

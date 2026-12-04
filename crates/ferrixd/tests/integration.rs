@@ -5299,7 +5299,23 @@ async fn visible_to(
         viewer
             .send(&format!("CHATHISTORY LATEST {target} * 100"))
             .await;
-        replayed.push_str(&expect_any(viewer, &["BATCH -", "FAIL CHATHISTORY"]).await);
+        let reply = expect_any(viewer, &["BATCH -", "FAIL CHATHISTORY"]).await;
+        // Each target's replay holds only marked messages, each once: an
+        // unmarked record (another conversation leaking in) fails here,
+        // before the markers of all targets are pooled.
+        // (Only the batch itself: live lines read on the way are not part
+        // of the replay.)
+        let batch = reply
+            .find(" BATCH +")
+            .and_then(|at| reply[..at].rfind('\n').map(|nl| nl + 1).or(Some(0)))
+            .map_or("", |start| &reply[start..]);
+        let (found, records) = markers_in(batch);
+        assert_eq!(
+            records,
+            found.len(),
+            "unexpected records replaying {target}: {reply}"
+        );
+        replayed.push_str(&reply);
     }
     let (history, _) = markers_in(&replayed);
     viewer.send("SEARCH text=vis").await;

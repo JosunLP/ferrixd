@@ -87,7 +87,8 @@ environment variable is set. `relay_only = true` means no participant of a
 media; it needs `require_account = true` (guests get no TURN credentials).
 If TURN cannot be offered (the secret is missing), `CALL ICE` answers
 `FAIL CALL RELAY_UNAVAILABLE` rather than handing out a configuration that
-would expose addresses. `relay_only` does not reach **SFU-backed** channel
+would expose addresses; `CALL START` and `CALL JOIN` of a mesh call refuse
+the same way, before your current call is touched. `relay_only` does not reach **SFU-backed** channel
 calls: media to the SFU follows the SFU's own ICE settings, so configure
 relay-only transport there (LiveKit: its TURN settings) if you need it.
 
@@ -260,11 +261,12 @@ Errors are `FAIL CALL <code> <subcommand> …`: `INVALID_PARAMS`,
 (channel calls disabled), `NOT_PERMITTED`, `ALREADY_ACTIVE` (with the
 running call's id), `CALL_FULL`, `BANNED_FROM_CALL`, `NOT_IN_CALL`,
 `ALREADY_IN_CALL`, `USER_NOT_ON_CHANNEL`, `CALL_UNAVAILABLE`, `MUTED`,
-`CALL_LIMIT` (also: the call's ban list is full on `CALL BAN`),
+`CALL_LIMIT` (also: the call cannot record another ban decision on
+`CALL BAN`/`CALL UNBAN`),
 `RATE_LIMITED`, `SFU_UNAVAILABLE`, `E2EE_REQUIRED` (an end-to-end encrypted
 call joined without `key=`, or an unencrypted call on a server that
-requires encryption), `RELAY_UNAVAILABLE` (`CALL ICE` under `relay_only`
-without TURN). Switching to another call keeps your current one until the
+requires encryption), `RELAY_UNAVAILABLE` (`CALL ICE`, or `START`/`JOIN` of
+a mesh call, under `relay_only` without TURN). Switching to another call keeps your current one until the
 new join has succeeded.
 
 #### Mesh signalling

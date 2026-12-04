@@ -26,6 +26,9 @@ export interface SfuOptions {
   maxBitrateKbps?: number;
   /** Encrypt media end to end (keys come through {@link SfuSession.setKey}). */
   e2ee?: boolean;
+  /** Publish the microphone (default): false while a moderator has us
+   * muted, as the token then does not let us publish it. */
+  microphone?: boolean;
 }
 
 /** Key slots per participant: key indexes wrap around at this. */
@@ -113,19 +116,27 @@ export class SfuSession {
     // Hung up while connecting: do not stay in the room.
     if (this.closed) abandon();
     this.events.onState('connected');
-    for (const track of local?.getTracks() ?? []) await this.publish(track, track.kind === 'video' ? 'camera' : 'microphone');
+    for (const track of local?.getTracks() ?? []) {
+      if (track.kind === 'audio' && options.microphone === false) continue;
+      await this.publish(track, track.kind === 'video' ? 'camera' : 'microphone');
+    }
   }
 
   /** Install the media key `raw` (index `index`) of participant `identity`
    * (ours too: setting a new index of our own switches encryption to it). */
   async setKey(identity: string, raw: Uint8Array<ArrayBuffer>, index: number): Promise<void> {
+    if (this.closed) return;
     const lk = this.lk ?? (this.lk = await import('livekit-client'));
-    if (!this.keys) {
+    if (this.closed) return;
+    const keys = this.keys;
+    if (!keys) {
       this.pendingKeys.push([identity, raw, index]);
       return;
     }
     const material = await lk.createKeyMaterialFromBuffer(raw.slice().buffer);
-    this.keys.set(material, identity, index);
+    // The session may have ended (or been replaced) during the conversion.
+    if (this.closed || this.keys !== keys) return;
+    keys.set(material, identity, index);
   }
 
   private isScreen(pub: RemoteTrackPublication): boolean {

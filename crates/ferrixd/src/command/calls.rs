@@ -684,28 +684,34 @@ impl Session {
             self.need_more_params("CALL");
             return;
         };
-        let video = match rest.get(1).map(|m| m.to_ascii_lowercase()).as_deref() {
-            None | Some("audio") => false,
-            Some("video") => true,
-            Some(_) => {
-                self.call_error(
-                    "INVALID_PARAMS",
-                    &["START", name],
-                    "Media must be audio or video",
-                );
-                return;
-            }
+        // `CALL START #chan [audio|video] [e2ee] [key=…]`: the media word
+        // is optional; anything else must be a known option.
+        let (video, options) = match rest.get(1).map(|m| m.to_ascii_lowercase()).as_deref() {
+            Some("audio") => (false, rest.get(2..).unwrap_or_default()),
+            Some("video") => (true, rest.get(2..).unwrap_or_default()),
+            _ => (false, rest.get(1..).unwrap_or_default()),
         };
+        if let Some(bad) = options
+            .iter()
+            .find(|o| !o.eq_ignore_ascii_case("e2ee") && !o.starts_with("key="))
+        {
+            self.call_error(
+                "INVALID_PARAMS",
+                &["START", name],
+                &format!("Unknown option {bad:?}: media must be audio or video"),
+            );
+            return;
+        }
         let config = self.server.calls.config();
-        // `CALL START #chan video e2ee [key=…]`: the participants encrypt
-        // their media end to end (the server policy may force either way).
-        let wants_e2ee = rest.iter().skip(2).any(|o| o.eq_ignore_ascii_case("e2ee"));
+        // The participants encrypt their media end to end (the server
+        // policy may force either way).
+        let wants_e2ee = options.iter().any(|o| o.eq_ignore_ascii_case("e2ee"));
         let e2ee = match config.e2ee {
             crate::config::MediaE2ee::Off => false,
             crate::config::MediaE2ee::Optional => wants_e2ee,
             crate::config::MediaE2ee::Required => true,
         };
-        let pubkey = match join_key(rest.get(2..).unwrap_or_default()) {
+        let pubkey = match join_key(options) {
             Ok(key) => key,
             Err(()) => {
                 self.call_error("INVALID_PARAMS", &["START", name], "Malformed key");
@@ -770,6 +776,21 @@ impl Session {
                 "Too many calls on this server, try again later",
             );
             return;
+        }
+        // A mesh call under `relay_only` needs TURN: without it, refuse
+        // before a call exists (`CALL ICE` says the same).
+        if self.server.calls.new_group_mode() == Some(GroupMode::Mesh) {
+            let ice = self.server.calls.ice_servers(self.account().as_deref());
+            if ice["iceTransportPolicy"] == "relay"
+                && ice["iceServers"].as_array().is_none_or(Vec::is_empty)
+            {
+                self.call_error(
+                    "RELAY_UNAVAILABLE",
+                    &["START", name],
+                    "No relay server is available for calls",
+                );
+                return;
+            }
         }
         let display = channel.data.lock().name.clone();
         let call = match self.server.calls.start_group(
@@ -897,6 +918,44 @@ impl Session {
             pubkey,
             joined_ms: state::now_millis(),
         };
+        // Check what the join will need before anything changes: a refusal
+        // here leaves the user's current seat (and other call) untouched.
+        if call.mode == GroupMode::Mesh {
+            let ice = self.server.calls.ice_servers(self.account().as_deref());
+            if ice["iceTransportPolicy"] == "relay"
+                && ice["iceServers"].as_array().is_none_or(Vec::is_empty)
+            {
+                tracing::error!(
+                    event = "calls.relay_unavailable",
+                    "[calls] relay_only is on but no TURN credential could be minted (is turn_secret_env set?)"
+                );
+                self.call_error(
+                    "RELAY_UNAVAILABLE",
+                    &["JOIN", id],
+                    "No relay server is available for this call",
+                );
+                return;
+            }
+        }
+        if call.mode == GroupMode::Sfu
+            && self
+                .server
+                .calls
+                .sfu_join(
+                    &call.room,
+                    &participant.sid,
+                    &participant.nick,
+                    !participant.muted,
+                )
+                .is_none()
+        {
+            self.call_error(
+                "SFU_UNAVAILABLE",
+                &["JOIN", id],
+                "The media server is not available",
+            );
+            return;
+        }
         let joined = match self.server.calls.join_group(id, participant) {
             Ok(joined) => joined,
             Err(err) => {
@@ -909,25 +968,6 @@ impl Session {
                 return;
             }
         };
-        if let Some(old) = joined.replaced {
-            crate::calls::to_binding(
-                &self.server,
-                old,
-                &crate::calls::call_line(&self.server, &["LEFT", id, "moved"], None),
-            );
-        }
-        if let Some(previous) = &joined.previous {
-            // The others drop the seat this device took over.
-            crate::calls::announce_participant(&self.server, &call, previous, "LEAVE", "moved");
-            if call.mode == GroupMode::Sfu && !previous.remote {
-                crate::calls::sfu_request(
-                    &self.server,
-                    "RemoveParticipant",
-                    &call.room,
-                    serde_json::json!({ "room": call.room, "identity": previous.sid }),
-                );
-            }
-        }
         let p = &joined.participant;
         let call = self.server.calls.group(id).unwrap_or(call);
         let mut info = serde_json::json!({
@@ -968,6 +1008,26 @@ impl Session {
                     );
                     return;
                 }
+            }
+        }
+        // The seat is ours: only now tell the device it moved away from.
+        if let Some(old) = joined.replaced {
+            crate::calls::to_binding(
+                &self.server,
+                old,
+                &crate::calls::call_line(&self.server, &["LEFT", id, "moved"], None),
+            );
+        }
+        if let Some(previous) = &joined.previous {
+            // The others drop the seat this device took over.
+            crate::calls::announce_participant(&self.server, &call, previous, "LEAVE", "moved");
+            if call.mode == GroupMode::Sfu && !previous.remote {
+                crate::calls::sfu_request(
+                    &self.server,
+                    "RemoveParticipant",
+                    &call.room,
+                    serde_json::json!({ "room": call.room, "identity": previous.sid }),
+                );
             }
         }
         // One channel call at a time: only now that the new seat is taken
@@ -1284,19 +1344,25 @@ impl Session {
         };
         let reason = rest.get(2).copied().unwrap_or("");
         let me = self.entry.nick();
-        if ban
-            && !self
+        // One decision time for the local record and every replica.
+        let mut at = state::now_millis();
+        if ban {
+            match self
                 .server
                 .calls
-                .with_group(&call.id, |g| g.banned.ban(&target.key, state::now_millis()))
-                .unwrap_or(false)
-        {
-            self.call_error(
-                "CALL_LIMIT",
-                &[sub, &call.id],
-                "This call cannot hold more bans",
-            );
-            return;
+                .with_group(&call.id, |g| g.banned.ban(&target.key, at))
+                .flatten()
+            {
+                Some(recorded) => at = recorded,
+                None => {
+                    self.call_error(
+                        "CALL_LIMIT",
+                        &[sub, &call.id],
+                        "This call cannot hold more bans",
+                    );
+                    return;
+                }
+            }
         }
         if target.remote {
             // Its own server removes it; every server records a ban.
@@ -1307,10 +1373,11 @@ impl Session {
                 sub,
                 &target.uid,
                 &target.key,
+                at,
                 reason,
             );
         } else {
-            crate::calls::apply_kick(&self.server, &call, &target, ban, &me, reason);
+            crate::calls::apply_kick(&self.server, &call, &target, &me, reason);
             if ban {
                 crate::calls::publish_moderation(
                     &self.server,
@@ -1319,6 +1386,7 @@ impl Session {
                     "BAN",
                     "*",
                     &target.key,
+                    at,
                     reason,
                 );
             }
@@ -1353,9 +1421,19 @@ impl Session {
                 .and_then(|u| u.account),
         };
         let key = crate::calls::party_key(&self.server, account.as_deref(), nick);
-        self.server
+        let recorded = self
+            .server
             .calls
-            .with_group(&call.id, |g| g.banned.unban(&key, state::now_millis()));
+            .with_group(&call.id, |g| g.banned.unban(&key, state::now_millis()))
+            .flatten();
+        let Some(at) = recorded else {
+            self.call_error(
+                "CALL_LIMIT",
+                &["UNBAN", &call.id],
+                "This call cannot hold more ban decisions",
+            );
+            return;
+        };
         crate::calls::publish_moderation(
             &self.server,
             &call.id,
@@ -1363,6 +1441,7 @@ impl Session {
             "UNBAN",
             "*",
             &key,
+            at,
             "",
         );
         self.call_reply(&["UNBANNED", &call.id, nick], None);
@@ -1387,6 +1466,7 @@ impl Session {
                 sub,
                 &target.uid,
                 &target.key,
+                state::now_millis(),
                 "",
             );
         } else {

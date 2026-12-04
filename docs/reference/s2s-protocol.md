@@ -120,11 +120,11 @@ not see calls of other servers).
 
 | Frame | Meaning |
 | --- | --- |
-| `SCALL <id> <channel> :<json>` | a channel call exists (started, or burst): media, mode, `e2ee`, who started it and when, capacity and its ban decisions (`bans`: `[key, banned, at]`, merged by time). Participants travel separately as `SCALLP`, in a burst too. If two servers started calls in the same channel, every server keeps the older one (start time, then id) and ends the other with `replaced` |
+| `SCALL <id> <channel> :<json>` | a channel call exists (started, or burst): media, mode, `e2ee`, who started it and when, and capacity. Its ban decisions follow it in the burst as one `SCALLMOD` record each (source: the server's SID, target `*`), so the call's ban list never has to fit in one line. Participants travel separately as `SCALLP`, in a burst too. If two servers started calls in the same channel, every server keeps the older one (start time, then id) and ends the other with `replaced` |
 | `SCALLEND <id> :<reason>` | a moderator ended the call (`ended`); calls ending because they emptied are ended by each server on its own |
 | `SCALLP <id> <uid> + :<json>` | a participant of the sender's server joined or changed (flags, screen sharing, public key, join time). If the same identity joined on two servers, the later join wins |
 | `SCALLP <id> <uid> - :<reason>` | that participant left (`left`, `kicked`, `banned`, `moved`, `lost`, …) |
-| `SCALLMOD <id> <src-uid> <action> <target-uid\|*> <key> :<reason>` | a moderator asks the target's server to `mute`, `unmute`, `kick` or `ban` its participant (`ban`/`unban` with target `*` update the call's ban list everywhere); the target's server checks the call and applies it |
+| `SCALLMOD <id> <src-uid\|sid> <action> <target-uid\|*> <key> <at-ms> :<reason>` | a moderator asks the target's server to `mute`, `unmute`, `kick` or `ban` its participant (`ban`/`unban` with target `*` update the call's ban list everywhere); the target's server checks the call and applies it. `<at-ms>` is when the moderator decided: every server records a ban decision with that same time, so the latest decision wins everywhere, whatever order the frames arrive in. A server source (its SID) carries replicated ban decisions in a burst |
 | `SCALLINV <src-uid> <target-uid> <id>` | `CALL INVITE` of a member of another server, routed to the target's server, which rings the target |
 
 1:1 call frames and mesh signalling are ordinary `STAGMSG`s. A link line

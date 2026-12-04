@@ -155,6 +155,19 @@ describe('call manager', () => {
     expect(calls.channelCalls.peek().has('#c')).toBe(false);
   });
 
+  it('matches a late failure to the abandoned attempt that caused it', async () => {
+    const { calls, feed, sent } = fakeCalls();
+    await calls.joinGroup('#a', false);
+    calls.hangup();
+    // Again, for the same channel, before the first answer arrived.
+    await calls.joinGroup('#a', false);
+    expect(sent.filter((l) => l === 'CALL JOIN #a audio')).toHaveLength(2);
+    feed(':srv FAIL CALL NO_SUCH_CALL JOIN #a :No such call');
+    expect(calls.call.peek()).toMatchObject({ peer: '#a', status: 'connecting' });
+    feed(':srv FAIL CALL NO_SUCH_CALL JOIN #a :No such call');
+    expect(calls.call.peek()).toBeNull();
+  });
+
   it('resumes a channel call after reconnecting', async () => {
     const { calls, feed, sent } = fakeCalls();
     await calls.joinGroup('#c', true);
