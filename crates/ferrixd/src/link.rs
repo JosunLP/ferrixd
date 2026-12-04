@@ -321,7 +321,9 @@ where
 {
     loop {
         // Never let this peer's lines outrun the other links' queues.
-        server.room_on_other_links(peer_sid).await;
+        server
+            .room_on_other_links(peer_sid, crate::state::LINK_ROOM_LINES)
+            .await;
         let frame = tokio::select! {
             biased;
             () = shutdown.notified() => {
@@ -1118,7 +1120,9 @@ where
 {
     loop {
         // Never let this peer's lines outrun the other links' queues.
-        server.room_on_other_links(peer_sid).await;
+        server
+            .room_on_other_links(peer_sid, crate::state::LINK_ROOM_LINES)
+            .await;
         let frame = tokio::select! {
             biased;
             () = shutdown.notified() => {
@@ -1240,6 +1244,12 @@ where
                 flags,
                 args,
             } => {
+                // One forwarded line per member, plus the modes: wait once
+                // for room for all of them (not per member, which could
+                // stall the reader once per member on a stuck link).
+                server
+                    .room_on_other_links(peer_sid, members.len() + 1)
+                    .await;
                 for (uid, prefix) in members {
                     if !server.remote_uid_authorized(peer_sid, &uid) {
                         warn!(%peer_sid, %uid, "rejecting SJOIN member with unauthorised origin");

@@ -325,6 +325,8 @@ impl LinkHandle {
     /// Wait until the send queue has room for `lines` more lines. A closed
     /// link counts as room (its lines go nowhere anyway).
     pub async fn room_for(&self, lines: usize) {
+        // Never ask for more than the queue can ever hold.
+        let lines = lines.min(self.tx.max_capacity());
         if self.tx.capacity() >= lines {
             return;
         }
@@ -2506,7 +2508,11 @@ impl Server {
         let mut updated = old.clone();
         updated.nick = new_nick.to_owned();
         // Same uid, new nick key: `remote_insert` re-points the uid index.
-        self.remote_insert(new_folded, updated);
+        self.remote_insert(new_folded.clone(), updated);
+        // 1:1 calls with this user match its frames by nick.
+        let key = crate::calls::party_key(self, old.account.as_deref(), new_nick);
+        self.calls
+            .rename_remote_direct(uid, &old_folded, &new_folded, &key);
 
         let line = Line::user(&old.nick, &old.user, &old.host)
             .command("NICK")
@@ -2796,21 +2802,23 @@ impl Server {
     /// tree (the configured topology); a cyclic mesh is not supported.
     /// Backpressure for a link's read loop: before applying (and forwarding)
     /// the next line from `origin_sid`, wait until every other link's send
-    /// queue has room for what that line may fan out into. A peer's burst
+    /// queue has room for the `lines` that line may fan out into
+    /// ([`LINK_ROOM_LINES`] for an ordinary line; a TS6 `SJOIN` asks for
+    /// one per member before it forwards them). A peer's burst
     /// (a netjoin) is forwarded line by line to every other link; without
     /// this, a large one could fill a slower link's queue and close that
     /// healthy link. A link that does not drain within
     /// [`LINK_ROOM_WAIT`] is stalled: the reader goes on, and that link
     /// closes once its queue is full.
-    pub async fn room_on_other_links(&self, origin_sid: &str) {
+    pub async fn room_on_other_links(&self, origin_sid: &str, lines: usize) {
         let others: Vec<LinkHandle> = self
             .links
             .iter()
-            .filter(|l| l.sid != origin_sid && l.tx.capacity() < LINK_ROOM_LINES)
+            .filter(|l| l.sid != origin_sid && l.tx.capacity() < lines.min(l.tx.max_capacity()))
             .map(|l| l.clone())
             .collect();
         for link in others {
-            if tokio::time::timeout(LINK_ROOM_WAIT, link.room_for(LINK_ROOM_LINES))
+            if tokio::time::timeout(LINK_ROOM_WAIT, link.room_for(lines))
                 .await
                 .is_err()
             {
@@ -7370,7 +7378,7 @@ mod tests {
     /// Forward a burst of `lines` from irc.b to a healthy irc.c whose queue
     /// holds `queue` lines and whose writer drains more slowly than the
     /// burst arrives; every line must arrive and irc.c must stay linked.
-    async fn forward_burst_to_a_slow_link(queue: usize, lines: usize) {
+    async fn forward_burst_to_a_slow_link(queue: usize, lines: usize, per_frame: usize) {
         let server = test_server();
         let (bursting, _from_b) = link_handle("2BB", "irc.b");
         server.register_link(bursting);
@@ -7382,9 +7390,14 @@ mod tests {
         let reader = {
             let server = server.clone();
             tokio::spawn(async move {
-                for n in 0..lines {
-                    server.room_on_other_links("2BB").await;
-                    server.forward_to_links("2BB", &Bytes::from(format!("L{n}\r\n")));
+                // As the read loop does: room for an ordinary line before
+                // each frame, then room for the frame's whole fan-out.
+                for frame in 0..lines / per_frame {
+                    server.room_on_other_links("2BB", LINK_ROOM_LINES).await;
+                    server.room_on_other_links("2BB", per_frame).await;
+                    for n in frame * per_frame..(frame + 1) * per_frame {
+                        server.forward_to_links("2BB", &Bytes::from(format!("L{n}\r\n")));
+                    }
                 }
             })
         };
@@ -7414,14 +7427,21 @@ mod tests {
 
     #[tokio::test]
     async fn a_peer_burst_waits_for_a_slow_link_instead_of_closing_it() {
-        forward_burst_to_a_slow_link(LINK_ROOM_LINES * 2, LINK_ROOM_LINES * 8).await;
+        forward_burst_to_a_slow_link(LINK_ROOM_LINES * 2, LINK_ROOM_LINES * 8, 1).await;
+    }
+
+    #[tokio::test]
+    async fn a_large_sjoin_waits_for_room_for_every_member() {
+        // A TS6 `SJOIN` of 400 members fans out into 400 lines at once:
+        // far more than the per-line reserve.
+        forward_burst_to_a_slow_link(512, 400 * 8, 400).await;
     }
 
     #[tokio::test]
     async fn a_netjoin_larger_than_the_link_queue_keeps_a_slow_link_up() {
         // The production queue, and a burst three times its size.
         let queue = crate::link::LINK_SENDQ;
-        forward_burst_to_a_slow_link(queue, queue * 3).await;
+        forward_burst_to_a_slow_link(queue, queue * 3, 1).await;
     }
 
     fn link_handle(sid: &str, name: &str) -> (LinkHandle, mpsc::Receiver<Bytes>) {
@@ -8098,6 +8118,37 @@ mod tests {
         // Coming back clears the state.
         server.remote_away("2BBbob", None);
         assert!(server.find_remote_user("bob").unwrap().away.is_none());
+    }
+
+    #[test]
+    fn a_remote_nick_change_follows_into_direct_calls() {
+        let server = test_server();
+        assert!(server.route_authorize("2BB", "2BB"));
+        assert!(
+            server
+                .accept_remote_user(remote("2BB", "2BBaaa", "Anna"))
+                .is_none()
+        );
+        let call = crate::calls::Call {
+            caller: "anna".to_owned(),
+            callee: "bob".to_owned(),
+            caller_key: "n:anna".to_owned(),
+            callee_key: Some("n:bob".to_owned()),
+            caller_at: crate::calls::Binding { user: 0, conn: 0 },
+            caller_remote: Some("2BBaaa".to_owned()),
+            callee_user: Some(7),
+            callee_at: None,
+            established: true,
+            started_ms: 1,
+            lost_since: None,
+        };
+        assert!(server.calls.offer("d2bbx", call));
+        assert!(server.remote_nick_change("2BBaaa", "Anna2").is_none());
+        let call = server.calls.call("d2bbx").unwrap();
+        assert_eq!(
+            (call.caller.as_str(), call.caller_key.as_str()),
+            ("anna2", "n:anna2")
+        );
     }
 
     #[test]

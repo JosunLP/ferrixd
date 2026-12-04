@@ -159,13 +159,17 @@ through an overlap of two pins. Every new feature is **off by default**.
   writer gets 5 seconds to flush (a parting `SQUIT`), then is stopped, so a
   peer that stopped reading cannot keep the connection open. A peer's
   burst is forwarded to the other links with backpressure, so a large
-  netjoin can no longer overflow (and close) a slower but healthy link.
+  netjoin can no longer overflow (and close) a slower but healthy link;
+  a TS6 `SJOIN` waits for room for every member it forwards.
 - Channel-call state from a linked server is checked before use: a call's
-  display name or starter containing line breaks or spaces is refused.
+  display name or starter containing line breaks or spaces is refused, and
+  so is a call whose display name names a different channel than the one
+  it is in (membership is checked against that name).
 - A guest (no account) who changes nick during a call keeps its seat in a
   channel call and its side of a 1:1 call: its call identity is re-keyed to
   the new nick at once, so switching calls or reconnecting under the new
-  nick still finds it.
+  nick still finds it. A user on another server who changes nick during a
+  1:1 call keeps the call too.
 - Turning the camera off while an SFU call is still connecting, then hanging
   up, no longer brings the ended call's media state back.
 - The traffic load test asks for at most the server's `CHATHISTORY` limit

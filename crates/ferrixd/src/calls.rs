@@ -1191,6 +1191,27 @@ impl Calls {
         }
     }
 
+    /// A user of another server (`uid`) changed nick from `old` to `new`
+    /// (both folded): keep the 1:1 calls naming it in step, so its frames
+    /// still match the call's peer. `key` is its new [`party_key`]; an
+    /// account-backed key stays as it is.
+    pub fn rename_remote_direct(&self, uid: &str, old: &str, new: &str, key: &str) {
+        for mut call in self.active.iter_mut() {
+            if call.caller_remote.as_deref() == Some(uid) {
+                new.clone_into(&mut call.caller);
+                if call.caller_key.starts_with("n:") {
+                    key.clone_into(&mut call.caller_key);
+                }
+            } else if call.caller_remote.is_none()
+                && call.callee_user.is_none()
+                && call.callee == old
+            {
+                // A remote callee is known by nick alone.
+                new.clone_into(&mut call.callee);
+            }
+        }
+    }
+
     /// Mirror a channel call another server announced. Of two calls in one
     /// channel the older one (then the smaller id) wins on every server.
     pub fn adopt_group(&self, call: GroupCall) -> Adopted {
@@ -1840,6 +1861,12 @@ pub fn on_link_sync(
     let Some(call) = GroupCall::from_link_state(id, &server.fold(channel), &state) else {
         return;
     };
+    // `call_target` checks membership against `display`, while the call is
+    // indexed by `channel`: a peer must not pair one channel's call with
+    // another channel's name.
+    if server.fold(&call.display) != call.channel {
+        return;
+    }
     ensure_sweeper(server);
     match server.calls.adopt_group(call.clone()) {
         Adopted::Known => {}
@@ -2913,6 +2940,41 @@ mod tests {
     }
 
     #[test]
+    fn a_remote_party_renaming_keeps_its_direct_calls() {
+        let calls = Calls::default();
+        // A guest on another server called a local user.
+        let mut inbound = direct("anna", "bob");
+        inbound.caller_key = "n:anna".to_owned();
+        inbound.caller_remote = Some("2BBaaa".to_owned());
+        assert!(calls.offer("c1", inbound));
+        // A local user called someone on another server.
+        let mut outbound = direct("carol", "anna");
+        outbound.callee_user = None;
+        outbound.callee_key = None;
+        assert!(calls.offer("c2", outbound));
+        // An account-backed remote caller keeps its key.
+        let mut account = direct("anna", "dave");
+        account.caller_remote = Some("2BBaaa".to_owned());
+        assert!(calls.offer("c3", account));
+        // An unrelated call with a local `anna` is left alone.
+        assert!(calls.offer("c4", direct("erin", "anna")));
+
+        calls.rename_remote_direct("2BBaaa", "anna", "anna2", "n:anna2");
+        let c1 = calls.call("c1").unwrap();
+        assert_eq!(
+            (c1.caller.as_str(), c1.caller_key.as_str()),
+            ("anna2", "n:anna2")
+        );
+        assert_eq!(calls.call("c2").unwrap().callee, "anna2");
+        let c3 = calls.call("c3").unwrap();
+        assert_eq!(
+            (c3.caller.as_str(), c3.caller_key.as_str()),
+            ("anna2", "a:anna")
+        );
+        assert_eq!(calls.call("c4").unwrap().callee, "anna");
+    }
+
+    #[test]
     fn offers_and_invites_are_rate_limited() {
         let calls = Calls::default();
         calls.set_config(CallsConfig {
@@ -3246,6 +3308,48 @@ mod tests {
         }
         assert!(mirror.e2ee && mirror.video && mirror.origin == "1AA");
         assert_eq!(mirror.started_ms, call.started_ms);
+    }
+
+    #[tokio::test]
+    async fn a_mirrored_call_must_name_its_own_channel() {
+        let server = crate::state::Server::new(crate::state::ServerInfo {
+            name: "irc.b".to_owned(),
+            sid: "2BB".to_owned(),
+            network: "n".to_owned(),
+            description: "test server".into(),
+            icon: None,
+            version: "v".to_owned(),
+            created: "c".to_owned(),
+            casemapping: crate::casemap::CaseMapping::Ascii,
+            chantypes: "#&+".to_owned(),
+            motd: Vec::new(),
+            history_len: 10,
+            history_max_targets: 1000,
+            max_channels: 50,
+            cloak_key: None,
+            sts: None,
+        });
+        let origin = Calls::default();
+        let call = origin
+            .start_group("#room", "#Room", false, false, "alice", "1AA")
+            .unwrap();
+        let mut forged = call.link_state();
+        forged["display"] = json!("#other");
+        let raw = Bytes::new();
+        on_link_sync(&server, "1AA", &call.id, "#room", &forged.to_string(), &raw);
+        assert!(
+            server.calls.channel_call("#room").is_none(),
+            "a call for #room must not carry #other's name"
+        );
+        on_link_sync(
+            &server,
+            "1AA",
+            &call.id,
+            "#room",
+            &call.link_state().to_string(),
+            &raw,
+        );
+        assert_eq!(server.calls.channel_call("#room").unwrap().display, "#Room");
     }
 
     #[test]
