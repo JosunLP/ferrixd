@@ -33,18 +33,21 @@ afternoon. What it never had was a server built like it matters — memory-safe,
 spec-complete, hostile-input-proof, and honest about persistence. **ferrixd**
 is that server: element 26, oxidised into software.
 
-**Version 1.4.1** builds on the stable 1.0 line: a security-hardened, IRCv3
+**Version 1.5.0** builds on the stable 1.0 line: a security-hardened, IRCv3
 server with persistent message history, a federated server-to-server mesh, a
 sandboxed WASM plugin host, and a demonstrated density of ~100k concurrent
-connections per node. New in 1.4 — the platform release: a first-party
-**web client** and **admin dashboard** served from one HTTPS port together
-with IRC over WebSocket, **file uploads** (local or S3), **message search**,
-**1:1 call signalling**, an experimental **E2EE key directory**,
-**multiclient / always-on** sessions, account **self-service** with e-mail
-verification, built-in **ACME**, a **control socket** (`ferrixd ctl`, backup,
-drain), **JSON logs**, **DNSBL**, the rest of **RFC 2811/2812**, and
-**Plugin ABI v4** (manifests, network grants, HTTP, bots). Everything new is
-off by default. The
+connections per node. 1.4 was the platform release — a first-party
+**web client** and **admin dashboard**, **file uploads**, **message search**,
+an experimental **E2EE key directory**, **multiclient / always-on** sessions,
+account **self-service**, built-in **ACME**, a **control socket**
+(`ferrixd ctl`), **JSON logs**, **DNSBL**, the rest of **RFC 2811/2812** and
+**Plugin ABI v4**. New in 1.5: **voice and video calls** — 1:1 across
+devices and in channels, via mesh or a LiveKit-compatible SFU, across linked
+servers, with screen sharing and **end-to-end encrypted media** — in the web
+client; **backups with a stated recovery point** and `ferrixd verify-backup`;
+**drain progress** (`ctl drain --wait`); **S2S certificate rotation** with
+overlapping pins; and a latency-measuring **`loadtest traffic`** mode.
+Everything new is off by default. The
 [documentation](https://josunlp.github.io/ferrixd/) (source in
 [`docs/`](docs/), deployed via GitHub Pages) covers installation, the full
 configuration and command reference, operators, federation, and the plugin API
@@ -171,9 +174,12 @@ One HTTPS port (`[web]`) serves a mobile-first, installable **web client**
 (TypeScript on bQuery — history, read markers, replies, reactions, uploads,
 voice messages, light/dark, EN/DE), **IRC over WebSocket** at `/irc`, and
 **file uploads** (`soju.im/FILEHOST`) to a local directory or any S3-compatible
-store with quotas and retention. **1:1 calls** are signalled over `TAGMSG`
-with server-minted TURN credentials, and an experimental **E2EE key
-directory** brokers Signal-style prekey bundles.
+store with quotas and retention. **Voice and video calls** — 1:1 across
+several devices and in channels, through a peer-to-peer mesh or a
+LiveKit-compatible SFU, with screen sharing, moderation and end-to-end
+encrypted media — work across linked servers and are built into the web
+client. An experimental **E2EE key directory** brokers Signal-style prekey
+bundles.
 
 *Docs: [Web Client & Admin](https://josunlp.github.io/ferrixd/guide/web-client) ·
 [File Uploads](https://josunlp.github.io/ferrixd/guide/uploads) ·
@@ -182,7 +188,8 @@ directory** brokers Signal-style prekey bundles.
 ### Federation (S2S)
 
 An authenticated server-to-server mesh: mutual-TLS
-**certificate-fingerprint pinning** + `PASS`/`SERVER` handshake + Lamport
+**certificate-fingerprint pinning** (rotated through an overlap of two pins,
+`next_fingerprint` + `rotation_ends`) + `PASS`/`SERVER` handshake + Lamport
 logical clocks. On link-up, servers **burst** their full state to each other —
 users (with away status), channel members with `@`/`+` prefixes, topics,
 modes, and ban lists. After that, everything propagates live:
@@ -250,8 +257,9 @@ worker-thread count (one async task per connection, not one OS thread) — see
 active message load (many small channels, one large channel, slow receivers,
 reconnect storms with history replay). A Prometheus
 `/metrics` endpoint, per-connection tracing spans and **JSON logs** cover
-operations; `ferrixd ctl` (online backup, graceful drain, runtime switches)
-and the loopback **admin dashboard** cover administration. Certificates
+operations; `ferrixd ctl` (online backup with a stated recovery point,
+graceful drain with `--wait`, runtime switches), `ferrixd verify-backup` (an
+isolated restore test) and the loopback **admin dashboard** cover administration. Certificates
 reload when they change, or come from the built-in **ACME** client.
 
 *Docs: [Observability](https://josunlp.github.io/ferrixd/guide/observability)*
@@ -317,7 +325,7 @@ irm https://raw.githubusercontent.com/josunlp/ferrixd/main/scripts/install.ps1 |
 Defaults: binaries land in `/usr/local/bin` (as root) or `~/.local/bin`
 (as user) — `$PREFIX/bin` on Termux, `%LOCALAPPDATA%\Programs\ferrixd` on
 Windows (added to the user `PATH`). Pin a version with
-`sh -s -- install --version v1.4.1` (PowerShell: `... install v1.4.1`);
+`sh -s -- install --version v1.5.0` (PowerShell: `... install v1.5.0`);
 override the directory with `--dir`/`-Dir` or `$FERRIXD_INSTALL_DIR`.
 
 Cutting a release: bump `version` in `Cargo.toml`, then publish a GitHub Release
@@ -381,7 +389,7 @@ docker compose up -d
 Prebuilt multi-arch images (amd64/arm64, with the web client bundled at
 `/usr/share/ferrixd/web`) are published for every release:
 `docker pull ghcr.io/josunlp/ferrixd:latest` (or a version tag such as
-`1.4.1`). Map `8443` as well when you enable the `[web]` listener.
+`1.5.0`). Map `8443` as well when you enable the `[web]` listener.
 
 Paths inside the container: the config is expected at `/etc/ferrixd/ferrixd.toml`
 (the image's workdir, so the default `./ferrixd.toml` resolves there), and

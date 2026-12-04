@@ -6,6 +6,31 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.5.0] — 2026-12-04
+
+Calls are complete, and operations become verifiable. Channel calls,
+multi-device 1:1 calls, calls across linked servers, screen sharing and
+end-to-end encrypted media arrive together with a call UI in the web
+client; backups state their recovery point and can be restore-tested in
+isolation, a drain reports its progress, and S2S certificates rotate
+through an overlap of two pins. Every new feature is **off by default**.
+
+### Upgrading from 1.4
+
+- Run `ferrixd check` with your configuration before switching binaries:
+  `[[links]]` pins are now validated at load (64 lowercase hex digits, no
+  certificate pinned by two links), and one invalid block fails the whole
+  load or `REHASH`. Such a pin could never match before, so the link was
+  already broken; it now fails loudly.
+- `ferrix.chat/calls` is advertised as `version=2`. Call frames are now
+  delivered only to connections that negotiated the capability, and call
+  `TAGMSG`s to channels are dropped — channel calls use `CALL`. Update
+  third-party call clients accordingly; the bundled web client already is.
+- Channel calls between servers need both sides on 1.5 (older peers ignore
+  the new `SCALL*` frames, so their users simply do not see those calls).
+- Configuration, database, CLI and Plugin ABI stay compatible; no
+  migration step is needed.
+
 ### Added
 
 - **Backups with a stated recovery point** (#60). `ferrixd ctl backup`
@@ -589,7 +614,8 @@ daemon is the product, the crates are its implementation.
 - Bounded SendQ, token-bucket rate limits, per-IP connection throttling, ping
   timeouts, K/D/G-lines, and HMAC host cloaking.
 
-[Unreleased]: https://github.com/josunlp/ferrixd/compare/v1.4.1...HEAD
+[Unreleased]: https://github.com/josunlp/ferrixd/compare/v1.5.0...HEAD
+[1.5.0]: https://github.com/josunlp/ferrixd/releases/tag/v1.5.0
 [1.4.1]: https://github.com/josunlp/ferrixd/releases/tag/v1.4.1
 [1.4.0]: https://github.com/josunlp/ferrixd/releases/tag/v1.4.0
 [1.3.1]: https://github.com/josunlp/ferrixd/releases/tag/v1.3.1

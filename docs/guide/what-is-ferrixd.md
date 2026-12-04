@@ -37,7 +37,8 @@ A single static binary that is:
 - **A web chat platform.** One HTTPS port serves a first-party,
   installable **web client** (history, read markers, replies, reactions,
   file and voice uploads), IRC over WebSocket and **file uploads** to a
-  local directory or S3. 1:1 **call signalling** and an experimental
+  local directory or S3. **Voice and video calls** (1:1 and in channels,
+  with screen sharing and end-to-end encrypted media) and an experimental
   **E2EE key directory** sit on top. See
   [Web Client & Admin](/guide/web-client), [File Uploads](/guide/uploads)
   and [Calls & E2EE](/guide/calls-e2ee).

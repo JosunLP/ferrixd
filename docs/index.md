@@ -54,7 +54,8 @@ features:
     details: >-
       One HTTPS port serves an installable, mobile-first web client, IRC
       over WebSocket and file uploads (local or S3) — plus a loopback admin
-      dashboard. 1:1 call signalling and an E2EE key directory are opt-in.
+      dashboard. Voice/video calls with E2EE media and an E2EE key directory
+      are opt-in.
   - icon: 🧱
     title: History that survives restarts
     details: >-

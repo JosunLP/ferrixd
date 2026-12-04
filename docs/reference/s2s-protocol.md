@@ -115,7 +115,7 @@ channel-membership and mode arguments always use UIDs, never nicks.
 
 Channel calls (`ferrix.chat/calls`) are replicated so members on every
 server see and join them; each server is authoritative for its own
-participants. Added after 1.4.1 — older peers ignore the verbs (their users do
+participants. Added in 1.5 — older peers ignore the verbs (their users do
 not see calls of other servers).
 
 | Frame | Meaning |

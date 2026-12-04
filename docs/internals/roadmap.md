@@ -6,7 +6,12 @@ ferrixd reached **1.0.0** — the first stable release — **1.1.0** extended it
 **1.3.0** finished that arc: plugins can *act* — kick, mode, topic, K-Line
 and message, each behind its own grant (Plugin ABI v3). **1.4.0** is the
 platform release: a web client and admin dashboard, uploads, calls, an E2EE
-key directory, multiclient sessions, ACME and Plugin ABI v4 (see
+key directory, multiclient sessions, ACME and Plugin ABI v4. **1.5.0**
+completes calls — channel calls, multi-device 1:1 calls, calls across
+linked servers, screen sharing and end-to-end encrypted media, all in the
+web client — and makes operations verifiable: backups with a stated
+recovery point and an isolated restore test, drain progress, and S2S
+certificate rotation through overlapping pins (see
 [below](#since-1-0) and the
 [changelog](https://github.com/josunlp/ferrixd/blob/main/CHANGELOG.md)).
 This page records what the current release contains, what the stability promise
@@ -117,16 +122,34 @@ holding the 1.x stability promise:
     an allowlisted HTTP client and bot pseudo-clients;
   - **draft-spec tracking** with a ratified-name alias policy and live
     `CAP NEW`/`CAP DEL`, and the **irctest** suite in CI.
+- **1.5 — calls and verifiable operations.**
+  - **channel calls** (`CALL START|JOIN|…`) through a peer-to-peer mesh or a
+    LiveKit-compatible SFU, with moderation, `+m` and per-channel limits;
+    **1:1 calls** that ring every device and survive a short reconnect;
+    `CALL PRIVACY`;
+  - calls **across linked servers** (`SCALL*` frames), **screen sharing** and
+    **end-to-end encrypted media** (ECDH P-256 + AES-GCM in the browser, with
+    a safety code) — all of it in the **web client**;
+  - **backups with a recovery point** (`ferrixd ctl backup` waits for the
+    persistence backlog and writes a manifest) and
+    **`ferrixd verify-backup`**, an isolated restore test;
+  - **drain progress** (`ctl drain --wait`, `drain-status`) with persistence
+    metrics, and a history writer that retries instead of dropping batches;
+  - **S2S certificate rotation** with `next_fingerprint`/`rotation_ends`;
+  - one documented **visibility rule** for `SEARCH` and `CHATHISTORY`, and
+    a `loadtest traffic` mode that measures end-to-end delivery latency.
 
 ## Horizon
 
 Direction, not commitment:
 
 - **Web Push** for the web client, so mentions reach a closed tab.
-- **Calls in the web client**: the signalling and TURN credentials are in
-  place; a WebRTC UI on top of them is next.
-- **E2EE beyond the directory**: following the IRCv3 end-to-end encryption
-  work as it stabilises, including group sessions for channels.
+- **E2EE for messages**: calls already encrypt their media end to end;
+  for text, ferrixd follows the IRCv3 end-to-end encryption work as it
+  stabilises, including group sessions for channels.
+- **Latency thresholds in CI**: `loadtest traffic` gates only on lost
+  deliveries until repeated measurements on a comparable runner allow
+  stable latency budgets.
 - **Ratified IRCv3 names** as drafts graduate, through the alias window
   described in the [capabilities reference](/reference/capabilities#draft-specifications-and-ratification).
 
