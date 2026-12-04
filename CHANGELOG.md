@@ -86,7 +86,8 @@ through an overlap of two pins. Every new feature is **off by default**.
   `SCALLMOD … FLOOR`), so every server keeps the same newest decisions
   whatever order they arrive in, across splits too. Each server's
   moderators can add 6 KiB of identities per call, however many bans
-  other servers replicated.
+  other servers replicated. Links accept every identity a server can
+  ban locally, nicks with `\` included.
 - **1:1 calls across several devices.** An offer rings every
   calls-capable connection of the callee; the first to answer takes the
   call and the others stop ringing (`answered-elsewhere`). The call is bound

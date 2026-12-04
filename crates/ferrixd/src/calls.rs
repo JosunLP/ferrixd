@@ -531,7 +531,9 @@ impl Bans {
 }
 
 /// A plausible [`party_key`]: `a:` or `n:` and printable characters without
-/// spaces or IRC delimiters.
+/// spaces or IRC delimiters. Every key [`party_key`] makes passes: nicks
+/// and account names may hold `\\` (an RFC 1459 special character), and a
+/// key only ever travels as a link-line parameter or a JSON string.
 #[must_use]
 pub fn valid_party_key(key: &str) -> bool {
     (key.starts_with("a:") || key.starts_with("n:"))
@@ -539,7 +541,7 @@ pub fn valid_party_key(key: &str) -> bool {
         && key.len() <= 128
         && key
             .chars()
-            .all(|c| !c.is_control() && !matches!(c, ' ' | ',' | ';' | '=' | '\\'))
+            .all(|c| !c.is_control() && !matches!(c, ' ' | ',' | ';' | '='))
 }
 
 /// A valid SFU identity of a participant: `<nick>~<server sid><conn id>`.
@@ -3441,11 +3443,10 @@ mod tests {
         assert_eq!(mirror.started_ms, call.started_ms);
     }
 
-    #[tokio::test]
-    async fn a_mirrored_call_must_name_its_own_channel() {
-        let server = crate::state::Server::new(crate::state::ServerInfo {
-            name: "irc.b".to_owned(),
-            sid: "2BB".to_owned(),
+    fn link_test_server(name: &str, sid: &str) -> std::sync::Arc<Server> {
+        Server::new(crate::state::ServerInfo {
+            name: name.to_owned(),
+            sid: sid.to_owned(),
             network: "n".to_owned(),
             description: "test server".into(),
             icon: None,
@@ -3459,7 +3460,83 @@ mod tests {
             max_channels: 50,
             cloak_key: None,
             sts: None,
+        })
+    }
+
+    /// Feed `lines` (a peer's burst) through this server's link handlers.
+    fn receive_call_lines(server: &Server, peer_sid: &str, lines: &[Bytes]) {
+        use crate::s2s::LinkMessage;
+        for raw in lines {
+            let msg = ferrix_protocol::Message::parse(&raw[..raw.len() - 2]).unwrap();
+            match LinkMessage::from_message(&msg).unwrap() {
+                LinkMessage::CallSync { id, channel, state } => {
+                    on_link_sync(server, peer_sid, &id, &channel, &state, raw);
+                }
+                LinkMessage::CallModerate {
+                    id,
+                    source,
+                    action,
+                    target,
+                    key,
+                    at,
+                    reason,
+                } => on_link_moderate(
+                    server, peer_sid, &id, &source, &action, &target, &key, at, &reason, raw,
+                ),
+                _ => {}
+            }
+        }
+    }
+
+    /// A relink carries the eviction floor through the real wire handlers,
+    /// with guest keys as `party_key` makes them (`\\` is valid in a nick).
+    #[tokio::test]
+    async fn an_eviction_floor_crosses_a_relink_on_the_wire() {
+        let (a, b) = (
+            link_test_server("irc.a", "1AA"),
+            link_test_server("irc.b", "2BB"),
+        );
+        let (a_tx, _a_rx) = tokio::sync::mpsc::channel::<Bytes>(256);
+        b.register_link(crate::state::LinkHandle::new(
+            "1AA".to_owned(),
+            "irc.a".to_owned(),
+            "A".to_owned(),
+            a_tx,
+        ));
+        let call = a
+            .calls
+            .start_group("#room", "#room", false, false, "alice", "1AA")
+            .unwrap();
+        let lifted = party_key(&a, None, "e\\vil");
+        let other = party_key(&a, None, "q\\r");
+        assert!(valid_party_key(&lifted));
+        // irc.a evicted up to `lifted` (its unban); it keeps a newer ban.
+        a.calls.with_group(&call.id, |g| {
+            g.banned.apply(&lifted, false, 10);
+            g.banned.raise_floor(&lifted, 10);
+            g.banned.apply("n:newer", true, 50);
         });
+        // irc.b learns of the call, and held older bans across the split.
+        receive_call_lines(&b, "1AA", &[group_sync(&call).to_line()]);
+        b.calls.with_group(&call.id, |g| {
+            g.banned.apply(&lifted, true, 5);
+            g.banned.apply(&other, true, 7);
+        });
+        receive_call_lines(&b, "1AA", &burst(&a, "2BB"));
+        let (on_a, on_b) = (
+            a.calls.group(&call.id).unwrap(),
+            b.calls.group(&call.id).unwrap(),
+        );
+        assert!(!on_b.banned.contains(&lifted), "a lifted ban came back");
+        assert!(!on_b.banned.contains(&other));
+        assert!(on_b.banned.contains("n:newer"));
+        assert_eq!(on_b.banned.floor(), on_a.banned.floor());
+        assert_eq!(on_b.banned.records(), on_a.banned.records());
+    }
+
+    #[tokio::test]
+    async fn a_mirrored_call_must_name_its_own_channel() {
+        let server = link_test_server("irc.b", "2BB");
         let origin = Calls::default();
         let call = origin
             .start_group("#room", "#Room", false, false, "alice", "1AA")
