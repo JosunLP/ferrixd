@@ -30,7 +30,7 @@ in `[limits]` (see the [configuration reference](/reference/config));
 | Inbound burst | 20 commands | `recv_burst` | token bucket — |
 | Inbound sustained rate | 10 commands/s | `recv_rate` | disconnect (`Excess Flood`) |
 | Outbound SendQ | 2,048 lines | `sendq_lines` | disconnect (`SendQ exceeded`) |
-| S2S link mailbox | 4,096 frames | fixed | link dropped |
+| S2S link mailbox | 4,096 frames | fixed | link dropped (`link.sendq_exceeded`; the peer resynchronises when it relinks). A burst is written ahead of the mailbox and never counts against it |
 
 ## Names & content
 

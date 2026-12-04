@@ -253,6 +253,8 @@ pub struct LinkHandle {
     shutdown: Arc<Notify>,
     /// A TS6 bridge: it cannot carry ferrix extensions such as call frames.
     pub ts6: bool,
+    /// The send queue overflowed: the link is closing.
+    overflowed: Arc<AtomicBool>,
 }
 
 impl LinkHandle {
@@ -273,14 +275,26 @@ impl LinkHandle {
             tx,
             shutdown: Arc::new(Notify::new()),
             ts6: false,
+            overflowed: Arc::new(AtomicBool::new(false)),
         }
     }
 
     /// Queue bytes to the peer (best-effort). An empty buffer — what a frame
     /// about a server-local `&` channel serialises to — is never sent.
+    ///
+    /// A peer that cannot keep up — its queue is full — loses the link,
+    /// as a client loses its connection (SendQ exceeded): a line silently
+    /// dropped (a ban decision, a quit) would leave the peer's state wrong
+    /// for good, while a relinked peer is resynchronised by its burst.
     pub fn send(&self, bytes: Bytes) {
-        if self.sendable(&bytes) {
-            let _ = self.tx.try_send(bytes);
+        if !self.sendable(&bytes) {
+            return;
+        }
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.tx.try_send(bytes)
+            && !self.overflowed.swap(true, Ordering::SeqCst)
+        {
+            tracing::warn!(event = "link.sendq_exceeded", peer = %self.name, "closing the link: its send queue is full");
+            self.request_close();
         }
     }
 
@@ -7285,6 +7299,28 @@ mod tests {
         server.remote_quit("2BBaaa", "gone");
         assert!(server.find_remote_user("bobby").is_none());
         assert!(!server.remote_uid_authorized("2BB", "2BBaaa"));
+    }
+
+    #[tokio::test]
+    async fn a_link_whose_queue_overflows_is_closed_not_silently_lossy() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let link = LinkHandle::new("2BB".to_owned(), "irc.b".to_owned(), "d".to_owned(), tx);
+        let shutdown = link.shutdown_signal();
+        link.send(Bytes::from_static(b"A\r\n"));
+        link.send(Bytes::from_static(b"B\r\n"));
+        // Room for these two: the link stays up.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), shutdown.notified())
+                .await
+                .is_err()
+        );
+        // The third does not fit (as during a long burst write): the link
+        // is closed so the peer resynchronises when it relinks.
+        link.send(Bytes::from_static(b"SCALLMOD g1aa 1AA BAN * a:x 1 :r\r\n"));
+        tokio::time::timeout(std::time::Duration::from_secs(1), shutdown.notified())
+            .await
+            .expect("an overflowing link is closed");
+        assert_eq!(rx.recv().await.unwrap(), Bytes::from_static(b"A\r\n"));
     }
 
     fn link_handle(sid: &str, name: &str) -> (LinkHandle, mpsc::Receiver<Bytes>) {

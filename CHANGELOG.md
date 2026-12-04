@@ -153,7 +153,9 @@ through an overlap of two pins. Every new feature is **off by default**.
 - A link's burst no longer competes for the bounded send queue: on a large
   network the end of a burst (later users, channels, call ban decisions,
   the end-of-burst marker) could be dropped silently. The burst is now
-  written whole before anything queued for the new peer.
+  written whole before anything queued for the new peer, and a link whose
+  send queue still overflows is closed (as documented) instead of silently
+  losing lines; the peer resynchronises when it relinks.
 
 ## [1.4.1] — 2026-12-03
 

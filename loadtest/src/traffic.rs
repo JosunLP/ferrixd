@@ -734,11 +734,7 @@ async fn receive(
             Polled::Line(line) => line,
         };
         if let Some(token) = line.strip_prefix("PING ") {
-            let _ = writer
-                .lock()
-                .await
-                .write_all(format!("PONG {token}").as_bytes())
-                .await;
+            pong(&writer, token).await;
             continue;
         }
         if let Some(sent) = load_stamp(&line) {
@@ -875,14 +871,33 @@ async fn idle(
             }
             Polled::Line(line) => {
                 if let Some(token) = line.strip_prefix("PING ") {
-                    let _ = writer
-                        .lock()
-                        .await
-                        .write_all(format!("PONG {token}").as_bytes())
-                        .await;
+                    pong(&writer, token).await;
                 }
             }
         }
+    }
+}
+
+/// Answer a `PING`. The write is bounded: a server that stops reading must
+/// not let it hold the connection's writer (which a sender then waits for)
+/// past the run. A write cut off may leave a partial line, so the
+/// connection is then shut down and carries nothing more.
+async fn pong(writer: &tokio::sync::Mutex<OwnedWriteHalf>, token: &str) {
+    let line = format!("PONG {token}");
+    let write = async { writer.lock().await.write_all(line.as_bytes()).await };
+    if tokio::time::timeout(PONG_TIMEOUT, write).await.is_err() {
+        close_writer(writer).await;
+    }
+}
+
+/// How long a `PONG` may take to write.
+const PONG_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Shut a connection's writing side down — if no other task holds it (which
+/// then has its own bound): never wait for the writer here.
+async fn close_writer(writer: &tokio::sync::Mutex<OwnedWriteHalf>) {
+    if let Ok(mut wr) = writer.try_lock() {
+        let _ = wr.shutdown().await;
     }
 }
 
@@ -989,7 +1004,7 @@ async fn send_loop(
             Err(_) => {
                 // Cut off mid-line, perhaps: the connection cannot carry
                 // another line, so close it.
-                let _ = writer.lock().await.shutdown().await;
+                close_writer(&writer).await;
                 break;
             }
         }
