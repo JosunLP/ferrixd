@@ -285,19 +285,46 @@ File uploads (`soju.im/FILEHOST`); needs `[web]`. Limits are
 
 ## `[calls]` — optional {#calls-optional}
 
-1:1 call signalling (`ferrix.chat/calls`). `REHASH`-reloadable. See
+Voice/video calls (`ferrix.chat/calls`): 1:1 and channel calls.
+`REHASH`-reloadable (switching calls off ends running calls). See
 [Calls & E2EE](/guide/calls-e2ee#calls).
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `enabled` | bool | `false` | offer the capability and police call frames |
+| `enabled` | bool | `false` | offer the capability, the `CALL` command and police call frames |
 | `stun_urls` | string list | `[]` | STUN URLs handed out by `CALL ICE` |
 | `turn_urls` | string list | `[]` | TURN URLs handed out with minted credentials |
 | `turn_secret_env` | string | — | environment variable holding the coturn `static-auth-secret` |
 | `turn_ttl_secs` | int | `3600` | TURN credential lifetime |
-| `require_account` | bool | `true` | only logged-in users may call or get TURN credentials |
-| `offers_per_minute` | int | `5` | call offers per user per minute |
-| `max_duration_secs` | int | `14400` | the server hangs up calls older than this |
+| `relay_only` | bool | `false` | tell clients to use TURN relays only (hides participants' IP addresses); needs `turn_urls` and `turn_secret_env` |
+| `require_account` | bool | `true` | only logged-in users may call, join channel calls or get TURN credentials |
+| `offers_per_minute` | int | `5` | call offers and channel-call starts per user per minute |
+| `invites_per_minute` | int | `10` | `CALL INVITE`s per user per minute |
+| `max_duration_secs` | int | `14400` | the server ends calls older than this |
+| `ring_timeout_secs` | int | `45` | an unanswered 1:1 call ends (`unanswered`) after this |
+| `reconnect_grace_secs` | int | `30` | how long a dropped participant keeps its place and may resume |
+| `group_calls` | bool | `true` | allow channel calls |
+| `max_participants` | int | `25` | most participants per channel call (≥ 2) |
+| `max_concurrent_calls` | int | `500` | most calls (1:1 and channel) this server tracks at once |
+| `max_bitrate_kbps` | int | `0` | per-track send bitrate cap handed to clients; `0` leaves it to the browser |
+| `group_media` | `"auto"` \| `"sfu"` \| `"mesh"` | `"auto"` | how channel calls carry media; `auto` = the SFU when `[calls.sfu]` is set, else mesh |
+| `mesh_max_participants` | int | `4` | most participants of a mesh call (≥ 2) |
+| `start_level` | `"member"` \| `"voice"` \| `"op"` | `"member"` | who may start a channel call |
+| `moderate_level` | `"member"` \| `"voice"` \| `"op"` | `"op"` | who may mute, kick, ban participants and end a channel call |
+| `screen_share` | bool | `true` | allow participants to share their screen (the SFU token grants the screen-share sources only then) |
+| `e2ee` | `"off"` \| `"optional"` \| `"required"` | `"optional"` | end-to-end encrypted media: `optional` lets clients encrypt (when all can), `required` refuses channel calls without it and tells clients to refuse unencrypted 1:1 calls, `off` keeps transport encryption only. See [End-to-end encrypted media](/guide/calls-e2ee#end-to-end-encrypted-media) |
+
+### `[calls.sfu]`
+
+The [LiveKit](https://livekit.io)-compatible SFU for channel calls.
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `url` | string | — | the `wss://` URL browsers connect to |
+| `api_url` | string | `url` with `wss`→`https` | where the server calls the room-service API |
+| `api_key` | string | — | the API key (token issuer) |
+| `api_secret_env` | string | — | environment variable holding the API secret |
+| `token_ttl_secs` | int | `600` | lifetime of a join token |
 
 ## `[e2ee]` — optional {#e2ee-optional}
 

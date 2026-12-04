@@ -13,7 +13,8 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "@bquery/bquery": "^1.18.0"
+    "@bquery/bquery": "^1.18.0",
+    "livekit-client": "^2.26.2"
   },
   "devDependencies": {
     "happy-dom": "^21.0.4",

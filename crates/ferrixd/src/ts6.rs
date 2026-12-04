@@ -1003,7 +1003,12 @@ pub fn encode_outbound(
         | LinkMessage::NickHold { .. }
         | LinkMessage::AccountSync { .. }
         | LinkMessage::AccountDrop { .. }
-        | LinkMessage::KeySync { .. } => Vec::new(),
+        | LinkMessage::KeySync { .. }
+        | LinkMessage::CallSync { .. }
+        | LinkMessage::CallEnd { .. }
+        | LinkMessage::CallParticipant { .. }
+        | LinkMessage::CallModerate { .. }
+        | LinkMessage::CallInvite { .. } => Vec::new(),
     }
 }
 

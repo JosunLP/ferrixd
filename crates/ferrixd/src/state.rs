@@ -1849,6 +1849,13 @@ impl Server {
         format!("{}{}", self.info.sid, client_id)
     }
 
+    /// The local client a UID of this server's namespace names.
+    #[must_use]
+    pub fn client_by_uid(&self, uid: &str) -> Option<Arc<ClientEntry>> {
+        let id = uid.strip_prefix(&self.info.sid)?.parse::<u64>().ok()?;
+        self.client_by_id(id)
+    }
+
     /// Register a newly-established peer link.
     pub fn register_link(&self, handle: LinkHandle) {
         self.links.insert(handle.sid.clone(), handle);
@@ -1993,6 +2000,7 @@ impl Server {
             })
             .collect();
         for uid in uids {
+            crate::calls::remote_user_gone(self, &uid, true);
             self.remote_quit(&uid, reason);
         }
         self.services.remove_servers(&split);
@@ -2429,6 +2437,7 @@ impl Server {
         // WHOWAS and MONITOR treat the network as one presence space: a remote
         // user leaving it is exactly as observable as a local one.
         let departed = self.remote_user_by_uid(uid);
+        crate::calls::remote_user_gone(self, uid, reason == "*.net *.split");
         self.purge_remote_memberships(uid, reason);
         self.remote_remove_by_uid(uid);
         if let Some(user) = departed {
@@ -2841,6 +2850,11 @@ impl Server {
             }
         }
 
+        // 3a. Channel calls (after the memberships they depend on).
+        for line in crate::calls::burst(self, sid) {
+            link.send(line);
+        }
+
         // 4. End of burst: the peer now has our complete state.
         link.send(
             LinkMessage::Ping {
@@ -3055,6 +3069,35 @@ impl Server {
     pub fn deliver_tagmsg(&self, origin_sid: &str, source: &str, target: &str, tags: &str) {
         let source_nick = source.split('!').next().unwrap_or(source);
         let (account, bot) = self.remote_source_meta(source_nick);
+        // Call signalling only ever goes to a user, and only to connections
+        // that negotiated `ferrix.chat/calls` (never as chat to others).
+        let call_frame = tags
+            .split(';')
+            .any(|t| t.split('=').next() == Some(crate::calls::CALL_TAG));
+        if call_frame {
+            if self.is_channel(target) {
+                return;
+            }
+            if let Some(client) = self.find_client(&self.fold(target)) {
+                // The calls policy picks the device(s): every ringing one,
+                // the one a call is bound to, or none.
+                let only = match crate::calls::inbound_frame(self, source, &client, tags) {
+                    crate::calls::Inbound::Drop => return,
+                    crate::calls::Inbound::All => None,
+                    crate::calls::Inbound::Only(conn) => Some(conn),
+                };
+                let event =
+                    crate::deliver::Event::new(format!(":{source} TAGMSG {}", client.nick()))
+                        .with_client_tags(tags.to_owned())
+                        .with_time(format_server_time(now_millis()))
+                        .with_account(account)
+                        .with_bot(bot);
+                for conn in crate::calls::call_connections(&client, true, only) {
+                    conn.send_direct(event.render_for(conn.own_caps()));
+                }
+                return;
+            }
+        }
         if self.is_channel(target) {
             let folded = self.fold(target);
             let Some(channel) = self.find_channel(&folded) else {
@@ -3828,6 +3871,12 @@ impl Server {
         self.find_client(folded_nick)
             .map(|c| c.hostmask())
             .or_else(|| self.find_remote_user(folded_nick).map(|u| u.hostmask()))
+    }
+
+    /// Look up a local client by its stable id.
+    #[must_use]
+    pub fn client_by_id(&self, id: u64) -> Option<Arc<ClientEntry>> {
+        self.by_id.get(&id).map(|c| c.clone())
     }
 
     /// Look up a client by (already-folded) nickname.

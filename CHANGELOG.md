@@ -6,6 +6,76 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Channel calls and a complete call experience** (`ferrix.chat/calls`,
+  now `version=2`; #58). Channels get audio/video calls with the new
+  `CALL START|JOIN|LEAVE|STATE|LIST|WHO|INVITE` subcommands: one call per
+  channel, visible to and joinable by members only. Media goes through a
+  [LiveKit](https://livekit.io)-compatible SFU (`[calls.sfu]`; the server
+  mints join tokens and enforces moderation through the room-service API)
+  or, for small calls, a peer-to-peer mesh (`group_media`,
+  `mesh_max_participants`). Moderators (`moderate_level`) can
+  `MUTE`/`UNMUTE`, `KICK`, `BAN`/`UNBAN` participants and `END` a call;
+  `start_level` limits who may start one; `+m` channels let only voiced
+  users speak.
+- **1:1 calls across several devices.** An offer rings every
+  calls-capable connection of the callee; the first to answer takes the
+  call and the others stop ringing (`answered-elsewhere`). The call is bound
+  to the two answering devices, and survives a short disconnect
+  (`reconnect_grace_secs`) on the same user's next connection. The server
+  ends calls that ring too long (`ring_timeout_secs`, `unanswered`).
+- **Who may call you:** `CALL PRIVACY all|accounts|channels|none`; a
+  `SILENCE`d user cannot ring you. Refusals look like an offline callee
+  (`CALL_UNAVAILABLE`).
+- New `[calls]` settings: `relay_only` (TURN only, hides IP addresses),
+  `invites_per_minute`, `ring_timeout_secs`, `reconnect_grace_secs`,
+  `group_calls`, `max_participants`, `max_concurrent_calls`,
+  `max_bitrate_kbps`, `group_media`, `mesh_max_participants`, `start_level`,
+  `moderate_level`, `[calls.sfu]`. `CALL INFO` tells clients what the server
+  supports.
+- New call frame kinds `media` (camera/microphone state) and `part`
+  (payload chunks, since SDP exceeds the client-tag limit), and new `FAIL`
+  codes `CALL_UNAVAILABLE`, `CALL_ENDED`, `NO_SUCH_CALL`, `CALL_LIMIT`.
+- **Calls across linked servers.** Channel calls are replicated over S2S
+  (new `SCALL`, `SCALLP`, `SCALLEND`, `SCALLMOD`, `SCALLINV` frames): members
+  on every server of a network see, join, invite and moderate the same call;
+  each server stays authoritative for its own participants, conflicts
+  resolve the same way everywhere, and a netsplit removes the participants
+  behind it (`split`). 1:1 calls to users on another server are tracked and
+  device-bound there too.
+- **End-to-end encrypted call media** (`[calls] e2ee = off|optional|required`).
+  Participants exchange ECDH P-256 public keys through the signalling
+  (`key` in 1:1 offers/answers, `key=` on `CALL START`/`JOIN`, a new `key`
+  frame kind for SFU media keys) and encrypt every media frame with
+  AES-GCM in the browser; the server, the SFU and TURN relays only see
+  ciphertext. SFU media keys change when someone leaves. A safety code over
+  all public keys lets participants rule out a man in the middle.
+  `CALL START … e2ee` starts an encrypted channel call; joining one without
+  a key fails with `E2EE_REQUIRED`.
+- **Screen sharing** in 1:1, mesh and SFU calls (`[calls] screen_share`,
+  `CALL STATE … screen=on|off`, `screen=<stream id>` in `media` frames).
+- **Web client:** voice and video calls — 1:1 and in channels, with a
+  device preview, mute/camera controls (Alt+M/Alt+V), device and speaker
+  selection, speaking indicators, connection quality, invitations,
+  moderation, ringing on every device with notifications, automatic rejoin
+  after a reconnect and a privacy setting. The LiveKit client is loaded only
+  when an SFU call starts. Calls are end-to-end encrypted when every
+  participant's browser can do it (a lock with the safety code in the call
+  header; a switch when starting a channel call), and a screen can be
+  shared and is shown whole above the participants.
+
+### Changed
+
+- Call frames are only delivered to connections that negotiated
+  `ferrix.chat/calls`, and call `TAGMSG`s to channels are dropped.
+
+### Fixed
+
+- Link lines longer than a classic 512-byte IRC line (a `STAGMSG` with a
+  long client tag, a large call state) were silently dropped by the
+  receiving server; links now parse lines up to their 16 KiB line limit.
+
 ## [1.4.1] — 2026-12-03
 
 Bug-fix release. No configuration, protocol, CLI, S2S or plugin-ABI

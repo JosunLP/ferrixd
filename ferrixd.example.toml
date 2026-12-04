@@ -245,16 +245,36 @@ recv_rate = 10
 # # access_key_env = "FERRIXD_S3_ACCESS_KEY", secret_key_env = "FERRIXD_S3_SECRET_KEY"
 # # (S3 also needs [filehost] index = "/var/lib/ferrixd/uploads.db")
 
-# --- 1:1 call signalling, ferrix.chat/calls (optional) ---
+# --- voice/video calls, ferrix.chat/calls (optional) ---
 # [calls]
 # enabled = true
 # stun_urls = ["stun:turn.example.org:3478"]
 # turn_urls = ["turn:turn.example.org:3478"]
 # turn_secret_env = "FERRIXD_TURN_SECRET"  # coturn static-auth-secret
 # turn_ttl_secs = 3600
+# relay_only = false             # true: media only via TURN (hides IP addresses)
 # require_account = true
 # offers_per_minute = 5
+# invites_per_minute = 10
 # max_duration_secs = 14400
+# ring_timeout_secs = 45
+# reconnect_grace_secs = 30      # a dropped participant may come back this long
+# max_concurrent_calls = 500
+# max_bitrate_kbps = 0           # 0 = browser decides
+# group_calls = true             # calls in channels
+# max_participants = 25
+# group_media = "auto"           # auto | sfu | mesh
+# mesh_max_participants = 4
+# start_level = "member"         # member | voice | op
+# moderate_level = "op"
+# screen_share = true            # let participants share their screen
+# e2ee = "optional"              # end-to-end encrypted media: off | optional | required
+# # A LiveKit-compatible SFU for channel calls (mesh is used without it):
+# [calls.sfu]
+# url = "wss://sfu.example.org"
+# api_key = "ferrixd"
+# api_secret_env = "FERRIXD_SFU_SECRET"
+# token_ttl_secs = 600
 
 # --- E2EE key directory, ferrix.chat/e2ee (optional, experimental) ---
 # [e2ee]

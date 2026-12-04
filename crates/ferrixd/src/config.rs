@@ -558,7 +558,8 @@ fn default_voice_max() -> u64 {
     300
 }
 
-/// 1:1 call signalling (`[calls]`), see [`crate::calls`].
+/// Voice/video calls (`[calls]`), see [`crate::calls`]: 1:1 call
+/// signalling, channel (group) calls, STUN/TURN and the SFU.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CallsConfig {
@@ -578,15 +579,127 @@ pub struct CallsConfig {
     /// Lifetime of a minted TURN credential.
     #[serde(default = "default_turn_ttl")]
     pub turn_ttl_secs: u64,
+    /// Relay-only mode: clients are told to use TURN relays exclusively
+    /// (`iceTransportPolicy: "relay"`), so no participant learns another's IP
+    /// address. Needs `turn_urls` and a TURN secret.
+    #[serde(default)]
+    pub relay_only: bool,
     /// Only logged-in users may place calls or get TURN credentials.
     #[serde(default = "default_true_cfg")]
     pub require_account: bool,
-    /// Call offers one user may send per minute.
+    /// Call offers (and channel call starts) one user may send per minute.
     #[serde(default = "default_offers_per_minute")]
     pub offers_per_minute: u32,
+    /// Call invitations one user may send per minute.
+    #[serde(default = "default_invites_per_minute")]
+    pub invites_per_minute: u32,
     /// The server ends a call that lasts longer than this.
     #[serde(default = "default_max_call")]
     pub max_duration_secs: u64,
+    /// An unanswered 1:1 call stops ringing (and ends) after this long.
+    #[serde(default = "default_ring_timeout")]
+    pub ring_timeout_secs: u64,
+    /// A participant whose connection dropped keeps its place (and may
+    /// resume) for this long before it is removed.
+    #[serde(default = "default_reconnect_grace")]
+    pub reconnect_grace_secs: u64,
+    /// Channel (group) calls.
+    #[serde(default = "default_true_cfg")]
+    pub group_calls: bool,
+    /// Most participants in one channel call.
+    #[serde(default = "default_max_participants")]
+    pub max_participants: usize,
+    /// Most calls (1:1 and channel) tracked by this server at once.
+    #[serde(default = "default_max_concurrent")]
+    pub max_concurrent_calls: usize,
+    /// Upper bound, in kbit/s, a client should send per media track; `0`
+    /// leaves it to the browser. Handed to clients with the ICE servers.
+    #[serde(default)]
+    pub max_bitrate_kbps: u32,
+    /// How channel calls carry media: `sfu` (the configured `[calls.sfu]`),
+    /// `mesh` (peer-to-peer between every pair, small calls only) or `auto`
+    /// (the SFU when configured, else mesh).
+    #[serde(default)]
+    pub group_media: GroupMedia,
+    /// Most participants of a mesh call (every one sends to every other).
+    #[serde(default = "default_mesh_max")]
+    pub mesh_max_participants: usize,
+    /// Who may start a channel call.
+    #[serde(default)]
+    pub start_level: ChannelLevel,
+    /// Who may remove, mute and ban call participants and end a channel call.
+    #[serde(default = "default_moderate_level")]
+    pub moderate_level: ChannelLevel,
+    /// The selective forwarding unit for channel calls.
+    #[serde(default)]
+    pub sfu: Option<SfuConfig>,
+    /// Whether participants may share their screen.
+    #[serde(default = "default_true_cfg")]
+    pub screen_share: bool,
+    /// End-to-end encryption of call media: `off` (never), `optional`
+    /// (clients encrypt whenever every participant can; the default) or
+    /// `required` (clients that cannot encrypt may not take part).
+    #[serde(default)]
+    pub e2ee: MediaE2ee,
+}
+
+/// The end-to-end media encryption policy (`[calls] e2ee`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaE2ee {
+    /// Media is only transport-encrypted.
+    Off,
+    /// Encrypted whenever every participant's client can.
+    #[default]
+    Optional,
+    /// Always; clients that cannot encrypt may not join.
+    Required,
+}
+
+impl MediaE2ee {
+    /// Wire name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Optional => "optional",
+            Self::Required => "required",
+        }
+    }
+}
+
+impl CallsConfig {
+    /// Check the `[calls]` section.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::Invalid`] for an inconsistent section.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let bad = |msg: &str| Err(ConfigError::Invalid(format!("[calls] {msg}")));
+        if self.relay_only && (self.turn_urls.is_empty() || self.turn_secret_env.is_none()) {
+            return bad("relay_only needs turn_urls and turn_secret_env");
+        }
+        if self.max_participants < 2 || self.mesh_max_participants < 2 {
+            return bad("max_participants and mesh_max_participants must be at least 2");
+        }
+        if self.group_media == GroupMedia::Sfu && self.sfu.is_none() {
+            return bad("group_media = \"sfu\" needs a [calls.sfu] section");
+        }
+        if let Some(sfu) = &self.sfu {
+            if !(sfu.url.starts_with("wss://") || sfu.url.starts_with("ws://")) {
+                return bad("sfu.url must be a ws(s):// URL");
+            }
+            if let Some(api) = &sfu.api_url
+                && !(api.starts_with("https://") || api.starts_with("http://"))
+            {
+                return bad("sfu.api_url must be an http(s):// URL");
+            }
+            if sfu.api_key.is_empty() || sfu.api_secret_env.is_empty() || sfu.token_ttl_secs == 0 {
+                return bad("sfu needs api_key, api_secret_env and a non-zero token_ttl_secs");
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Default for CallsConfig {
@@ -597,11 +710,73 @@ impl Default for CallsConfig {
             turn_urls: Vec::new(),
             turn_secret_env: None,
             turn_ttl_secs: default_turn_ttl(),
+            relay_only: false,
             require_account: true,
             offers_per_minute: default_offers_per_minute(),
+            invites_per_minute: default_invites_per_minute(),
             max_duration_secs: default_max_call(),
+            ring_timeout_secs: default_ring_timeout(),
+            reconnect_grace_secs: default_reconnect_grace(),
+            group_calls: true,
+            max_participants: default_max_participants(),
+            max_concurrent_calls: default_max_concurrent(),
+            max_bitrate_kbps: 0,
+            group_media: GroupMedia::default(),
+            mesh_max_participants: default_mesh_max(),
+            start_level: ChannelLevel::default(),
+            moderate_level: default_moderate_level(),
+            sfu: None,
+            screen_share: true,
+            e2ee: MediaE2ee::default(),
         }
     }
+}
+
+/// How channel calls carry their media (`[calls] group_media`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GroupMedia {
+    /// The SFU when `[calls.sfu]` is configured, else mesh.
+    #[default]
+    Auto,
+    /// Always the SFU (channel calls are refused without one).
+    Sfu,
+    /// Peer-to-peer between every pair of participants.
+    Mesh,
+}
+
+/// A channel privilege level (`[calls] start_level`, `moderate_level`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChannelLevel {
+    /// Any channel member.
+    #[default]
+    Member,
+    /// Voiced members (`+v`) and operators.
+    Voice,
+    /// Channel operators (`+o`).
+    Op,
+}
+
+/// The SFU channel calls use (`[calls.sfu]`). The server speaks the
+/// LiveKit token and room-service API, which other SFUs (and LiveKit
+/// itself, self-hosted) implement.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SfuConfig {
+    /// The URL clients connect to (`wss://sfu.example.org`).
+    pub url: String,
+    /// The URL the server calls the room service API at
+    /// (`https://sfu.example.org`); defaults to `url` with `wss`→`https`.
+    #[serde(default)]
+    pub api_url: Option<String>,
+    /// The API key (token issuer).
+    pub api_key: String,
+    /// Environment variable holding the API secret tokens are signed with.
+    pub api_secret_env: String,
+    /// Lifetime of a join token (the client must connect within it).
+    #[serde(default = "default_sfu_token_ttl")]
+    pub token_ttl_secs: u64,
 }
 
 fn default_turn_ttl() -> u64 {
@@ -613,8 +788,32 @@ fn default_true_cfg() -> bool {
 fn default_offers_per_minute() -> u32 {
     5
 }
+fn default_invites_per_minute() -> u32 {
+    10
+}
 fn default_max_call() -> u64 {
     4 * 3600
+}
+fn default_ring_timeout() -> u64 {
+    45
+}
+fn default_reconnect_grace() -> u64 {
+    30
+}
+fn default_max_participants() -> usize {
+    25
+}
+fn default_max_concurrent() -> usize {
+    500
+}
+fn default_mesh_max() -> usize {
+    4
+}
+fn default_moderate_level() -> ChannelLevel {
+    ChannelLevel::Op
+}
+fn default_sfu_token_ttl() -> u64 {
+    600
 }
 
 /// End-to-end encryption key directory (`[e2ee]`), see [`crate::e2ee`].
@@ -1405,6 +1604,7 @@ impl Config {
                 admin.bind
             )));
         }
+        self.calls.validate()?;
         if self.filehost.enabled {
             if self.web.is_none() {
                 return Err(ConfigError::Invalid(
