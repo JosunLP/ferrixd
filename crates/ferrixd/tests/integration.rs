@@ -3994,24 +3994,33 @@ async fn a_renamed_guest_keeps_its_call_identity() {
     erin.expect("NICK :erin2").await;
     alice.expect("erin2 UPDATE").await;
 
-    // Switching to another call leaves the first one: no seat is stranded.
-    erin.send(&format!("CALL JOIN {other}")).await;
-    erin.expect("CALL JOINED").await;
-    alice.expect("erin2 LEAVE reason=left").await;
-    assert_eq!(ctx.server.calls.group(&room).unwrap().participants.len(), 1);
-    bob.expect("erin2 JOIN").await;
-
-    // Reconnecting under the new nick takes the same seat back.
+    // Reconnecting under the new nick takes back the seat that was made
+    // before the rename.
     drop(erin);
-    bob.expect("erin2 UPDATE audio=on,video=off,muted=no,conn=lost")
+    alice
+        .expect("erin2 UPDATE audio=on,video=off,muted=no,conn=lost")
         .await;
     let mut erin = Conn::spawn(ctx.clone(), 9905);
     erin.register_caps("erin2", guest_caps).await;
-    erin.send("JOIN #other").await;
-    erin.expect("366").await;
+    for chan in ["#room", "#other"] {
+        erin.send(&format!("JOIN {chan}")).await;
+        erin.expect("366").await;
+    }
+    erin.send(&format!("CALL JOIN {room}")).await;
+    erin.expect("CALL JOINED").await;
+    alice.expect("erin2 LEAVE reason=moved").await;
+    assert_eq!(ctx.server.calls.group(&room).unwrap().participants.len(), 2);
+
+    // Renamed again, then switching to another call leaves the first one:
+    // no seat is stranded.
+    erin.send("NICK erin3").await;
+    erin.expect("NICK :erin3").await;
+    alice.expect("erin3 UPDATE").await;
     erin.send(&format!("CALL JOIN {other}")).await;
     erin.expect("CALL JOINED").await;
-    bob.expect("erin2 LEAVE reason=moved").await;
+    alice.expect("erin3 LEAVE reason=left").await;
+    assert_eq!(ctx.server.calls.group(&room).unwrap().participants.len(), 1);
+    bob.expect("erin3 JOIN").await;
     assert_eq!(
         ctx.server.calls.group(&other).unwrap().participants.len(),
         2
