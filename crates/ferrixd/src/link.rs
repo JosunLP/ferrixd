@@ -52,7 +52,7 @@ const TS6_LIMITS: Limits = Limits {
     max_body_bytes: TS6_MAX_LINE,
 };
 const RECONNECT_DELAY: Duration = Duration::from_secs(30);
-const LINK_SENDQ: usize = 4096;
+pub(crate) const LINK_SENDQ: usize = 4096;
 
 /// Attempt a single outbound link to `peer` (operator `CONNECT`). Unlike
 /// [`run_outbound`], it makes exactly one attempt and returns its result rather

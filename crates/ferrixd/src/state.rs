@@ -7367,20 +7367,18 @@ mod tests {
         assert_eq!(rx.recv().await.unwrap(), Bytes::from_static(b"A\r\n"));
     }
 
-    #[tokio::test]
-    async fn a_peer_burst_waits_for_a_slow_link_instead_of_closing_it() {
+    /// Forward a burst of `lines` from irc.b to a healthy irc.c whose queue
+    /// holds `queue` lines and whose writer drains more slowly than the
+    /// burst arrives; every line must arrive and irc.c must stay linked.
+    async fn forward_burst_to_a_slow_link(queue: usize, lines: usize) {
         let server = test_server();
         let (bursting, _from_b) = link_handle("2BB", "irc.b");
         server.register_link(bursting);
-        // A healthy link whose writer is slower than the burst arrives.
-        let (tx, mut slow_rx) = mpsc::channel(LINK_ROOM_LINES * 2);
+        let (tx, mut slow_rx) = mpsc::channel(queue);
         let slow = LinkHandle::new("3CC".to_owned(), "irc.c".to_owned(), "d".to_owned(), tx);
         let shutdown = slow.shutdown_signal();
         server.register_link(slow);
 
-        // The burst from irc.b: far more lines than the slow link's queue
-        // holds, each forwarded to irc.c after the read loop's backpressure.
-        let lines = LINK_ROOM_LINES * 8;
         let reader = {
             let server = server.clone();
             tokio::spawn(async move {
@@ -7390,25 +7388,40 @@ mod tests {
                 }
             })
         };
-        // irc.c's writer drains slowly, a line at a time.
-        let mut got = 0;
-        while got < lines {
-            tokio::time::timeout(std::time::Duration::from_secs(5), slow_rx.recv())
+        // irc.c's writer drains slowly: a pause after every 32 lines.
+        for n in 0..lines {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(5), slow_rx.recv())
                 .await
                 .expect("the burst keeps flowing")
                 .expect("the link stays open");
-            got += 1;
-            if got % 32 == 0 {
+            assert_eq!(
+                line,
+                Bytes::from(format!("L{n}\r\n")),
+                "in order, none lost"
+            );
+            if n % 32 == 31 {
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
         }
         reader.await.unwrap();
-        // Every line arrived, and the slow but healthy link was never closed.
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(20), shutdown.notified())
                 .await
-                .is_err()
+                .is_err(),
+            "the slow but healthy link was closed"
         );
+    }
+
+    #[tokio::test]
+    async fn a_peer_burst_waits_for_a_slow_link_instead_of_closing_it() {
+        forward_burst_to_a_slow_link(LINK_ROOM_LINES * 2, LINK_ROOM_LINES * 8).await;
+    }
+
+    #[tokio::test]
+    async fn a_netjoin_larger_than_the_link_queue_keeps_a_slow_link_up() {
+        // The production queue, and a burst three times its size.
+        let queue = crate::link::LINK_SENDQ;
+        forward_burst_to_a_slow_link(queue, queue * 3).await;
     }
 
     fn link_handle(sid: &str, name: &str) -> (LinkHandle, mpsc::Receiver<Bytes>) {
