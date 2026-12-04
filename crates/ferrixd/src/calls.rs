@@ -1167,6 +1167,30 @@ impl Calls {
             .collect()
     }
 
+    /// Local user `user` is now called `nick` (folded `folded`), and its
+    /// call identity is `key`: its 1:1 calls follow. Only a guest's key
+    /// (`n:`) changes; an account's stays.
+    pub fn rename_direct(&self, user: u64, folded: &str, key: &str) {
+        for mut call in self.active.iter_mut() {
+            if call.caller_remote.is_none() && call.caller_at.user == user {
+                folded.clone_into(&mut call.caller);
+                if call.caller_key.starts_with("n:") {
+                    key.clone_into(&mut call.caller_key);
+                }
+            }
+            if call.callee_user == Some(user) {
+                folded.clone_into(&mut call.callee);
+                if call
+                    .callee_key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("n:"))
+                {
+                    call.callee_key = Some(key.to_owned());
+                }
+            }
+        }
+    }
+
     /// Mirror a channel call another server announced. Of two calls in one
     /// channel the older one (then the smaller id) wins on every server.
     pub fn adopt_group(&self, call: GroupCall) -> Adopted {
@@ -2516,6 +2540,46 @@ pub fn inbound_frame(
 }
 
 /// One sweeper pass (also called directly by tests).
+/// Local user `user` changed its nick to `nick`. A guest's call identity
+/// follows its nick ([`party_key`]), so its seats and 1:1 calls are re-keyed
+/// at once: a later switch to another call, or a reconnect under the new
+/// nick, still finds them. Other servers learn the new identity from the
+/// participant update (they match it by uid).
+pub fn follow_nick(server: &Server, user: u64, account: Option<&str>, nick: &str) {
+    let key = party_key(server, account, nick);
+    server.calls.rename_direct(user, &server.fold(nick), &key);
+    for id in server.calls.groups_of_user(user) {
+        let updated = server
+            .calls
+            .with_group(&id, |g| {
+                // Never take over the identity of someone else in the call.
+                if g.participants
+                    .iter()
+                    .any(|q| q.key == key && q.at.user != user)
+                {
+                    return None;
+                }
+                let q = g
+                    .participants
+                    .iter_mut()
+                    .find(|q| !q.remote && q.at.user == user)?;
+                if q.nick == nick && q.key == key {
+                    return None;
+                }
+                nick.clone_into(&mut q.nick);
+                if q.key.starts_with("n:") {
+                    q.key.clone_from(&key);
+                }
+                Some(q.clone())
+            })
+            .flatten();
+        if let (Some(updated), Some(call)) = (updated, server.calls.group(&id)) {
+            announce_participant(server, &call, &updated, "UPDATE", "");
+            publish_participant(server, &id, &updated);
+        }
+    }
+}
+
 pub fn sweep(server: &Server) {
     server.calls.prune_tombstones();
     let config = server.calls.config();
@@ -2880,6 +2944,24 @@ mod tests {
         // A guest renamed mid-call keeps its side: its user entry is the same.
         assert_eq!(calls.role("c1", "n:alice2", 1), Some(Role::Caller));
         assert_eq!(calls.role("c1", "n:bob2", 2), Some(Role::Callee));
+        // A renamed guest is re-keyed, so a reconnect under the new nick
+        // (a new user entry) is still recognised; an account's key stays.
+        let guest = Calls::default();
+        let mut call = direct("gina", "bob");
+        call.caller_key = "n:gina".to_owned();
+        assert!(guest.offer("c2", call));
+        guest.rename_direct(1, "gina2", "n:gina2");
+        guest.rename_direct(2, "bob2", "n:bob2");
+        let call = guest.call("c2").unwrap();
+        assert_eq!(
+            (call.caller.as_str(), call.caller_key.as_str()),
+            ("gina2", "n:gina2")
+        );
+        assert_eq!(
+            (call.callee.as_str(), call.callee_key.as_deref()),
+            ("bob2", Some("a:bob"))
+        );
+        assert_eq!(guest.role("c2", "n:gina2", 77), Some(Role::Caller));
         let phone = Binding { user: 2, conn: 20 };
         let laptop = Binding { user: 2, conn: 21 };
         assert_eq!(calls.answer("c1", phone), Ok(true));

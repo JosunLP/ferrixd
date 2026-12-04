@@ -1661,6 +1661,7 @@ impl Session {
             }
             self.broadcast_nick_change(&current, nick);
             self.server.propagate_nick_change(self.entry.id, nick);
+            crate::calls::follow_nick(&self.server, self.entry.id, self.account().as_deref(), nick);
             // MONITOR: the old nick just went offline, the new nick came online.
             self.server.monitor_offline(&current);
             self.server.monitor_online(nick, &self.entry.hostmask());

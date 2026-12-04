@@ -1021,8 +1021,17 @@ impl Session {
         // (and its media credentials exist) does the previous call go — a
         // full call or an SFU failure leaves the user where they were.
         for other in self.server.calls.groups_of_user(self.entry.id) {
-            if other != id {
-                crate::calls::remove_participant(&self.server, &other, &key, "left");
+            if other == id {
+                continue;
+            }
+            // That seat's own identity (the one it joined with).
+            let seat = self
+                .server
+                .calls
+                .group(&other)
+                .and_then(|g| g.participant_by_user(self.entry.id).map(|p| p.key.clone()));
+            if let Some(seat) = seat {
+                crate::calls::remove_participant(&self.server, &other, &seat, "left");
             }
         }
         self.call_reply(&["JOINED", id, &call.display], Some(&info.to_string()));

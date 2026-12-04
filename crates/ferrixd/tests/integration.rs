@@ -3958,6 +3958,67 @@ async fn channel_call_survives_a_short_disconnect() {
 }
 
 #[tokio::test]
+async fn a_renamed_guest_keeps_its_call_identity() {
+    let ctx = group_calls_context();
+    let mut config = ctx.server.calls.config();
+    config.require_account = false;
+    ctx.server.calls.set_config(config);
+    let mut alice = Conn::spawn(ctx.clone(), 9902);
+    tagged_login(&mut alice, "alice").await;
+    alice.send("JOIN #room").await;
+    alice.expect("366").await;
+    alice.send("CALL START #room").await;
+    alice.expect("CALL JOINED").await;
+    let mut bob = Conn::spawn(ctx.clone(), 9903);
+    tagged_login(&mut bob, "bob").await;
+    bob.send("JOIN #other").await;
+    bob.expect("366").await;
+    bob.send("CALL START #other").await;
+    let joined = bob.expect("CALL JOINED").await;
+    let other = word_after(&joined, "JOINED ");
+    let room = ctx.server.calls.channel_call("#room").unwrap().id;
+
+    let guest_caps = "message-tags standard-replies ferrix.chat/calls";
+    let mut erin = Conn::spawn(ctx.clone(), 9904);
+    erin.register_caps("erin", guest_caps).await;
+    for chan in ["#room", "#other"] {
+        erin.send(&format!("JOIN {chan}")).await;
+        erin.expect("366").await;
+    }
+    erin.send(&format!("CALL JOIN {room}")).await;
+    erin.expect("CALL JOINED").await;
+    alice.expect("erin JOIN").await;
+
+    // Renamed mid-call: the seat follows the new nick at once.
+    erin.send("NICK erin2").await;
+    erin.expect("NICK :erin2").await;
+    alice.expect("erin2 UPDATE").await;
+
+    // Switching to another call leaves the first one: no seat is stranded.
+    erin.send(&format!("CALL JOIN {other}")).await;
+    erin.expect("CALL JOINED").await;
+    alice.expect("erin2 LEAVE reason=left").await;
+    assert_eq!(ctx.server.calls.group(&room).unwrap().participants.len(), 1);
+    bob.expect("erin2 JOIN").await;
+
+    // Reconnecting under the new nick takes the same seat back.
+    drop(erin);
+    bob.expect("erin2 UPDATE audio=on,video=off,muted=no,conn=lost")
+        .await;
+    let mut erin = Conn::spawn(ctx.clone(), 9905);
+    erin.register_caps("erin2", guest_caps).await;
+    erin.send("JOIN #other").await;
+    erin.expect("366").await;
+    erin.send(&format!("CALL JOIN {other}")).await;
+    erin.expect("CALL JOINED").await;
+    bob.expect("erin2 LEAVE reason=moved").await;
+    assert_eq!(
+        ctx.server.calls.group(&other).unwrap().participants.len(),
+        2
+    );
+}
+
+#[tokio::test]
 async fn sfu_calls_get_tokens_and_moderation_reaches_the_sfu() {
     use tokio::io::AsyncReadExt;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
