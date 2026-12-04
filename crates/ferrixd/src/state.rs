@@ -1933,10 +1933,23 @@ impl Server {
         &self,
         fingerprint: &str,
     ) -> Option<crate::config::LinkConfig> {
+        let now = now_millis();
         self.link_configs
             .read()
             .iter()
-            .find(|l| l.fingerprint == fingerprint)
+            .find(|l| l.accepts(fingerprint, now))
+            .cloned()
+    }
+
+    /// The configured link whose *rotated-out* pin is `fingerprint` (its
+    /// transition has ended), for a precise refusal message.
+    #[must_use]
+    pub fn link_with_expired_pin(&self, fingerprint: &str) -> Option<crate::config::LinkConfig> {
+        let now = now_millis();
+        self.link_configs
+            .read()
+            .iter()
+            .find(|l| l.pin_match(fingerprint, now) == Some(crate::config::PinMatch::Expired))
             .cloned()
     }
 

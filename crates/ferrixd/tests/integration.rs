@@ -4587,6 +4587,7 @@ async fn inbound_links_follow_rehashed_link_config() {
         fingerprint: hub.fingerprint.clone(),
         password: "s3cret".to_owned(),
         protocol: ferrixd::config::LinkProtocol::Ferrix,
+        ..Default::default()
     };
     let dial =
         || ferrixd::link::connect_now(to_hub.clone(), leaf.server.clone(), leaf_client.clone());
@@ -4659,6 +4660,7 @@ async fn linked_call_servers(tag: &str) -> (LinkNode, LinkNode, ConnContext, Con
         fingerprint: hub.fingerprint.clone(),
         password: "s3cret".to_owned(),
         protocol: ferrixd::config::LinkProtocol::Ferrix,
+        ..Default::default()
     };
     tokio::spawn(ferrixd::link::connect_now(
         to_hub,
@@ -5381,4 +5383,176 @@ async fn search_and_chathistory_share_one_visibility_rule() {
     .await;
     assert_visibility("dave after restart", &mut dave, "dave", &["dm-cd"]).await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// S2S certificate rotation with overlapping pins (#63)
+// ---------------------------------------------------------------------------
+
+/// A certificate (and its key) for the dialling side of a rotation test.
+fn leaf_identity(dir: &std::path::Path, tag: &str) -> (ferrixd::config::TlsConfig, String) {
+    let generated = ferrixd::tls::generate_self_signed_pem(&["localhost".to_owned()]).unwrap();
+    let cert = dir.join(format!("{tag}-cert.pem"));
+    let key = dir.join(format!("{tag}-key.pem"));
+    std::fs::write(&cert, &generated.cert_pem).unwrap();
+    std::fs::write(&key, &generated.key_pem).unwrap();
+    let tls = ferrixd::config::TlsConfig {
+        cert: Some(cert),
+        key: Some(key),
+        self_signed_dev: false,
+        dev_hostnames: Vec::new(),
+        reload_interval_secs: 0,
+        acme: None,
+    };
+    (tls, generated.fingerprint)
+}
+
+/// Dial `hub` from `leaf` presenting `identity`; on success take the link
+/// down again (SQUIT) and return `true`, on refusal return `false`.
+async fn link_handshake(
+    hub: &LinkNode,
+    leaf: &LinkNode,
+    to_hub: &ferrixd::config::LinkConfig,
+    identity: &ferrixd::config::TlsConfig,
+) -> bool {
+    let client = ferrixd::tls::build_link_client_config(identity).unwrap();
+    let task = tokio::spawn(ferrixd::link::connect_now(
+        to_hub.clone(),
+        leaf.server.clone(),
+        client,
+    ));
+    let mut linked = false;
+    for _ in 0..500 {
+        if hub.server.direct_link("leaf.test").is_some()
+            && leaf.server.direct_link("hub.test").is_some()
+        {
+            linked = true;
+            break;
+        }
+        if task.is_finished() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    if !linked {
+        let outcome = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("a refused handshake should end promptly")
+            .unwrap();
+        assert!(outcome.is_err(), "the dial ended without linking or failing");
+        return false;
+    }
+    assert!(leaf.server.squit_link("hub.test", "test").is_some());
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("SQUIT should end the link")
+        .unwrap()
+        .expect("a SQUIT is a clean link close");
+    wait_for("the hub to drop the link", || {
+        hub.server.direct_link("leaf.test").is_none()
+    })
+    .await;
+    true
+}
+
+#[tokio::test]
+async fn link_pins_rotate_through_an_explicit_overlap() {
+    use tokio::net::TcpListener;
+
+    let hub = LinkNode::new("hub.test", "1HB", "rotate");
+    let leaf = LinkNode::new("leaf.test", "2LF", "rotate");
+    let old = (leaf.tls_config(), leaf.fingerprint.clone());
+    let new = leaf_identity(&leaf.dir, "new");
+    let unknown = leaf_identity(&leaf.dir, "unknown");
+    let block = |extra: &str| {
+        format!(
+            "[[links]]\nname = \"leaf.test\"\nfingerprint = \"{}\"\npassword = \"s3cret\"\n{extra}",
+            old.1
+        )
+    };
+
+    hub.write_config_and_rehash(&block(""));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let to_hub = ferrixd::config::LinkConfig {
+        name: "hub.test".to_owned(),
+        connect: Some(listener.local_addr().unwrap()),
+        fingerprint: hub.fingerprint.clone(),
+        password: "s3cret".to_owned(),
+        ..Default::default()
+    };
+    let hub_tls = ferrixd::tls::SharedServerTls::new(
+        ferrixd::tls::build_server_config(&hub.tls_config()).unwrap(),
+    );
+    tokio::spawn(ferrixd::link::run_link_listener(
+        listener,
+        hub_tls,
+        hub.server.clone(),
+    ));
+    let phase = |old_ok: bool, new_ok: bool| [(&old, old_ok), (&new, new_ok), (&unknown, false)];
+
+    // Before the rotation: only the old pin.
+    for ((identity, _), expected) in phase(true, false) {
+        assert_eq!(
+            link_handshake(&hub, &leaf, &to_hub, identity).await,
+            expected,
+            "before rotation"
+        );
+    }
+
+    // During the transition: both pins, with an explicit end.
+    let overlap = block(&format!(
+        "next_fingerprint = \"{}\"\nrotation_ends = \"2999-01-01T00:00:00Z\"\n",
+        new.1
+    ));
+    hub.write_config_and_rehash(&overlap);
+    for ((identity, _), expected) in phase(true, true) {
+        assert_eq!(
+            link_handshake(&hub, &leaf, &to_hub, identity).await,
+            expected,
+            "during rotation"
+        );
+    }
+
+    // An invalid REHASH (successor pin without an end; a malformed pin)
+    // activates nothing: the overlap above stays in force.
+    let path = hub.dir.join("ferrixd.toml");
+    let valid = std::fs::read_to_string(&path).unwrap();
+    for broken in [
+        block(&format!("next_fingerprint = \"{}\"\n", new.1)),
+        block("next_fingerprint = \"not-a-pin\"\nrotation_ends = \"2999-01-01T00:00:00Z\"\n"),
+    ] {
+        let text = valid.replace(&overlap, &broken);
+        assert_ne!(text, valid);
+        std::fs::write(&path, text).unwrap();
+        assert!(hub.server.rehash().is_err(), "{broken}");
+    }
+    for ((identity, _), expected) in phase(true, true) {
+        assert_eq!(
+            link_handshake(&hub, &leaf, &to_hub, identity).await,
+            expected,
+            "after a rejected REHASH"
+        );
+    }
+
+    // After the transition ended: new handshakes need the new pin.
+    hub.write_config_and_rehash(&block(&format!(
+        "next_fingerprint = \"{}\"\nrotation_ends = 2000-01-01T00:00:00Z\n",
+        new.1
+    )));
+    for ((identity, _), expected) in phase(false, true) {
+        assert_eq!(
+            link_handshake(&hub, &leaf, &to_hub, identity).await,
+            expected,
+            "after rotation"
+        );
+    }
+
+    // The dialling side enforces the same rule on the hub's certificate.
+    let hub_rotated_away = ferrixd::config::LinkConfig {
+        fingerprint: hub.fingerprint.clone(),
+        next_fingerprint: Some(unknown.1.clone()),
+        rotation_ends_ms: Some(0),
+        ..to_hub.clone()
+    };
+    assert!(!link_handshake(&hub, &leaf, &hub_rotated_away, &new.0).await);
 }

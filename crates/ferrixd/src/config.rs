@@ -985,7 +985,7 @@ pub struct ServiceConfig {
 }
 
 /// A configured S2S peer link.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LinkConfig {
     /// The peer server's name.
@@ -995,12 +995,122 @@ pub struct LinkConfig {
     pub connect: Option<SocketAddr>,
     /// The peer's pinned TLS certificate SHA-256 fingerprint (lowercase hex).
     pub fingerprint: String,
+    /// A successor pin for a planned certificate rotation: accepted *in
+    /// addition to* `fingerprint` until `rotation_ends`, and *instead of* it
+    /// from then on (for new handshakes). Requires `rotation_ends`.
+    #[serde(default)]
+    pub next_fingerprint: Option<String>,
+    /// End of the rotation's transition period, as a UTC timestamp
+    /// (`2026-12-31T00:00:00Z`, quoted or as a TOML datetime), in epoch ms.
+    #[serde(
+        default,
+        rename = "rotation_ends",
+        deserialize_with = "deserialize_utc_ms"
+    )]
+    pub rotation_ends_ms: Option<u64>,
     /// Shared link password (`PASS` token), in addition to the certificate pin.
     pub password: String,
     /// Wire protocol spoken on this link: the native ferrix protocol
     /// (default), or `ts6` to bridge a charybdis-family IRCd (solanum, …).
     #[serde(default)]
     pub protocol: LinkProtocol,
+}
+
+/// Which pin a link handshake matched (see [`LinkConfig::pin_match`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinMatch {
+    /// The current `fingerprint` (no rotation, or before it ends).
+    Current,
+    /// The successor `next_fingerprint` during or after the rotation.
+    Next,
+    /// The current `fingerprint`, but its rotation has ended: refused.
+    Expired,
+}
+
+impl LinkConfig {
+    /// Match a peer certificate's fingerprint against this link's pins at
+    /// `now_ms`. `None` means the certificate is unknown to this link.
+    #[must_use]
+    pub fn pin_match(&self, fingerprint: &str, now_ms: u64) -> Option<PinMatch> {
+        let rotated = self.rotation_ends_ms.is_some_and(|end| now_ms >= end);
+        if self.next_fingerprint.as_deref() == Some(fingerprint) {
+            return Some(PinMatch::Next);
+        }
+        if self.fingerprint == fingerprint {
+            return Some(if rotated && self.next_fingerprint.is_some() {
+                PinMatch::Expired
+            } else {
+                PinMatch::Current
+            });
+        }
+        None
+    }
+
+    /// Whether a new handshake presenting `fingerprint` is accepted at `now_ms`.
+    #[must_use]
+    pub fn accepts(&self, fingerprint: &str, now_ms: u64) -> bool {
+        matches!(
+            self.pin_match(fingerprint, now_ms),
+            Some(PinMatch::Current | PinMatch::Next)
+        )
+    }
+
+    /// The pins and rotation window, checked as one unit.
+    fn validate_pins(&self) -> Result<(), String> {
+        let name = &self.name;
+        if !is_fingerprint(&self.fingerprint) {
+            return Err(format!(
+                "[[links]] {name}: fingerprint must be 64 lowercase hex digits (see `ferrixd fingerprint`)"
+            ));
+        }
+        match (&self.next_fingerprint, self.rotation_ends_ms) {
+            (None, None) => Ok(()),
+            (Some(_), None) => Err(format!(
+                "[[links]] {name}: next_fingerprint needs rotation_ends (an explicit end of the transition)"
+            )),
+            (None, Some(_)) => Err(format!(
+                "[[links]] {name}: rotation_ends without next_fingerprint"
+            )),
+            (Some(next), Some(_)) if !is_fingerprint(next) => Err(format!(
+                "[[links]] {name}: next_fingerprint must be 64 lowercase hex digits"
+            )),
+            (Some(next), Some(_)) if *next == self.fingerprint => Err(format!(
+                "[[links]] {name}: next_fingerprint equals fingerprint"
+            )),
+            (Some(_), Some(_)) => Ok(()),
+        }
+    }
+}
+
+/// A SHA-256 fingerprint as ferrixd prints and compares them.
+fn is_fingerprint(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// A UTC timestamp — a TOML offset datetime or an RFC 3339 string ending in
+/// `Z` — as epoch milliseconds.
+fn deserialize_utc_ms<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    let value = toml::Value::deserialize(deserializer)?;
+    let text = match value {
+        toml::Value::Datetime(datetime) => datetime.to_string(),
+        toml::Value::String(text) => text,
+        other => {
+            return Err(D::Error::custom(format!(
+                "expected a UTC timestamp like 2026-12-31T00:00:00Z, got {other}"
+            )));
+        }
+    };
+    let utc = text.ends_with('Z') || text.ends_with("+00:00");
+    match crate::state::parse_server_time(&text) {
+        Some(ms) if utc => Ok(Some(ms)),
+        _ => Err(D::Error::custom(format!(
+            "{text:?} is not a UTC timestamp like 2026-12-31T00:00:00Z"
+        ))),
+    }
 }
 
 /// The S2S wire protocol for a link.
@@ -1557,6 +1667,20 @@ impl Config {
 
     /// Check cross-field invariants that the type system cannot.
     fn validate(&self) -> Result<(), ConfigError> {
+        // Link pins: each block valid as a unit, and no certificate pinned by
+        // two links (an inbound handshake must name exactly one peer).
+        let mut pinned: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+        for link in &self.links {
+            link.validate_pins().map_err(ConfigError::Invalid)?;
+            for pin in std::iter::once(&link.fingerprint).chain(link.next_fingerprint.as_ref()) {
+                if let Some(other) = pinned.insert(pin.as_str(), link.name.as_str()) {
+                    return Err(ConfigError::Invalid(format!(
+                        "[[links]] {} and {other} pin the same certificate",
+                        link.name
+                    )));
+                }
+            }
+        }
         // A plaintext listener on a non-loopback address is refused unless the
         // operator explicitly opts in.
         if let Some(addr) = self.server.plain_bind
@@ -1792,5 +1916,111 @@ impl Config {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    const BASE: &str = r#"
+        [server]
+        name = "t.example"
+        network = "n"
+        tls_bind = "127.0.0.1:6697"
+        [tls]
+        self_signed_dev = true
+    "#;
+    const OLD: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const NEW: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+    const OTHER: &str = "3333333333333333333333333333333333333333333333333333333333333333";
+
+    fn parse(links: &str) -> Result<Config, ConfigError> {
+        Config::from_toml(&format!("{BASE}{links}"))
+    }
+
+    fn link(extra: &str) -> String {
+        format!(
+            "[[links]]\nname = \"peer.example\"\nfingerprint = \"{OLD}\"\npassword = \"pw\"\n{extra}"
+        )
+    }
+
+    #[test]
+    fn a_single_pin_stays_valid_and_never_expires() {
+        let config = parse(&link("")).unwrap();
+        let peer = &config.links[0];
+        assert!(peer.accepts(OLD, 0));
+        assert!(peer.accepts(OLD, u64::MAX));
+        assert!(!peer.accepts(NEW, 0));
+    }
+
+    #[test]
+    fn rotation_accepts_both_then_only_the_successor() {
+        let quoted = parse(&link(&format!(
+            "next_fingerprint = \"{NEW}\"\nrotation_ends = \"2030-01-01T00:00:00Z\"\n"
+        )))
+        .unwrap();
+        let native = parse(&link(&format!(
+            "next_fingerprint = \"{NEW}\"\nrotation_ends = 2030-01-01T00:00:00Z\n"
+        )))
+        .unwrap();
+        let peer = &quoted.links[0];
+        let end = peer.rotation_ends_ms.unwrap();
+        assert_eq!(native.links[0].rotation_ends_ms, Some(end));
+        assert_eq!(end, 1_893_456_000_000);
+        // During the transition: both pins, nothing else.
+        assert_eq!(peer.pin_match(OLD, end - 1), Some(PinMatch::Current));
+        assert_eq!(peer.pin_match(NEW, end - 1), Some(PinMatch::Next));
+        assert_eq!(peer.pin_match(OTHER, end - 1), None);
+        // From the end on: only the successor.
+        assert_eq!(peer.pin_match(OLD, end), Some(PinMatch::Expired));
+        assert!(!peer.accepts(OLD, end));
+        assert!(peer.accepts(NEW, end));
+        assert!(!peer.accepts(OTHER, end));
+    }
+
+    #[test]
+    fn incomplete_or_malformed_pins_reject_the_whole_config() {
+        let cases = [
+            (format!("next_fingerprint = \"{NEW}\"\n"), "rotation_ends"),
+            ("rotation_ends = \"2030-01-01T00:00:00Z\"\n".to_owned(), "without next_fingerprint"),
+            (
+                "next_fingerprint = \"XYZ\"\nrotation_ends = \"2030-01-01T00:00:00Z\"\n".to_owned(),
+                "64 lowercase hex",
+            ),
+            (
+                format!("next_fingerprint = \"{OLD}\"\nrotation_ends = \"2030-01-01T00:00:00Z\"\n"),
+                "equals fingerprint",
+            ),
+        ];
+        for (extra, needle) in cases {
+            let err = parse(&link(&extra)).unwrap_err().to_string();
+            assert!(err.contains(needle), "{extra}: {err}");
+        }
+        // Local times and nonsense are parse errors.
+        for stamp in ["2030-01-01T00:00:00", "\"tomorrow\"", "\"2030-01-01T00:00:00+02:00\""] {
+            assert!(
+                parse(&link(&format!(
+                    "next_fingerprint = \"{NEW}\"\nrotation_ends = {stamp}\n"
+                )))
+                .is_err(),
+                "{stamp}"
+            );
+        }
+        let bad_current = parse(
+            "[[links]]\nname = \"p\"\nfingerprint = \"a1b2c3\"\npassword = \"pw\"\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(bad_current.contains("ferrixd fingerprint"), "{bad_current}");
+        // Two links may not share a pin (inbound matching must be unambiguous).
+        let shared = parse(&format!(
+            "{}[[links]]\nname = \"other.example\"\nfingerprint = \"{OTHER}\"\npassword = \"pw\"\nnext_fingerprint = \"{OLD}\"\nrotation_ends = \"2030-01-01T00:00:00Z\"\n",
+            link("")
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(shared.contains("same certificate"), "{shared}");
     }
 }

@@ -357,6 +357,8 @@ recv_rate = 10
 # name = "irc.peer.test"
 # connect = "peer.example:6666"   # omit for accept-only links
 # fingerprint = "a1b2c3…"         # peer cert SHA-256 (lowercase hex)
+# next_fingerprint = "d4e5f6…"    # planned rotation: also accept this pin…
+# rotation_ends = 2026-12-31T00:00:00Z  # …until then (UTC), afterwards only it
 # password = "shared-link-secret"
 # protocol = "ferrix"             # or "ts6" to bridge a charybdis-family
 #                                 # IRCd (solanum, …) into the network

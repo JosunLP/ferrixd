@@ -26,7 +26,7 @@ use tokio_util::codec::{FramedRead, FramedWrite};
 use tracing::{debug, info, warn};
 
 use crate::codec::IrcCodec;
-use crate::config::{LinkConfig, LinkProtocol};
+use crate::config::{LinkConfig, LinkProtocol, PinMatch};
 use crate::s2s::LinkMessage;
 use crate::state::{LinkHandle, MemberPrefix, RemoteServer, RemoteUser, Server, now_unix};
 use crate::ts6::{self, Ts6In, UidMapper};
@@ -121,8 +121,20 @@ async fn connect_once(
         .peer_certificates()
         .and_then(<[_]>::first)
         .map(crate::tls::cert_fingerprint);
-    if fingerprint.as_deref() != Some(peer.fingerprint.as_str()) {
-        bail!("peer certificate fingerprint does not match the pinned value");
+    let pin = fingerprint
+        .as_deref()
+        .and_then(|fp| peer.pin_match(fp, crate::state::now_millis()));
+    match pin {
+        Some(PinMatch::Current) => {}
+        Some(PinMatch::Next) => info!(
+            event = "link.pin_rotation",
+            peer = %peer.name,
+            "peer presented its successor certificate (next_fingerprint)"
+        ),
+        Some(PinMatch::Expired) => {
+            bail!("peer presented its rotated-out certificate (rotation_ends has passed)")
+        }
+        None => bail!("peer certificate fingerprint does not match the pinned value"),
     }
 
     match peer.protocol {
@@ -175,9 +187,16 @@ pub async fn run_link_listener(
                 return;
             };
             let Some(link) = server.link_config_by_fingerprint(&fingerprint) else {
-                warn!(%peer, "inbound link certificate is not a configured peer");
+                if let Some(expired) = server.link_with_expired_pin(&fingerprint) {
+                    warn!(%peer, link = %expired.name, "inbound link presented a rotated-out certificate (rotation_ends has passed)");
+                } else {
+                    warn!(%peer, "inbound link certificate is not a configured peer");
+                }
                 return;
             };
+            if link.next_fingerprint.as_deref() == Some(fingerprint.as_str()) {
+                info!(event = "link.pin_rotation", peer = %link.name, "inbound peer presented its successor certificate (next_fingerprint)");
+            }
             let result = match link.protocol {
                 LinkProtocol::Ferrix => establish(tls, &link.password, &link.name, &server).await,
                 LinkProtocol::Ts6 => establish_ts6(tls, &link.password, &link.name, &server).await,
