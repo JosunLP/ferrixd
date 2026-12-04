@@ -38,9 +38,10 @@ through an overlap of two pins. Every new feature is **off by default**.
 ### Added
 
 - **Backups with a stated recovery point** (#60). `ferrixd ctl backup`
-  first waits until every message accepted before it started is committed,
-  then copies; the copy carries a manifest (`guaranteed_through`,
-  `high_water`, counts, and whether uploads are `not_included` or an
+  first waits until every message accepted before it started is committed
+  (writes that had already failed are lost and counted in
+  `failed_before_backup`), then copies; the copy carries a manifest
+  (`guaranteed_through`, `high_water`, counts, and whether uploads are `not_included` or an
   `external_reference`). The durability promise — *accepted*, *committed*,
   *failed* — is documented in the history guide.
 - **`ferrixd verify-backup <file>`** (#60): an isolated restore test. The

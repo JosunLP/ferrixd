@@ -3,11 +3,13 @@
 //! **What a backup promises.** [`take`] first queues a flush barrier on the
 //! history write-behind queue and waits until it is acknowledged, so every
 //! operation *accepted for persistence before the backup started* (see
-//! [`crate::history::PersistProgress`]) is committed. Only then does it copy
-//! the database with SQLite's online backup API. The copy therefore contains
-//! at least every message up to the **guaranteed row** recorded in its
-//! manifest; it may contain more (messages committed while the copy ran),
-//! never fewer.
+//! [`crate::history::PersistProgress`]) is committed — except writes that had
+//! already failed (and were lost) before it started, which the manifest
+//! counts as `failed_before_backup`; a write failing while the backup waits
+//! makes it refuse. Only then does it copy the database with SQLite's online
+//! backup API. The copy therefore contains at least every message up to the
+//! **guaranteed row** recorded in its manifest that had not already failed;
+//! it may contain more (messages committed while the copy ran), never fewer.
 //!
 //! **The manifest.** The copy gets a `ferrixd_backup` table (`key`/`value`)
 //! naming the guaranteed row and msgid, the high-water row actually in the

@@ -234,7 +234,8 @@ ferrixd ctl backup /backup/ferrixd-$(date +%F).db
 ```
 
 It first waits until every message the server had accepted when the
-command arrived is committed (see the
+command arrived is committed — except writes that had already failed, which
+are lost and counted in `failed_before_backup` (see the
 [durability promise](/guide/history#durability-promise)), then copies the
 database with SQLite's online backup API while the server keeps running.
 The copy is self-contained (no `-wal` file) and carries a manifest — also
@@ -242,7 +243,7 @@ printed by the command — stating its **recovery point**:
 
 | Field | Meaning |
 | --- | --- |
-| `guaranteed_through.row` / `.msgid` | every message up to this one is in the backup |
+| `guaranteed_through.row` / `.msgid` | every message up to this one is in the backup, except writes that had already failed before it (`failed_before_backup`) |
 | `high_water.row` / `.msgid` | the newest message actually in it (≥ guaranteed: messages committed while the copy ran) |
 | `messages`, `accounts`, `registered_channels` | counts in the copy |
 | `persist_failed_total`, `failed_before_backup` | persistence writes given up on since the server started, and how many of them before this backup — those messages were lost before the copy and are not in it (a failure *while* the backup waits makes it refuse instead) |

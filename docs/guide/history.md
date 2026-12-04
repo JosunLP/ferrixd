@@ -120,7 +120,8 @@ What each operation guarantees:
 - **`ferrixd ctl drain`** shuts down only after every accepted operation is
   committed or failed — see [`drain --wait`](/guide/deployment#graceful-drain).
 - **`ferrixd ctl backup`** waits until every operation accepted *before the
-  backup started* is committed, then copies. The copy states this point as
+  backup started* is committed (except writes that had already failed, which
+  are lost), then copies. The copy states this point as
   its *guaranteed* row/msgid; messages accepted while the copy runs may or
   may not be in it — never fewer than guaranteed. Writes that had already
   *failed* before the backup are lost and cannot be in any copy; the
