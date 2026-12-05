@@ -404,6 +404,56 @@ impl LinkHandle {
     }
 }
 
+/// Hold `lines` queue slots on every link in `links` at once (fewer on a
+/// queue smaller than that). It waits, holding nothing, until all of them
+/// have room together, then takes the slots on each without a pause in
+/// between: a slot held on one link while waiting for another would not
+/// drain, and that link's other lines could find its queue full and close
+/// it. A link that is gone gets `None`; past [`LINK_ROOM_WAIT`] the links
+/// with room are held and the stalled ones get `None` (their lines then go
+/// through [`LinkHandle::send`]).
+async fn hold_on_all(
+    links: &[LinkHandle],
+    lines: usize,
+) -> Vec<Option<mpsc::PermitIterator<'_, Bytes>>> {
+    let want = |l: &LinkHandle| lines.min(l.tx.max_capacity());
+    let deadline = tokio::time::Instant::now() + LINK_ROOM_WAIT;
+    loop {
+        let timed_out = tokio::time::Instant::now() >= deadline;
+        let ready = links
+            .iter()
+            .all(|l| want(l) == 0 || l.tx.is_closed() || l.tx.capacity() >= want(l));
+        if ready || timed_out {
+            let held: Vec<_> = links
+                .iter()
+                .map(|l| match want(l) {
+                    0 => None,
+                    n => l.tx.try_reserve_many(n).ok(),
+                })
+                .collect();
+            // Another producer may have taken room since the check: if a
+            // live link missed out, let all go and wait again.
+            let missed = links
+                .iter()
+                .zip(&held)
+                .any(|(l, h)| want(l) > 0 && h.is_none() && !l.tx.is_closed());
+            if !missed || timed_out {
+                if timed_out {
+                    for (l, _) in links
+                        .iter()
+                        .zip(&held)
+                        .filter(|(l, h)| want(l) > 0 && h.is_none() && !l.tx.is_closed())
+                    {
+                        tracing::warn!(event = "link.backpressure_timeout", peer = %l.name, "a link is not draining its send queue");
+                    }
+                }
+                return held;
+            }
+        }
+        tokio::time::sleep(LINK_ROOM_POLL).await;
+    }
+}
+
 /// Collects a burst's lines (see [`Server::burst_lines`]) with the same
 /// filter as [`LinkHandle::send`], but unbounded.
 struct BurstBuf<'a> {
@@ -2886,8 +2936,8 @@ impl Server {
 
     /// Apply one inbound frame that fans out into a block of up to
     /// `max_lines` lines, and forward that block to every link but
-    /// `origin_sid`. Room for the whole block is held on every link first
-    /// (see [`LinkHandle::hold`]); only then does `apply` change our state
+    /// `origin_sid`. Room for the whole block is held on every link first,
+    /// on all of them at once (see [`hold_on_all`]); only then does `apply` change our state
     /// and return the lines, which are queued at once. Nothing waits
     /// between the change and its relay, so a later line about the same
     /// state (a `KICK` of a member the block adds) cannot overtake the
@@ -2904,10 +2954,7 @@ impl Server {
             .filter(|l| l.sid != origin_sid)
             .map(|l| l.clone())
             .collect();
-        let mut held = Vec::with_capacity(others.len());
-        for link in &others {
-            held.push(link.hold(max_lines).await);
-        }
+        let held = hold_on_all(&others, max_lines).await;
         let lines = apply();
         for (link, held) in others.iter().zip(held) {
             link.fill(held, &lines);
@@ -7535,9 +7582,10 @@ mod tests {
         for _ in 0..5 {
             rx.recv().await.unwrap();
         }
-        for _ in 0..3 {
-            tokio::task::yield_now().await;
-        }
+        // Long enough for the sender to be waiting, whatever the schedule.
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(!sender.is_finished(), "the block waits for room");
+        assert_eq!(link.tx.capacity(), 5, "the waiting block holds slots");
         link.send(Bytes::from_static(b"X\r\n"));
         // Two more free slots make room for the whole block at once.
         for _ in 0..2 {
@@ -7558,6 +7606,73 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// A block forwarded to two links while one or the other is full holds
+    /// no slot on the link with room: that link's own lines still fill its
+    /// whole queue without closing it. Each link is the full one in turn,
+    /// so the check holds whichever order the links are visited in. Once
+    /// both have room, the block arrives whole on each.
+    #[tokio::test]
+    async fn a_block_waiting_on_one_link_holds_nothing_on_another() {
+        let server = test_server();
+        let (origin, _from_b) = link_handle("2BB", "irc.b");
+        server.register_link(origin);
+        let (c_tx, mut c_rx) = mpsc::channel(8);
+        let c = LinkHandle::new("3CC".to_owned(), "irc.c".to_owned(), "c".to_owned(), c_tx);
+        let (d_tx, mut d_rx) = mpsc::channel(8);
+        let d = LinkHandle::new("4DD".to_owned(), "irc.d".to_owned(), "d".to_owned(), d_tx);
+        let shutdowns = [c.shutdown_signal(), d.shutdown_signal()];
+        // irc.c is full, irc.d has room for 6.
+        for n in 0..8 {
+            c.send(Bytes::from(format!("C{n}\r\n")));
+        }
+        for n in 0..2 {
+            d.send(Bytes::from(format!("D{n}\r\n")));
+        }
+        server.register_link(c.clone());
+        server.register_link(d.clone());
+        let block: Vec<Bytes> = (0..4).map(|n| Bytes::from(format!("B{n}\r\n"))).collect();
+        let forward = {
+            let (server, block) = (server.clone(), block.clone());
+            tokio::spawn(async move { server.forward_reserved("2BB", 4, || block).await })
+        };
+        let settle = || tokio::time::sleep(std::time::Duration::from_millis(30));
+        settle().await;
+        assert!(!forward.is_finished(), "the block waits for the full link");
+        assert_eq!(d.tx.capacity(), 6, "a slot is held on irc.d");
+        // irc.d fills up with its own lines; then irc.c drains.
+        for n in 2..8 {
+            d.send(Bytes::from(format!("D{n}\r\n")));
+        }
+        let mut c_got = Vec::new();
+        for _ in 0..8 {
+            c_got.push(c_rx.recv().await.unwrap());
+        }
+        settle().await;
+        assert!(!forward.is_finished(), "the block waits for the full link");
+        assert_eq!(c.tx.capacity(), 8, "a slot is held on irc.c");
+        let mut d_got = Vec::new();
+        for _ in 0..8 {
+            d_got.push(d_rx.recv().await.unwrap());
+        }
+        forward.await.unwrap();
+        for shutdown in &shutdowns {
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(20), shutdown.notified())
+                    .await
+                    .is_err(),
+                "a link with room was closed"
+            );
+        }
+        while let Ok(line) = c_rx.try_recv() {
+            c_got.push(line);
+        }
+        while let Ok(line) = d_rx.try_recv() {
+            d_got.push(line);
+        }
+        assert_eq!(&c_got[8..], &block[..]);
+        assert_eq!(&d_got[8..], &block[..]);
     }
 
     #[tokio::test]
