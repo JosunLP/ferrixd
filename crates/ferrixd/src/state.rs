@@ -599,6 +599,9 @@ pub struct Server {
     restart: AtomicBool,
     /// Linked peer servers, keyed by SID (S2S).
     links: DashMap<String, LinkHandle>,
+    /// Held while a change that other links must see in order is applied
+    /// and queued for relay (see [`Server::relay_ordered`]).
+    relay_order: parking_lot::Mutex<()>,
     /// Which directly-connected peer each network SID is reachable through
     /// (`sid` → `peer_sid`). Populated as servers announce themselves; used to
     /// reject a peer that tries to speak for a SID it does not route (S2S
@@ -744,6 +747,7 @@ impl Server {
             drain_changed: tokio::sync::Notify::new(),
             persistence_path: OnceLock::new(),
             links: DashMap::new(),
+            relay_order: parking_lot::Mutex::new(()),
             remote_routes: DashMap::new(),
             remote_servers: DashMap::new(),
             remote_users: DashMap::new(),
@@ -1948,16 +1952,18 @@ impl Server {
         } else {
             return;
         };
-        self.remote_kick(&display, "*", &uid, reason);
-        if !self.links.is_empty() {
-            let msg = crate::s2s::LinkMessage::Skick {
-                channel: display,
-                source: self.info.name.clone(),
-                target: uid,
-                reason: reason.to_owned(),
-            };
-            self.propagate_to_links(&msg.to_line());
-        }
+        self.relay_ordered(|| {
+            self.remote_kick(&display, "*", &uid, reason);
+            if !self.links.is_empty() {
+                let msg = crate::s2s::LinkMessage::Skick {
+                    channel: display,
+                    source: self.info.name.clone(),
+                    target: uid,
+                    reason: reason.to_owned(),
+                };
+                self.propagate_to_links(&msg.to_line());
+            }
+        });
     }
 
     /// Apply a channel mode change on a plugin's behalf, as the server. `o`/`v`
@@ -2955,10 +2961,26 @@ impl Server {
             .map(|l| l.clone())
             .collect();
         let held = hold_on_all(&others, max_lines).await;
-        let lines = apply();
-        for (link, held) in others.iter().zip(held) {
-            link.fill(held, &lines);
-        }
+        // Slots hold room, not a place in the queue: the change and its
+        // relay go in one ordered step, or a `KICK` another reader applies
+        // and relays meanwhile could still be queued first.
+        self.relay_ordered(|| {
+            let lines = apply();
+            for (link, held) in others.iter().zip(held) {
+                link.fill(held, &lines);
+            }
+        });
+    }
+
+    /// Apply a change and queue its relay as one step with respect to other
+    /// such steps: a membership change and a later change to the same
+    /// member (an `SJOIN` from one link, a `KICK` from another) then reach
+    /// every link in the order they were applied here. Only for
+    /// synchronous work that does not wait; nothing that holds a
+    /// channel's lock may call it.
+    pub fn relay_ordered<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _order = self.relay_order.lock();
+        f()
     }
 
     pub fn forward_to_links(&self, origin_sid: &str, bytes: &Bytes) {

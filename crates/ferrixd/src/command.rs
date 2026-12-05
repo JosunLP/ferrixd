@@ -3923,24 +3923,29 @@ impl Session {
         );
 
         let folded = self.server.fold(chan);
-        let target_uid = match (&local_target, &remote_target) {
-            (Some(target), _) => {
-                channel.data.lock().members.remove(&target.id);
-                target.data.lock().channels.remove(&folded);
-                self.server.local_uid(target.id)
-            }
-            (None, Some(remote)) => {
-                channel.data.lock().remote_members.remove(&remote.uid);
-                self.server.remote_channel_removed(&remote.uid, &folded);
-                remote.uid.clone()
-            }
-            (None, None) => unreachable!("target existence checked above"),
-        };
-        self.server.reap_channel(&folded);
-        // Tell linked peers (the target's own server removes it and shows the
-        // KICK to the target).
-        self.server
-            .propagate_kick(self.entry.id, &display, &target_uid, reason);
+        // The removal and its relay in one ordered step (see
+        // `Server::relay_ordered`).
+        let server = self.server.clone();
+        server.relay_ordered(|| {
+            let target_uid = match (&local_target, &remote_target) {
+                (Some(target), _) => {
+                    channel.data.lock().members.remove(&target.id);
+                    target.data.lock().channels.remove(&folded);
+                    self.server.local_uid(target.id)
+                }
+                (None, Some(remote)) => {
+                    channel.data.lock().remote_members.remove(&remote.uid);
+                    self.server.remote_channel_removed(&remote.uid, &folded);
+                    remote.uid.clone()
+                }
+                (None, None) => unreachable!("target existence checked above"),
+            };
+            self.server.reap_channel(&folded);
+            // Tell linked peers (the target's own server removes it and shows the
+            // KICK to the target).
+            self.server
+                .propagate_kick(self.entry.id, &display, &target_uid, reason);
+        });
     }
 
     fn cmd_invite(&mut self, params: &[&str]) {

@@ -171,8 +171,9 @@ through an overlap of two pins. Every new feature is **off by default**.
   burst is forwarded to the other links with backpressure, so a large
   netjoin can no longer overflow (and close) a slower but healthy link;
   a TS6 `SJOIN` holds room for every member it forwards on every other
-  link before its members join, so no later line about them (a `KICK`)
-  can overtake it. Waiting for room holds no queue slots, so the link's
+  link before its members join, and joins and relays them in one step
+  that a `KICK` relayed from another link waits for, so no `KICK` can
+  overtake the `SJOIN` that adds its member. Waiting for room holds no queue slots, so the link's
   other lines still fit meanwhile.
 - Channel-call state from a linked server is checked before use: a call's
   display name or starter containing line breaks or spaces is refused, and

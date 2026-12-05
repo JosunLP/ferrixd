@@ -5126,20 +5126,31 @@ async fn online_backup_restores_accounts_founders_and_guaranteed_messages() {
         .failed
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let backup = live_dir.join("backup.db");
-    let pending = {
-        let (server, file) = (ctx.server.clone(), backup.display().to_string());
-        tokio::spawn(async move {
-            ferrixd::control::execute(&server, "backup", &[file], Default::default()).await
-        })
+    // Polled by hand, not spawned: its first poll runs `backup::take` up to
+    // its flush barrier, which waits behind the locked writer. Once that
+    // poll is pending, the barrier is queued; a write accepted after it
+    // overlaps the backup for certain.
+    let args = [backup.display().to_string()];
+    let mut pending = Box::pin(ferrixd::control::execute(
+        &ctx.server,
+        "backup",
+        &args,
+        Default::default(),
+    ));
+    let mut poll_once = async || {
+        std::future::poll_fn(|cx| std::task::Poll::Ready(pending.as_mut().poll(cx)))
+            .await
+            .is_pending()
     };
+    assert!(poll_once().await, "the backup did not wait for its barrier");
     acked_past(acked.load(std::sync::atomic::Ordering::SeqCst)).await;
     assert!(
-        !pending.is_finished(),
+        poll_once().await,
         "the backup finished before a concurrent write"
     );
     lock.execute_batch("ROLLBACK").unwrap();
     drop(lock);
-    let report = pending.await.unwrap().unwrap();
+    let report = pending.await.unwrap();
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     let carol = writer.await.unwrap();
 

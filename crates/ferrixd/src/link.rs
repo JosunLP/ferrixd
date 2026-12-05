@@ -639,8 +639,7 @@ where
                 reason,
             } => {
                 if link_source_authorized(server, peer_sid, &source) {
-                    server.remote_kick(&channel, &source, &target, &reason);
-                    server.forward_to_links(peer_sid, &raw);
+                    relay_skick(server, peer_sid, &channel, &source, &target, &reason, &raw);
                 } else {
                     warn!(%peer_sid, %source, "rejecting SKICK with unauthorised origin");
                 }
@@ -1102,6 +1101,24 @@ async fn ts6_link_writer<W>(
     let _ = writer.close().await;
 }
 
+/// Apply an `SKICK` from `peer_sid` and relay it to the other links, in one
+/// ordered step (see [`Server::relay_ordered`]): it cannot reach a link
+/// ahead of the `SJOIN` that added the member it removes.
+fn relay_skick(
+    server: &Server,
+    peer_sid: &str,
+    channel: &str,
+    source: &str,
+    target: &str,
+    reason: &str,
+    raw: &Bytes,
+) {
+    server.relay_ordered(|| {
+        server.remote_kick(channel, source, target, reason);
+        server.forward_to_links(peer_sid, raw);
+    });
+}
+
 /// Apply inbound TS6 messages to network state until the link closes,
 /// forwarding each accepted change to other links re-encoded as native
 /// [`LinkMessage`]s (multi-hop stays in sync across the bridge).
@@ -1400,17 +1417,19 @@ where
                     continue;
                 }
                 let target = ctx.mapper.lock().to_ferrix(&target);
-                server.remote_kick(&channel, &state_source, &target, &reason);
-                server.forward_to_links(
-                    peer_sid,
-                    &LinkMessage::Skick {
-                        channel,
-                        source: state_source,
-                        target,
-                        reason,
-                    }
-                    .to_line(),
-                );
+                server.relay_ordered(|| {
+                    server.remote_kick(&channel, &state_source, &target, &reason);
+                    server.forward_to_links(
+                        peer_sid,
+                        &LinkMessage::Skick {
+                            channel,
+                            source: state_source,
+                            target,
+                            reason,
+                        }
+                        .to_line(),
+                    );
+                });
             }
             Ts6In::Topic {
                 source,
@@ -2051,6 +2070,96 @@ mod tests {
                 .is_err(),
             "the slower but healthy link was closed"
         );
+    }
+
+    /// A KICK relayed from another link while an SJOIN block is being
+    /// applied waits for the block: the member is visible here from the
+    /// moment it joins, but no link gets the KICK ahead of the SJOIN that
+    /// adds it. The SJOIN is held right after the join while the KICK, on
+    /// another thread, is relayed; slots alone would not order the two.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_kick_cannot_overtake_the_sjoin_that_adds_its_member() {
+        let server = test_server();
+        assert!(server.route_authorize("42X", "42X"));
+        let uid = "42XA00001".to_owned();
+        assert!(
+            server
+                .accept_remote_user(crate::state::RemoteUser {
+                    server_sid: "42X".to_owned(),
+                    uid: uid.clone(),
+                    nick: "joiner".to_owned(),
+                    user: "u".to_owned(),
+                    host: "h".to_owned(),
+                    account: None,
+                    realname: "r".to_owned(),
+                    away: None,
+                    oper: false,
+                    invisible: false,
+                    bot: false,
+                })
+                .is_none()
+        );
+        let (b_tx, _b_rx) = mpsc::channel::<Bytes>(64);
+        server.register_link(LinkHandle::new(
+            "2BB".to_owned(),
+            "irc.b".to_owned(),
+            "B".to_owned(),
+            b_tx,
+        ));
+        let (c_tx, mut c_rx) = mpsc::channel::<Bytes>(64);
+        server.register_link(LinkHandle::new(
+            "3CC".to_owned(),
+            "irc.c".to_owned(),
+            "C".to_owned(),
+            c_tx,
+        ));
+
+        let kick = LinkMessage::Skick {
+            channel: "#race".to_owned(),
+            source: "2BB".to_owned(),
+            target: uid.clone(),
+            reason: "bye".to_owned(),
+        }
+        .to_line();
+        let (joined_tx, joined_rx) = std::sync::mpsc::channel::<()>();
+        let kicker = {
+            let server = server.clone();
+            std::thread::spawn(move || {
+                joined_rx.recv().unwrap();
+                relay_skick(&server, "2BB", "#race", "2BB", "42XA00001", "bye", &kick);
+            })
+        };
+        let sjoin = LinkMessage::Sjoin {
+            channel: "#race".to_owned(),
+            uid: uid.clone(),
+            op: false,
+            voice: false,
+            ts: 1_748_000_001,
+        }
+        .to_line();
+        server
+            .forward_reserved("42X", 1, || {
+                server.remote_join("#race", &uid, MemberPrefix::default(), 1_748_000_001);
+                joined_tx.send(()).unwrap();
+                // The KICK is relayed now, unless it waits for this block.
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                vec![sjoin]
+            })
+            .await;
+        kicker.join().unwrap();
+
+        let mut got = Vec::new();
+        while let Ok(line) = c_rx.try_recv() {
+            got.push(String::from_utf8_lossy(&line).into_owned());
+        }
+        let at = |verb: &str| got.iter().position(|l| l.contains(verb));
+        let (join_at, kick_at) = (at("SJOIN #race"), at("SKICK #race"));
+        assert!(join_at.is_some() && kick_at.is_some(), "{got:?}");
+        assert!(join_at < kick_at, "the KICK overtook the SJOIN: {got:?}");
+        let gone = server
+            .find_channel("#race")
+            .is_none_or(|c| !c.data.lock().remote_members.contains_key(&uid));
+        assert!(gone, "the kicked member is still in the channel");
     }
 
     /// While a TS6 `SJOIN` waits for room on a slower link, its members
