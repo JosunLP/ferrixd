@@ -33,3 +33,6 @@
 # Python bytecode (irctest controller, helper scripts)
 __pycache__/
 *.pyc
+
+# loadtest traffic runs (CI job working directory)
+/loadtest-run

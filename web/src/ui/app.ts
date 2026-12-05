@@ -8,8 +8,10 @@ import { trapFocus, releaseFocus } from '@bquery/bquery/a11y';
 import { mediaQuery } from '@bquery/bquery/media';
 import { computed, persistedSignal, signal } from '@bquery/bquery/reactive';
 
+import type { CallManager } from '../calls/manager';
 import { LOCALES, type Locale, i18n, setLocale, t } from '../i18n';
 import type { Buffer, Chat, Member } from '../state';
+import { callButtons, callPanel, privacyField, ringingView } from './call';
 import { Scope, h, icon } from './dom';
 import { messagePane, nickColour } from './messages';
 
@@ -17,6 +19,7 @@ export type Theme = 'system' | 'light' | 'dark';
 
 export interface AppOptions {
   chat: Chat;
+  calls: CallManager;
   network: string;
   canUpload: () => boolean;
   uploadTarget: () => { endpoint: string; account: string; password: string } | null;
@@ -168,7 +171,8 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
   scope.effect(() => {
     reconnect.hidden = client.state.value !== 'disconnected';
   });
-  const header = h('header', { class: 'topbar' }, menuButton, h('div', { class: 'titles' }, title, topic), reconnect, membersButton, leaveButton);
+  const calling = callButtons(scope, options.calls, () => active.value, chat);
+  const header = h('header', { class: 'topbar' }, menuButton, h('div', { class: 'titles' }, title, topic), reconnect, calling, membersButton, leaveButton);
 
   // ----- members ------------------------------------------------------------
 
@@ -242,9 +246,10 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
     { class: 'shell' },
     h('a', { class: 'skip', href: '#messages' }, t('app.skip')),
     sidebar,
-    h('main', { class: 'main' }, header, paneHost),
+    h('main', { class: 'main' }, header, callPanel(scope, options.calls, chat), paneHost),
     membersPanel,
     scrim,
+    ringingView(scope, options.calls),
     toasts,
     settings,
   );
@@ -343,6 +348,7 @@ function settingsForm(scope: Scope, chat: Chat, options: AppOptions, close: () =
     ),
     h('div', { class: 'field inline' }, events, h('label', { for: 'set-events' }, t('settings.showEvents'))),
     h('div', { class: 'field' }, h('span', {}, t('settings.notifications')), notify),
+    privacyField(options.calls),
     h('div', { class: 'row end' }, h('button', { type: 'button', class: 'danger', onclick: () => { close(); options.logout(); } }, t('nav.logout')), h('button', { type: 'submit', class: 'primary' }, t('nav.close'))),
   );
 }

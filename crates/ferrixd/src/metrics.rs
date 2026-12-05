@@ -274,6 +274,38 @@ pub fn render(server: &Server) -> String {
         "gauge",
         server.channel_count() as u64,
     );
+    metric(
+        "draining",
+        "1 while a drain refuses new connections",
+        "gauge",
+        u64::from(server.is_draining()),
+    );
+    if let Some(progress) = server.history.persist_progress() {
+        metric(
+            "persist_enqueued_total",
+            "Operations accepted for persistence",
+            "counter",
+            progress.enqueued.load(Ordering::SeqCst),
+        );
+        metric(
+            "persist_committed_total",
+            "Operations committed to the database",
+            "counter",
+            progress.committed.load(Ordering::SeqCst),
+        );
+        metric(
+            "persist_failed_total",
+            "Operations given up on after retries (lost)",
+            "counter",
+            progress.failed.load(Ordering::SeqCst),
+        );
+        metric(
+            "persist_pending",
+            "Operations accepted but not yet committed",
+            "gauge",
+            progress.pending(),
+        );
+    }
 
     let not_after = load(&m.tls_cert_not_after);
     if not_after > 0 {

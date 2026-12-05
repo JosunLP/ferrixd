@@ -58,6 +58,7 @@ export const WANTED_CAPS = [
   'draft/account-registration',
   'draft/channel-rename',
   'soju.im/search',
+  'ferrix.chat/calls',
 ];
 
 type Listener<T> = (value: T) => void;

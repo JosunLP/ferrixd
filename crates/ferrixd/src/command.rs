@@ -522,8 +522,8 @@ static HELP_TOPICS: &[(&str, &[&str])] = &[
     (
         "CALL",
         &[
-            "CALL ICE",
-            "Get STUN/TURN servers for calls (ferrix.chat/calls).",
+            "CALL ICE|INFO|PRIVACY|START|JOIN|LEAVE|STATE|LIST|WHO|INVITE ...",
+            "Voice/video calls (ferrix.chat/calls); moderators: KICK|BAN|UNBAN|MUTE|UNMUTE|END.",
         ],
     ),
     (
@@ -1661,6 +1661,7 @@ impl Session {
             }
             self.broadcast_nick_change(&current, nick);
             self.server.propagate_nick_change(self.entry.id, nick);
+            crate::calls::follow_nick(&self.server, self.entry.id, self.account().as_deref(), nick);
             // MONITOR: the old nick just went offline, the new nick came online.
             self.server.monitor_offline(&current);
             self.server.monitor_online(nick, &self.entry.hostmask());
@@ -2671,7 +2672,7 @@ impl Session {
         let Some(tagstr) = client_tag_string(msg) else {
             return; // no client tags to relay — nothing to do
         };
-        if !self.call_policy(msg, target) {
+        if self.call_policy(msg, target) == calls::CallVerdict::Done {
             return;
         }
         let (nick, user, host) = self.identity();
@@ -3922,24 +3923,29 @@ impl Session {
         );
 
         let folded = self.server.fold(chan);
-        let target_uid = match (&local_target, &remote_target) {
-            (Some(target), _) => {
-                channel.data.lock().members.remove(&target.id);
-                target.data.lock().channels.remove(&folded);
-                self.server.local_uid(target.id)
-            }
-            (None, Some(remote)) => {
-                channel.data.lock().remote_members.remove(&remote.uid);
-                self.server.remote_channel_removed(&remote.uid, &folded);
-                remote.uid.clone()
-            }
-            (None, None) => unreachable!("target existence checked above"),
-        };
-        self.server.reap_channel(&folded);
-        // Tell linked peers (the target's own server removes it and shows the
-        // KICK to the target).
-        self.server
-            .propagate_kick(self.entry.id, &display, &target_uid, reason);
+        // The removal and its relay in one ordered step (see
+        // `Server::relay_ordered`).
+        let server = self.server.clone();
+        server.relay_ordered(|| {
+            let target_uid = match (&local_target, &remote_target) {
+                (Some(target), _) => {
+                    channel.data.lock().members.remove(&target.id);
+                    target.data.lock().channels.remove(&folded);
+                    self.server.local_uid(target.id)
+                }
+                (None, Some(remote)) => {
+                    channel.data.lock().remote_members.remove(&remote.uid);
+                    self.server.remote_channel_removed(&remote.uid, &folded);
+                    remote.uid.clone()
+                }
+                (None, None) => unreachable!("target existence checked above"),
+            };
+            self.server.reap_channel(&folded);
+            // Tell linked peers (the target's own server removes it and shows the
+            // KICK to the target).
+            self.server
+                .propagate_kick(self.entry.id, &display, &target_uid, reason);
+        });
     }
 
     fn cmd_invite(&mut self, params: &[&str]) {

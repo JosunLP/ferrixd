@@ -291,6 +291,46 @@ pub enum LinkMessage {
         secs: u64,
         account: String,
     },
+    /// `SCALL <call-id> <channel> :<state JSON>` — a channel call exists
+    /// (started, or burst). Every server mirrors it; each is authoritative
+    /// for its own participants (`SCALLP`). Added in 1.5.
+    CallSync {
+        id: String,
+        channel: String,
+        state: String,
+    },
+    /// `SCALLEND <call-id> :<reason>` — a moderator ended a channel call.
+    CallEnd { id: String, reason: String },
+    /// `SCALLP <call-id> <uid> + :<participant JSON>` — a user of the
+    /// sender's subtree joined or changed in a channel call;
+    /// `SCALLP <call-id> <uid> - :<reason>` — it left.
+    CallParticipant {
+        id: String,
+        uid: String,
+        joined: bool,
+        data: String,
+    },
+    /// `SCALLMOD <call-id> <source> <action> <target-uid|*> <key> <at-ms> :<reason>`
+    /// — call moderation (`MUTE`, `UNMUTE`, `KICK`, `BAN`, `UNBAN`); the
+    /// target's server applies it, every server records bans with the
+    /// moderator's decision time `at-ms`. `source` is the moderator's uid,
+    /// or a server's sid for the ban records of a burst.
+    CallModerate {
+        id: String,
+        source: String,
+        action: String,
+        target: String,
+        key: String,
+        at: u64,
+        reason: String,
+    },
+    /// `SCALLINV <source-uid> <target-uid> <call-id>` — ring a user on
+    /// another server for a channel call; routed towards the target.
+    CallInvite {
+        source: String,
+        target: String,
+        id: String,
+    },
     /// `SQUIT <sid> :<reason>` — a server has split off.
     Squit { sid: String, reason: String },
     /// `ERROR :<reason>` — fatal link error.
@@ -334,7 +374,8 @@ impl LinkMessage {
             | LinkMessage::Stopic { channel, .. }
             | LinkMessage::Smode { channel, .. }
             | LinkMessage::Skick { channel, .. }
-            | LinkMessage::Sinvite { channel, .. } => local(channel),
+            | LinkMessage::Sinvite { channel, .. }
+            | LinkMessage::CallSync { channel, .. } => local(channel),
             LinkMessage::UserMessage { target, .. }
             | LinkMessage::TagMessage { target, .. }
             | LinkMessage::Sredact { target, .. } => local(target),
@@ -625,6 +666,53 @@ impl LinkMessage {
                 .param(account)
                 .param(&updated_ms.to_string())
                 .build(),
+            LinkMessage::CallSync { id, channel, state } => Line::bare()
+                .command("SCALL")
+                .param(id)
+                .param(channel)
+                .trailing(state)
+                .build(),
+            LinkMessage::CallEnd { id, reason } => Line::bare()
+                .command("SCALLEND")
+                .param(id)
+                .trailing(reason)
+                .build(),
+            LinkMessage::CallParticipant {
+                id,
+                uid,
+                joined,
+                data,
+            } => Line::bare()
+                .command("SCALLP")
+                .param(id)
+                .param(uid)
+                .param(if *joined { "+" } else { "-" })
+                .trailing(data)
+                .build(),
+            LinkMessage::CallModerate {
+                id,
+                source,
+                action,
+                target,
+                key,
+                at,
+                reason,
+            } => Line::bare()
+                .command("SCALLMOD")
+                .param(id)
+                .param(source)
+                .param(action)
+                .param(target)
+                .param(key)
+                .param(&at.to_string())
+                .trailing(reason)
+                .build(),
+            LinkMessage::CallInvite { source, target, id } => Line::bare()
+                .command("SCALLINV")
+                .param(source)
+                .param(target)
+                .param(id)
+                .build(),
             LinkMessage::NickHold {
                 nick,
                 secs,
@@ -832,6 +920,42 @@ impl LinkMessage {
             "SACCTDEL" => Some(LinkMessage::AccountDrop {
                 account: s(0)?,
                 updated_ms: s(1)?.parse().ok()?,
+            }),
+            "SCALL" => Some(LinkMessage::CallSync {
+                id: s(0)?,
+                channel: s(1)?,
+                state: s(2)?,
+            }),
+            "SCALLEND" => Some(LinkMessage::CallEnd {
+                id: s(0)?,
+                reason: s(1).unwrap_or_default(),
+            }),
+            "SCALLP" => Some(LinkMessage::CallParticipant {
+                id: s(0)?,
+                uid: s(1)?,
+                joined: match s(2)?.as_str() {
+                    "+" => true,
+                    "-" => false,
+                    _ => return None,
+                },
+                data: s(3).unwrap_or_default(),
+            }),
+            "SCALLMOD" => Some(LinkMessage::CallModerate {
+                id: s(0)?,
+                source: s(1)?,
+                action: s(2)?,
+                target: s(3)?,
+                key: s(4)?,
+                at: s(5)?
+                    .parse()
+                    .ok()
+                    .filter(|at| *at <= crate::calls::MAX_DECISION_AT)?,
+                reason: s(6).unwrap_or_default(),
+            }),
+            "SCALLINV" => Some(LinkMessage::CallInvite {
+                source: s(0)?,
+                target: s(1)?,
+                id: s(2)?,
             }),
             "SNICKHOLD" => Some(LinkMessage::NickHold {
                 nick: s(0)?,
@@ -1044,6 +1168,16 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn ban_decision_times_leave_room_for_later_decisions() {
+        let parse = |at: &str| {
+            let text = format!("SCALLMOD g1aa 1AAAAAAAA BAN * a:erin {at} :r");
+            LinkMessage::from_message(&Message::parse(text.as_bytes()).unwrap())
+        };
+        assert!(parse(&crate::calls::MAX_DECISION_AT.to_string()).is_some());
+        assert!(parse(&u64::MAX.to_string()).is_none());
+    }
+
     fn roundtrip(msg: LinkMessage) {
         let line = msg.to_line();
         let text = &line[..line.len() - 2]; // strip CRLF
@@ -1053,6 +1187,52 @@ mod tests {
 
     #[test]
     fn messages_round_trip() {
+        roundtrip(LinkMessage::CallSync {
+            id: "g1aa0f".into(),
+            channel: "#room".into(),
+            state: r##"{"display":"#Room","mode":"sfu"}"##.into(),
+        });
+        for reason in ["ended", ""] {
+            roundtrip(LinkMessage::CallEnd {
+                id: "g1aa0f".into(),
+                reason: reason.into(),
+            });
+        }
+        roundtrip(LinkMessage::CallParticipant {
+            id: "g1aa0f".into(),
+            uid: "42BAAAAAA".into(),
+            joined: true,
+            data: r#"{"nick":"bob","party":"a:bob"}"#.into(),
+        });
+        for reason in ["left", ""] {
+            roundtrip(LinkMessage::CallParticipant {
+                id: "g1aa0f".into(),
+                uid: "42BAAAAAA".into(),
+                joined: false,
+                data: reason.into(),
+            });
+        }
+        for (source, action, target, reason) in [
+            ("42BAAAAAA", "BAN", "*", "spam"),
+            ("42BAAAAAA", "KICK", "1AAAAAAAB", ""),
+            ("42B", "UNBAN", "*", ""),
+            ("42B", "FLOOR", "*", ""),
+        ] {
+            roundtrip(LinkMessage::CallModerate {
+                id: "g1aa0f".into(),
+                source: source.into(),
+                action: action.into(),
+                target: target.into(),
+                key: "a:erin".into(),
+                at: 1_700_000_000_000,
+                reason: reason.into(),
+            });
+        }
+        roundtrip(LinkMessage::CallInvite {
+            source: "42BAAAAAA".into(),
+            target: "1AAAAAAAB".into(),
+            id: "g1aa0f".into(),
+        });
         roundtrip(LinkMessage::Pass {
             token: "s3cret".into(),
         });

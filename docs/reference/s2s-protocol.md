@@ -111,6 +111,29 @@ channel-membership and mode arguments always use UIDs, never nicks.
 | `SACCTDEL <account> <updated_ms>` | the account was dropped; ignored if the receiver holds a newer copy. Every server deletes its own channel registrations, read markers and DM history for it and logs out its local sessions |
 | `SKEY <account> <device> <updated_ms> :<record\|*>` | an E2EE key-directory device was published, had a prekey consumed, or (`*`) was removed; `record` is the device's JSON bundle. Last writer wins by `updated_ms`; removals are kept as tombstones so an older record cannot revive a device. Devices and tombstones are burst to every new peer. Added in 1.4 |
 
+### Calls {#calls}
+
+Channel calls (`ferrix.chat/calls`) are replicated so members on every
+server see and join them; each server is authoritative for its own
+participants. Added in 1.5 — older peers ignore the verbs (their users do
+not see calls of other servers).
+
+| Frame | Meaning |
+| --- | --- |
+| `SCALL <id> <channel> :<json>` | a channel call exists (started, or burst): media, mode, `e2ee`, who started it and when, and capacity. Its ban decisions follow it in the burst as one `SCALLMOD` record each (source: the server's SID, target `*`), so the call's ban list never has to fit in one line. Participants travel separately as `SCALLP`, in a burst too. If two servers started calls in the same channel, every server keeps the older one (start time, then id) and ends the other with `replaced` |
+| `SCALLEND <id> :<reason>` | a moderator ended the call (`ended`); calls ending because they emptied are ended by each server on its own |
+| `SCALLP <id> <uid> + :<json>` | a participant of the sender's server joined or changed (flags, screen sharing, public key, join time). If the same identity joined on two servers, the later join wins |
+| `SCALLP <id> <uid> - :<reason>` | that participant left (`left`, `kicked`, `banned`, `moved`, `lost`, …) |
+| `SCALLMOD <id> <src-uid\|sid> <action> <target-uid\|*> <key> <at-ms> :<reason>` | a moderator asks the target's server to `MUTE`, `UNMUTE`, `KICK` or `BAN` its participant (`BAN`/`UNBAN` with target `*` update the call's ban list everywhere); the target's server checks the call and applies it. Actions are uppercase and matched exactly, e.g. `SCALLMOD g1aa 1AAAAAAAA BAN * a:erin 1700000000000 :spam`. `<at-ms>` is when the moderator decided: every server records a ban decision with that same time, so per identity the latest decision wins (a ban over an unban at the same time), whatever order the frames arrive in. A call's ban list holds at most 1.5 MiB of decisions (each server lets its own moderators record 6 KiB, so 256 servers' full lists fit). Past that the oldest decisions (by `<at-ms>`, then identity) drop out and are logged (`calls.ban_limit`), and a decision not newer than the newest one dropped is ignored, so a lifted ban's older copy cannot come back. A server's burst sends that floor first, as `SCALLMOD <id> <sid> FLOOR * <key> <at-ms> :` (from a server source only): the receiver raises its own floor to it and drops every decision not newer. Every server keeps the network's newest decisions, the same set whatever order the records arrive in and across splits; past the cap the oldest bans lapse on every server alike. Decision times above 2<sup>53</sup> ms are rejected. A server source (its SID) carries replicated ban decisions in a burst, and its server removes a local participant whom such a ban (still) covers |
+| `SCALLINV <src-uid> <target-uid> <id>` | `CALL INVITE` of a member of another server, routed to the target's server, which rings the target |
+
+1:1 call frames and mesh signalling are ordinary `STAGMSG`s. A link line
+may be up to 16 KiB long (a client's whole tag budget fits), unlike client
+lines — but only when every hop is a 1.5 server on a native link: a 1.4
+server in between ignores the `SCALL*` verbs and keeps the old line limit,
+and the TS6 bridge does not carry channel-call frames. On a netsplit each server removes the participants behind the split
+(reason `split`).
+
 ### Nick holds
 
 | Frame | Meaning |

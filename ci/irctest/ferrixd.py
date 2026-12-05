@@ -62,6 +62,12 @@ max_per_ip_per_hour = 0
 """
 
 
+# Starts of one server before a test gives up, and the seconds each waits for
+# the server to listen.
+_START_ATTEMPTS = 3
+_START_TIMEOUT = 10.0
+
+
 def _free_port(hostname: str) -> int:
     with socket.socket() as s:
         s.bind((hostname, 0))
@@ -98,6 +104,28 @@ class FerrixdController(BaseServerController, DirectoryBasedController):
         directory = Path(getattr(self, "directory", None) or tempfile.mkdtemp())
         self._ferrixd_dir = directory
         self._control = str(directory / "ctl.sock")
+        self.port = port
+        self.hostname = hostname
+        # Ports are picked by binding to 0 and letting go, so another process
+        # can take one before ferrixd binds it, and ferrixd then exits at
+        # startup. Start again on fresh ports rather than fail the test.
+        for attempt in range(_START_ATTEMPTS):
+            self._start(hostname, port, password, ssl, faketime, websocket_hostname, websocket_port)
+            if self._started(hostname, port) or attempt == _START_ATTEMPTS - 1:
+                return
+            time.sleep(0.2)
+
+    def _start(
+        self,
+        hostname: str,
+        port: int,
+        password: Optional[str],
+        ssl: bool,
+        faketime: Optional[str],
+        websocket_hostname: Optional[str],
+        websocket_port: Optional[int],
+    ) -> None:
+        directory = self._ferrixd_dir
         if ssl:
             tls_port, plain = port, ""
         else:
@@ -117,8 +145,6 @@ class FerrixdController(BaseServerController, DirectoryBasedController):
             ),
         )
         (directory / "ferrixd.toml").write_text(config)
-        self.port = port
-        self.hostname = hostname
         command = [self._binary(), "run", "--config", str(directory / "ferrixd.toml")]
         # Time-dependent tests (e.g. LIST C<n) run under libfaketime when it
         # is installed; otherwise they wait in real time.
@@ -126,6 +152,21 @@ class FerrixdController(BaseServerController, DirectoryBasedController):
             command = ["faketime", "-f", faketime, *command]
             self.faketime_enabled = True
         self.proc = self.execute(command)
+
+    def _started(self, hostname: str, port: int) -> bool:
+        """Whether the server came up: False only if it exited first."""
+        deadline = time.monotonic() + _START_TIMEOUT
+        while time.monotonic() < deadline:
+            assert self.proc
+            if self.proc.poll() is not None:
+                return False
+            try:
+                with socket.create_connection((hostname, port), timeout=0.5):
+                    return True
+            except OSError:
+                time.sleep(0.05)
+        # Still running but not listening yet: leave it to irctest's wait.
+        return True
 
     def _registration_config(self) -> str:
         test_config = getattr(self, "test_config", None)
