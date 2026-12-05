@@ -188,6 +188,9 @@ through an overlap of two pins. Every new feature is **off by default**.
   up, no longer brings the ended call's media state back.
 - The traffic load test asks for at most the server's `CHATHISTORY` limit
   (100) and counts only lines of the history batch as replayed.
+- The irctest controller starts the server again on fresh ports when it
+  exits before listening, so a port another process took between being
+  picked and being bound no longer fails a conformance test.
 
 ## [1.4.1] — 2026-12-03
 
