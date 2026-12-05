@@ -434,7 +434,10 @@ impl Bans {
         if self.decisions.contains_key(key) {
             return None;
         }
-        let excess = (self.bytes + Self::cost(key)).checked_sub(MAX_BAN_BYTES_MERGED)?;
+        // Exactly full after adding it is still in bounds: nothing goes.
+        let excess = (self.bytes + Self::cost(key))
+            .checked_sub(MAX_BAN_BYTES_MERGED)
+            .filter(|&excess| excess > 0)?;
         let mut freed = 0;
         for (at, old) in &self.by_age {
             freed += Self::cost(old);
@@ -3804,6 +3807,23 @@ mod tests {
         // A decision already newer than what it evicts keeps its time.
         assert_eq!(bans.ban("a:later", 500), Some(500));
         assert!(bans.contains("a:later") && bans.contains("a:late"));
+    }
+
+    /// A new decision that fills the merged list exactly evicts nothing, so
+    /// it keeps its time, older than the list's decisions as it may be.
+    #[test]
+    fn a_local_ban_that_fills_the_list_exactly_keeps_its_time() {
+        let mut bans = Bans::default();
+        // 64-byte entries; room left for exactly one more.
+        let entries = MAX_BAN_BYTES_MERGED / 64 - 1;
+        for n in 0..entries {
+            bans.apply(&format!("n:{n:0>36}"), true, MAX_DECISION_AT);
+        }
+        let key = format!("a:{:0>36}", "fit");
+        assert_eq!(bans.ban(&key, 99), Some(99));
+        assert_eq!(bans.bytes(), MAX_BAN_BYTES_MERGED);
+        assert!(bans.contains(&key));
+        assert_eq!(bans.floor(), None, "nothing was evicted");
     }
 
     #[test]
