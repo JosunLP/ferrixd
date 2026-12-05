@@ -7581,6 +7581,15 @@ mod tests {
         forward_burst_to_a_slow_link(LINK_ROOM_LINES * 2, LINK_ROOM_LINES * 8).await;
     }
 
+    /// Poll `fut` once; whether it is still pending. A wait for room polls
+    /// the queue every [`LINK_ROOM_POLL`]: a later poll comes after that,
+    /// so it looks at the queue again rather than at a pending sleep.
+    async fn poll_once<F: std::future::Future>(fut: std::pin::Pin<&mut F>) -> bool {
+        let mut fut = fut;
+        tokio::time::sleep(LINK_ROOM_POLL * 4).await;
+        std::future::poll_fn(|cx| std::task::Poll::Ready(fut.as_mut().poll(cx).is_pending())).await
+    }
+
     /// A block for a full queue waits for room for all of it, then arrives
     /// whole and in order behind the queued lines. It holds no slot while
     /// it waits, so another producer's line still fits, and the link stays
@@ -7594,26 +7603,23 @@ mod tests {
             link.send(Bytes::from(format!("F{n}\r\n")));
         }
         let block: Vec<Bytes> = (0..6).map(|n| Bytes::from(format!("B{n}\r\n"))).collect();
-        let sender = {
-            let link = link.clone();
-            tokio::spawn(async move { link.send_reserved(&block).await })
-        };
+        // Polled by hand: once a poll is pending, the block is waiting.
+        let mut sender = Box::pin(link.send_reserved(&block));
+        assert!(poll_once(sender.as_mut()).await, "the block waits for room");
         // Free five slots, one short of the block. A waiting block holds
         // none of them: another producer still gets a slot, and the link
         // is not closed as full while it drains.
         for _ in 0..5 {
             rx.recv().await.unwrap();
         }
-        // Long enough for the sender to be waiting, whatever the schedule.
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-        assert!(!sender.is_finished(), "the block waits for room");
+        assert!(poll_once(sender.as_mut()).await, "the block waits for room");
         assert_eq!(link.tx.capacity(), 5, "the waiting block holds slots");
         link.send(Bytes::from_static(b"X\r\n"));
         // Two more free slots make room for the whole block at once.
         for _ in 0..2 {
             rx.recv().await.unwrap();
         }
-        sender.await.unwrap();
+        sender.await;
         let mut got = Vec::new();
         while let Ok(line) = rx.try_recv() {
             got.push(line);
@@ -7655,13 +7661,13 @@ mod tests {
         server.register_link(c.clone());
         server.register_link(d.clone());
         let block: Vec<Bytes> = (0..4).map(|n| Bytes::from(format!("B{n}\r\n"))).collect();
-        let forward = {
-            let (server, block) = (server.clone(), block.clone());
-            tokio::spawn(async move { server.forward_reserved("2BB", 4, || block).await })
-        };
-        let settle = || tokio::time::sleep(std::time::Duration::from_millis(30));
-        settle().await;
-        assert!(!forward.is_finished(), "the block waits for the full link");
+        // Polled by hand: once a poll is pending, the block is waiting.
+        let sent = block.clone();
+        let mut forward = Box::pin(server.forward_reserved("2BB", 4, || sent));
+        assert!(
+            poll_once(forward.as_mut()).await,
+            "the block waits for the full link"
+        );
         assert_eq!(d.tx.capacity(), 6, "a slot is held on irc.d");
         // irc.d fills up with its own lines; then irc.c drains.
         for n in 2..8 {
@@ -7671,14 +7677,16 @@ mod tests {
         for _ in 0..8 {
             c_got.push(c_rx.recv().await.unwrap());
         }
-        settle().await;
-        assert!(!forward.is_finished(), "the block waits for the full link");
+        assert!(
+            poll_once(forward.as_mut()).await,
+            "the block waits for the full link"
+        );
         assert_eq!(c.tx.capacity(), 8, "a slot is held on irc.c");
         let mut d_got = Vec::new();
         for _ in 0..8 {
             d_got.push(d_rx.recv().await.unwrap());
         }
-        forward.await.unwrap();
+        forward.await;
         for shutdown in &shutdowns {
             assert!(
                 tokio::time::timeout(std::time::Duration::from_millis(20), shutdown.notified())
