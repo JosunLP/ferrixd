@@ -1262,7 +1262,15 @@ where
                 // before the members join here (a per-line probe would let
                 // the block overfill a slower link's queue, and a relay
                 // that waits after the join would let a KICK overtake it).
-                let max_lines = members.len() + 1;
+                // The lines it will forward: unauthorised members are not
+                // counted, so the slots held while applying are the slots
+                // it fills (a member can only lose authorisation meanwhile,
+                // which leaves a slot unused, never one short).
+                let max_lines = members
+                    .iter()
+                    .filter(|(uid, _)| server.remote_uid_authorized(peer_sid, uid))
+                    .count()
+                    + usize::from(flags.len() > 1);
                 server
                     .forward_reserved(peer_sid, max_lines, || {
                         let mut forward = Vec::with_capacity(max_lines);
