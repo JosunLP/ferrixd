@@ -1242,45 +1242,51 @@ where
             } => {
                 // One forwarded line per member, plus the modes: forwarded
                 // as one block, with room held for all of it on each link
-                // (a per-line probe would let the block overfill a slower
-                // link's queue).
-                let mut forward = Vec::with_capacity(members.len() + 1);
-                for (uid, prefix) in members {
-                    if !server.remote_uid_authorized(peer_sid, &uid) {
-                        warn!(%peer_sid, %uid, "rejecting SJOIN member with unauthorised origin");
-                        continue;
-                    }
-                    let (op, voice) = (prefix.op, prefix.voice);
-                    server.remote_join(&channel, &uid, prefix, ts);
-                    forward.push(
-                        LinkMessage::Sjoin {
-                            channel: channel.clone(),
-                            uid,
-                            op,
-                            voice,
-                            ts,
+                // before the members join here (a per-line probe would let
+                // the block overfill a slower link's queue, and a relay
+                // that waits after the join would let a KICK overtake it).
+                let max_lines = members.len() + 1;
+                server
+                    .forward_reserved(peer_sid, max_lines, || {
+                        let mut forward = Vec::with_capacity(max_lines);
+                        for (uid, prefix) in members {
+                            if !server.remote_uid_authorized(peer_sid, &uid) {
+                                warn!(%peer_sid, %uid, "rejecting SJOIN member with unauthorised origin");
+                                continue;
+                            }
+                            let (op, voice) = (prefix.op, prefix.voice);
+                            server.remote_join(&channel, &uid, prefix, ts);
+                            forward.push(
+                                LinkMessage::Sjoin {
+                                    channel: channel.clone(),
+                                    uid,
+                                    op,
+                                    voice,
+                                    ts,
+                                }
+                                .to_line(),
+                            );
                         }
-                        .to_line(),
-                    );
-                }
-                if flags.len() > 1 {
-                    let args = {
-                        let mapper = ctx.mapper.lock();
-                        ts6::mode_args_to_ferrix(&flags, &args, &mapper)
-                    };
-                    server.remote_mode(&channel, "*", ts, &flags, &args);
-                    forward.push(
-                        LinkMessage::Smode {
-                            channel,
-                            source: "*".to_owned(),
-                            ts,
-                            flags,
-                            args,
+                        if flags.len() > 1 {
+                            let args = {
+                                let mapper = ctx.mapper.lock();
+                                ts6::mode_args_to_ferrix(&flags, &args, &mapper)
+                            };
+                            server.remote_mode(&channel, "*", ts, &flags, &args);
+                            forward.push(
+                                LinkMessage::Smode {
+                                    channel,
+                                    source: "*".to_owned(),
+                                    ts,
+                                    flags,
+                                    args,
+                                }
+                                .to_line(),
+                            );
                         }
-                        .to_line(),
-                    );
-                }
-                server.forward_reserved(peer_sid, &forward).await;
+                        forward
+                    })
+                    .await;
             }
             Ts6In::Join { uid, channel, ts } => {
                 if server.remote_uid_authorized(peer_sid, &uid) {
@@ -2045,6 +2051,88 @@ mod tests {
                 .is_err(),
             "the slower but healthy link was closed"
         );
+    }
+
+    /// While a TS6 `SJOIN` waits for room on a slower link, its members
+    /// have not joined here yet: the join and its relay happen together
+    /// once every link has room, so a later line about those members (a
+    /// `KICK` another link relays meanwhile) cannot reach a link before
+    /// the `SJOIN` that adds them.
+    #[tokio::test]
+    async fn a_ts6_sjoin_joins_only_once_every_link_has_room() {
+        let server = test_server();
+        assert!(server.route_authorize("42X", "42X"));
+        let uids: Vec<String> = (0..3).map(|n| format!("42XA{n:05}")).collect();
+        for (n, uid) in uids.iter().enumerate() {
+            assert!(
+                server
+                    .accept_remote_user(crate::state::RemoteUser {
+                        server_sid: "42X".to_owned(),
+                        uid: uid.clone(),
+                        nick: format!("u{n}"),
+                        user: "u".to_owned(),
+                        host: "h".to_owned(),
+                        account: None,
+                        realname: "r".to_owned(),
+                        away: None,
+                        oper: false,
+                        invisible: false,
+                        bot: false,
+                    })
+                    .is_none()
+            );
+        }
+        // irc.c: a full queue of 8, drained only later.
+        let (tx, mut slow_rx) = mpsc::channel::<Bytes>(8);
+        let slow = LinkHandle::new("3CC".to_owned(), "irc.c".to_owned(), "C".to_owned(), tx);
+        for n in 0..8 {
+            slow.send(Bytes::from(format!("OLD{n}\r\n")));
+        }
+        server.try_register_link(slow).expect("link registers");
+
+        let (mut peer, srv) = tokio::io::duplex(16_384);
+        let line = format!(":42X SJOIN 1748000001 #wait +nt :{}\r\n", uids.join(" "));
+        peer.write_all(line.as_bytes()).await.unwrap();
+        drop(peer);
+        let reader = {
+            let server = server.clone();
+            tokio::spawn(async move {
+                let ctx = Ts6Ctx {
+                    mapper: Arc::new(Mutex::new(UidMapper::default())),
+                    caps: Arc::new(HashSet::new()),
+                };
+                let mut reader = FramedRead::new(srv, IrcCodec::new(LINK_MAX_LINE));
+                ts6_read_loop(
+                    &mut reader,
+                    "42X",
+                    &server,
+                    &ctx,
+                    &tokio::sync::Notify::new(),
+                )
+                .await
+                .unwrap();
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            server.find_channel("#wait").is_none(),
+            "the members joined before their SJOIN could be relayed"
+        );
+        let mut got = Vec::new();
+        for _ in 0..8 {
+            got.push(slow_rx.recv().await.unwrap());
+        }
+        reader.await.unwrap();
+        let channel = server.find_channel("#wait").expect("the members joined");
+        assert_eq!(channel.data.lock().remote_members.len(), 3);
+        while let Ok(line) = slow_rx.try_recv() {
+            got.push(line);
+        }
+        let joins = got
+            .iter()
+            .filter(|l| String::from_utf8_lossy(l).contains("SJOIN #wait"))
+            .count();
+        assert_eq!(joins, 3, "every member reaches the slower link");
     }
 
     /// The TS6 read loop translates a solanum-style burst into native state —

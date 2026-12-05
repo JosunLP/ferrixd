@@ -247,6 +247,13 @@ pub const LINK_ROOM_LINES: usize = 64;
 /// treats that link as stalled.
 pub const LINK_ROOM_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How often a producer waiting for room on a link's queue looks again. It
+/// polls rather than queueing for permits: a waiting `reserve_many` keeps
+/// each slot it is handed, so a block waiting for room would starve every
+/// other producer, whose ordinary sends would then find the queue full and
+/// close a link that is still draining.
+const LINK_ROOM_POLL: std::time::Duration = std::time::Duration::from_millis(5);
+
 /// A handle to a linked peer server: its identity plus a channel to its writer.
 #[derive(Debug, Clone)]
 pub struct LinkHandle {
@@ -308,33 +315,50 @@ impl LinkHandle {
     }
 
     /// Queue `lines` as one block: wait (up to [`LINK_ROOM_WAIT`]) until
-    /// the queue has room for all of them, hold those slots, then fill
-    /// them. Unlike a probe, the held slots cannot be taken by another
-    /// producer in between. A queue that does not drain in time is
-    /// stalled: the lines then go through [`Self::send`], which closes
-    /// the link once its queue is full.
+    /// the queue has room for all of them, then fill that room at once, so
+    /// no other producer's line lands in between. A queue that does not
+    /// drain in time is stalled: the lines then go through [`Self::send`],
+    /// which closes the link once its queue is full.
     pub async fn send_reserved(&self, lines: &[Bytes]) {
-        let lines: Vec<&Bytes> = lines.iter().filter(|b| self.sendable(b)).collect();
-        // A block larger than the whole queue reserves what it can.
-        let held = lines.len().min(self.tx.max_capacity());
-        if held == 0 {
-            return;
+        let count = lines.iter().filter(|b| self.sendable(b)).count();
+        let held = self.hold(count).await;
+        self.fill(held, lines);
+    }
+
+    /// Hold `lines` queue slots (fewer if the queue is smaller), waiting up
+    /// to [`LINK_ROOM_WAIT`] for them to be free together. Nothing is held
+    /// while waiting (see [`LINK_ROOM_POLL`]), so other producers keep
+    /// using the queue. `None` when nothing is needed, the link is gone, or
+    /// the queue did not drain in time.
+    pub async fn hold(&self, lines: usize) -> Option<mpsc::PermitIterator<'_, Bytes>> {
+        let lines = lines.min(self.tx.max_capacity());
+        if lines == 0 {
+            return None;
         }
-        match tokio::time::timeout(LINK_ROOM_WAIT, self.tx.reserve_many(held)).await {
-            Ok(Ok(permits)) => {
-                for (permit, line) in permits.zip(&lines) {
-                    permit.send((*line).clone());
-                }
-                for line in lines.iter().skip(held) {
-                    self.send((*line).clone());
-                }
+        let deadline = tokio::time::Instant::now() + LINK_ROOM_WAIT;
+        loop {
+            match self.tx.try_reserve_many(lines) {
+                Ok(permits) => return Some(permits),
+                Err(mpsc::error::TrySendError::Closed(())) => return None,
+                Err(mpsc::error::TrySendError::Full(())) => {}
             }
-            Ok(Err(_)) => {} // the link is gone
-            Err(_) => {
+            if tokio::time::Instant::now() >= deadline {
                 tracing::warn!(event = "link.backpressure_timeout", peer = %self.name, "a link is not draining its send queue");
-                for line in lines {
-                    self.send(line.clone());
-                }
+                return None;
+            }
+            tokio::time::sleep(LINK_ROOM_POLL).await;
+        }
+    }
+
+    /// Queue `lines` into the slots `held` (see [`Self::hold`]), in order;
+    /// what does not fit goes through [`Self::send`]. Unused slots are
+    /// freed.
+    pub fn fill(&self, held: Option<mpsc::PermitIterator<'_, Bytes>>, lines: &[Bytes]) {
+        let mut held = held;
+        for line in lines.iter().filter(|b| self.sendable(b)) {
+            match held.as_mut().and_then(Iterator::next) {
+                Some(permit) => permit.send(line.clone()),
+                None => self.send(line.clone()),
             }
         }
     }
@@ -357,11 +381,14 @@ impl LinkHandle {
     /// Wait until the send queue has room for `lines` more lines. A closed
     /// link counts as room (its lines go nowhere anyway).
     pub async fn room_for(&self, lines: usize) {
-        if self.tx.capacity() >= lines {
+        // A probe larger than the whole queue cannot be met: no wait.
+        // Polled, not reserved: see [`LINK_ROOM_POLL`].
+        if lines > self.tx.max_capacity() {
             return;
         }
-        // The permits are only a probe: dropping them frees the slots again.
-        let _ = self.tx.reserve_many(lines).await;
+        while self.tx.capacity() < lines && !self.tx.is_closed() {
+            tokio::time::sleep(LINK_ROOM_POLL).await;
+        }
     }
 
     /// Ask the link's read loop to stop (local `SQUIT`); the loop then unwinds
@@ -2857,18 +2884,33 @@ impl Server {
         }
     }
 
-    /// Forward a block of lines from one inbound frame to every link but
-    /// `origin_sid`, holding room for the whole block on each (see
-    /// [`LinkHandle::send_reserved`]).
-    pub async fn forward_reserved(&self, origin_sid: &str, lines: &[Bytes]) {
+    /// Apply one inbound frame that fans out into a block of up to
+    /// `max_lines` lines, and forward that block to every link but
+    /// `origin_sid`. Room for the whole block is held on every link first
+    /// (see [`LinkHandle::hold`]); only then does `apply` change our state
+    /// and return the lines, which are queued at once. Nothing waits
+    /// between the change and its relay, so a later line about the same
+    /// state (a `KICK` of a member the block adds) cannot overtake the
+    /// block on a link that was slow to make room.
+    pub async fn forward_reserved(
+        &self,
+        origin_sid: &str,
+        max_lines: usize,
+        apply: impl FnOnce() -> Vec<Bytes>,
+    ) {
         let others: Vec<LinkHandle> = self
             .links
             .iter()
             .filter(|l| l.sid != origin_sid)
             .map(|l| l.clone())
             .collect();
-        for link in others {
-            link.send_reserved(lines).await;
+        let mut held = Vec::with_capacity(others.len());
+        for link in &others {
+            held.push(link.hold(max_lines).await);
+        }
+        let lines = apply();
+        for (link, held) in others.iter().zip(held) {
+            link.fill(held, &lines);
         }
     }
 
@@ -7471,8 +7513,9 @@ mod tests {
     }
 
     /// A block for a full queue waits for room for all of it, then arrives
-    /// whole and in order behind the queued lines; the freed slots go to
-    /// the waiting block, and the link stays up.
+    /// whole and in order behind the queued lines. It holds no slot while
+    /// it waits, so another producer's line still fits, and the link stays
+    /// up.
     #[tokio::test]
     async fn a_reserved_block_waits_for_room_and_arrives_whole() {
         let (tx, mut rx) = mpsc::channel(8);
@@ -7486,22 +7529,26 @@ mod tests {
             let link = link.clone();
             tokio::spawn(async move { link.send_reserved(&block).await })
         };
-        tokio::task::yield_now().await;
-        // Free six slots; the waiting block takes them at once, so another
-        // producer that tries right away finds no room.
-        for _ in 0..6 {
+        // Free five slots, one short of the block. A waiting block holds
+        // none of them: another producer still gets a slot, and the link
+        // is not closed as full while it drains.
+        for _ in 0..5 {
             rx.recv().await.unwrap();
         }
-        assert!(
-            link.tx.try_send(Bytes::from_static(b"X\r\n")).is_err(),
-            "the freed slots went to the waiting block"
-        );
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+        }
+        link.send(Bytes::from_static(b"X\r\n"));
+        // Two more free slots make room for the whole block at once.
+        for _ in 0..2 {
+            rx.recv().await.unwrap();
+        }
         sender.await.unwrap();
         let mut got = Vec::new();
         while let Ok(line) = rx.try_recv() {
             got.push(line);
         }
-        let want: Vec<Bytes> = ["F6", "F7", "B0", "B1", "B2", "B3", "B4", "B5"]
+        let want: Vec<Bytes> = ["F7", "X", "B0", "B1", "B2", "B3", "B4", "B5"]
             .iter()
             .map(|l| Bytes::from(format!("{l}\r\n")))
             .collect();

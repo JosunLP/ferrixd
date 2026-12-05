@@ -407,6 +407,13 @@ impl Bans {
             Some((f_at, _)) => at.max(f_at.checked_add(1)?),
             None => at,
         };
+        // A new identity that overfills the merged list evicts the oldest
+        // decisions: it must outlive them, or it would evict itself and
+        // the moderator's decision would be lost here and on every peer.
+        let at = match self.eviction_cutoff(key) {
+            Some(cut_at) => at.max(cut_at.checked_add(1)?),
+            None => at,
+        };
         // Never record a time peers would reject: the decision would not
         // replicate.
         if at > MAX_DECISION_AT {
@@ -418,6 +425,24 @@ impl Bans {
         self.decide(key, banned, at);
         self.evict_to_fit();
         Some(at)
+    }
+
+    /// When a decision on new identity `key` would overfill the merged
+    /// list: the time of the newest decision that adding it evicts. A
+    /// decision newer than that survives the eviction.
+    fn eviction_cutoff(&self, key: &str) -> Option<u64> {
+        if self.decisions.contains_key(key) {
+            return None;
+        }
+        let excess = (self.bytes + Self::cost(key)).checked_sub(MAX_BAN_BYTES_MERGED)?;
+        let mut freed = 0;
+        for (at, old) in &self.by_age {
+            freed += Self::cost(old);
+            if freed >= excess {
+                return Some(*at);
+            }
+        }
+        None
     }
 
     /// Apply a decision replicated from another server (an `SCALLMOD`
@@ -2148,41 +2173,46 @@ pub fn on_link_moderate(
         tracing::warn!(%peer_sid, %source, "rejecting SCALLMOD with unauthorised origin");
         return;
     }
-    let Some(call) = server.calls.group(id) else {
+    let by = server.remote_user_by_uid(source).map(|u| u.nick);
+    // Record the decision under the call's lock, and pick out the local
+    // participant it acts on: a burst carries one record per decision, so
+    // copying the whole call (its ban list included) for each would cost
+    // time quadratic in the list.
+    let Some(local) = server.calls.with_group(id, |g| {
+        // Every replica records the moderator's decision time, so the
+        // later decision wins the same way on every server.
+        if matches!(action, "BAN" | "UNBAN") && valid_party_key(key) {
+            g.banned.apply(key, action == "BAN", at);
+        } else if from_server && action == "FLOOR" && valid_party_key(key) {
+            g.banned.raise_floor(key, at);
+        }
+        g.participants
+            .iter()
+            .find(|p| {
+                !p.remote
+                    && if by.is_some() {
+                        p.uid == target || p.key == key
+                    } else {
+                        action == "BAN" && p.key == key
+                    }
+            })
+            .cloned()
+    }) else {
         return;
     };
-    // Every replica records the moderator's decision time, so the later
-    // decision wins the same way on every server.
-    if matches!(action, "BAN" | "UNBAN") && valid_party_key(key) {
-        server
-            .calls
-            .with_group(id, |g| g.banned.apply(key, action == "BAN", at));
-    } else if from_server && action == "FLOOR" && valid_party_key(key) {
-        server
-            .calls
-            .with_group(id, |g| g.banned.raise_floor(key, at));
-    }
-    let by = match server.remote_user_by_uid(source) {
-        Some(by) => by.nick,
-        None => {
-            // A burst's ban record: a participant here who stayed in the
-            // call across the split leaves if the ban (still) holds. The
-            // server enforces it; the moderator is not known here.
-            if action == "BAN"
-                && let Some(p) = call.participants.iter().find(|p| !p.remote && p.key == key)
-            {
-                apply_kick(server, &call, p, &server.info.name, "", true);
-            }
-            server.forward_to_links(peer_sid, raw);
-            return;
+    // Only a decision on a local participant needs the call itself.
+    let call = local.as_ref().and_then(|_| server.calls.group(id));
+    let Some(by) = by else {
+        // A burst's ban record: a participant here who stayed in the call
+        // across the split leaves if the ban (still) holds. The server
+        // enforces it; the moderator is not known here.
+        if let (Some(p), Some(call)) = (&local, &call) {
+            apply_kick(server, call, p, &server.info.name, "", true);
         }
+        server.forward_to_links(peer_sid, raw);
+        return;
     };
-    let local = call
-        .participants
-        .iter()
-        .find(|p| !p.remote && (p.uid == target || p.key == key))
-        .cloned();
-    if let Some(p) = local {
+    if let (Some(p), Some(call)) = (local, call) {
         match action {
             "MUTE" | "UNMUTE" => apply_mute(server, &call, &p, action == "MUTE", &by),
             "KICK" => apply_kick(server, &call, &p, &by, reason, false),
@@ -3748,6 +3778,32 @@ mod tests {
             assert_eq!(a.records(), b.records(), "split {seed}");
             assert_eq!(a.records(), all.records(), "split {seed} vs one server");
         }
+    }
+
+    /// A moderator's ban on a new identity, decided while the merged list
+    /// is full of newer decisions (a peer's clock runs ahead), must not
+    /// evict itself: it is recorded just after the newest decision it
+    /// pushes out, and holds.
+    #[test]
+    fn a_local_ban_on_a_full_list_outlives_what_it_evicts() {
+        let mut bans = Bans::default();
+        // 64-byte entries (a 38-byte key), filling the list exactly.
+        let entries = MAX_BAN_BYTES_MERGED / 64;
+        for n in 0..entries {
+            bans.apply(&format!("n:{n:0>36}"), true, 100);
+        }
+        assert_eq!(bans.bytes(), MAX_BAN_BYTES_MERGED);
+        assert_eq!(bans.ban("a:late", 99), Some(101));
+        assert!(bans.contains("a:late"), "the ban evicted itself");
+        assert!(
+            bans.records()
+                .iter()
+                .any(|(k, b, at)| k == "a:late" && *b && *at == 101)
+        );
+        assert!(bans.bytes() <= MAX_BAN_BYTES_MERGED);
+        // A decision already newer than what it evicts keeps its time.
+        assert_eq!(bans.ban("a:later", 500), Some(500));
+        assert!(bans.contains("a:later") && bans.contains("a:late"));
     }
 
     #[test]

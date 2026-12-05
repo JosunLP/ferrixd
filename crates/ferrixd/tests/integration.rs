@@ -5071,12 +5071,13 @@ async fn online_backup_restores_accounts_founders_and_guaranteed_messages() {
 
     // Writes keep coming while the backup runs.
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let acked = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let mut carol = Conn::spawn(ctx.clone(), 11003);
     carol.register("carol").await;
     carol.send("JOIN #proj").await;
     carol.expect("366").await;
     let writer = {
-        let stop = stop.clone();
+        let (stop, acked) = (stop.clone(), acked.clone());
         tokio::spawn(async move {
             // At most 80, so the 10 `before-*` messages stay within the
             // 100-line `CHATHISTORY LATEST` window checked after restore
@@ -5084,14 +5085,37 @@ async fn online_backup_restores_accounts_founders_and_guaranteed_messages() {
             let mut i = 0u32;
             while !stop.load(std::sync::atomic::Ordering::SeqCst) && i < 80 {
                 carol.send(&format!("PRIVMSG #proj :during-{i}")).await;
+                // Accepted by the server (and so queued for persistence).
+                carol.sync().await;
                 i += 1;
+                acked.store(i, std::sync::atomic::Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
-            carol.sync().await;
-            i
+            // Still connected: a quit before the backup would be its
+            // recovery point, an event plain CHATHISTORY does not show.
+            carol
         })
     };
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    let acked_past = |n: u32| {
+        let acked = acked.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while acked.load(std::sync::atomic::Ordering::SeqCst) <= n {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the writer stopped writing");
+        }
+    };
+    // Hold the database's write lock: a write accepted from now on waits
+    // in the persistence queue, and so does the backup's flush barrier
+    // behind it. The backup is thus still pending, whatever the timing,
+    // while the next writes are accepted.
+    let lock = rusqlite::Connection::open(live_dir.join("ferrixd.db")).unwrap();
+    lock.busy_timeout(Duration::from_secs(5)).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    acked_past(acked.load(std::sync::atomic::Ordering::SeqCst)).await;
     // A write lost before the backup started (simulated): the copy cannot
     // contain it, and its manifest must say so rather than imply a gapless
     // history.
@@ -5102,17 +5126,22 @@ async fn online_backup_restores_accounts_founders_and_guaranteed_messages() {
         .failed
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let backup = live_dir.join("backup.db");
-    let report = ferrixd::control::execute(
-        &ctx.server,
-        "backup",
-        &[backup.display().to_string()],
-        Default::default(),
-    )
-    .await
-    .unwrap();
+    let pending = {
+        let (server, file) = (ctx.server.clone(), backup.display().to_string());
+        tokio::spawn(async move {
+            ferrixd::control::execute(&server, "backup", &[file], Default::default()).await
+        })
+    };
+    acked_past(acked.load(std::sync::atomic::Ordering::SeqCst)).await;
+    assert!(
+        !pending.is_finished(),
+        "the backup finished before a concurrent write"
+    );
+    lock.execute_batch("ROLLBACK").unwrap();
+    drop(lock);
+    let report = pending.await.unwrap().unwrap();
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
-    let during = writer.await.unwrap();
-    assert!(during > 0, "no concurrent writes happened");
+    let carol = writer.await.unwrap();
 
     // The recovery point is stated and covers everything sent before.
     let guaranteed_row = report["guaranteed_through"]["row"].as_i64().unwrap();
@@ -5206,6 +5235,7 @@ async fn online_backup_restores_accounts_founders_and_guaranteed_messages() {
         history.contains(&format!("msgid={guaranteed_msgid}")),
         "guaranteed message {guaranteed_msgid} missing: {history}"
     );
+    drop(carol);
     let _ = std::fs::remove_dir_all(&live_dir);
     let _ = std::fs::remove_dir_all(&restore_dir);
 }

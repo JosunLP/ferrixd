@@ -86,8 +86,10 @@ through an overlap of two pins. Every new feature is **off by default**.
   `SCALLMOD … FLOOR`), so every server keeps the same newest decisions
   whatever order they arrive in, across splits too. Each server's
   moderators can add 6 KiB of identities per call, however many bans
-  other servers replicated. Links accept every identity a server can
-  ban locally, nicks with `\` included.
+  other servers replicated; a ban decided while the merged list is full
+  of newer decisions is recorded just after what it pushes out, so it
+  holds. Links accept every identity a server can ban locally, nicks
+  with `\` included.
 - **1:1 calls across several devices.** An offer rings every
   calls-capable connection of the callee; the first to answer takes the
   call and the others stop ringing (`answered-elsewhere`). The call is bound
@@ -168,7 +170,10 @@ through an overlap of two pins. Every new feature is **off by default**.
   peer that stopped reading cannot keep the connection open. A peer's
   burst is forwarded to the other links with backpressure, so a large
   netjoin can no longer overflow (and close) a slower but healthy link;
-  a TS6 `SJOIN` holds room for every member it forwards before sending.
+  a TS6 `SJOIN` holds room for every member it forwards on every other
+  link before its members join, so no later line about them (a `KICK`)
+  can overtake it. Waiting for room holds no queue slots, so the link's
+  other lines still fit meanwhile.
 - Channel-call state from a linked server is checked before use: a call's
   display name or starter containing line breaks or spaces is refused, and
   so is a call whose display name names a different channel than the one
