@@ -90,7 +90,13 @@ def _listens_on(pid: int, port: int) -> Optional[bool]:
     if not fds.is_dir() or not Path("/proc/net/tcp").exists():
         return None
     owned = set()
-    for fd in fds.iterdir():
+    try:
+        entries = list(fds.iterdir())
+    except OSError:
+        # The process exited meanwhile (an unreaped child's fd directory
+        # cannot be listed): not listening; the caller looks again.
+        return False
+    for fd in entries:
         try:
             target = os.readlink(fd)
         except OSError:
