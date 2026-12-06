@@ -15,7 +15,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -252,7 +252,7 @@ pub const LINK_ROOM_WAIT: std::time::Duration = std::time::Duration::from_secs(1
 /// each slot it is handed, so a block waiting for room would starve every
 /// other producer, whose ordinary sends would then find the queue full and
 /// close a link that is still draining.
-const LINK_ROOM_POLL: std::time::Duration = std::time::Duration::from_millis(5);
+pub(crate) const LINK_ROOM_POLL: std::time::Duration = std::time::Duration::from_millis(5);
 
 /// A handle to a linked peer server: its identity plus a channel to its writer.
 #[derive(Debug, Clone)]
@@ -271,6 +271,9 @@ pub struct LinkHandle {
     pub ts6: bool,
     /// The send queue overflowed: the link is closing.
     overflowed: Arc<AtomicBool>,
+    /// Multi-link reservations in progress on this queue (see
+    /// [`hold_on_all`]): slots they take may be given back at once.
+    tentative: Arc<AtomicUsize>,
 }
 
 impl LinkHandle {
@@ -292,6 +295,7 @@ impl LinkHandle {
             shutdown: Arc::new(Notify::new()),
             ts6: false,
             overflowed: Arc::new(AtomicBool::new(false)),
+            tentative: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -306,11 +310,32 @@ impl LinkHandle {
         if !self.sendable(&bytes) {
             return;
         }
-        if let Err(mpsc::error::TrySendError::Full(_)) = self.tx.try_send(bytes)
-            && !self.overflowed.swap(true, Ordering::SeqCst)
-        {
-            tracing::warn!(event = "link.sendq_exceeded", peer = %self.name, "closing the link: its send queue is full");
-            self.request_close();
+        let mut bytes = bytes;
+        let mut retried = false;
+        loop {
+            match self.tx.try_send(bytes) {
+                // Slots a multi-link reservation holds for a moment may be
+                // given back: wait for it to finish (it does not wait
+                // itself), then look again before calling the queue full.
+                Err(mpsc::error::TrySendError::Full(back))
+                    if self.tentative.load(Ordering::SeqCst) > 0 || !retried =>
+                {
+                    if self.tentative.load(Ordering::SeqCst) > 0 {
+                        std::thread::yield_now();
+                    } else {
+                        retried = true;
+                    }
+                    bytes = back;
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    if !self.overflowed.swap(true, Ordering::SeqCst) {
+                        tracing::warn!(event = "link.sendq_exceeded", peer = %self.name, "closing the link: its send queue is full");
+                        self.request_close();
+                    }
+                    return;
+                }
+                _ => return,
+            }
         }
     }
 
@@ -424,7 +449,13 @@ async fn hold_on_all(
             .iter()
             .all(|l| want(l) == 0 || l.tx.is_closed() || l.tx.capacity() >= want(l));
         if ready || timed_out {
-            let held: Vec<_> = links
+            // Slots taken here may be given back below: a send that finds
+            // the queue full meanwhile waits for that (see
+            // [`LinkHandle::send`]) instead of closing the link.
+            for l in links {
+                l.tentative.fetch_add(1, Ordering::SeqCst);
+            }
+            let mut held: Vec<_> = links
                 .iter()
                 .map(|l| match want(l) {
                     0 => None,
@@ -437,6 +468,12 @@ async fn hold_on_all(
                 .iter()
                 .zip(&held)
                 .any(|(l, h)| want(l) > 0 && h.is_none() && !l.tx.is_closed());
+            if missed && !timed_out {
+                held.clear();
+            }
+            for l in links {
+                l.tentative.fetch_sub(1, Ordering::SeqCst);
+            }
             if !missed || timed_out {
                 if timed_out {
                     for (l, _) in links
@@ -602,6 +639,10 @@ pub struct Server {
     /// Held while a change that other links must see in order is applied
     /// and queued for relay (see [`Server::relay_ordered`]).
     relay_order: parking_lot::Mutex<()>,
+    /// Test checkpoint: how often a step found [`Self::relay_ordered`]
+    /// taken and waited for it.
+    #[cfg(test)]
+    pub(crate) relay_waits: AtomicUsize,
     /// Which directly-connected peer each network SID is reachable through
     /// (`sid` → `peer_sid`). Populated as servers announce themselves; used to
     /// reject a peer that tries to speak for a SID it does not route (S2S
@@ -748,6 +789,8 @@ impl Server {
             persistence_path: OnceLock::new(),
             links: DashMap::new(),
             relay_order: parking_lot::Mutex::new(()),
+            #[cfg(test)]
+            relay_waits: AtomicUsize::new(0),
             remote_routes: DashMap::new(),
             remote_servers: DashMap::new(),
             remote_users: DashMap::new(),
@@ -2969,6 +3012,14 @@ impl Server {
             for (link, held) in others.iter().zip(held) {
                 link.fill(held, &lines);
             }
+            // A link registered while we waited took its burst before
+            // `apply`, so the burst lacks the change: it gets the block
+            // too. One registered from here on bursts after `apply`.
+            for link in self.links.iter() {
+                if link.sid != origin_sid && !others.iter().any(|o| o.sid == link.sid) {
+                    link.fill(None, &lines);
+                }
+            }
         });
     }
 
@@ -2979,7 +3030,11 @@ impl Server {
     /// synchronous work that does not wait; nothing that holds a
     /// channel's lock may call it.
     pub fn relay_ordered<R>(&self, f: impl FnOnce() -> R) -> R {
-        let _order = self.relay_order.lock();
+        let _order = self.relay_order.try_lock().unwrap_or_else(|| {
+            #[cfg(test)]
+            self.relay_waits.fetch_add(1, Ordering::SeqCst);
+            self.relay_order.lock()
+        });
         f()
     }
 
@@ -7703,6 +7758,66 @@ mod tests {
         }
         assert_eq!(&c_got[8..], &block[..]);
         assert_eq!(&d_got[8..], &block[..]);
+    }
+
+    /// A link that registers while a block waits for room took its burst
+    /// before the block's change: it gets the block live instead.
+    #[tokio::test]
+    async fn a_link_that_registers_during_the_wait_gets_the_block() {
+        let server = test_server();
+        let (origin, _from_b) = link_handle("2BB", "irc.b");
+        server.register_link(origin);
+        let (c_tx, mut c_rx) = mpsc::channel(8);
+        let c = LinkHandle::new("3CC".to_owned(), "irc.c".to_owned(), "c".to_owned(), c_tx);
+        for n in 0..8 {
+            c.send(Bytes::from(format!("C{n}\r\n")));
+        }
+        server.register_link(c);
+        let block: Vec<Bytes> = (0..4).map(|n| Bytes::from(format!("B{n}\r\n"))).collect();
+        let sent = block.clone();
+        let mut forward = Box::pin(server.forward_reserved("2BB", 4, || sent));
+        assert!(
+            poll_once(forward.as_mut()).await,
+            "the block waits for the full link"
+        );
+        // irc.d links now: its burst cannot hold the change yet.
+        let (late, mut late_rx) = link_handle("4DD", "irc.d");
+        server.register_link(late);
+        for _ in 0..8 {
+            c_rx.recv().await.unwrap();
+        }
+        forward.await;
+        let mut got = Vec::new();
+        while let Ok(line) = late_rx.try_recv() {
+            got.push(line);
+        }
+        assert_eq!(got, block, "the late link missed the block");
+    }
+
+    /// Slots a multi-link reservation takes and then gives back do not make
+    /// a send meanwhile close the link: it waits for the reservation.
+    #[tokio::test]
+    async fn a_reservation_given_back_does_not_close_the_link() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let link = LinkHandle::new("3CC".to_owned(), "irc.c".to_owned(), "c".to_owned(), tx);
+        let shutdown = link.shutdown_signal();
+        link.tentative.fetch_add(1, Ordering::SeqCst);
+        let held = link.tx.try_reserve_many(2).unwrap();
+        let sender = {
+            let link = link.clone();
+            std::thread::spawn(move || link.send(Bytes::from_static(b"X\r\n")))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        drop(held);
+        link.tentative.fetch_sub(1, Ordering::SeqCst);
+        sender.join().unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), shutdown.notified())
+                .await
+                .is_err(),
+            "the link was closed"
+        );
+        assert_eq!(rx.try_recv().ok(), Some(Bytes::from_static(b"X\r\n")));
     }
 
     #[tokio::test]

@@ -2083,8 +2083,9 @@ mod tests {
     /// A KICK relayed from another link while an SJOIN block is being
     /// applied waits for the block: the member is visible here from the
     /// moment it joins, but no link gets the KICK ahead of the SJOIN that
-    /// adds it. The SJOIN is held right after the join while the KICK, on
-    /// another thread, is relayed; slots alone would not order the two.
+    /// adds it. The SJOIN is held right after the join until the KICK, on
+    /// another thread, has found the relay step taken and waits for it;
+    /// slots alone would not order the two.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_kick_cannot_overtake_the_sjoin_that_adds_its_member() {
         let server = test_server();
@@ -2149,8 +2150,16 @@ mod tests {
             .forward_reserved("42X", 1, || {
                 server.remote_join("#race", &uid, MemberPrefix::default(), 1_748_000_001);
                 joined_tx.send(()).unwrap();
-                // The KICK is relayed now, unless it waits for this block.
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                // Hold the block until the KICK waits for it; without the
+                // ordering it is relayed now and never waits.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while server.relay_waits.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the KICK did not wait for the SJOIN's relay step"
+                    );
+                    std::thread::yield_now();
+                }
                 vec![sjoin]
             })
             .await;
@@ -2211,30 +2220,28 @@ mod tests {
         let line = format!(":42X SJOIN 1748000001 #wait +nt :{}\r\n", uids.join(" "));
         peer.write_all(line.as_bytes()).await.unwrap();
         drop(peer);
-        let reader = {
-            let server = server.clone();
-            tokio::spawn(async move {
-                let ctx = Ts6Ctx {
-                    mapper: Arc::new(Mutex::new(UidMapper::default())),
-                    caps: Arc::new(HashSet::new()),
-                };
-                let mut reader = FramedRead::new(srv, IrcCodec::new(LINK_MAX_LINE));
-                ts6_read_loop(
-                    &mut reader,
-                    "42X",
-                    &server,
-                    &ctx,
-                    &tokio::sync::Notify::new(),
-                )
-                .await
-                .unwrap();
-            })
+        let ctx = Ts6Ctx {
+            mapper: Arc::new(Mutex::new(UidMapper::default())),
+            caps: Arc::new(HashSet::new()),
         };
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        assert!(
-            server.find_channel("#wait").is_none(),
-            "the members joined before their SJOIN could be relayed"
-        );
+        let mut framed = FramedRead::new(srv, IrcCodec::new(LINK_MAX_LINE));
+        let notify = tokio::sync::Notify::new();
+        // Polled by hand: the whole frame is buffered, so a pending poll is
+        // the handler waiting for room, with the slower queue still full.
+        let mut reader = Box::pin(ts6_read_loop(&mut framed, "42X", &server, &ctx, &notify));
+        for _ in 0..2 {
+            let pending = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(reader.as_mut().poll(cx).is_pending())
+            })
+            .await;
+            assert!(pending, "the SJOIN did not wait for the full link");
+            assert_eq!(slow_rx.len(), 8, "the slower queue was drained");
+            assert!(
+                server.find_channel("#wait").is_none(),
+                "the members joined before their SJOIN could be relayed"
+            );
+            tokio::time::sleep(crate::state::LINK_ROOM_POLL * 4).await;
+        }
         let mut got = Vec::new();
         for _ in 0..8 {
             got.push(slow_rx.recv().await.unwrap());

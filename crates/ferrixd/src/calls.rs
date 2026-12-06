@@ -401,17 +401,17 @@ impl Bans {
             None if self.local_bytes + Self::cost(key) > MAX_BAN_BYTES => return None,
             None => at,
         };
-        // A new decision must be newer than anything evicted (a peer's
-        // clock may run ahead), or peers would ignore it.
+        // A new decision must sort after anything evicted (a peer's clock
+        // may run ahead), or peers would ignore it.
         let at = match &self.floor {
-            Some((f_at, _)) => at.max(f_at.checked_add(1)?),
+            Some((f_at, f_key)) => Self::after(key, at, *f_at, f_key)?,
             None => at,
         };
         // A new identity that overfills the merged list evicts the oldest
         // decisions: it must outlive them, or it would evict itself and
         // the moderator's decision would be lost here and on every peer.
         let at = match self.eviction_cutoff(key) {
-            Some(cut_at) => at.max(cut_at.checked_add(1)?),
+            Some((cut_at, cut_key)) => Self::after(key, at, cut_at, &cut_key)?,
             None => at,
         };
         // Never record a time peers would reject: the decision would not
@@ -427,10 +427,24 @@ impl Bans {
         Some(at)
     }
 
+    /// The earliest time from `at` on at which a decision on `key` sorts
+    /// after decision `(b_at, b_key)` in eviction order (time, then
+    /// identity). `None` when no such time exists.
+    fn after(key: &str, at: u64, b_at: u64, b_key: &str) -> Option<u64> {
+        if (at, key) > (b_at, b_key) {
+            Some(at)
+        } else if key > b_key {
+            // `at` is at most `b_at`: the same instant already sorts after.
+            Some(b_at)
+        } else {
+            b_at.checked_add(1)
+        }
+    }
+
     /// When a decision on new identity `key` would overfill the merged
-    /// list: the time of the newest decision that adding it evicts. A
-    /// decision newer than that survives the eviction.
-    fn eviction_cutoff(&self, key: &str) -> Option<u64> {
+    /// list: the newest decision (time and identity) that adding it
+    /// evicts. A decision that sorts after it survives the eviction.
+    fn eviction_cutoff(&self, key: &str) -> Option<(u64, String)> {
         if self.decisions.contains_key(key) {
             return None;
         }
@@ -442,7 +456,7 @@ impl Bans {
         for (at, old) in &self.by_age {
             freed += Self::cost(old);
             if freed >= excess {
-                return Some(*at);
+                return Some((*at, old.clone()));
             }
         }
         None
@@ -2189,17 +2203,7 @@ pub fn on_link_moderate(
         } else if from_server && action == "FLOOR" && valid_party_key(key) {
             g.banned.raise_floor(key, at);
         }
-        g.participants
-            .iter()
-            .find(|p| {
-                !p.remote
-                    && if by.is_some() {
-                        p.uid == target || p.key == key
-                    } else {
-                        action == "BAN" && p.key == key
-                    }
-            })
-            .cloned()
+        moderated_seat(&g.participants, by.is_some(), action, target, key).cloned()
     }) else {
         return;
     };
@@ -2226,6 +2230,31 @@ pub fn on_link_moderate(
         }
     }
     server.forward_to_links(peer_sid, raw);
+}
+
+/// The local seat a federated moderation record acts on, by one rule that
+/// gives the same seat on every server (never by roster order). A ban
+/// applies to an identity, so it acts on the seat holding `key` (identities
+/// are unique within a call). A kick or (un)mute by a moderator acts on the
+/// user `target` names, or the seat holding `key` when that user has none
+/// here (it reconnected on another device). A burst's record (no
+/// moderator) acts only as a ban.
+fn moderated_seat<'a>(
+    participants: &'a [Participant],
+    by_moderator: bool,
+    action: &str,
+    target: &str,
+    key: &str,
+) -> Option<&'a Participant> {
+    let mut local = participants.iter().filter(|p| !p.remote);
+    if action == "BAN" {
+        local.find(|p| p.key == key)
+    } else if by_moderator {
+        let by_key = local.clone().find(|p| p.key == key);
+        local.find(|p| p.uid == target).or(by_key)
+    } else {
+        None
+    }
 }
 
 /// `SCALLINV` from `peer_sid`: ring a local user (or pass it on).
@@ -3064,6 +3093,36 @@ impl SfuMinter {
 mod tests {
     use super::*;
 
+    /// A record whose user and identity name different seats (the user
+    /// renamed, and another took the old identity) acts on one seat chosen
+    /// by rule, whatever the roster order.
+    #[test]
+    fn a_moderation_record_picks_its_seat_by_rule_not_roster_order() {
+        // X (uid 1AA1) renamed to bob; Y (1AA2) took X's old identity.
+        let x = participant("n:bob", 1);
+        let y = participant("n:alice", 2);
+        for roster in [vec![x.clone(), y.clone()], vec![y.clone(), x.clone()]] {
+            let seat = |action| moderated_seat(&roster, true, action, "1AA1", "n:alice");
+            assert_eq!(seat("KICK").unwrap().uid, "1AA1");
+            assert_eq!(seat("MUTE").unwrap().uid, "1AA1");
+            // A ban is on the identity: it acts on the seat that holds it.
+            assert_eq!(seat("BAN").unwrap().uid, "1AA2");
+        }
+        // A user with no seat here: the identity's seat.
+        let roster = [y.clone()];
+        assert_eq!(
+            moderated_seat(&roster, true, "KICK", "1AA9", "n:alice")
+                .unwrap()
+                .uid,
+            "1AA2"
+        );
+        // A burst's record only bans; a remote seat is never acted on.
+        assert!(moderated_seat(&roster, false, "KICK", "1AA2", "n:alice").is_none());
+        let mut remote = y;
+        remote.remote = true;
+        assert!(moderated_seat(&[remote], true, "KICK", "1AA2", "n:alice").is_none());
+    }
+
     fn participant(key: &str, conn: u64) -> Participant {
         Participant {
             key: key.to_owned(),
@@ -3807,6 +3866,25 @@ mod tests {
         // A decision already newer than what it evicts keeps its time.
         assert_eq!(bans.ban("a:later", 500), Some(500));
         assert!(bans.contains("a:later") && bans.contains("a:late"));
+    }
+
+    /// Eviction orders decisions by time, then identity: at the newest time
+    /// peers accept, a new identity that sorts after what it evicts still
+    /// survives, and one that sorts before has no later time left.
+    #[test]
+    fn a_local_ban_at_the_time_limit_outlives_what_it_evicts_by_identity() {
+        let mut bans = Bans::default();
+        let entries = MAX_BAN_BYTES_MERGED / 64;
+        for n in 0..entries {
+            bans.apply(&format!("n:{n:0>36}"), true, MAX_DECISION_AT);
+        }
+        let late = format!("n:{:z>36}", "");
+        assert_eq!(bans.ban(&late, 99), Some(MAX_DECISION_AT));
+        assert!(bans.contains(&late), "the ban evicted itself");
+        assert!(bans.bytes() <= MAX_BAN_BYTES_MERGED);
+        let early = format!("a:{:0>36}", "");
+        assert_eq!(bans.ban(&early, 99), None);
+        assert!(!bans.contains(&early));
     }
 
     /// A new decision that fills the merged list exactly evicts nothing, so

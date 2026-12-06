@@ -6,7 +6,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-## [1.5.0] — 2026-12-05
+## [1.5.0] — 2026-12-06
 
 Calls are complete, and operations become verifiable. Channel calls,
 multi-device 1:1 calls, calls across linked servers, screen sharing and
@@ -188,9 +188,23 @@ through an overlap of two pins. Every new feature is **off by default**.
   up, no longer brings the ended call's media state back.
 - The traffic load test asks for at most the server's `CHATHISTORY` limit
   (100) and counts only lines of the history batch as replayed.
-- The irctest controller starts the server again on fresh ports when it
-  exits before listening, so a port another process took between being
-  picked and being bound no longer fails a conformance test.
+- The irctest controller starts the server again when it exits before it
+  listens itself (on a fresh TLS port when the controller picked that one),
+  so a port another process took between being picked and being bound no
+  longer fails a conformance test; another process's listener on the port
+  does not pass for the server.
+- A server that links while a TS6 `SJOIN` waits for room on a slower link
+  gets that `SJOIN` too: its burst was taken before the members joined.
+- Room a TS6 `SJOIN` takes on several links and gives back (because one
+  of them filled up meanwhile) no longer makes another line sent at that
+  moment find the queue full and close a healthy link.
+- A federated call `KICK`, `MUTE` or `UNMUTE` acts on the participant its
+  target user names, and a `BAN` on the one holding the banned identity,
+  the same on every server; a record whose user and identity named
+  different participants could act on either, by roster order.
+- A local call ban on a full ban list that had to outlive the newest
+  decision it evicts compared times only: at the newest time peers accept,
+  an identity that sorts after the evicted one (same time) was refused.
 
 ## [1.4.1] — 2026-12-03
 

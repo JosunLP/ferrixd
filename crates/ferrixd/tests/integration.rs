@@ -5069,63 +5069,24 @@ async fn online_backup_restores_accounts_founders_and_guaranteed_messages() {
         ));
     }
 
-    // Writes keep coming while the backup runs.
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let acked = Arc::new(std::sync::atomic::AtomicU32::new(0));
-    // The writer only starts a message while the gate is open; with it
-    // closed it parks between messages, so the test knows that none is in
-    // flight.
-    let (gate, mut gate_rx) = tokio::sync::watch::channel(true);
-    let parked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Writes keep coming while the backup runs: one accepted before it
+    // starts, one after its flush barrier is queued. Each is sent and
+    // acknowledged here, between polls of the backup, so the order is
+    // fixed whatever the timing.
     let mut carol = Conn::spawn(ctx.clone(), 11003);
     carol.register("carol").await;
     carol.send("JOIN #proj").await;
     carol.expect("366").await;
-    let writer = {
-        let (stop, acked, parked) = (stop.clone(), acked.clone(), parked.clone());
-        tokio::spawn(async move {
-            // At most 80, so the 10 `before-*` messages stay within the
-            // 100-line `CHATHISTORY LATEST` window checked after restore
-            // however slowly the backup runs.
-            let mut i = 0u32;
-            while !stop.load(std::sync::atomic::Ordering::SeqCst) && i < 80 {
-                if !*gate_rx.borrow_and_update() {
-                    parked.store(true, std::sync::atomic::Ordering::SeqCst);
-                    gate_rx.wait_for(|open| *open).await.unwrap();
-                    parked.store(false, std::sync::atomic::Ordering::SeqCst);
-                }
-                carol.send(&format!("PRIVMSG #proj :during-{i}")).await;
-                // Accepted by the server (and so queued for persistence).
-                carol.sync().await;
-                i += 1;
-                acked.store(i, std::sync::atomic::Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            }
-            // Still connected: a quit before the backup would be its
-            // recovery point, an event plain CHATHISTORY does not show.
-            carol
-        })
-    };
-    let acked_past = |n: u32| {
-        let acked = acked.clone();
-        async move {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while acked.load(std::sync::atomic::Ordering::SeqCst) <= n {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-            })
-            .await
-            .expect("the writer stopped writing");
-        }
-    };
     // Hold the database's write lock: a write accepted from now on waits
     // in the persistence queue, and so does the backup's flush barrier
     // behind it. The backup is thus still pending, whatever the timing,
-    // while the next writes are accepted.
+    // while the next write is accepted.
     let lock = rusqlite::Connection::open(live_dir.join("ferrixd.db")).unwrap();
     lock.busy_timeout(Duration::from_secs(5)).unwrap();
     lock.execute_batch("BEGIN IMMEDIATE").unwrap();
-    acked_past(acked.load(std::sync::atomic::Ordering::SeqCst)).await;
+    carol.send("PRIVMSG #proj :during-0").await;
+    // Accepted by the server (and so queued for persistence).
+    carol.sync().await;
     // A write lost before the backup started (simulated): the copy cannot
     // contain it, and its manifest must say so rather than imply a gapless
     // history.
@@ -5138,18 +5099,8 @@ async fn online_backup_restores_accounts_founders_and_guaranteed_messages() {
     let backup = live_dir.join("backup.db");
     // Polled by hand, not spawned: its first poll runs `backup::take` up to
     // its flush barrier, which waits behind the locked writer. Once that
-    // poll is pending, the barrier is queued; a write accepted after it
-    // overlaps the backup for certain. The writer is parked meanwhile, so
-    // the next message it acknowledges is one it starts after that poll.
-    gate.send(false).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !parked.load(std::sync::atomic::Ordering::SeqCst) {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .expect("the writer parks");
-    let before = acked.load(std::sync::atomic::Ordering::SeqCst);
+    // poll is pending, the barrier is queued; the write accepted after it
+    // overlaps the backup for certain.
     let args = [backup.display().to_string()];
     let mut pending = Box::pin(ferrixd::control::execute(
         &ctx.server,
@@ -5163,8 +5114,8 @@ async fn online_backup_restores_accounts_founders_and_guaranteed_messages() {
             .is_pending()
     };
     assert!(poll_once().await, "the backup did not wait for its barrier");
-    gate.send(true).unwrap();
-    acked_past(before).await;
+    carol.send("PRIVMSG #proj :during-1").await;
+    carol.sync().await;
     assert!(
         poll_once().await,
         "the backup finished before a concurrent write"
@@ -5172,8 +5123,6 @@ async fn online_backup_restores_accounts_founders_and_guaranteed_messages() {
     lock.execute_batch("ROLLBACK").unwrap();
     drop(lock);
     let report = pending.await.unwrap();
-    stop.store(true, std::sync::atomic::Ordering::SeqCst);
-    let carol = writer.await.unwrap();
 
     // The recovery point is stated and covers everything sent before.
     let guaranteed_row = report["guaranteed_through"]["row"].as_i64().unwrap();

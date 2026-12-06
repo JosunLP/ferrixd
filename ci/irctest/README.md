@@ -6,8 +6,11 @@ The `irctest` job in `.github/workflows/ci.yml` runs the
 
 - `ferrixd.py` — the irctest controller (copied into
   `irctest/controllers/` by the job; to be upstreamed). If the server exits
-  before it listens, for example because another process took a port picked
-  for it, the controller starts it again on fresh ports (up to three tries).
+  before it listens itself (checked by its own listening socket, not by a
+  connection another process could answer), for example because another
+  process took a port picked for it, the controller starts it again, up to
+  three times: on a fresh TLS port when the controller picked that one. The
+  ports irctest picks stay as they are, since its clients connect to them.
 - `expected-failures.txt` — the accepted failures (none); any failure fails
   CI. `ServicesLinksTestCase` is deselected: it expects a separate services
   server linked as `My.Little.Services`, and ferrixd's services are built in.
