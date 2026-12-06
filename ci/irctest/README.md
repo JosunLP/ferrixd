@@ -6,8 +6,10 @@ The `irctest` job in `.github/workflows/ci.yml` runs the
 
 - `ferrixd.py` — the irctest controller (copied into
   `irctest/controllers/` by the job; to be upstreamed). If the server exits
-  before it listens itself (checked by its own listening socket, not by a
-  connection another process could answer), for example because another
+  before it listens itself (checked on Linux by its own listening socket,
+  or that of its `faketime` wrapper's child, in `/proc`; where there is no
+  `/proc`, a TCP connection is the check, and another process's listener
+  can pass it), for example because another
   process took a port picked for it, the controller starts it again, up to
   three times: on a fresh TLS port when the controller picked that one. The
   ports irctest picks stay as they are, since its clients connect to them.

@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Optional, Set, Type
+from typing import Any, List, Optional, Set, Type
 
 from irctest.basecontrollers import BaseServerController, DirectoryBasedController
 
@@ -83,26 +83,46 @@ def _listening_inodes(port: int) -> Set[str]:
     return inodes
 
 
-def _listens_on(pid: int, port: int) -> Optional[bool]:
-    """Whether process `pid` itself listens on TCP `port`; None if this
-    cannot be told here (no `/proc`)."""
-    fds = Path(f"/proc/{pid}/fd")
-    if not fds.is_dir() or not Path("/proc/net/tcp").exists():
-        return None
-    owned = set()
-    try:
-        entries = list(fds.iterdir())
-    except OSError:
-        # The process exited meanwhile (an unreaped child's fd directory
-        # cannot be listed): not listening; the caller looks again.
-        return False
-    for fd in entries:
+def _process_tree(pid: int) -> List[int]:
+    """`pid` and its descendants (Linux `/proc`): `faketime` runs ferrixd
+    as its child."""
+    tree, todo = [], [pid]
+    while todo:
+        current = todo.pop()
+        tree.append(current)
         try:
-            target = os.readlink(fd)
+            tasks = list(Path(f"/proc/{current}/task").iterdir())
         except OSError:
             continue
-        if target.startswith("socket:["):
-            owned.add(target[len("socket:[") : -1])
+        for task in tasks:
+            try:
+                todo += [int(c) for c in (task / "children").read_text().split()]
+            except (OSError, ValueError):
+                continue
+    return tree
+
+
+def _listens_on(pid: int, port: int) -> Optional[bool]:
+    """Whether process `pid` or one of its descendants listens on TCP
+    `port`; None if this cannot be told here (no `/proc`)."""
+    if not Path(f"/proc/{pid}/fd").is_dir() or not Path("/proc/net/tcp").exists():
+        return None
+    owned = set()
+    for member in _process_tree(pid):
+        try:
+            entries = list(Path(f"/proc/{member}/fd").iterdir())
+        except OSError:
+            # The process exited meanwhile (an unreaped child's fd
+            # directory cannot be listed): it listens on nothing; the
+            # caller looks again.
+            continue
+        for fd in entries:
+            try:
+                target = os.readlink(fd)
+            except OSError:
+                continue
+            if target.startswith("socket:["):
+                owned.add(target[len("socket:[") : -1])
     return bool(owned & _listening_inodes(port))
 
 

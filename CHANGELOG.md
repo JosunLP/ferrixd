@@ -189,9 +189,10 @@ through an overlap of two pins. Every new feature is **off by default**.
 - The traffic load test asks for at most the server's `CHATHISTORY` limit
   (100) and counts only lines of the history batch as replayed.
 - The irctest controller starts the server again when it exits before it
-  listens itself (on a fresh TLS port when the controller picked that one),
-  so a port another process took between being picked and being bound no
-  longer fails a conformance test; another process's listener on the port
+  listens itself, up to three times. Only the TLS port the controller picks
+  is picked afresh, so a test no longer fails because another process took
+  that port; a port irctest picked is retried as it is, and the test still
+  fails if it stays taken. On Linux, another process's listener on the port
   does not pass for the server.
 - A server that links while a TS6 `SJOIN` waits for room on a slower link
   gets that `SJOIN` too: its burst was taken before the members joined.

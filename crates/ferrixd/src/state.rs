@@ -274,6 +274,10 @@ pub struct LinkHandle {
     /// Multi-link reservations in progress on this queue (see
     /// [`hold_on_all`]): slots they take may be given back at once.
     tentative: Arc<AtomicUsize>,
+    /// Test checkpoint: how often a send found the queue full while a
+    /// reservation was tentative, and waited.
+    #[cfg(test)]
+    tentative_waits: Arc<AtomicUsize>,
 }
 
 impl LinkHandle {
@@ -296,6 +300,8 @@ impl LinkHandle {
             ts6: false,
             overflowed: Arc::new(AtomicBool::new(false)),
             tentative: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            tentative_waits: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -321,6 +327,8 @@ impl LinkHandle {
                     if self.tentative.load(Ordering::SeqCst) > 0 || !retried =>
                 {
                     if self.tentative.load(Ordering::SeqCst) > 0 {
+                        #[cfg(test)]
+                        self.tentative_waits.fetch_add(1, Ordering::SeqCst);
                         std::thread::yield_now();
                     } else {
                         retried = true;
@@ -7807,7 +7815,16 @@ mod tests {
             let link = link.clone();
             std::thread::spawn(move || link.send(Bytes::from_static(b"X\r\n")))
         };
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        // Give the slots back only once the send has found the queue full
+        // while the reservation was tentative.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while link.tentative_waits.load(Ordering::SeqCst) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline && !sender.is_finished(),
+                "the send did not wait for the reservation"
+            );
+            std::thread::yield_now();
+        }
         drop(held);
         link.tentative.fetch_sub(1, Ordering::SeqCst);
         sender.join().unwrap();
