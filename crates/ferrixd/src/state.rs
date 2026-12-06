@@ -274,10 +274,42 @@ pub struct LinkHandle {
     /// Multi-link reservations in progress on this queue (see
     /// [`hold_on_all`]): slots they take may be given back at once.
     tentative: Arc<AtomicUsize>,
+    /// Bumped each time a multi-link reservation gives slots back, before
+    /// it stops counting in `tentative`: a send that found the queue full
+    /// tells from it that room may have come free since.
+    given_back: Arc<AtomicU64>,
     /// Test checkpoint: how often a send found the queue full while a
     /// reservation was tentative, and waited.
     #[cfg(test)]
     tentative_waits: Arc<AtomicUsize>,
+    /// Test checkpoint: called in [`Self::send`] once it finds the queue
+    /// full (`"full"`) and before it looks again (`"retry"`).
+    #[cfg(test)]
+    send_hook: SendHook,
+}
+
+#[cfg(test)]
+type SendHookFn = Box<dyn FnMut(&str) + Send>;
+
+/// A test hook into [`LinkHandle::send`] (see its `send_hook` field).
+#[cfg(test)]
+#[derive(Clone, Default)]
+struct SendHook(Arc<Mutex<Option<SendHookFn>>>);
+
+#[cfg(test)]
+impl SendHook {
+    fn call(&self, point: &str) {
+        if let Some(hook) = self.0.lock().as_mut() {
+            hook(point);
+        }
+    }
+}
+
+#[cfg(test)]
+impl std::fmt::Debug for SendHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SendHook")
+    }
 }
 
 impl LinkHandle {
@@ -300,8 +332,11 @@ impl LinkHandle {
             ts6: false,
             overflowed: Arc::new(AtomicBool::new(false)),
             tentative: Arc::new(AtomicUsize::new(0)),
+            given_back: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             tentative_waits: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            send_hook: SendHook::default(),
         }
     }
 
@@ -317,33 +352,45 @@ impl LinkHandle {
             return;
         }
         let mut bytes = bytes;
-        let mut retried = false;
+        // Slots a multi-link reservation holds for a moment may be given
+        // back: while one is pending, wait for it to finish (it does not
+        // wait itself); once none is, look again if any gave slots back
+        // since the last look. The queue is full only when it is full with
+        // no reservation pending and none given back meanwhile: a
+        // reservation bumps `given_back` before it stops counting in
+        // `tentative`, so a give-back is never missed between the two.
+        let mut seen = self.given_back.load(Ordering::SeqCst);
         loop {
             match self.tx.try_send(bytes) {
-                // Slots a multi-link reservation holds for a moment may be
-                // given back: wait for it to finish (it does not wait
-                // itself), then look again before calling the queue full.
-                Err(mpsc::error::TrySendError::Full(back))
-                    if self.tentative.load(Ordering::SeqCst) > 0 || !retried =>
-                {
+                Err(mpsc::error::TrySendError::Full(back)) => {
+                    #[cfg(test)]
+                    self.send_hook.call("full");
                     if self.tentative.load(Ordering::SeqCst) > 0 {
                         #[cfg(test)]
                         self.tentative_waits.fetch_add(1, Ordering::SeqCst);
                         std::thread::yield_now();
                     } else {
-                        retried = true;
+                        let now = self.given_back.load(Ordering::SeqCst);
+                        if now == seen {
+                            self.overflow();
+                            return;
+                        }
+                        seen = now;
                     }
+                    #[cfg(test)]
+                    self.send_hook.call("retry");
                     bytes = back;
-                }
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    if !self.overflowed.swap(true, Ordering::SeqCst) {
-                        tracing::warn!(event = "link.sendq_exceeded", peer = %self.name, "closing the link: its send queue is full");
-                        self.request_close();
-                    }
-                    return;
                 }
                 _ => return,
             }
+        }
+    }
+
+    /// The queue is full: close the link (once).
+    fn overflow(&self) {
+        if !self.overflowed.swap(true, Ordering::SeqCst) {
+            tracing::warn!(event = "link.sendq_exceeded", peer = %self.name, "closing the link: its send queue is full");
+            self.request_close();
         }
     }
 
@@ -478,6 +525,9 @@ async fn hold_on_all(
                 .any(|(l, h)| want(l) > 0 && h.is_none() && !l.tx.is_closed());
             if missed && !timed_out {
                 held.clear();
+                for l in links {
+                    l.given_back.fetch_add(1, Ordering::SeqCst);
+                }
             }
             for l in links {
                 l.tentative.fetch_sub(1, Ordering::SeqCst);
@@ -7828,6 +7878,56 @@ mod tests {
         drop(held);
         link.tentative.fetch_sub(1, Ordering::SeqCst);
         sender.join().unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), shutdown.notified())
+                .await
+                .is_err(),
+            "the link was closed"
+        );
+        assert_eq!(rx.try_recv().ok(), Some(Bytes::from_static(b"X\r\n")));
+    }
+
+    /// Two reservations given back one after the other, each in the gap
+    /// between a send's looks at the queue, do not close the link either.
+    #[tokio::test]
+    async fn two_reservations_given_back_in_turn_do_not_close_the_link() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let link = LinkHandle::new("3CC".to_owned(), "irc.c".to_owned(), "c".to_owned(), tx);
+        let shutdown = link.shutdown_signal();
+        let reserve = |link: &LinkHandle| {
+            link.tentative.fetch_add(1, Ordering::SeqCst);
+            let tx = link.tx.clone();
+            vec![
+                tx.clone().try_reserve_owned().unwrap(),
+                tx.try_reserve_owned().unwrap(),
+            ]
+        };
+        let give_back = |link: &LinkHandle, held: &mut Vec<mpsc::OwnedPermit<Bytes>>| {
+            held.clear();
+            link.given_back.fetch_add(1, Ordering::SeqCst);
+            link.tentative.fetch_sub(1, Ordering::SeqCst);
+        };
+        let mut held = reserve(&link);
+        // The script, run by the sending thread at each point: the first
+        // reservation goes before the send looks at `tentative`; the second
+        // takes the room before the send looks again, and goes before the
+        // send looks at `tentative` a second time.
+        let mut step = 0;
+        let script = {
+            let link = link.clone();
+            move |point: &str| {
+                step += 1;
+                match (step, point) {
+                    (1, "full") => give_back(&link, &mut held),
+                    (2, "retry") => held = reserve(&link),
+                    (3, "full") => give_back(&link, &mut held),
+                    _ => {}
+                }
+            }
+        };
+        *link.send_hook.0.lock() = Some(Box::new(script));
+        link.send(Bytes::from_static(b"X\r\n"));
+        *link.send_hook.0.lock() = None;
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(20), shutdown.notified())
                 .await
