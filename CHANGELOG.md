@@ -199,10 +199,11 @@ through an overlap of two pins. Every new feature is **off by default**.
 - Room a TS6 `SJOIN` takes on several links and gives back (because one
   of them filled up meanwhile) no longer makes another line sent at that
   moment find the queue full and close a healthy link.
-- A federated call `KICK`, `MUTE` or `UNMUTE` acts on the participant its
-  target user names, and a `BAN` on the one holding the banned identity,
-  the same on every server; a record whose user and identity named
-  different participants could act on either, by roster order.
+- A federated call `KICK`, `MUTE` or `UNMUTE` acts only on the participant
+  its target user names, and a `BAN` on the one holding the banned
+  identity, the same network-wide; a record whose user and identity named
+  different participants could act on either (by roster order, or on both
+  when they sat on different servers).
 - A local call ban on a full ban list that had to outlive the newest
   decision it evicts compared times only: at the newest time peers accept,
   an identity that sorts after the evicted one (same time) was refused.

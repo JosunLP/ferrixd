@@ -2233,12 +2233,13 @@ pub fn on_link_moderate(
 }
 
 /// The local seat a federated moderation record acts on, by one rule that
-/// gives the same seat on every server (never by roster order). A ban
-/// applies to an identity, so it acts on the seat holding `key` (identities
-/// are unique within a call). A kick or (un)mute by a moderator acts on the
-/// user `target` names, or the seat holding `key` when that user has none
-/// here (it reconnected on another device). A burst's record (no
-/// moderator) acts only as a ban.
+/// picks the same seat network-wide (never by roster order or by which
+/// server holds which seat). A ban applies to an identity, so it acts on
+/// the seat holding `key` (identities are unique within a call). A kick or
+/// (un)mute by a moderator acts only on the seat of the user `target`
+/// names: falling back to `key` could act on a different participant (one
+/// who took a renamed user's old identity) on another server. A burst's
+/// record (no moderator) acts only as a ban.
 fn moderated_seat<'a>(
     participants: &'a [Participant],
     by_moderator: bool,
@@ -2250,8 +2251,7 @@ fn moderated_seat<'a>(
     if action == "BAN" {
         local.find(|p| p.key == key)
     } else if by_moderator {
-        let by_key = local.clone().find(|p| p.key == key);
-        local.find(|p| p.uid == target).or(by_key)
+        local.find(|p| p.uid == target)
     } else {
         None
     }
@@ -3108,14 +3108,29 @@ mod tests {
             // A ban is on the identity: it acts on the seat that holds it.
             assert_eq!(seat("BAN").unwrap().uid, "1AA2");
         }
-        // A user with no seat here: the identity's seat.
-        let roster = [y.clone()];
+        // The two seats on different servers: on Y's server, X's seat is
+        // remote. The kick still acts only on X (on X's server), never on Y.
+        let mut x_remote = x.clone();
+        x_remote.remote = true;
+        let on_y_server = [x_remote, y.clone()];
+        for action in ["KICK", "MUTE", "UNMUTE"] {
+            assert!(
+                moderated_seat(&on_y_server, true, action, "1AA1", "n:alice").is_none(),
+                "{action} acted on another server's seat holder"
+            );
+        }
+        let mut y_remote = y.clone();
+        y_remote.remote = true;
+        let on_x_server = [x.clone(), y_remote];
         assert_eq!(
-            moderated_seat(&roster, true, "KICK", "1AA9", "n:alice")
+            moderated_seat(&on_x_server, true, "KICK", "1AA1", "n:alice")
                 .unwrap()
                 .uid,
-            "1AA2"
+            "1AA1"
         );
+        // A user with no seat here: nothing to act on.
+        let roster = [y.clone()];
+        assert!(moderated_seat(&roster, true, "KICK", "1AA9", "n:alice").is_none());
         // A burst's record only bans; a remote seat is never acted on.
         assert!(moderated_seat(&roster, false, "KICK", "1AA2", "n:alice").is_none());
         let mut remote = y;
