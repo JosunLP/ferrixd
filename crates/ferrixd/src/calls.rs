@@ -2347,14 +2347,16 @@ pub fn remote_user_gone(server: &Server, uid: &str, split: bool) {
 }
 
 /// Withhold (or allow again) local participant `p`'s audio; `by` is the
-/// moderator's nick.
+/// moderator's nick. Only the seat `p` was picked as (its user, under its
+/// identity) is changed: a guest who renamed since leaves its old
+/// identity to someone else, who is not the one the moderator chose.
 pub fn apply_mute(server: &Server, call: &GroupCall, p: &Participant, mute: bool, by: &str) {
     let updated = server
         .calls
         .with_group(&call.id, |g| {
             g.participants
                 .iter_mut()
-                .find(|q| q.key == p.key && !q.remote)
+                .find(|q| q.key == p.key && q.uid == p.uid && !q.remote)
                 .map(|q| {
                     q.muted = mute;
                     if mute {
@@ -2418,7 +2420,9 @@ pub fn publish_sources(may_speak: bool, screen: bool) -> Vec<&'static str> {
 /// the seat leaves as `banned`, and only if the identity is still banned
 /// when it goes — checked under the call's lock, so a newer unban recorded
 /// meanwhile keeps the participant in the call. Otherwise it leaves as
-/// `kicked`.
+/// `kicked`, and only if the seat is still `p`'s user's — checked under
+/// the same lock, so a guest who renamed since does not take the kick
+/// with it to whoever took its old identity.
 pub fn apply_kick(
     server: &Server,
     call: &GroupCall,
@@ -2434,7 +2438,12 @@ pub fn apply_kick(
         &p.key,
         if ban { "banned" } else { "kicked" },
         |q, bans| {
-            let go = !q.remote && (!ban || bans.contains(&q.key));
+            let go = !q.remote
+                && if ban {
+                    bans.contains(&q.key)
+                } else {
+                    q.uid == p.uid
+                };
             if go {
                 // Before its `LEFT`, to the device that holds the seat now.
                 to_binding(server, q.at, &notice);
@@ -4070,6 +4079,64 @@ mod tests {
         // …just below it there is, and peers accept it.
         edge.apply("a:finn", true, MAX_DECISION_AT - 1);
         assert_eq!(edge.unban("a:finn", 1), Some(MAX_DECISION_AT));
+    }
+
+    /// A kick or (un)mute acts on the user it was picked for: if that guest
+    /// renamed and someone else took its old identity in between, the
+    /// newcomer is left alone.
+    #[tokio::test]
+    async fn a_kick_or_mute_does_not_follow_an_identity_to_its_next_holder() {
+        let server = link_test_server("irc.a", "1AA");
+        let call = server
+            .calls
+            .start_group("#room", "#Room", false, false, "alice", "1AA")
+            .unwrap();
+        server
+            .calls
+            .join_group(&call.id, participant("n:bob", 1))
+            .unwrap();
+        let picked = server
+            .calls
+            .group(&call.id)
+            .unwrap()
+            .participant("n:bob")
+            .cloned()
+            .unwrap();
+        // bob renames; a newcomer takes the nick (and so the identity).
+        server.calls.with_group(&call.id, |g| {
+            g.participants[0].key = "n:bobby".to_owned();
+        });
+        server
+            .calls
+            .join_group(&call.id, participant("n:bob", 2))
+            .unwrap();
+        apply_mute(&server, &call, &picked, true, "mod");
+        apply_kick(&server, &call, &picked, "mod", "", false);
+        let now = server.calls.group(&call.id).unwrap();
+        let newcomer = now.participant("n:bob").unwrap();
+        assert_eq!(newcomer.uid, "1AA2");
+        assert!(!newcomer.muted, "the newcomer was muted");
+        // The seat as picked is still acted on.
+        let again = now.participant("n:bob").cloned().unwrap();
+        apply_mute(&server, &call, &again, true, "mod");
+        assert!(
+            server
+                .calls
+                .group(&call.id)
+                .unwrap()
+                .participant("n:bob")
+                .unwrap()
+                .muted
+        );
+        apply_kick(&server, &call, &again, "mod", "", false);
+        assert!(
+            server
+                .calls
+                .group(&call.id)
+                .unwrap()
+                .participant("n:bob")
+                .is_none()
+        );
     }
 
     #[test]

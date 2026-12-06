@@ -204,7 +204,9 @@ through an overlap of two pins. Every new feature is **off by default**.
   its target user names, and a `BAN` on the one holding the banned
   identity, the same network-wide; a record whose user and identity named
   different participants could act on either (by roster order, or on both
-  when they sat on different servers).
+  when they sat on different servers). A kick or (un)mute, local or
+  federated, no longer lands on someone who took the target's old nick
+  while it was being applied.
 - A local call ban on a full ban list that had to outlive the newest
   decision it evicts compared times only: at the newest time peers accept,
   an identity that sorts after the evicted one (same time) was refused.
