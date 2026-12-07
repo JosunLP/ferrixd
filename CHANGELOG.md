@@ -153,6 +153,9 @@ through an overlap of two pins. Every new feature is **off by default**.
 
 ### Fixed
 
+- `serde_json` is updated to 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650:
+  a stack overflow on deeply nested untrusted JSON, and `RawValue`
+  deserialization from a map skipping validation).
 - Link lines longer than a classic 512-byte IRC line (a `STAGMSG` with a
   long client tag, a large call state) were silently dropped by the
   receiving server; links now parse lines up to their 16 KiB line limit.
