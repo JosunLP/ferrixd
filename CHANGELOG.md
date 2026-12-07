@@ -6,7 +6,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-## [1.5.0] — 2026-12-06
+## [1.5.0] — 2026-12-07
 
 Calls are complete, and operations become verifiable. Channel calls,
 multi-device 1:1 calls, calls across linked servers, screen sharing and
