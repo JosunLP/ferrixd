@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
-use ferrix_protocol::Message;
+use ferrix_protocol::{Limits, Message};
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -26,15 +26,33 @@ use tokio_util::codec::{FramedRead, FramedWrite};
 use tracing::{debug, info, warn};
 
 use crate::codec::IrcCodec;
-use crate::config::{LinkConfig, LinkProtocol};
+use crate::config::{LinkConfig, LinkProtocol, PinMatch};
 use crate::s2s::LinkMessage;
 use crate::state::{LinkHandle, MemberPrefix, RemoteServer, RemoteUser, Server, now_unix};
 use crate::ts6::{self, Ts6In, UidMapper};
 use crate::wire::Line;
 
-const LINK_MAX_LINE: usize = 16_384;
+const LINK_MAX_LINE: usize = crate::state::LINK_LINE_LIMIT;
+
+/// Parse budgets for link lines. A relayed line carries a client's whole
+/// tag budget in its trailing parameter (`STAGMSG`: call signalling with an
+/// SDP chunk) or a call's state as JSON, so the 512-byte client body limit
+/// would silently drop it; the link's own line cap bounds it instead.
+const LINK_LIMITS: Limits = Limits {
+    max_tag_bytes: Limits::IRCV3_TAG_BYTES,
+    max_body_bytes: LINK_MAX_LINE,
+};
+/// What a TS6 peer may send. TS6 servers speak 512-byte RFC lines; this
+/// leaves generous room for them while keeping every line we relay from
+/// the bridge — re-encoded with a source mask, a minted msgid and a server
+/// time — far inside [`LINK_MAX_LINE`], which native peers enforce.
+const TS6_MAX_LINE: usize = 4096;
+const TS6_LIMITS: Limits = Limits {
+    max_tag_bytes: 4096,
+    max_body_bytes: TS6_MAX_LINE,
+};
 const RECONNECT_DELAY: Duration = Duration::from_secs(30);
-const LINK_SENDQ: usize = 4096;
+pub(crate) const LINK_SENDQ: usize = 4096;
 
 /// Attempt a single outbound link to `peer` (operator `CONNECT`). Unlike
 /// [`run_outbound`], it makes exactly one attempt and returns its result rather
@@ -112,8 +130,20 @@ async fn connect_once(
         .peer_certificates()
         .and_then(<[_]>::first)
         .map(crate::tls::cert_fingerprint);
-    if fingerprint.as_deref() != Some(peer.fingerprint.as_str()) {
-        bail!("peer certificate fingerprint does not match the pinned value");
+    let pin = fingerprint
+        .as_deref()
+        .and_then(|fp| peer.pin_match(fp, crate::state::now_millis()));
+    match pin {
+        Some(PinMatch::Current) => {}
+        Some(PinMatch::Next) => info!(
+            event = "link.pin_rotation",
+            peer = %peer.name,
+            "peer presented its successor certificate (next_fingerprint)"
+        ),
+        Some(PinMatch::Expired) => {
+            bail!("peer presented its rotated-out certificate (rotation_ends has passed)")
+        }
+        None => bail!("peer certificate fingerprint does not match the pinned value"),
     }
 
     match peer.protocol {
@@ -166,9 +196,16 @@ pub async fn run_link_listener(
                 return;
             };
             let Some(link) = server.link_config_by_fingerprint(&fingerprint) else {
-                warn!(%peer, "inbound link certificate is not a configured peer");
+                if let Some(expired) = server.link_with_expired_pin(&fingerprint) {
+                    warn!(%peer, link = %expired.name, "inbound link presented a rotated-out certificate (rotation_ends has passed)");
+                } else {
+                    warn!(%peer, "inbound link certificate is not a configured peer");
+                }
                 return;
             };
+            if link.next_fingerprint.as_deref() == Some(fingerprint.as_str()) {
+                info!(event = "link.pin_rotation", peer = %link.name, "inbound peer presented its successor certificate (next_fingerprint)");
+            }
             let result = match link.protocol {
                 LinkProtocol::Ferrix => establish(tls, &link.password, &link.name, &server).await,
                 LinkProtocol::Ts6 => establish_ts6(tls, &link.password, &link.name, &server).await,
@@ -258,12 +295,15 @@ where
 
     // Full-duplex: a writer task drains the mailbox; announce + burst; read loop.
     let shutdown = handle.shutdown_signal();
-    tokio::spawn(link_writer(writer, rx));
     server.announce_link_to_others(&handle);
-    server.burst_to_peer(&sid);
+    // The burst goes out first, whole: it never competes for the queue.
+    let burst = server.burst_lines(&sid);
+    let writing = tokio::spawn(link_writer(writer, burst, rx));
 
     let result = read_loop(&mut reader, &sid, server, &shutdown).await;
     server.drop_link(&sid);
+    drop(handle);
+    finish_writer(writing, WRITER_GRACE).await;
     info!(event = "link.down", peer = %name, protocol = "ferrix", "S2S link down");
     result
 }
@@ -280,6 +320,8 @@ where
     R: AsyncRead + Unpin,
 {
     loop {
+        // Never let this peer's lines outrun the other links' queues.
+        server.room_on_other_links(peer_sid).await;
         let frame = tokio::select! {
             biased;
             () = shutdown.notified() => {
@@ -292,7 +334,7 @@ where
             return Ok(());
         };
         let frame = frame?;
-        let Ok(parsed) = Message::parse(&frame) else {
+        let Ok(parsed) = Message::parse_with(&frame, &LINK_LIMITS) else {
             continue;
         };
         let Some(link_msg) = LinkMessage::from_message(&parsed) else {
@@ -386,6 +428,36 @@ where
                 if server.apply_remote_device(&account, &device, updated_ms, &record) {
                     server.forward_to_links(peer_sid, &raw);
                 }
+            }
+            LinkMessage::CallSync { id, channel, state } => {
+                crate::calls::on_link_sync(server, peer_sid, &id, &channel, &state, &raw);
+            }
+            LinkMessage::CallEnd { id, reason } => {
+                crate::calls::on_link_end(server, peer_sid, &id, &reason, &raw);
+            }
+            LinkMessage::CallParticipant {
+                id,
+                uid,
+                joined,
+                data,
+            } => {
+                crate::calls::on_link_participant(server, peer_sid, &id, &uid, joined, &data, &raw);
+            }
+            LinkMessage::CallModerate {
+                id,
+                source,
+                action,
+                target,
+                key,
+                at,
+                reason,
+            } => {
+                crate::calls::on_link_moderate(
+                    server, peer_sid, &id, &source, &action, &target, &key, at, &reason, &raw,
+                );
+            }
+            LinkMessage::CallInvite { source, target, id } => {
+                crate::calls::on_link_invite(server, peer_sid, &source, &target, &id, &raw);
             }
             LinkMessage::AccountDrop {
                 account,
@@ -567,8 +639,7 @@ where
                 reason,
             } => {
                 if link_source_authorized(server, peer_sid, &source) {
-                    server.remote_kick(&channel, &source, &target, &reason);
-                    server.forward_to_links(peer_sid, &raw);
+                    relay_skick(server, peer_sid, &channel, &source, &target, &reason, &raw);
                 } else {
                     warn!(%peer_sid, %source, "rejecting SKICK with unauthorised origin");
                 }
@@ -756,16 +827,51 @@ fn link_source_authorized(server: &Server, peer_sid: &str, source: &str) -> bool
 }
 
 /// Drain the mailbox to the link socket.
-async fn link_writer<W>(mut writer: FramedWrite<W, IrcCodec>, mut rx: mpsc::Receiver<Bytes>)
-where
+async fn link_writer<W>(
+    mut writer: FramedWrite<W, IrcCodec>,
+    burst: Vec<Bytes>,
+    mut rx: mpsc::Receiver<Bytes>,
+) where
     W: AsyncWrite + Unpin,
 {
-    while let Some(bytes) = rx.recv().await {
+    let mut burst = burst.into_iter();
+    while let Some(bytes) = next_line(&mut burst, &mut rx).await {
         if writer.send(bytes).await.is_err() {
             break;
         }
     }
     let _ = writer.close().await;
+}
+
+/// How long a link's writer may go on flushing (a parting `SQUIT`, say)
+/// once its read loop has ended.
+const WRITER_GRACE: Duration = Duration::from_secs(5);
+
+/// Let a link's writer flush what is queued, but no longer than `grace`: a
+/// peer that stops reading would otherwise keep the connection (whose read
+/// half is already gone) open with the writer stuck, after the link was
+/// dropped for an overflowing queue or a local `SQUIT`. Aborting the writer
+/// drops its half and closes the connection.
+async fn finish_writer(writing: tokio::task::JoinHandle<()>, grace: Duration) {
+    let abort = writing.abort_handle();
+    if tokio::time::timeout(grace, writing).await.is_err() {
+        abort.abort();
+        warn!(
+            event = "link.writer_stalled",
+            "link writer did not finish; connection closed"
+        );
+    }
+}
+
+/// The next line for a link's writer: the burst's, then the queue's.
+async fn next_line(
+    burst: &mut std::vec::IntoIter<Bytes>,
+    rx: &mut mpsc::Receiver<Bytes>,
+) -> Option<Bytes> {
+    match burst.next() {
+        Some(line) => Some(line),
+        None => rx.recv().await,
+    }
 }
 
 /// Read and decode the next [`LinkMessage`] (used during the handshake).
@@ -777,7 +883,8 @@ where
         .next()
         .await
         .context("link closed during handshake")??;
-    let parsed = Message::parse(&frame).map_err(|e| anyhow::anyhow!("malformed link line: {e}"))?;
+    let parsed = Message::parse_with(&frame, &LINK_LIMITS)
+        .map_err(|e| anyhow::anyhow!("malformed link line: {e}"))?;
     LinkMessage::from_message(&parsed).context("unrecognised link message")
 }
 
@@ -815,7 +922,7 @@ where
         );
     }
     let (rd, wr) = tokio::io::split(stream);
-    let mut reader = FramedRead::new(rd, IrcCodec::new(LINK_MAX_LINE));
+    let mut reader = FramedRead::new(rd, IrcCodec::new(TS6_MAX_LINE + Limits::IRCV3_TAG_BYTES));
     let mut writer = FramedWrite::new(wr, IrcCodec::new(LINK_MAX_LINE));
 
     // Both ends send eagerly: PASS, CAPAB, SERVER, then SVINFO after the
@@ -864,7 +971,7 @@ where
             .next()
             .await
             .context("link closed during TS6 handshake")??;
-        let Ok(parsed) = Message::parse(&frame) else {
+        let Ok(parsed) = Message::parse_with(&frame, &TS6_LIMITS) else {
             continue;
         };
         match ts6::parse_ts6(&parsed) {
@@ -919,7 +1026,7 @@ where
 
     // Loop prevention applies to bridged links too: the network stays a tree.
     let (tx, rx) = mpsc::channel::<Bytes>(LINK_SENDQ);
-    let handle = LinkHandle::new(sid.clone(), name.clone(), peer_desc, tx);
+    let handle = LinkHandle::new(sid.clone(), name.clone(), peer_desc, tx).bridged();
     if let Err(reason) = server.try_register_link(handle.clone()) {
         let _ = writer
             .send(Line::bare().command("ERROR").trailing(&reason).build())
@@ -932,9 +1039,16 @@ where
         mapper: Arc::new(Mutex::new(UidMapper::default())),
         caps: Arc::new(peer_caps),
     };
-    tokio::spawn(ts6_link_writer(writer, rx, server.clone(), ctx.clone()));
     server.announce_link_to_others(&handle);
-    server.burst_to_peer(&sid);
+    // The burst goes out first, whole: it never competes for the queue.
+    let burst = server.burst_lines(&sid);
+    let writing = tokio::spawn(ts6_link_writer(
+        writer,
+        burst,
+        rx,
+        server.clone(),
+        ctx.clone(),
+    ));
     // End-of-burst marker: TS6 peers use the post-burst PING as the boundary.
     server.send_to_link(
         &sid,
@@ -947,6 +1061,8 @@ where
     let shutdown = handle.shutdown_signal();
     let result = ts6_read_loop(&mut reader, &sid, server, &ctx, &shutdown).await;
     server.drop_link(&sid);
+    drop(handle);
+    finish_writer(writing, WRITER_GRACE).await;
     info!(event = "link.down", peer = %name, protocol = "ts6", "TS6 link down");
     result
 }
@@ -956,15 +1072,17 @@ where
 /// would receive, so every state producer stays protocol-agnostic.
 async fn ts6_link_writer<W>(
     mut writer: FramedWrite<W, IrcCodec>,
+    burst: Vec<Bytes>,
     mut rx: mpsc::Receiver<Bytes>,
     server: Arc<Server>,
     ctx: Ts6Ctx,
 ) where
     W: AsyncWrite + Unpin,
 {
-    while let Some(bytes) = rx.recv().await {
+    let mut burst = burst.into_iter();
+    while let Some(bytes) = next_line(&mut burst, &mut rx).await {
         let body = &bytes[..bytes.len().saturating_sub(2)]; // strip CRLF
-        let Ok(parsed) = Message::parse(body) else {
+        let Ok(parsed) = Message::parse_with(body, &LINK_LIMITS) else {
             continue;
         };
         let Some(msg) = LinkMessage::from_message(&parsed) else {
@@ -983,6 +1101,24 @@ async fn ts6_link_writer<W>(
     let _ = writer.close().await;
 }
 
+/// Apply an `SKICK` from `peer_sid` and relay it to the other links, in one
+/// ordered step (see [`Server::relay_ordered`]): it cannot reach a link
+/// ahead of the `SJOIN` that added the member it removes.
+fn relay_skick(
+    server: &Server,
+    peer_sid: &str,
+    channel: &str,
+    source: &str,
+    target: &str,
+    reason: &str,
+    raw: &Bytes,
+) {
+    server.relay_ordered(|| {
+        server.remote_kick(channel, source, target, reason);
+        server.forward_to_links(peer_sid, raw);
+    });
+}
+
 /// Apply inbound TS6 messages to network state until the link closes,
 /// forwarding each accepted change to other links re-encoded as native
 /// [`LinkMessage`]s (multi-hop stays in sync across the bridge).
@@ -998,6 +1134,8 @@ where
     R: AsyncRead + Unpin,
 {
     loop {
+        // Never let this peer's lines outrun the other links' queues.
+        server.room_on_other_links(peer_sid).await;
         let frame = tokio::select! {
             biased;
             () = shutdown.notified() => {
@@ -1010,7 +1148,7 @@ where
             return Ok(());
         };
         let frame = frame?;
-        let Ok(parsed) = Message::parse(&frame) else {
+        let Ok(parsed) = Message::parse_with(&frame, &TS6_LIMITS) else {
             continue;
         };
         match ts6::parse_ts6(&parsed) {
@@ -1119,43 +1257,61 @@ where
                 flags,
                 args,
             } => {
-                for (uid, prefix) in members {
-                    if !server.remote_uid_authorized(peer_sid, &uid) {
-                        warn!(%peer_sid, %uid, "rejecting SJOIN member with unauthorised origin");
-                        continue;
-                    }
-                    let (op, voice) = (prefix.op, prefix.voice);
-                    server.remote_join(&channel, &uid, prefix, ts);
-                    server.forward_to_links(
-                        peer_sid,
-                        &LinkMessage::Sjoin {
-                            channel: channel.clone(),
-                            uid,
-                            op,
-                            voice,
-                            ts,
+                // One forwarded line per member, plus the modes: forwarded
+                // as one block, with room held for all of it on each link
+                // before the members join here (a per-line probe would let
+                // the block overfill a slower link's queue, and a relay
+                // that waits after the join would let a KICK overtake it).
+                // The lines it will forward: unauthorised members are not
+                // counted, so the slots held while applying are the slots
+                // it fills (a member can only lose authorisation meanwhile,
+                // which leaves a slot unused, never one short).
+                let max_lines = members
+                    .iter()
+                    .filter(|(uid, _)| server.remote_uid_authorized(peer_sid, uid))
+                    .count()
+                    + usize::from(flags.len() > 1);
+                server
+                    .forward_reserved(peer_sid, max_lines, || {
+                        let mut forward = Vec::with_capacity(max_lines);
+                        for (uid, prefix) in members {
+                            if !server.remote_uid_authorized(peer_sid, &uid) {
+                                warn!(%peer_sid, %uid, "rejecting SJOIN member with unauthorised origin");
+                                continue;
+                            }
+                            let (op, voice) = (prefix.op, prefix.voice);
+                            server.remote_join(&channel, &uid, prefix, ts);
+                            forward.push(
+                                LinkMessage::Sjoin {
+                                    channel: channel.clone(),
+                                    uid,
+                                    op,
+                                    voice,
+                                    ts,
+                                }
+                                .to_line(),
+                            );
                         }
-                        .to_line(),
-                    );
-                }
-                if flags.len() > 1 {
-                    let args = {
-                        let mapper = ctx.mapper.lock();
-                        ts6::mode_args_to_ferrix(&flags, &args, &mapper)
-                    };
-                    server.remote_mode(&channel, "*", ts, &flags, &args);
-                    server.forward_to_links(
-                        peer_sid,
-                        &LinkMessage::Smode {
-                            channel,
-                            source: "*".to_owned(),
-                            ts,
-                            flags,
-                            args,
+                        if flags.len() > 1 {
+                            let args = {
+                                let mapper = ctx.mapper.lock();
+                                ts6::mode_args_to_ferrix(&flags, &args, &mapper)
+                            };
+                            server.remote_mode(&channel, "*", ts, &flags, &args);
+                            forward.push(
+                                LinkMessage::Smode {
+                                    channel,
+                                    source: "*".to_owned(),
+                                    ts,
+                                    flags,
+                                    args,
+                                }
+                                .to_line(),
+                            );
                         }
-                        .to_line(),
-                    );
-                }
+                        forward
+                    })
+                    .await;
             }
             Ts6In::Join { uid, channel, ts } => {
                 if server.remote_uid_authorized(peer_sid, &uid) {
@@ -1269,17 +1425,19 @@ where
                     continue;
                 }
                 let target = ctx.mapper.lock().to_ferrix(&target);
-                server.remote_kick(&channel, &state_source, &target, &reason);
-                server.forward_to_links(
-                    peer_sid,
-                    &LinkMessage::Skick {
-                        channel,
-                        source: state_source,
-                        target,
-                        reason,
-                    }
-                    .to_line(),
-                );
+                server.relay_ordered(|| {
+                    server.remote_kick(&channel, &state_source, &target, &reason);
+                    server.forward_to_links(
+                        peer_sid,
+                        &LinkMessage::Skick {
+                            channel,
+                            source: state_source,
+                            target,
+                            reason,
+                        }
+                        .to_line(),
+                    );
+                });
             }
             Ts6In::Topic {
                 source,
@@ -1474,6 +1632,37 @@ mod tests {
     use crate::casemap::CaseMapping;
     use crate::state::{ClientEntry, Member, MemberPrefix, Outbound, ServerInfo};
     use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn a_stalled_link_writer_is_stopped_and_its_connection_closed() {
+        // A peer that has stopped reading: the writer blocks on a full pipe.
+        let (ours, mut peer) = tokio::io::duplex(1024);
+        let (rd, wr) = tokio::io::split(ours);
+        let writer = FramedWrite::new(wr, IrcCodec::new(LINK_MAX_LINE));
+        let burst = vec![Bytes::from(format!("{}\r\n", "x".repeat(400))); 64];
+        let (tx, rx) = mpsc::channel(4);
+        let writing = tokio::spawn(link_writer(writer, burst, rx));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!writing.is_finished(), "the writer should be stuck");
+
+        // The read loop has ended and dropped its half.
+        drop(rd);
+        let started = std::time::Instant::now();
+        finish_writer(writing, Duration::from_millis(100)).await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // The queue's sender stays alive (a lingering handle clone), yet the
+        // connection still ends: the peer reads what was flushed, then EOF.
+        let mut got = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::io::AsyncReadExt::read_to_end(&mut peer, &mut got),
+        )
+        .await
+        .expect("the connection was left open")
+        .unwrap();
+        assert!(got.len() < 64 * 402);
+        drop(tx);
+    }
 
     fn test_server() -> Arc<Server> {
         Server::new(ServerInfo {
@@ -1803,6 +1992,271 @@ mod tests {
             server.find_remote_user("eve").is_none(),
             "frames after a detected cycle must not be applied"
         );
+    }
+
+    /// A TS6 `SJOIN` fans out into one native line per member. Forwarded to
+    /// a slower link with enough room for an ordinary line but not for the
+    /// whole frame, it must wait for room (not overfill the queue and close
+    /// that healthy link).
+    #[tokio::test]
+    async fn a_large_ts6_sjoin_waits_for_room_on_a_slower_link() {
+        const MEMBERS: usize = 200;
+        let server = test_server();
+        assert!(server.route_authorize("42X", "42X"));
+        let mut uids = Vec::new();
+        for n in 0..MEMBERS {
+            let uid = format!("42XA{n:05}");
+            assert!(
+                server
+                    .accept_remote_user(crate::state::RemoteUser {
+                        server_sid: "42X".to_owned(),
+                        uid: uid.clone(),
+                        nick: format!("u{n}"),
+                        user: "u".to_owned(),
+                        host: "h".to_owned(),
+                        account: None,
+                        realname: "r".to_owned(),
+                        away: None,
+                        oper: false,
+                        invisible: false,
+                        bot: false,
+                    })
+                    .is_none()
+            );
+            uids.push(uid);
+        }
+        // irc.c: a queue of 256 with 100 free (room for an ordinary line),
+        // drained slowly.
+        let (tx, mut slow_rx) = mpsc::channel::<Bytes>(256);
+        let slow = LinkHandle::new("3CC".to_owned(), "irc.c".to_owned(), "C".to_owned(), tx);
+        let shutdown = slow.shutdown_signal();
+        for n in 0..156 {
+            slow.send(Bytes::from(format!("OLD{n}\r\n")));
+        }
+        server.try_register_link(slow).expect("link registers");
+        let drainer = tokio::spawn(async move {
+            let mut got = Vec::new();
+            while let Ok(Some(line)) =
+                tokio::time::timeout(std::time::Duration::from_millis(500), slow_rx.recv()).await
+            {
+                got.push(line);
+                if got.len() % 8 == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            }
+            got
+        });
+
+        let (mut peer, srv) = tokio::io::duplex(16_384);
+        let line = format!(":42X SJOIN 1748000001 #big +nt :{}\r\n", uids.join(" "));
+        peer.write_all(line.as_bytes()).await.unwrap();
+        drop(peer);
+        let ctx = Ts6Ctx {
+            mapper: Arc::new(Mutex::new(UidMapper::default())),
+            caps: Arc::new(HashSet::new()),
+        };
+        let mut reader = FramedRead::new(srv, IrcCodec::new(LINK_MAX_LINE));
+        ts6_read_loop(
+            &mut reader,
+            "42X",
+            &server,
+            &ctx,
+            &tokio::sync::Notify::new(),
+        )
+        .await
+        .unwrap();
+
+        let got = drainer.await.unwrap();
+        let joins = got
+            .iter()
+            .filter(|l| String::from_utf8_lossy(l).contains("SJOIN #big"))
+            .count();
+        assert_eq!(joins, MEMBERS, "every member reaches the slower link");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), shutdown.notified())
+                .await
+                .is_err(),
+            "the slower but healthy link was closed"
+        );
+    }
+
+    /// A KICK relayed from another link while an SJOIN block is being
+    /// applied waits for the block: the member is visible here from the
+    /// moment it joins, but no link gets the KICK ahead of the SJOIN that
+    /// adds it. The SJOIN is held right after the join until the KICK, on
+    /// another thread, has found the relay step taken and waits for it;
+    /// slots alone would not order the two.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_kick_cannot_overtake_the_sjoin_that_adds_its_member() {
+        let server = test_server();
+        assert!(server.route_authorize("42X", "42X"));
+        let uid = "42XA00001".to_owned();
+        assert!(
+            server
+                .accept_remote_user(crate::state::RemoteUser {
+                    server_sid: "42X".to_owned(),
+                    uid: uid.clone(),
+                    nick: "joiner".to_owned(),
+                    user: "u".to_owned(),
+                    host: "h".to_owned(),
+                    account: None,
+                    realname: "r".to_owned(),
+                    away: None,
+                    oper: false,
+                    invisible: false,
+                    bot: false,
+                })
+                .is_none()
+        );
+        let (b_tx, _b_rx) = mpsc::channel::<Bytes>(64);
+        server.register_link(LinkHandle::new(
+            "2BB".to_owned(),
+            "irc.b".to_owned(),
+            "B".to_owned(),
+            b_tx,
+        ));
+        let (c_tx, mut c_rx) = mpsc::channel::<Bytes>(64);
+        server.register_link(LinkHandle::new(
+            "3CC".to_owned(),
+            "irc.c".to_owned(),
+            "C".to_owned(),
+            c_tx,
+        ));
+
+        let kick = LinkMessage::Skick {
+            channel: "#race".to_owned(),
+            source: "2BB".to_owned(),
+            target: uid.clone(),
+            reason: "bye".to_owned(),
+        }
+        .to_line();
+        let (joined_tx, joined_rx) = std::sync::mpsc::channel::<()>();
+        let kicker = {
+            let server = server.clone();
+            std::thread::spawn(move || {
+                joined_rx.recv().unwrap();
+                relay_skick(&server, "2BB", "#race", "2BB", "42XA00001", "bye", &kick);
+            })
+        };
+        let sjoin = LinkMessage::Sjoin {
+            channel: "#race".to_owned(),
+            uid: uid.clone(),
+            op: false,
+            voice: false,
+            ts: 1_748_000_001,
+        }
+        .to_line();
+        server
+            .forward_reserved("42X", 1, || {
+                server.remote_join("#race", &uid, MemberPrefix::default(), 1_748_000_001);
+                joined_tx.send(()).unwrap();
+                // Hold the block until the KICK waits for it; without the
+                // ordering it is relayed now and never waits.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while server.relay_waits.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the KICK did not wait for the SJOIN's relay step"
+                    );
+                    std::thread::yield_now();
+                }
+                vec![sjoin]
+            })
+            .await;
+        kicker.join().unwrap();
+
+        let mut got = Vec::new();
+        while let Ok(line) = c_rx.try_recv() {
+            got.push(String::from_utf8_lossy(&line).into_owned());
+        }
+        let at = |verb: &str| got.iter().position(|l| l.contains(verb));
+        let (join_at, kick_at) = (at("SJOIN #race"), at("SKICK #race"));
+        assert!(join_at.is_some() && kick_at.is_some(), "{got:?}");
+        assert!(join_at < kick_at, "the KICK overtook the SJOIN: {got:?}");
+        let gone = server
+            .find_channel("#race")
+            .is_none_or(|c| !c.data.lock().remote_members.contains_key(&uid));
+        assert!(gone, "the kicked member is still in the channel");
+    }
+
+    /// While a TS6 `SJOIN` waits for room on a slower link, its members
+    /// have not joined here yet: the join and its relay happen together
+    /// once every link has room, so a later line about those members (a
+    /// `KICK` another link relays meanwhile) cannot reach a link before
+    /// the `SJOIN` that adds them.
+    #[tokio::test]
+    async fn a_ts6_sjoin_joins_only_once_every_link_has_room() {
+        let server = test_server();
+        assert!(server.route_authorize("42X", "42X"));
+        let uids: Vec<String> = (0..3).map(|n| format!("42XA{n:05}")).collect();
+        for (n, uid) in uids.iter().enumerate() {
+            assert!(
+                server
+                    .accept_remote_user(crate::state::RemoteUser {
+                        server_sid: "42X".to_owned(),
+                        uid: uid.clone(),
+                        nick: format!("u{n}"),
+                        user: "u".to_owned(),
+                        host: "h".to_owned(),
+                        account: None,
+                        realname: "r".to_owned(),
+                        away: None,
+                        oper: false,
+                        invisible: false,
+                        bot: false,
+                    })
+                    .is_none()
+            );
+        }
+        // irc.c: a full queue of 8, drained only later.
+        let (tx, mut slow_rx) = mpsc::channel::<Bytes>(8);
+        let slow = LinkHandle::new("3CC".to_owned(), "irc.c".to_owned(), "C".to_owned(), tx);
+        for n in 0..8 {
+            slow.send(Bytes::from(format!("OLD{n}\r\n")));
+        }
+        server.try_register_link(slow).expect("link registers");
+
+        let (mut peer, srv) = tokio::io::duplex(16_384);
+        let line = format!(":42X SJOIN 1748000001 #wait +nt :{}\r\n", uids.join(" "));
+        peer.write_all(line.as_bytes()).await.unwrap();
+        drop(peer);
+        let ctx = Ts6Ctx {
+            mapper: Arc::new(Mutex::new(UidMapper::default())),
+            caps: Arc::new(HashSet::new()),
+        };
+        let mut framed = FramedRead::new(srv, IrcCodec::new(LINK_MAX_LINE));
+        let notify = tokio::sync::Notify::new();
+        // Polled by hand: the whole frame is buffered, so a pending poll is
+        // the handler waiting for room, with the slower queue still full.
+        let mut reader = Box::pin(ts6_read_loop(&mut framed, "42X", &server, &ctx, &notify));
+        for _ in 0..2 {
+            let pending = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(reader.as_mut().poll(cx).is_pending())
+            })
+            .await;
+            assert!(pending, "the SJOIN did not wait for the full link");
+            assert_eq!(slow_rx.len(), 8, "the slower queue was drained");
+            assert!(
+                server.find_channel("#wait").is_none(),
+                "the members joined before their SJOIN could be relayed"
+            );
+            tokio::time::sleep(crate::state::LINK_ROOM_POLL * 4).await;
+        }
+        let mut got = Vec::new();
+        for _ in 0..8 {
+            got.push(slow_rx.recv().await.unwrap());
+        }
+        reader.await.unwrap();
+        let channel = server.find_channel("#wait").expect("the members joined");
+        assert_eq!(channel.data.lock().remote_members.len(), 3);
+        while let Ok(line) = slow_rx.try_recv() {
+            got.push(line);
+        }
+        let joins = got
+            .iter()
+            .filter(|l| String::from_utf8_lossy(l).contains("SJOIN #wait"))
+            .count();
+        assert_eq!(joins, 3, "every member reaches the slower link");
     }
 
     /// The TS6 read loop translates a solanum-style burst into native state —

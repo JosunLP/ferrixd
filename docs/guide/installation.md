@@ -93,11 +93,11 @@ stay where they are.
 ## Pinning a version
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/josunlp/ferrixd/main/scripts/install.sh | sh -s -- install --version v1.4.1
+curl -fsSL https://raw.githubusercontent.com/josunlp/ferrixd/main/scripts/install.sh | sh -s -- install --version v1.5.0
 ```
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/josunlp/ferrixd/main/scripts/install.ps1))) install v1.4.1
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/josunlp/ferrixd/main/scripts/install.ps1))) install v1.5.0
 ```
 
 Other installer flags: `--dry-run` prints what would happen without touching
@@ -119,7 +119,7 @@ If you pinned the server to a version, fetch the bundle of the same
 release instead:
 
 ```sh
-curl -fsSL https://github.com/josunlp/ferrixd/releases/download/v1.4.1/ferrixd-web.tar.gz \
+curl -fsSL https://github.com/josunlp/ferrixd/releases/download/v1.5.0/ferrixd-web.tar.gz \
   | tar -xz -C /usr/share/ferrixd/web
 ```
 
@@ -131,7 +131,7 @@ enable `[web]` — see [Web Client & Admin](/guide/web-client).
 Prebuilt images are published for every release:
 
 ```sh
-docker pull ghcr.io/josunlp/ferrixd:latest   # or :1.4.1, :1.4, :1
+docker pull ghcr.io/josunlp/ferrixd:latest   # or :1.5.0, :1.5, :1
 docker run --rm ghcr.io/josunlp/ferrixd --version
 ```
 

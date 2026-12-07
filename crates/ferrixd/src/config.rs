@@ -558,7 +558,8 @@ fn default_voice_max() -> u64 {
     300
 }
 
-/// 1:1 call signalling (`[calls]`), see [`crate::calls`].
+/// Voice/video calls (`[calls]`), see [`crate::calls`]: 1:1 call
+/// signalling, channel (group) calls, STUN/TURN and the SFU.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CallsConfig {
@@ -578,15 +579,154 @@ pub struct CallsConfig {
     /// Lifetime of a minted TURN credential.
     #[serde(default = "default_turn_ttl")]
     pub turn_ttl_secs: u64,
+    /// Relay-only mode: clients are told to use TURN relays exclusively
+    /// (`iceTransportPolicy: "relay"`), so no participant learns another's IP
+    /// address. Needs `turn_urls` and a TURN secret.
+    #[serde(default)]
+    pub relay_only: bool,
     /// Only logged-in users may place calls or get TURN credentials.
     #[serde(default = "default_true_cfg")]
     pub require_account: bool,
-    /// Call offers one user may send per minute.
+    /// Call offers (and channel call starts) one user may send per minute.
     #[serde(default = "default_offers_per_minute")]
     pub offers_per_minute: u32,
+    /// Call invitations one user may send per minute.
+    #[serde(default = "default_invites_per_minute")]
+    pub invites_per_minute: u32,
     /// The server ends a call that lasts longer than this.
     #[serde(default = "default_max_call")]
     pub max_duration_secs: u64,
+    /// An unanswered 1:1 call stops ringing (and ends) after this long.
+    #[serde(default = "default_ring_timeout")]
+    pub ring_timeout_secs: u64,
+    /// A participant whose connection dropped keeps its place (and may
+    /// resume) for this long before it is removed.
+    #[serde(default = "default_reconnect_grace")]
+    pub reconnect_grace_secs: u64,
+    /// Channel (group) calls. Off by default, so enabling `[calls]` on an
+    /// existing 1.4 server does not silently add channel calls.
+    #[serde(default)]
+    pub group_calls: bool,
+    /// Most participants in one channel call.
+    #[serde(default = "default_max_participants")]
+    pub max_participants: usize,
+    /// Most calls (1:1 and channel) tracked by this server at once.
+    #[serde(default = "default_max_concurrent")]
+    pub max_concurrent_calls: usize,
+    /// Upper bound, in kbit/s, a client should send per media track; `0`
+    /// leaves it to the browser. Handed to clients with the ICE servers.
+    #[serde(default)]
+    pub max_bitrate_kbps: u32,
+    /// How channel calls carry media: `sfu` (the configured `[calls.sfu]`),
+    /// `mesh` (peer-to-peer between every pair, small calls only) or `auto`
+    /// (the SFU when configured, else mesh).
+    #[serde(default)]
+    pub group_media: GroupMedia,
+    /// Most participants of a mesh call (every one sends to every other).
+    #[serde(default = "default_mesh_max")]
+    pub mesh_max_participants: usize,
+    /// Who may start a channel call.
+    #[serde(default)]
+    pub start_level: ChannelLevel,
+    /// Who may remove, mute and ban call participants and end a channel call.
+    #[serde(default = "default_moderate_level")]
+    pub moderate_level: ChannelLevel,
+    /// The selective forwarding unit for channel calls.
+    #[serde(default)]
+    pub sfu: Option<SfuConfig>,
+    /// Whether participants may share their screen.
+    #[serde(default = "default_true_cfg")]
+    pub screen_share: bool,
+    /// End-to-end encryption of call media: `off` (never), `optional`
+    /// (clients encrypt whenever every participant can; the default) or
+    /// `required` (clients that cannot encrypt may not take part).
+    #[serde(default)]
+    pub e2ee: MediaE2ee,
+}
+
+/// The end-to-end media encryption policy (`[calls] e2ee`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaE2ee {
+    /// Media is only transport-encrypted.
+    Off,
+    /// Encrypted whenever every participant's client can.
+    #[default]
+    Optional,
+    /// Always; clients that cannot encrypt may not join.
+    Required,
+}
+
+impl MediaE2ee {
+    /// Wire name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Optional => "optional",
+            Self::Required => "required",
+        }
+    }
+}
+
+impl CallsConfig {
+    /// Check the `[calls]` section.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::Invalid`] for an inconsistent section.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let bad = |msg: &str| Err(ConfigError::Invalid(format!("[calls] {msg}")));
+        if self
+            .turn_secret_env
+            .as_deref()
+            .is_some_and(|v| v.trim().is_empty())
+        {
+            return bad("turn_secret_env must name an environment variable");
+        }
+        if self.relay_only && (self.turn_urls.is_empty() || self.turn_secret_env.is_none()) {
+            return bad("relay_only needs turn_urls and turn_secret_env");
+        }
+        if self.relay_only && !self.require_account {
+            // TURN credentials are minted per account; a guest would get a
+            // relay-only policy with no relay to use.
+            return bad(
+                "relay_only needs require_account = true (TURN credentials are per account)",
+            );
+        }
+        if self.max_participants < 2 || self.mesh_max_participants < 2 {
+            return bad("max_participants and mesh_max_participants must be at least 2");
+        }
+        // Mirrors on linked servers clamp a call's capacity to this bound;
+        // the origin must use the same one, or the two disagree on "full".
+        if self.max_participants > 1000 || self.mesh_max_participants > 1000 {
+            return bad("max_participants and mesh_max_participants must be at most 1000");
+        }
+        if self.group_media == GroupMedia::Sfu && self.sfu.is_none() {
+            return bad("group_media = \"sfu\" needs a [calls.sfu] section");
+        }
+        if let Some(sfu) = &self.sfu {
+            let has_host = |url: &str, schemes: &[&str]| {
+                schemes.iter().any(|scheme| {
+                    url.strip_prefix(scheme)
+                        .and_then(|rest| rest.split(['/', '?', '#']).next())
+                        .is_some_and(|host| !host.is_empty())
+                })
+            };
+            if !has_host(&sfu.url, &["wss://", "ws://"]) {
+                return bad("sfu.url must be a ws(s):// URL with a host");
+            }
+            if let Some(api) = &sfu.api_url
+                && !has_host(api, &["https://", "http://"])
+            {
+                return bad("sfu.api_url must be an http(s):// URL with a host");
+            }
+            if sfu.api_key.is_empty() || sfu.api_secret_env.is_empty() || sfu.token_ttl_secs == 0 {
+                return bad("sfu needs api_key, api_secret_env and a non-zero token_ttl_secs");
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Default for CallsConfig {
@@ -597,11 +737,73 @@ impl Default for CallsConfig {
             turn_urls: Vec::new(),
             turn_secret_env: None,
             turn_ttl_secs: default_turn_ttl(),
+            relay_only: false,
             require_account: true,
             offers_per_minute: default_offers_per_minute(),
+            invites_per_minute: default_invites_per_minute(),
             max_duration_secs: default_max_call(),
+            ring_timeout_secs: default_ring_timeout(),
+            reconnect_grace_secs: default_reconnect_grace(),
+            group_calls: false,
+            max_participants: default_max_participants(),
+            max_concurrent_calls: default_max_concurrent(),
+            max_bitrate_kbps: 0,
+            group_media: GroupMedia::default(),
+            mesh_max_participants: default_mesh_max(),
+            start_level: ChannelLevel::default(),
+            moderate_level: default_moderate_level(),
+            sfu: None,
+            screen_share: true,
+            e2ee: MediaE2ee::default(),
         }
     }
+}
+
+/// How channel calls carry their media (`[calls] group_media`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GroupMedia {
+    /// The SFU when `[calls.sfu]` is configured, else mesh.
+    #[default]
+    Auto,
+    /// Always the SFU (channel calls are refused without one).
+    Sfu,
+    /// Peer-to-peer between every pair of participants.
+    Mesh,
+}
+
+/// A channel privilege level (`[calls] start_level`, `moderate_level`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChannelLevel {
+    /// Any channel member.
+    #[default]
+    Member,
+    /// Voiced members (`+v`) and operators.
+    Voice,
+    /// Channel operators (`+o`).
+    Op,
+}
+
+/// The SFU channel calls use (`[calls.sfu]`). The server speaks the
+/// LiveKit token and room-service API, which other SFUs (and LiveKit
+/// itself, self-hosted) implement.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SfuConfig {
+    /// The URL clients connect to (`wss://sfu.example.org`).
+    pub url: String,
+    /// The URL the server calls the room service API at
+    /// (`https://sfu.example.org`); defaults to `url` with `wss`→`https`.
+    #[serde(default)]
+    pub api_url: Option<String>,
+    /// The API key (token issuer).
+    pub api_key: String,
+    /// Environment variable holding the API secret tokens are signed with.
+    pub api_secret_env: String,
+    /// Lifetime of a join token (the client must connect within it).
+    #[serde(default = "default_sfu_token_ttl")]
+    pub token_ttl_secs: u64,
 }
 
 fn default_turn_ttl() -> u64 {
@@ -613,8 +815,32 @@ fn default_true_cfg() -> bool {
 fn default_offers_per_minute() -> u32 {
     5
 }
+fn default_invites_per_minute() -> u32 {
+    10
+}
 fn default_max_call() -> u64 {
     4 * 3600
+}
+fn default_ring_timeout() -> u64 {
+    45
+}
+fn default_reconnect_grace() -> u64 {
+    30
+}
+fn default_max_participants() -> usize {
+    25
+}
+fn default_max_concurrent() -> usize {
+    500
+}
+fn default_mesh_max() -> usize {
+    4
+}
+fn default_moderate_level() -> ChannelLevel {
+    ChannelLevel::Op
+}
+fn default_sfu_token_ttl() -> u64 {
+    600
 }
 
 /// End-to-end encryption key directory (`[e2ee]`), see [`crate::e2ee`].
@@ -786,7 +1012,7 @@ pub struct ServiceConfig {
 }
 
 /// A configured S2S peer link.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LinkConfig {
     /// The peer server's name.
@@ -796,12 +1022,180 @@ pub struct LinkConfig {
     pub connect: Option<SocketAddr>,
     /// The peer's pinned TLS certificate SHA-256 fingerprint (lowercase hex).
     pub fingerprint: String,
+    /// A successor pin for a planned certificate rotation: accepted *in
+    /// addition to* `fingerprint` until `rotation_ends`, and *instead of* it
+    /// from then on (for new handshakes). Requires `rotation_ends`.
+    #[serde(default)]
+    pub next_fingerprint: Option<String>,
+    /// End of the rotation's transition period, as a UTC timestamp
+    /// (`2026-12-31T00:00:00Z`, quoted or as a TOML datetime), in epoch ms.
+    #[serde(
+        default,
+        rename = "rotation_ends",
+        deserialize_with = "deserialize_utc_ms"
+    )]
+    pub rotation_ends_ms: Option<u64>,
     /// Shared link password (`PASS` token), in addition to the certificate pin.
     pub password: String,
     /// Wire protocol spoken on this link: the native ferrix protocol
     /// (default), or `ts6` to bridge a charybdis-family IRCd (solanum, …).
     #[serde(default)]
     pub protocol: LinkProtocol,
+}
+
+/// Which pin a link handshake matched (see [`LinkConfig::pin_match`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinMatch {
+    /// The current `fingerprint` (no rotation, or before it ends).
+    Current,
+    /// The successor `next_fingerprint` during or after the rotation.
+    Next,
+    /// The current `fingerprint`, but its rotation has ended: refused.
+    Expired,
+}
+
+impl LinkConfig {
+    /// Match a peer certificate's fingerprint against this link's pins at
+    /// `now_ms`. `None` means the certificate is unknown to this link.
+    #[must_use]
+    pub fn pin_match(&self, fingerprint: &str, now_ms: u64) -> Option<PinMatch> {
+        let rotated = self.rotation_ends_ms.is_some_and(|end| now_ms >= end);
+        if self.next_fingerprint.as_deref() == Some(fingerprint) {
+            return Some(PinMatch::Next);
+        }
+        if self.fingerprint == fingerprint {
+            return Some(if rotated && self.next_fingerprint.is_some() {
+                PinMatch::Expired
+            } else {
+                PinMatch::Current
+            });
+        }
+        None
+    }
+
+    /// Whether a new handshake presenting `fingerprint` is accepted at `now_ms`.
+    #[must_use]
+    pub fn accepts(&self, fingerprint: &str, now_ms: u64) -> bool {
+        matches!(
+            self.pin_match(fingerprint, now_ms),
+            Some(PinMatch::Current | PinMatch::Next)
+        )
+    }
+
+    /// The pins and rotation window, checked as one unit.
+    fn validate_pins(&self) -> Result<(), String> {
+        let name = &self.name;
+        if !is_fingerprint(&self.fingerprint) {
+            return Err(format!(
+                "[[links]] {name}: fingerprint must be 64 lowercase hex digits (see `ferrixd fingerprint`)"
+            ));
+        }
+        match (&self.next_fingerprint, self.rotation_ends_ms) {
+            (None, None) => Ok(()),
+            (Some(_), None) => Err(format!(
+                "[[links]] {name}: next_fingerprint needs rotation_ends (an explicit end of the transition)"
+            )),
+            (None, Some(_)) => Err(format!(
+                "[[links]] {name}: rotation_ends without next_fingerprint"
+            )),
+            (Some(next), Some(_)) if !is_fingerprint(next) => Err(format!(
+                "[[links]] {name}: next_fingerprint must be 64 lowercase hex digits"
+            )),
+            (Some(next), Some(_)) if *next == self.fingerprint => Err(format!(
+                "[[links]] {name}: next_fingerprint equals fingerprint"
+            )),
+            (Some(_), Some(_)) => Ok(()),
+        }
+    }
+}
+
+/// A SHA-256 fingerprint as ferrixd prints and compares them.
+fn is_fingerprint(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// A UTC timestamp — a TOML offset datetime or an RFC 3339 string ending in
+/// `Z` — as epoch milliseconds.
+fn deserialize_utc_ms<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    let value = toml::Value::deserialize(deserializer)?;
+    let text = match value {
+        toml::Value::Datetime(datetime) => datetime.to_string(),
+        toml::Value::String(text) => text,
+        other => {
+            return Err(D::Error::custom(format!(
+                "expected a UTC timestamp like 2026-12-31T00:00:00Z, got {other}"
+            )));
+        }
+    };
+    parse_utc_strict(&text).map(Some).ok_or_else(|| {
+        D::Error::custom(format!(
+            "{text:?} is not a UTC timestamp like 2026-12-31T00:00:00Z"
+        ))
+    })
+}
+
+/// Strictly parse `YYYY-MM-DDTHH:MM:SS[.f…](Z|+00:00)` into epoch
+/// milliseconds: every field in range (no hour 24, no 31 February), and a
+/// fraction of any length kept to the millisecond rather than dropped.
+fn parse_utc_strict(text: &str) -> Option<u64> {
+    let body = text
+        .strip_suffix('Z')
+        .or_else(|| text.strip_suffix('z'))
+        .or_else(|| text.strip_suffix("+00:00"))?;
+    let (clock, fraction) = match body.split_once('.') {
+        Some((clock, fraction)) => (clock, Some(fraction)),
+        None => (body, None),
+    };
+    let b = clock.as_bytes();
+    if b.len() != 19
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't' | b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let num = |range: std::ops::Range<usize>| -> Option<u32> {
+        let part = clock.get(range)?;
+        part.bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| part.parse().ok())
+            .flatten()
+    };
+    let (year, month, day) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let (hour, min, sec) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if day == 0 || day > days_in_month || hour > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+    let millis = match fraction {
+        None => 0,
+        Some(f) if !f.is_empty() && f.bytes().all(|c| c.is_ascii_digit()) => {
+            let mut digits: String = f.chars().take(3).collect();
+            while digits.len() < 3 {
+                digits.push('0');
+            }
+            digits.parse::<u64>().ok()?
+        }
+        Some(_) => return None,
+    };
+    let whole = crate::state::parse_server_time(&format!("{}Z", clock.replace(['t', ' '], "T")))?;
+    Some(whole + millis)
 }
 
 /// The S2S wire protocol for a link.
@@ -1358,6 +1752,20 @@ impl Config {
 
     /// Check cross-field invariants that the type system cannot.
     fn validate(&self) -> Result<(), ConfigError> {
+        // Link pins: each block valid as a unit, and no certificate pinned by
+        // two links (an inbound handshake must name exactly one peer).
+        let mut pinned: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+        for link in &self.links {
+            link.validate_pins().map_err(ConfigError::Invalid)?;
+            for pin in std::iter::once(&link.fingerprint).chain(link.next_fingerprint.as_ref()) {
+                if let Some(other) = pinned.insert(pin.as_str(), link.name.as_str()) {
+                    return Err(ConfigError::Invalid(format!(
+                        "[[links]] {} and {other} pin the same certificate",
+                        link.name
+                    )));
+                }
+            }
+        }
         // A plaintext listener on a non-loopback address is refused unless the
         // operator explicitly opts in.
         if let Some(addr) = self.server.plain_bind
@@ -1405,6 +1813,7 @@ impl Config {
                 admin.bind
             )));
         }
+        self.calls.validate()?;
         if self.filehost.enabled {
             if self.web.is_none() {
                 return Err(ConfigError::Invalid(
@@ -1592,5 +2001,164 @@ impl Config {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    const BASE: &str = r#"
+        [server]
+        name = "t.example"
+        network = "n"
+        tls_bind = "127.0.0.1:6697"
+        [tls]
+        self_signed_dev = true
+    "#;
+    const OLD: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const NEW: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+    const OTHER: &str = "3333333333333333333333333333333333333333333333333333333333333333";
+
+    fn parse(links: &str) -> Result<Config, ConfigError> {
+        Config::from_toml(&format!("{BASE}{links}"))
+    }
+
+    fn link(extra: &str) -> String {
+        format!(
+            "[[links]]\nname = \"peer.example\"\nfingerprint = \"{OLD}\"\npassword = \"pw\"\n{extra}"
+        )
+    }
+
+    #[test]
+    fn a_single_pin_stays_valid_and_never_expires() {
+        let config = parse(&link("")).unwrap();
+        let peer = &config.links[0];
+        assert!(peer.accepts(OLD, 0));
+        assert!(peer.accepts(OLD, u64::MAX));
+        assert!(!peer.accepts(NEW, 0));
+    }
+
+    #[test]
+    fn rotation_accepts_both_then_only_the_successor() {
+        let quoted = parse(&link(&format!(
+            "next_fingerprint = \"{NEW}\"\nrotation_ends = \"2030-01-01T00:00:00Z\"\n"
+        )))
+        .unwrap();
+        let native = parse(&link(&format!(
+            "next_fingerprint = \"{NEW}\"\nrotation_ends = 2030-01-01T00:00:00Z\n"
+        )))
+        .unwrap();
+        let peer = &quoted.links[0];
+        let end = peer.rotation_ends_ms.unwrap();
+        assert_eq!(native.links[0].rotation_ends_ms, Some(end));
+        assert_eq!(end, 1_893_456_000_000);
+        // Short fractions keep their value; long ones are cut to the ms.
+        for (stamp, ms) in [
+            ("\"2030-01-01T00:00:00.1Z\"", 100),
+            ("\"2030-01-01T00:00:00.25+00:00\"", 250),
+            ("2030-01-01T00:00:00.123456Z", 123),
+        ] {
+            let parsed = parse(&link(&format!(
+                "next_fingerprint = \"{NEW}\"\nrotation_ends = {stamp}\n"
+            )))
+            .unwrap();
+            assert_eq!(parsed.links[0].rotation_ends_ms, Some(end + ms), "{stamp}");
+        }
+        // During the transition: both pins, nothing else.
+        assert_eq!(peer.pin_match(OLD, end - 1), Some(PinMatch::Current));
+        assert_eq!(peer.pin_match(NEW, end - 1), Some(PinMatch::Next));
+        assert_eq!(peer.pin_match(OTHER, end - 1), None);
+        // From the end on: only the successor.
+        assert_eq!(peer.pin_match(OLD, end), Some(PinMatch::Expired));
+        assert!(!peer.accepts(OLD, end));
+        assert!(peer.accepts(NEW, end));
+        assert!(!peer.accepts(OTHER, end));
+    }
+
+    #[test]
+    fn call_limits_and_relay_policy_are_validated() {
+        let ok = CallsConfig::default();
+        assert!(ok.validate().is_ok());
+        assert!(!ok.group_calls, "channel calls are opt-in");
+        // Mirrors clamp capacity to 1000: the origin may not exceed it.
+        let big = CallsConfig {
+            max_participants: 1001,
+            ..CallsConfig::default()
+        };
+        assert!(big.validate().is_err());
+        let edge = CallsConfig {
+            max_participants: 1000,
+            ..CallsConfig::default()
+        };
+        assert!(edge.validate().is_ok());
+        let guests = CallsConfig {
+            relay_only: true,
+            require_account: false,
+            turn_urls: vec!["turn:t".into()],
+            turn_secret_env: Some("X".into()),
+            ..CallsConfig::default()
+        };
+        assert!(guests.validate().is_err());
+        let empty_secret = CallsConfig {
+            turn_secret_env: Some("  ".into()),
+            ..CallsConfig::default()
+        };
+        assert!(empty_secret.validate().is_err());
+    }
+
+    #[test]
+    fn incomplete_or_malformed_pins_reject_the_whole_config() {
+        let cases = [
+            (format!("next_fingerprint = \"{NEW}\"\n"), "rotation_ends"),
+            (
+                "rotation_ends = \"2030-01-01T00:00:00Z\"\n".to_owned(),
+                "without next_fingerprint",
+            ),
+            (
+                "next_fingerprint = \"XYZ\"\nrotation_ends = \"2030-01-01T00:00:00Z\"\n".to_owned(),
+                "64 lowercase hex",
+            ),
+            (
+                format!("next_fingerprint = \"{OLD}\"\nrotation_ends = \"2030-01-01T00:00:00Z\"\n"),
+                "equals fingerprint",
+            ),
+        ];
+        for (extra, needle) in cases {
+            let err = parse(&link(&extra)).unwrap_err().to_string();
+            assert!(err.contains(needle), "{extra}: {err}");
+        }
+        // Local times and nonsense are parse errors.
+        for stamp in [
+            "2030-01-01T00:00:00",
+            "\"2030-01-01T24:00:00Z\"",
+            "\"2030-02-30T00:00:00Z\"",
+            "\"2030-01-01T00:60:00Z\"",
+            "\"2030-01-01T00:00:00.Z\"",
+            "\"tomorrow\"",
+            "\"2030-01-01T00:00:00+02:00\"",
+        ] {
+            assert!(
+                parse(&link(&format!(
+                    "next_fingerprint = \"{NEW}\"\nrotation_ends = {stamp}\n"
+                )))
+                .is_err(),
+                "{stamp}"
+            );
+        }
+        let bad_current =
+            parse("[[links]]\nname = \"p\"\nfingerprint = \"a1b2c3\"\npassword = \"pw\"\n")
+                .unwrap_err()
+                .to_string();
+        assert!(bad_current.contains("ferrixd fingerprint"), "{bad_current}");
+        // Two links may not share a pin (inbound matching must be unambiguous).
+        let shared = parse(&format!(
+            "{}[[links]]\nname = \"other.example\"\nfingerprint = \"{OTHER}\"\npassword = \"pw\"\nnext_fingerprint = \"{OLD}\"\nrotation_ends = \"2030-01-01T00:00:00Z\"\n",
+            link("")
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(shared.contains("same certificate"), "{shared}");
     }
 }

@@ -233,11 +233,10 @@ mod tests {
             (dm.clone(), msg(4, "bob", "alice", "borrow my book?")),
             (other_dm, msg(5, "carol", "dave", "borrow nothing")),
         ] {
-            sink.send(crate::history::PersistOp::Store(folded, m))
-                .unwrap();
+            assert!(sink.send(crate::history::PersistOp::Store(folded, m)));
         }
         let (ack, done) = tokio::sync::oneshot::channel();
-        sink.send(crate::history::PersistOp::Flush(ack)).unwrap();
+        assert!(sink.send(crate::history::PersistOp::Flush(ack)));
         done.await.unwrap();
 
         let index = SearchIndex::open(&path, 50).unwrap();

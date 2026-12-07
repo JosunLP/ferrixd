@@ -15,7 +15,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -42,6 +42,18 @@ pub fn now_unix() -> u64 {
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
+
+/// Drain phases (`Server::drain_status`).
+const DRAIN_SERVING: u8 = 0;
+/// Waiting for clients to leave (or the grace period to end).
+const DRAIN_CLIENTS: u8 = 1;
+/// Waiting for the persistence queue to commit.
+const DRAIN_PERSISTENCE: u8 = 2;
+/// Every step done; the process shuts down after [`DRAIN_LINGER`].
+const DRAIN_COMPLETE: u8 = 3;
+/// How long a completed drain keeps the process (and its control socket)
+/// alive, so a waiting `ferrixd ctl drain --wait` receives the verdict.
+const DRAIN_LINGER: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Milliseconds since the Unix epoch, or 0 if the clock is before it.
 #[must_use]
@@ -223,6 +235,25 @@ impl RemoteUser {
     }
 }
 
+/// The longest link line (including CRLF) a native peer accepts.
+pub const LINK_LINE_LIMIT: usize = 16_384;
+
+/// Free queue slots a link's read loop waits for on every other link before
+/// it applies its next line (see [`Server::room_on_other_links`]): more than
+/// one inbound line ever fans out into.
+pub const LINK_ROOM_LINES: usize = 64;
+
+/// How long a read loop waits for another link's queue to drain before it
+/// treats that link as stalled.
+pub const LINK_ROOM_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How often a producer waiting for room on a link's queue looks again. It
+/// polls rather than queueing for permits: a waiting `reserve_many` keeps
+/// each slot it is handed, so a block waiting for room would starve every
+/// other producer, whose ordinary sends would then find the queue full and
+/// close a link that is still draining.
+pub(crate) const LINK_ROOM_POLL: std::time::Duration = std::time::Duration::from_millis(5);
+
 /// A handle to a linked peer server: its identity plus a channel to its writer.
 #[derive(Debug, Clone)]
 pub struct LinkHandle {
@@ -236,9 +267,59 @@ pub struct LinkHandle {
     /// Fired to ask the link's read loop to stop (operator `SQUIT`). Shared with
     /// the loop, which selects on it alongside the socket.
     shutdown: Arc<Notify>,
+    /// A TS6 bridge: it cannot carry ferrix extensions such as call frames.
+    pub ts6: bool,
+    /// The send queue overflowed: the link is closing.
+    overflowed: Arc<AtomicBool>,
+    /// Multi-link reservations in progress on this queue (see
+    /// [`hold_on_all`]): slots they take may be given back at once.
+    tentative: Arc<AtomicUsize>,
+    /// Bumped each time a multi-link reservation gives slots back, before
+    /// it stops counting in `tentative`: a send that found the queue full
+    /// tells from it that room may have come free since.
+    given_back: Arc<AtomicU64>,
+    /// Test checkpoint: how often a send found the queue full while a
+    /// reservation was tentative, and waited.
+    #[cfg(test)]
+    tentative_waits: Arc<AtomicUsize>,
+    /// Test checkpoint: called in [`Self::send`] once it finds the queue
+    /// full (`"full"`) and before it looks again (`"retry"`).
+    #[cfg(test)]
+    send_hook: SendHook,
+}
+
+#[cfg(test)]
+type SendHookFn = Box<dyn FnMut(&str) + Send>;
+
+/// A test hook into [`LinkHandle::send`] (see its `send_hook` field).
+#[cfg(test)]
+#[derive(Clone, Default)]
+struct SendHook(Arc<Mutex<Option<SendHookFn>>>);
+
+#[cfg(test)]
+impl SendHook {
+    fn call(&self, point: &str) {
+        if let Some(hook) = self.0.lock().as_mut() {
+            hook(point);
+        }
+    }
+}
+
+#[cfg(test)]
+impl std::fmt::Debug for SendHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SendHook")
+    }
 }
 
 impl LinkHandle {
+    /// Mark the handle as a TS6 bridge.
+    #[must_use]
+    pub fn bridged(mut self) -> Self {
+        self.ts6 = true;
+        self
+    }
+
     /// Create a handle wrapping the writer channel.
     #[must_use]
     pub fn new(sid: String, name: String, description: String, tx: mpsc::Sender<Bytes>) -> Self {
@@ -248,16 +329,146 @@ impl LinkHandle {
             description,
             tx,
             shutdown: Arc::new(Notify::new()),
+            ts6: false,
+            overflowed: Arc::new(AtomicBool::new(false)),
+            tentative: Arc::new(AtomicUsize::new(0)),
+            given_back: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            tentative_waits: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            send_hook: SendHook::default(),
         }
     }
 
     /// Queue bytes to the peer (best-effort). An empty buffer — what a frame
     /// about a server-local `&` channel serialises to — is never sent.
+    ///
+    /// A peer that cannot keep up — its queue is full — loses the link,
+    /// as a client loses its connection (SendQ exceeded): a line silently
+    /// dropped (a ban decision, a quit) would leave the peer's state wrong
+    /// for good, while a relinked peer is resynchronised by its burst.
     pub fn send(&self, bytes: Bytes) {
-        if bytes.is_empty() {
+        if !self.sendable(&bytes) {
             return;
         }
-        let _ = self.tx.try_send(bytes);
+        let mut bytes = bytes;
+        // Slots a multi-link reservation holds for a moment may be given
+        // back: while one is pending, wait for it to finish (it does not
+        // wait itself); once none is, look again if any gave slots back
+        // since the last look. The queue is full only when it is full with
+        // no reservation pending and none given back meanwhile: a
+        // reservation bumps `given_back` before it stops counting in
+        // `tentative`, so a give-back is never missed between the two.
+        let mut seen = self.given_back.load(Ordering::SeqCst);
+        loop {
+            match self.tx.try_send(bytes) {
+                Err(mpsc::error::TrySendError::Full(back)) => {
+                    #[cfg(test)]
+                    self.send_hook.call("full");
+                    if self.tentative.load(Ordering::SeqCst) > 0 {
+                        #[cfg(test)]
+                        self.tentative_waits.fetch_add(1, Ordering::SeqCst);
+                        std::thread::yield_now();
+                    } else {
+                        let now = self.given_back.load(Ordering::SeqCst);
+                        if now == seen {
+                            self.overflow();
+                            return;
+                        }
+                        seen = now;
+                    }
+                    #[cfg(test)]
+                    self.send_hook.call("retry");
+                    bytes = back;
+                }
+                _ => return,
+            }
+        }
+    }
+
+    /// The queue is full: close the link (once).
+    fn overflow(&self) {
+        if !self.overflowed.swap(true, Ordering::SeqCst) {
+            tracing::warn!(event = "link.sendq_exceeded", peer = %self.name, "closing the link: its send queue is full");
+            self.request_close();
+        }
+    }
+
+    /// Queue `lines` as one block: wait (up to [`LINK_ROOM_WAIT`]) until
+    /// the queue has room for all of them, then fill that room at once, so
+    /// no other producer's line lands in between. A queue that does not
+    /// drain in time is stalled: the lines then go through [`Self::send`],
+    /// which closes the link once its queue is full.
+    pub async fn send_reserved(&self, lines: &[Bytes]) {
+        let count = lines.iter().filter(|b| self.sendable(b)).count();
+        let held = self.hold(count).await;
+        self.fill(held, lines);
+    }
+
+    /// Hold `lines` queue slots (fewer if the queue is smaller), waiting up
+    /// to [`LINK_ROOM_WAIT`] for them to be free together. Nothing is held
+    /// while waiting (see [`LINK_ROOM_POLL`]), so other producers keep
+    /// using the queue. `None` when nothing is needed, the link is gone, or
+    /// the queue did not drain in time.
+    pub async fn hold(&self, lines: usize) -> Option<mpsc::PermitIterator<'_, Bytes>> {
+        let lines = lines.min(self.tx.max_capacity());
+        if lines == 0 {
+            return None;
+        }
+        let deadline = tokio::time::Instant::now() + LINK_ROOM_WAIT;
+        loop {
+            match self.tx.try_reserve_many(lines) {
+                Ok(permits) => return Some(permits),
+                Err(mpsc::error::TrySendError::Closed(())) => return None,
+                Err(mpsc::error::TrySendError::Full(())) => {}
+            }
+            if tokio::time::Instant::now() >= deadline {
+                tracing::warn!(event = "link.backpressure_timeout", peer = %self.name, "a link is not draining its send queue");
+                return None;
+            }
+            tokio::time::sleep(LINK_ROOM_POLL).await;
+        }
+    }
+
+    /// Queue `lines` into the slots `held` (see [`Self::hold`]), in order;
+    /// what does not fit goes through [`Self::send`]. Unused slots are
+    /// freed.
+    pub fn fill(&self, held: Option<mpsc::PermitIterator<'_, Bytes>>, lines: &[Bytes]) {
+        let mut held = held;
+        for line in lines.iter().filter(|b| self.sendable(b)) {
+            match held.as_mut().and_then(Iterator::next) {
+                Some(permit) => permit.send(line.clone()),
+                None => self.send(line.clone()),
+            }
+        }
+    }
+
+    /// Whether `bytes` may go to the peer at all.
+    fn sendable(&self, bytes: &Bytes) -> bool {
+        if bytes.is_empty() {
+            return false;
+        }
+        // A line the peer would reject would close the link: drop it (and
+        // say so) instead. Nothing we originate gets near this; a relay of
+        // an oversized line must not take the link down.
+        if bytes.len() > LINK_LINE_LIMIT {
+            tracing::warn!(event = "link.line_too_long", peer = %self.name, bytes = bytes.len(), "dropping a link line longer than the peer accepts");
+            return false;
+        }
+        true
+    }
+
+    /// Wait until the send queue has room for `lines` more lines. A closed
+    /// link counts as room (its lines go nowhere anyway).
+    pub async fn room_for(&self, lines: usize) {
+        // A probe larger than the whole queue cannot be met: no wait.
+        // Polled, not reserved: see [`LINK_ROOM_POLL`].
+        if lines > self.tx.max_capacity() {
+            return;
+        }
+        while self.tx.capacity() < lines && !self.tx.is_closed() {
+            tokio::time::sleep(LINK_ROOM_POLL).await;
+        }
     }
 
     /// Ask the link's read loop to stop (local `SQUIT`); the loop then unwinds
@@ -270,6 +481,86 @@ impl LinkHandle {
     #[must_use]
     pub fn shutdown_signal(&self) -> Arc<Notify> {
         self.shutdown.clone()
+    }
+}
+
+/// Hold `lines` queue slots on every link in `links` at once (fewer on a
+/// queue smaller than that). It waits, holding nothing, until all of them
+/// have room together, then takes the slots on each without a pause in
+/// between: a slot held on one link while waiting for another would not
+/// drain, and that link's other lines could find its queue full and close
+/// it. A link that is gone gets `None`; past [`LINK_ROOM_WAIT`] the links
+/// with room are held and the stalled ones get `None` (their lines then go
+/// through [`LinkHandle::send`]).
+async fn hold_on_all(
+    links: &[LinkHandle],
+    lines: usize,
+) -> Vec<Option<mpsc::PermitIterator<'_, Bytes>>> {
+    let want = |l: &LinkHandle| lines.min(l.tx.max_capacity());
+    let deadline = tokio::time::Instant::now() + LINK_ROOM_WAIT;
+    loop {
+        let timed_out = tokio::time::Instant::now() >= deadline;
+        let ready = links
+            .iter()
+            .all(|l| want(l) == 0 || l.tx.is_closed() || l.tx.capacity() >= want(l));
+        if ready || timed_out {
+            // Slots taken here may be given back below: a send that finds
+            // the queue full meanwhile waits for that (see
+            // [`LinkHandle::send`]) instead of closing the link.
+            for l in links {
+                l.tentative.fetch_add(1, Ordering::SeqCst);
+            }
+            let mut held: Vec<_> = links
+                .iter()
+                .map(|l| match want(l) {
+                    0 => None,
+                    n => l.tx.try_reserve_many(n).ok(),
+                })
+                .collect();
+            // Another producer may have taken room since the check: if a
+            // live link missed out, let all go and wait again.
+            let missed = links
+                .iter()
+                .zip(&held)
+                .any(|(l, h)| want(l) > 0 && h.is_none() && !l.tx.is_closed());
+            if missed && !timed_out {
+                held.clear();
+                for l in links {
+                    l.given_back.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            for l in links {
+                l.tentative.fetch_sub(1, Ordering::SeqCst);
+            }
+            if !missed || timed_out {
+                if timed_out {
+                    for (l, _) in links
+                        .iter()
+                        .zip(&held)
+                        .filter(|(l, h)| want(l) > 0 && h.is_none() && !l.tx.is_closed())
+                    {
+                        tracing::warn!(event = "link.backpressure_timeout", peer = %l.name, "a link is not draining its send queue");
+                    }
+                }
+                return held;
+            }
+        }
+        tokio::time::sleep(LINK_ROOM_POLL).await;
+    }
+}
+
+/// Collects a burst's lines (see [`Server::burst_lines`]) with the same
+/// filter as [`LinkHandle::send`], but unbounded.
+struct BurstBuf<'a> {
+    handle: &'a LinkHandle,
+    lines: std::cell::RefCell<Vec<Bytes>>,
+}
+
+impl BurstBuf<'_> {
+    fn send(&self, bytes: Bytes) {
+        if self.handle.sendable(&bytes) {
+            self.lines.borrow_mut().push(bytes);
+        }
     }
 }
 
@@ -389,6 +680,13 @@ pub struct Server {
     /// Set by `ferrixd ctl drain`: new connections are refused while the
     /// existing ones are asked to move elsewhere.
     draining: AtomicBool,
+    /// Where a drain stands (`DRAIN_*`), for `ctl drain-status`.
+    drain_phase: std::sync::atomic::AtomicU8,
+    /// `failed` persistence operations when the drain began, so the drain
+    /// reports only failures that happened during it.
+    drain_failed_base: AtomicU64,
+    /// Wakes `ctl drain-wait` callers when the drain phase changes.
+    drain_changed: tokio::sync::Notify,
     /// The SQLite database path, when persistence is on (`ctl backup`).
     persistence_path: OnceLock<PathBuf>,
     /// Set by `RESTART`: after the graceful shutdown the process re-executes
@@ -396,6 +694,13 @@ pub struct Server {
     restart: AtomicBool,
     /// Linked peer servers, keyed by SID (S2S).
     links: DashMap<String, LinkHandle>,
+    /// Held while a change that other links must see in order is applied
+    /// and queued for relay (see [`Server::relay_ordered`]).
+    relay_order: parking_lot::Mutex<()>,
+    /// Test checkpoint: how often a step found [`Self::relay_ordered`]
+    /// taken and waited for it.
+    #[cfg(test)]
+    pub(crate) relay_waits: AtomicUsize,
     /// Which directly-connected peer each network SID is reachable through
     /// (`sid` → `peer_sid`). Populated as servers announce themselves; used to
     /// reject a peer that tries to speak for a SID it does not route (S2S
@@ -536,8 +841,14 @@ impl Server {
             services: crate::service::ServiceRegistry::default(),
             restart: AtomicBool::new(false),
             draining: AtomicBool::new(false),
+            drain_phase: std::sync::atomic::AtomicU8::new(DRAIN_SERVING),
+            drain_failed_base: AtomicU64::new(0),
+            drain_changed: tokio::sync::Notify::new(),
             persistence_path: OnceLock::new(),
             links: DashMap::new(),
+            relay_order: parking_lot::Mutex::new(()),
+            #[cfg(test)]
+            relay_waits: AtomicUsize::new(0),
             remote_routes: DashMap::new(),
             remote_servers: DashMap::new(),
             remote_users: DashMap::new(),
@@ -1191,12 +1502,21 @@ impl Server {
     }
 
     /// Begin a drain for a rolling restart: refuse new connections, tell every
-    /// local client, then shut down once they have gone — or after `grace`.
-    /// Returns `false` if a drain was already under way.
+    /// local client, wait for them to leave (or disconnect them after
+    /// `grace`), wait until every operation accepted for persistence is
+    /// committed, then shut down. Returns `false` if a drain was already under
+    /// way. [`Server::drain_status`] reports each step.
     pub fn start_drain(self: &Arc<Self>, grace: std::time::Duration) -> bool {
         if self.draining.swap(true, Ordering::SeqCst) {
             return false;
         }
+        self.drain_failed_base.store(
+            self.history
+                .persist_progress()
+                .map_or(0, |p| p.failed.load(Ordering::SeqCst)),
+            Ordering::SeqCst,
+        );
+        self.set_drain_phase(DRAIN_CLIENTS);
         tracing::warn!(
             event = "server.drain",
             grace_secs = grace.as_secs(),
@@ -1221,10 +1541,116 @@ impl Server {
             for entry in server.by_id.iter() {
                 entry.request_kill("Server restarting");
             }
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            // Disconnects record QUIT events in channel history: wait for the
+            // connections to be torn down before the final flush.
+            let gone_by = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while tokio::time::Instant::now() < gone_by && server.client_count() > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            server.set_drain_phase(DRAIN_PERSISTENCE);
+            // The queue is FIFO: once this barrier is acknowledged, everything
+            // accepted before it (every local client's last message included)
+            // is committed or, after the writer's retries, counted as failed.
+            // One barrier is enough: waiting for `pending() == 0` could spin
+            // forever while a linked server keeps delivering traffic.
+            if let Some(barrier) = server.history.flush_barrier()
+                && barrier.await.is_err()
+            {
+                tracing::error!(
+                    event = "server.drain",
+                    "the persistence writer stopped before the drain could flush it"
+                );
+            }
+            server.set_drain_phase(DRAIN_COMPLETE);
+            tracing::warn!(event = "server.drain", "drain complete; shutting down");
+            // Give `ctl drain-wait` a moment to answer before the process exits.
+            tokio::time::sleep(DRAIN_LINGER).await;
             server.request_shutdown();
         });
         true
+    }
+
+    fn set_drain_phase(&self, phase: u8) {
+        self.drain_phase.store(phase, Ordering::SeqCst);
+        self.drain_changed.notify_waiters();
+    }
+
+    /// Whether a drain has finished every step (the process is about to exit).
+    #[must_use]
+    pub fn drain_complete(&self) -> bool {
+        self.drain_phase.load(Ordering::SeqCst) == DRAIN_COMPLETE
+    }
+
+    /// Wait until the drain completes or `timeout` elapses; returns whether it
+    /// completed.
+    pub async fn wait_for_drain(&self, timeout: std::time::Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let changed = self.drain_changed.notified();
+            if self.drain_complete() {
+                return true;
+            }
+            // Phases advance on their own schedule; also re-check periodically.
+            let tick = std::time::Duration::from_millis(250);
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let _ = tokio::time::timeout(tick.min(deadline - now), changed).await;
+        }
+    }
+
+    /// A machine-readable drain report: are new connections accepted, how
+    /// many clients remain, is everything accepted for persistence committed,
+    /// and — while draining — which step is still open. No nicknames or
+    /// channel names.
+    #[must_use]
+    pub fn drain_status(&self) -> serde_json::Value {
+        let phase = self.drain_phase.load(Ordering::SeqCst);
+        let clients = self.client_count();
+        let persistence = match self.history.persist_progress() {
+            Some(p) => {
+                let pending = p.pending();
+                let failed = p.failed.load(Ordering::SeqCst);
+                let base = self.drain_failed_base.load(Ordering::SeqCst);
+                let stopped = p.writer_stopped.load(Ordering::SeqCst);
+                // A stopped writer will never commit what is still pending:
+                // during a drain that is lost, not "in progress".
+                let lost = if stopped { pending } else { 0 };
+                serde_json::json!({
+                    "enabled": true,
+                    "enqueued": p.enqueued.load(Ordering::SeqCst),
+                    "committed": p.committed.load(Ordering::SeqCst),
+                    "pending": pending,
+                    "failed": failed,
+                    "failed_during_drain": if phase == DRAIN_SERVING { 0 } else { failed.saturating_sub(base).saturating_add(lost) },
+                    "retrying": p.retrying.load(Ordering::SeqCst),
+                    "writer_stopped": stopped,
+                    "settled": pending == 0 && !stopped,
+                })
+            }
+            None => serde_json::json!({"enabled": false, "pending": 0, "settled": true}),
+        };
+        let phase_name = match phase {
+            DRAIN_CLIENTS => "disconnecting_clients",
+            DRAIN_PERSISTENCE => "flushing_persistence",
+            DRAIN_COMPLETE => "complete",
+            _ => "serving",
+        };
+        let waiting_for = match phase {
+            DRAIN_CLIENTS => Some("clients"),
+            DRAIN_PERSISTENCE => Some("persistence"),
+            _ => None,
+        };
+        serde_json::json!({
+            "accepting_connections": !self.is_draining(),
+            "draining": self.is_draining(),
+            "phase": phase_name,
+            "waiting_for": waiting_for,
+            "clients": clients,
+            "persistence": persistence,
+            "complete": phase == DRAIN_COMPLETE,
+        })
     }
 
     /// Record the SQLite database path (persistence on).
@@ -1627,16 +2053,18 @@ impl Server {
         } else {
             return;
         };
-        self.remote_kick(&display, "*", &uid, reason);
-        if !self.links.is_empty() {
-            let msg = crate::s2s::LinkMessage::Skick {
-                channel: display,
-                source: self.info.name.clone(),
-                target: uid,
-                reason: reason.to_owned(),
-            };
-            self.propagate_to_links(&msg.to_line());
-        }
+        self.relay_ordered(|| {
+            self.remote_kick(&display, "*", &uid, reason);
+            if !self.links.is_empty() {
+                let msg = crate::s2s::LinkMessage::Skick {
+                    channel: display,
+                    source: self.info.name.clone(),
+                    target: uid,
+                    reason: reason.to_owned(),
+                };
+                self.propagate_to_links(&msg.to_line());
+            }
+        });
     }
 
     /// Apply a channel mode change on a plugin's behalf, as the server. `o`/`v`
@@ -1791,10 +2219,23 @@ impl Server {
         &self,
         fingerprint: &str,
     ) -> Option<crate::config::LinkConfig> {
+        let now = now_millis();
         self.link_configs
             .read()
             .iter()
-            .find(|l| l.fingerprint == fingerprint)
+            .find(|l| l.accepts(fingerprint, now))
+            .cloned()
+    }
+
+    /// The configured link whose *rotated-out* pin is `fingerprint` (its
+    /// transition has ended), for a precise refusal message.
+    #[must_use]
+    pub fn link_with_expired_pin(&self, fingerprint: &str) -> Option<crate::config::LinkConfig> {
+        let now = now_millis();
+        self.link_configs
+            .read()
+            .iter()
+            .find(|l| l.pin_match(fingerprint, now) == Some(crate::config::PinMatch::Expired))
             .cloned()
     }
 
@@ -1847,6 +2288,13 @@ impl Server {
     #[must_use]
     pub fn local_uid(&self, client_id: u64) -> String {
         format!("{}{}", self.info.sid, client_id)
+    }
+
+    /// The local client a UID of this server's namespace names.
+    #[must_use]
+    pub fn client_by_uid(&self, uid: &str) -> Option<Arc<ClientEntry>> {
+        let id = uid.strip_prefix(&self.info.sid)?.parse::<u64>().ok()?;
+        self.client_by_id(id)
     }
 
     /// Register a newly-established peer link.
@@ -1993,6 +2441,7 @@ impl Server {
             })
             .collect();
         for uid in uids {
+            crate::calls::remote_user_gone(self, &uid, true);
             self.remote_quit(&uid, reason);
         }
         self.services.remove_servers(&split);
@@ -2273,7 +2722,11 @@ impl Server {
         let mut updated = old.clone();
         updated.nick = new_nick.to_owned();
         // Same uid, new nick key: `remote_insert` re-points the uid index.
-        self.remote_insert(new_folded, updated);
+        self.remote_insert(new_folded.clone(), updated);
+        // 1:1 calls with this user match its frames by nick.
+        let key = crate::calls::party_key(self, old.account.as_deref(), new_nick);
+        self.calls
+            .rename_remote_direct(uid, &old_folded, &new_folded, &key);
 
         let line = Line::user(&old.nick, &old.user, &old.host)
             .command("NICK")
@@ -2429,6 +2882,7 @@ impl Server {
         // WHOWAS and MONITOR treat the network as one presence space: a remote
         // user leaving it is exactly as observable as a local one.
         let departed = self.remote_user_by_uid(uid);
+        crate::calls::remote_user_gone(self, uid, reason == "*.net *.split");
         self.purge_remote_memberships(uid, reason);
         self.remote_remove_by_uid(uid);
         if let Some(user) = departed {
@@ -2531,6 +2985,15 @@ impl Server {
             .then(|| owner.clone())
     }
 
+    /// Whether server `sid` is reached over a native ferrix link, which
+    /// carries extensions such as call frames (a TS6 bridge does not).
+    #[must_use]
+    pub fn route_is_native(&self, sid: &str) -> bool {
+        self.route_for(sid)
+            .and_then(|peer| self.links.get(&peer).map(|l| !l.ts6))
+            .unwrap_or(false)
+    }
+
     /// Send bytes towards `sid`, following the route through an intermediate
     /// peer if the server is not directly linked. Returns `false` if unroutable.
     pub fn send_towards(&self, sid: &str, bytes: Bytes) -> bool {
@@ -2551,6 +3014,88 @@ impl Server {
     /// what makes multi-hop (tree) topologies work: state changes applied from
     /// one link are re-announced down every other link. Loop-free on a link
     /// tree (the configured topology); a cyclic mesh is not supported.
+    /// Backpressure for a link's read loop: before applying (and forwarding)
+    /// the next line from `origin_sid`, wait until every other link's send
+    /// queue has room for what that line may fan out into (a line that
+    /// fans out into more, a TS6 `SJOIN`, uses [`Self::forward_reserved`]).
+    /// A peer's burst
+    /// (a netjoin) is forwarded line by line to every other link; without
+    /// this, a large one could fill a slower link's queue and close that
+    /// healthy link. A link that does not drain within
+    /// [`LINK_ROOM_WAIT`] is stalled: the reader goes on, and that link
+    /// closes once its queue is full.
+    pub async fn room_on_other_links(&self, origin_sid: &str) {
+        let others: Vec<LinkHandle> = self
+            .links
+            .iter()
+            .filter(|l| l.sid != origin_sid && l.tx.capacity() < LINK_ROOM_LINES)
+            .map(|l| l.clone())
+            .collect();
+        for link in others {
+            if tokio::time::timeout(LINK_ROOM_WAIT, link.room_for(LINK_ROOM_LINES))
+                .await
+                .is_err()
+            {
+                tracing::warn!(event = "link.backpressure_timeout", peer = %link.name, "a link is not draining its send queue");
+            }
+        }
+    }
+
+    /// Apply one inbound frame that fans out into a block of up to
+    /// `max_lines` lines, and forward that block to every link but
+    /// `origin_sid`. Room for the whole block is held on every link first,
+    /// on all of them at once (see [`hold_on_all`]); only then does `apply` change our state
+    /// and return the lines, which are queued at once. Nothing waits
+    /// between the change and its relay, so a later line about the same
+    /// state (a `KICK` of a member the block adds) cannot overtake the
+    /// block on a link that was slow to make room.
+    pub async fn forward_reserved(
+        &self,
+        origin_sid: &str,
+        max_lines: usize,
+        apply: impl FnOnce() -> Vec<Bytes>,
+    ) {
+        let others: Vec<LinkHandle> = self
+            .links
+            .iter()
+            .filter(|l| l.sid != origin_sid)
+            .map(|l| l.clone())
+            .collect();
+        let held = hold_on_all(&others, max_lines).await;
+        // Slots hold room, not a place in the queue: the change and its
+        // relay go in one ordered step, or a `KICK` another reader applies
+        // and relays meanwhile could still be queued first.
+        self.relay_ordered(|| {
+            let lines = apply();
+            for (link, held) in others.iter().zip(held) {
+                link.fill(held, &lines);
+            }
+            // A link registered while we waited took its burst before
+            // `apply`, so the burst lacks the change: it gets the block
+            // too. One registered from here on bursts after `apply`.
+            for link in self.links.iter() {
+                if link.sid != origin_sid && !others.iter().any(|o| o.sid == link.sid) {
+                    link.fill(None, &lines);
+                }
+            }
+        });
+    }
+
+    /// Apply a change and queue its relay as one step with respect to other
+    /// such steps: a membership change and a later change to the same
+    /// member (an `SJOIN` from one link, a `KICK` from another) then reach
+    /// every link in the order they were applied here. Only for
+    /// synchronous work that does not wait; nothing that holds a
+    /// channel's lock may call it.
+    pub fn relay_ordered<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _order = self.relay_order.try_lock().unwrap_or_else(|| {
+            #[cfg(test)]
+            self.relay_waits.fetch_add(1, Ordering::SeqCst);
+            self.relay_order.lock()
+        });
+        f()
+    }
+
     pub fn forward_to_links(&self, origin_sid: &str, bytes: &Bytes) {
         for link in self.links.iter() {
             if link.sid != origin_sid {
@@ -2565,9 +3110,27 @@ impl Server {
     /// channel's memberships (with prefixes), topic, modes, and
     /// ban/exception/invite lists.
     pub fn burst_to_peer(&self, sid: &str) {
-        use crate::s2s::LinkMessage;
         let Some(link) = self.links.get(sid).map(|l| l.clone()) else {
             return;
+        };
+        for line in self.burst_lines(sid) {
+            link.send(line);
+        }
+    }
+
+    /// Our complete state for new peer `sid`, as the lines of its burst. A
+    /// link's writer sends these before anything queued for the peer: the
+    /// queue is bounded and drops what does not fit, which a burst (every
+    /// user, channel and call ban decision) must never lose.
+    #[must_use]
+    pub fn burst_lines(&self, sid: &str) -> Vec<Bytes> {
+        use crate::s2s::LinkMessage;
+        let Some(handle) = self.links.get(sid).map(|l| l.clone()) else {
+            return Vec::new();
+        };
+        let link = BurstBuf {
+            handle: &handle,
+            lines: std::cell::RefCell::new(Vec::new()),
         };
 
         // 0. Topology: every other server we know, parents before children so
@@ -2841,6 +3404,11 @@ impl Server {
             }
         }
 
+        // 3a. Channel calls (after the memberships they depend on).
+        for line in crate::calls::burst(self, sid) {
+            link.send(line);
+        }
+
         // 4. End of burst: the peer now has our complete state.
         link.send(
             LinkMessage::Ping {
@@ -2848,6 +3416,7 @@ impl Server {
             }
             .to_line(),
         );
+        link.lines.into_inner()
     }
 
     /// Announce a newly-registered local user to all peers.
@@ -3055,6 +3624,35 @@ impl Server {
     pub fn deliver_tagmsg(&self, origin_sid: &str, source: &str, target: &str, tags: &str) {
         let source_nick = source.split('!').next().unwrap_or(source);
         let (account, bot) = self.remote_source_meta(source_nick);
+        // Call signalling only ever goes to a user, and only to connections
+        // that negotiated `ferrix.chat/calls` (never as chat to others).
+        let call_frame = tags
+            .split(';')
+            .any(|t| t.split('=').next() == Some(crate::calls::CALL_TAG));
+        if call_frame {
+            if self.is_channel(target) {
+                return;
+            }
+            if let Some(client) = self.find_client(&self.fold(target)) {
+                // The calls policy picks the device(s): every ringing one,
+                // the one a call is bound to, or none.
+                let only = match crate::calls::inbound_frame(self, source, &client, tags) {
+                    crate::calls::Inbound::Drop => return,
+                    crate::calls::Inbound::All => None,
+                    crate::calls::Inbound::Only(conn) => Some(conn),
+                };
+                let event =
+                    crate::deliver::Event::new(format!(":{source} TAGMSG {}", client.nick()))
+                        .with_client_tags(tags.to_owned())
+                        .with_time(format_server_time(now_millis()))
+                        .with_account(account)
+                        .with_bot(bot);
+                for conn in crate::calls::call_connections(&client, true, only) {
+                    conn.send_direct(event.render_for(conn.own_caps()));
+                }
+                return;
+            }
+        }
         if self.is_channel(target) {
             let folded = self.fold(target);
             let Some(channel) = self.find_channel(&folded) else {
@@ -3830,6 +4428,12 @@ impl Server {
             .or_else(|| self.find_remote_user(folded_nick).map(|u| u.hostmask()))
     }
 
+    /// Look up a local client by its stable id.
+    #[must_use]
+    pub fn client_by_id(&self, id: u64) -> Option<Arc<ClientEntry>> {
+        self.by_id.get(&id).map(|c| c.clone())
+    }
+
     /// Look up a client by (already-folded) nickname.
     #[must_use]
     pub fn find_client(&self, folded_nick: &str) -> Option<Arc<ClientEntry>> {
@@ -3994,6 +4598,9 @@ impl Server {
                 d.remote_members.keys().cloned().collect::<Vec<_>>(),
             )
         };
+        if new_folded == old_folded {
+            self.calls.rename_channel(old_folded, &new_folded, new_name);
+        }
         if new_folded != old_folded {
             for id in local_ids {
                 if let Some(entry) = self.by_id.get(&id).map(|e| e.clone()) {
@@ -4010,6 +4617,8 @@ impl Server {
             }
             // History, registration and read markers follow the new name.
             self.history.rename_target(old_folded, &new_folded);
+            // A running channel call moves with its channel.
+            self.calls.rename_channel(old_folded, &new_folded, new_name);
             if let Some((_, mut record)) = self.registered_channels.remove(old_folded) {
                 record.folded = new_folded.clone();
                 record.name = new_name.to_owned();
@@ -7013,6 +7622,331 @@ mod tests {
         assert!(!server.remote_uid_authorized("2BB", "2BBaaa"));
     }
 
+    #[tokio::test]
+    async fn a_link_whose_queue_overflows_is_closed_not_silently_lossy() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let link = LinkHandle::new("2BB".to_owned(), "irc.b".to_owned(), "d".to_owned(), tx);
+        let shutdown = link.shutdown_signal();
+        link.send(Bytes::from_static(b"A\r\n"));
+        link.send(Bytes::from_static(b"B\r\n"));
+        // Room for these two: the link stays up.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), shutdown.notified())
+                .await
+                .is_err()
+        );
+        // The third does not fit (as during a long burst write): the link
+        // is closed so the peer resynchronises when it relinks.
+        link.send(Bytes::from_static(b"SCALLMOD g1aa 1AA BAN * a:x 1 :r\r\n"));
+        tokio::time::timeout(std::time::Duration::from_secs(1), shutdown.notified())
+            .await
+            .expect("an overflowing link is closed");
+        assert_eq!(rx.recv().await.unwrap(), Bytes::from_static(b"A\r\n"));
+    }
+
+    /// Forward a burst of `lines` from irc.b to a healthy irc.c whose queue
+    /// holds `queue` lines and whose writer drains more slowly than the
+    /// burst arrives; every line must arrive and irc.c must stay linked.
+    async fn forward_burst_to_a_slow_link(queue: usize, lines: usize) {
+        let server = test_server();
+        let (bursting, _from_b) = link_handle("2BB", "irc.b");
+        server.register_link(bursting);
+        let (tx, mut slow_rx) = mpsc::channel(queue);
+        let slow = LinkHandle::new("3CC".to_owned(), "irc.c".to_owned(), "d".to_owned(), tx);
+        let shutdown = slow.shutdown_signal();
+        server.register_link(slow);
+
+        let reader = {
+            let server = server.clone();
+            tokio::spawn(async move {
+                for n in 0..lines {
+                    server.room_on_other_links("2BB").await;
+                    server.forward_to_links("2BB", &Bytes::from(format!("L{n}\r\n")));
+                }
+            })
+        };
+        // irc.c's writer drains slowly: a pause after every 32 lines.
+        for n in 0..lines {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(5), slow_rx.recv())
+                .await
+                .expect("the burst keeps flowing")
+                .expect("the link stays open");
+            assert_eq!(
+                line,
+                Bytes::from(format!("L{n}\r\n")),
+                "in order, none lost"
+            );
+            if n % 32 == 31 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        }
+        reader.await.unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), shutdown.notified())
+                .await
+                .is_err(),
+            "the slow but healthy link was closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_peer_burst_waits_for_a_slow_link_instead_of_closing_it() {
+        forward_burst_to_a_slow_link(LINK_ROOM_LINES * 2, LINK_ROOM_LINES * 8).await;
+    }
+
+    /// Poll `fut` once; whether it is still pending. A wait for room polls
+    /// the queue every [`LINK_ROOM_POLL`]: a later poll comes after that,
+    /// so it looks at the queue again rather than at a pending sleep.
+    async fn poll_once<F: std::future::Future>(fut: std::pin::Pin<&mut F>) -> bool {
+        let mut fut = fut;
+        tokio::time::sleep(LINK_ROOM_POLL * 4).await;
+        std::future::poll_fn(|cx| std::task::Poll::Ready(fut.as_mut().poll(cx).is_pending())).await
+    }
+
+    /// A block for a full queue waits for room for all of it, then arrives
+    /// whole and in order behind the queued lines. It holds no slot while
+    /// it waits, so another producer's line still fits, and the link stays
+    /// up.
+    #[tokio::test]
+    async fn a_reserved_block_waits_for_room_and_arrives_whole() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let link = LinkHandle::new("3CC".to_owned(), "irc.c".to_owned(), "d".to_owned(), tx);
+        let shutdown = link.shutdown_signal();
+        for n in 0..8 {
+            link.send(Bytes::from(format!("F{n}\r\n")));
+        }
+        let block: Vec<Bytes> = (0..6).map(|n| Bytes::from(format!("B{n}\r\n"))).collect();
+        // Polled by hand: once a poll is pending, the block is waiting.
+        let mut sender = Box::pin(link.send_reserved(&block));
+        assert!(poll_once(sender.as_mut()).await, "the block waits for room");
+        // Free five slots, one short of the block. A waiting block holds
+        // none of them: another producer still gets a slot, and the link
+        // is not closed as full while it drains.
+        for _ in 0..5 {
+            rx.recv().await.unwrap();
+        }
+        assert!(poll_once(sender.as_mut()).await, "the block waits for room");
+        assert_eq!(link.tx.capacity(), 5, "the waiting block holds slots");
+        link.send(Bytes::from_static(b"X\r\n"));
+        // Two more free slots make room for the whole block at once.
+        for _ in 0..2 {
+            rx.recv().await.unwrap();
+        }
+        sender.await;
+        let mut got = Vec::new();
+        while let Ok(line) = rx.try_recv() {
+            got.push(line);
+        }
+        let want: Vec<Bytes> = ["F7", "X", "B0", "B1", "B2", "B3", "B4", "B5"]
+            .iter()
+            .map(|l| Bytes::from(format!("{l}\r\n")))
+            .collect();
+        assert_eq!(got, want);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), shutdown.notified())
+                .await
+                .is_err()
+        );
+    }
+
+    /// A block forwarded to two links while one or the other is full holds
+    /// no slot on the link with room: that link's own lines still fill its
+    /// whole queue without closing it. Each link is the full one in turn,
+    /// so the check holds whichever order the links are visited in. Once
+    /// both have room, the block arrives whole on each.
+    #[tokio::test]
+    async fn a_block_waiting_on_one_link_holds_nothing_on_another() {
+        let server = test_server();
+        let (origin, _from_b) = link_handle("2BB", "irc.b");
+        server.register_link(origin);
+        let (c_tx, mut c_rx) = mpsc::channel(8);
+        let c = LinkHandle::new("3CC".to_owned(), "irc.c".to_owned(), "c".to_owned(), c_tx);
+        let (d_tx, mut d_rx) = mpsc::channel(8);
+        let d = LinkHandle::new("4DD".to_owned(), "irc.d".to_owned(), "d".to_owned(), d_tx);
+        let shutdowns = [c.shutdown_signal(), d.shutdown_signal()];
+        // irc.c is full, irc.d has room for 6.
+        for n in 0..8 {
+            c.send(Bytes::from(format!("C{n}\r\n")));
+        }
+        for n in 0..2 {
+            d.send(Bytes::from(format!("D{n}\r\n")));
+        }
+        server.register_link(c.clone());
+        server.register_link(d.clone());
+        let block: Vec<Bytes> = (0..4).map(|n| Bytes::from(format!("B{n}\r\n"))).collect();
+        // Polled by hand: once a poll is pending, the block is waiting.
+        let sent = block.clone();
+        let mut forward = Box::pin(server.forward_reserved("2BB", 4, || sent));
+        assert!(
+            poll_once(forward.as_mut()).await,
+            "the block waits for the full link"
+        );
+        assert_eq!(d.tx.capacity(), 6, "a slot is held on irc.d");
+        // irc.d fills up with its own lines; then irc.c drains.
+        for n in 2..8 {
+            d.send(Bytes::from(format!("D{n}\r\n")));
+        }
+        let mut c_got = Vec::new();
+        for _ in 0..8 {
+            c_got.push(c_rx.recv().await.unwrap());
+        }
+        assert!(
+            poll_once(forward.as_mut()).await,
+            "the block waits for the full link"
+        );
+        assert_eq!(c.tx.capacity(), 8, "a slot is held on irc.c");
+        let mut d_got = Vec::new();
+        for _ in 0..8 {
+            d_got.push(d_rx.recv().await.unwrap());
+        }
+        forward.await;
+        for shutdown in &shutdowns {
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(20), shutdown.notified())
+                    .await
+                    .is_err(),
+                "a link with room was closed"
+            );
+        }
+        while let Ok(line) = c_rx.try_recv() {
+            c_got.push(line);
+        }
+        while let Ok(line) = d_rx.try_recv() {
+            d_got.push(line);
+        }
+        assert_eq!(&c_got[8..], &block[..]);
+        assert_eq!(&d_got[8..], &block[..]);
+    }
+
+    /// A link that registers while a block waits for room took its burst
+    /// before the block's change: it gets the block live instead.
+    #[tokio::test]
+    async fn a_link_that_registers_during_the_wait_gets_the_block() {
+        let server = test_server();
+        let (origin, _from_b) = link_handle("2BB", "irc.b");
+        server.register_link(origin);
+        let (c_tx, mut c_rx) = mpsc::channel(8);
+        let c = LinkHandle::new("3CC".to_owned(), "irc.c".to_owned(), "c".to_owned(), c_tx);
+        for n in 0..8 {
+            c.send(Bytes::from(format!("C{n}\r\n")));
+        }
+        server.register_link(c);
+        let block: Vec<Bytes> = (0..4).map(|n| Bytes::from(format!("B{n}\r\n"))).collect();
+        let sent = block.clone();
+        let mut forward = Box::pin(server.forward_reserved("2BB", 4, || sent));
+        assert!(
+            poll_once(forward.as_mut()).await,
+            "the block waits for the full link"
+        );
+        // irc.d links now: its burst cannot hold the change yet.
+        let (late, mut late_rx) = link_handle("4DD", "irc.d");
+        server.register_link(late);
+        for _ in 0..8 {
+            c_rx.recv().await.unwrap();
+        }
+        forward.await;
+        let mut got = Vec::new();
+        while let Ok(line) = late_rx.try_recv() {
+            got.push(line);
+        }
+        assert_eq!(got, block, "the late link missed the block");
+    }
+
+    /// Slots a multi-link reservation takes and then gives back do not make
+    /// a send meanwhile close the link: it waits for the reservation.
+    #[tokio::test]
+    async fn a_reservation_given_back_does_not_close_the_link() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let link = LinkHandle::new("3CC".to_owned(), "irc.c".to_owned(), "c".to_owned(), tx);
+        let shutdown = link.shutdown_signal();
+        link.tentative.fetch_add(1, Ordering::SeqCst);
+        let held = link.tx.try_reserve_many(2).unwrap();
+        let sender = {
+            let link = link.clone();
+            std::thread::spawn(move || link.send(Bytes::from_static(b"X\r\n")))
+        };
+        // Give the slots back only once the send has found the queue full
+        // while the reservation was tentative.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while link.tentative_waits.load(Ordering::SeqCst) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline && !sender.is_finished(),
+                "the send did not wait for the reservation"
+            );
+            std::thread::yield_now();
+        }
+        // Given back as `hold_on_all` does: the slots, then the give-back
+        // count, then the pending mark.
+        drop(held);
+        link.given_back.fetch_add(1, Ordering::SeqCst);
+        link.tentative.fetch_sub(1, Ordering::SeqCst);
+        sender.join().unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), shutdown.notified())
+                .await
+                .is_err(),
+            "the link was closed"
+        );
+        assert_eq!(rx.try_recv().ok(), Some(Bytes::from_static(b"X\r\n")));
+    }
+
+    /// Two reservations given back one after the other, each in the gap
+    /// between a send's looks at the queue, do not close the link either.
+    #[tokio::test]
+    async fn two_reservations_given_back_in_turn_do_not_close_the_link() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let link = LinkHandle::new("3CC".to_owned(), "irc.c".to_owned(), "c".to_owned(), tx);
+        let shutdown = link.shutdown_signal();
+        let reserve = |link: &LinkHandle| {
+            link.tentative.fetch_add(1, Ordering::SeqCst);
+            let tx = link.tx.clone();
+            vec![
+                tx.clone().try_reserve_owned().unwrap(),
+                tx.try_reserve_owned().unwrap(),
+            ]
+        };
+        let give_back = |link: &LinkHandle, held: &mut Vec<mpsc::OwnedPermit<Bytes>>| {
+            held.clear();
+            link.given_back.fetch_add(1, Ordering::SeqCst);
+            link.tentative.fetch_sub(1, Ordering::SeqCst);
+        };
+        let mut held = reserve(&link);
+        // The script, run by the sending thread at each point: the first
+        // reservation goes before the send looks at `tentative`; the second
+        // takes the room before the send looks again, and goes before the
+        // send looks at `tentative` a second time.
+        let mut step = 0;
+        let script = {
+            let link = link.clone();
+            move |point: &str| {
+                step += 1;
+                match (step, point) {
+                    (1, "full") => give_back(&link, &mut held),
+                    (2, "retry") => held = reserve(&link),
+                    (3, "full") => give_back(&link, &mut held),
+                    _ => {}
+                }
+            }
+        };
+        *link.send_hook.0.lock() = Some(Box::new(script));
+        link.send(Bytes::from_static(b"X\r\n"));
+        *link.send_hook.0.lock() = None;
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), shutdown.notified())
+                .await
+                .is_err(),
+            "the link was closed"
+        );
+        assert_eq!(rx.try_recv().ok(), Some(Bytes::from_static(b"X\r\n")));
+    }
+
+    #[tokio::test]
+    async fn a_netjoin_larger_than_the_link_queue_keeps_a_slow_link_up() {
+        // The production queue, and a burst three times its size.
+        let queue = crate::link::LINK_SENDQ;
+        forward_burst_to_a_slow_link(queue, queue * 3).await;
+    }
+
     fn link_handle(sid: &str, name: &str) -> (LinkHandle, mpsc::Receiver<Bytes>) {
         let (tx, rx) = mpsc::channel(256);
         (
@@ -7687,6 +8621,37 @@ mod tests {
         // Coming back clears the state.
         server.remote_away("2BBbob", None);
         assert!(server.find_remote_user("bob").unwrap().away.is_none());
+    }
+
+    #[test]
+    fn a_remote_nick_change_follows_into_direct_calls() {
+        let server = test_server();
+        assert!(server.route_authorize("2BB", "2BB"));
+        assert!(
+            server
+                .accept_remote_user(remote("2BB", "2BBaaa", "Anna"))
+                .is_none()
+        );
+        let call = crate::calls::Call {
+            caller: "anna".to_owned(),
+            callee: "bob".to_owned(),
+            caller_key: "n:anna".to_owned(),
+            callee_key: Some("n:bob".to_owned()),
+            caller_at: crate::calls::Binding { user: 0, conn: 0 },
+            caller_remote: Some("2BBaaa".to_owned()),
+            callee_user: Some(7),
+            callee_at: None,
+            established: true,
+            started_ms: 1,
+            lost_since: None,
+        };
+        assert!(server.calls.offer("d2bbx", call));
+        assert!(server.remote_nick_change("2BBaaa", "Anna2").is_none());
+        let call = server.calls.call("d2bbx").unwrap();
+        assert_eq!(
+            (call.caller.as_str(), call.caller_key.as_str()),
+            ("anna2", "n:anna2")
+        );
     }
 
     #[test]

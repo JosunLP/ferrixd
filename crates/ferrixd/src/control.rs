@@ -30,6 +30,10 @@ use crate::state::{Server, now_unix};
 /// Largest accepted request line.
 const MAX_REQUEST: usize = 64 * 1024;
 
+/// Longest single `drain-wait`; clients loop for longer waits (the request
+/// round trip itself times out after two minutes).
+pub const MAX_DRAIN_WAIT_SECS: u64 = 60;
+
 /// One-line help per command, also the `help` output.
 pub const COMMANDS: &[(&str, &str)] = &[
     ("status", "server summary"),
@@ -90,7 +94,15 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "drain",
-        "refuse new connections, move clients off, then shut down",
+        "refuse new connections, move clients off, flush persistence, then shut down (`ferrixd ctl drain --wait [--timeout <secs>]` waits for the verdict)",
+    ),
+    (
+        "drain-status",
+        "accepting connections?, clients left, persistence settled?, open step",
+    ),
+    (
+        "drain-wait <secs>",
+        "wait up to <secs> (max 60) for a drain to complete; returns drain-status",
     ),
     ("help", "this list"),
 ];
@@ -223,13 +235,30 @@ pub async fn execute(
         "account" => account(server, args),
         "channel" => channel(server, args),
         "bans" => bans(server, args),
-        "backup" => backup(server, arg(args, 0, "backup <file>")?).await,
+        "backup" => crate::backup::take(server, arg(args, 0, "backup <file>")?).await,
         "drain" => {
             if server.start_drain(options.shutdown_grace) {
-                Ok(json!({"draining": true, "grace_secs": options.shutdown_grace.as_secs(), "clients": server.client_count()}))
+                let mut status = server.drain_status();
+                status["grace_secs"] = json!(options.shutdown_grace.as_secs());
+                Ok(status)
             } else {
                 Err("already draining".to_owned())
             }
+        }
+        "drain-status" => Ok(server.drain_status()),
+        "drain-wait" => {
+            let secs: u64 = arg(args, 0, "drain-wait <secs>")?
+                .parse()
+                .map_err(|_| "usage: drain-wait <secs>".to_owned())?;
+            if !server.is_draining() {
+                return Err("not draining (start one with `drain`)".to_owned());
+            }
+            let done = server
+                .wait_for_drain(Duration::from_secs(secs.min(MAX_DRAIN_WAIT_SECS)))
+                .await;
+            let mut status = server.drain_status();
+            status["timed_out"] = json!(!done);
+            Ok(status)
         }
         other => Err(format!("unknown command {other:?}; try `help`")),
     }
@@ -536,36 +565,6 @@ fn bans(server: &Server, args: &[String]) -> Result<Value, String> {
         }
         _ => Err(format!("usage: {usage}")),
     }
-}
-
-/// A consistent online copy of the database (SQLite backup API), taken on a
-/// blocking thread while the server keeps writing.
-async fn backup(server: &Server, file: &str) -> Result<Value, String> {
-    let source = server
-        .persistence_path()
-        .cloned()
-        .ok_or_else(|| "persistence is not enabled".to_owned())?;
-    let target = PathBuf::from(file);
-    if target.exists() {
-        return Err(format!("{file} already exists; refusing to overwrite"));
-    }
-    let started = std::time::Instant::now();
-    let result = tokio::task::spawn_blocking(move || -> rusqlite::Result<u64> {
-        let src = rusqlite::Connection::open_with_flags(
-            &source,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?;
-        src.backup(
-            rusqlite::MAIN_DB,
-            &target,
-            None::<fn(rusqlite::backup::Progress)>,
-        )?;
-        Ok(std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0))
-    })
-    .await
-    .map_err(|e| format!("backup task failed: {e}"))?;
-    let bytes = result.map_err(|e| format!("backup failed: {e}"))?;
-    Ok(json!({"backup": file, "bytes": bytes, "millis": started.elapsed().as_millis() as u64}))
 }
 
 // ---------------------------------------------------------------------------

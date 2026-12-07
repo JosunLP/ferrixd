@@ -6,19 +6,29 @@
 //! On startup the most recent messages are loaded back into the in-memory ring.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::thread;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, params};
 use tokio::sync::mpsc;
 use tracing::warn;
 
-use crate::history::{MessageKind, PersistItem, PersistOp, StoredMessage};
+use crate::history::{
+    MessageKind, PersistItem, PersistOp, PersistProgress, PersistSink, StoredMessage,
+};
 
 /// Rows kept in the database (older rows are pruned at startup).
 const RETAIN_ROWS: i64 = 100_000;
 /// Maximum inserts coalesced into a single transaction.
 const BATCH: usize = 256;
+/// How long one write waits for a lock held by another connection (a
+/// registration write, an external `sqlite3` shell, a backup) before failing.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Back-off between retries of a failed batch; the batch is given up on (and
+/// counted as failed) only after every step has been tried.
+const RETRY_BACKOFF_MS: &[u64] = &[50, 100, 250, 500, 1000, 2000, 4000, 8000];
 
 /// History loaded from disk at startup.
 #[derive(Debug)]
@@ -61,8 +71,11 @@ pub(crate) fn kind_from_i64(value: i64) -> MessageKind {
 
 /// Open the database, ensure the schema, prune, load the most recent
 /// `load_limit` messages, and spawn the write-behind writer thread.
-pub fn open(path: &str, load_limit: usize) -> Result<(Loaded, mpsc::UnboundedSender<PersistItem>)> {
+pub fn open(path: &str, load_limit: usize) -> Result<(Loaded, PersistSink)> {
     let connection = Connection::open(path).with_context(|| format!("opening database {path}"))?;
+    connection
+        .busy_timeout(BUSY_TIMEOUT)
+        .context("setting the busy timeout")?;
     connection
         .execute_batch(
             "PRAGMA journal_mode=WAL;
@@ -92,13 +105,36 @@ pub fn open(path: &str, load_limit: usize) -> Result<(Loaded, mpsc::UnboundedSen
 
     let loaded = load(&connection, load_limit).context("loading history")?;
 
+    let progress = Arc::new(PersistProgress::default());
+    let last_row: i64 = connection
+        .query_row("SELECT COALESCE(MAX(id), 0) FROM history", [], |row| {
+            row.get(0)
+        })
+        .context("reading the history high-water mark")?;
+    progress
+        .last_row
+        .store(u64::try_from(last_row).unwrap_or(0), Ordering::SeqCst);
+
     let (tx, rx) = mpsc::unbounded_channel();
+    let writer_progress = progress.clone();
     thread::Builder::new()
         .name("ferrixd-persist".to_owned())
-        .spawn(move || writer_loop(connection, rx))
+        .spawn(move || {
+            // Mark the writer as stopped however it ends (a closed queue or a
+            // panic), so a drain or backup cannot mistake its silence for
+            // "nothing left to write".
+            struct Stopped<'a>(&'a PersistProgress);
+            impl Drop for Stopped<'_> {
+                fn drop(&mut self) {
+                    self.0.writer_stopped.store(true, Ordering::SeqCst);
+                }
+            }
+            let _stopped = Stopped(&writer_progress);
+            writer_loop(connection, rx, &writer_progress);
+        })
         .context("spawning persistence thread")?;
 
-    Ok((loaded, tx))
+    Ok((loaded, PersistSink::new(tx, progress)))
 }
 
 /// The full-text index behind `SEARCH` (soju.im/search): an external-content
@@ -175,7 +211,11 @@ fn load(connection: &Connection, load_limit: usize) -> Result<Loaded> {
     })
 }
 
-fn writer_loop(connection: Connection, mut rx: mpsc::UnboundedReceiver<PersistItem>) {
+fn writer_loop(
+    connection: Connection,
+    mut rx: mpsc::UnboundedReceiver<PersistItem>,
+    progress: &PersistProgress,
+) {
     while let Some(first) = rx.blocking_recv() {
         let mut batch = vec![first];
         while batch.len() < BATCH {
@@ -184,8 +224,21 @@ fn writer_loop(connection: Connection, mut rx: mpsc::UnboundedReceiver<PersistIt
                 Err(_) => break,
             }
         }
-        if let Err(err) = write_batch(&connection, &batch) {
-            warn!(%err, "history persistence write failed");
+        let ops = batch
+            .iter()
+            .filter(|op| !matches!(op, PersistOp::Flush(_)))
+            .count() as u64;
+        match write_with_retry(&connection, &batch, progress) {
+            Ok(last_row) => {
+                if let Some(row) = last_row {
+                    progress.last_row.fetch_max(row, Ordering::SeqCst);
+                }
+                progress.committed.fetch_add(ops, Ordering::SeqCst);
+            }
+            Err(err) => {
+                warn!(%err, ops, "history persistence write failed; giving up on this batch");
+                progress.failed.fetch_add(ops, Ordering::SeqCst);
+            }
         }
         // Release any shutdown barrier in this batch only once the rows that
         // preceded it are committed.
@@ -197,7 +250,57 @@ fn writer_loop(connection: Connection, mut rx: mpsc::UnboundedReceiver<PersistIt
     }
 }
 
-fn write_batch(connection: &Connection, batch: &[PersistItem]) -> rusqlite::Result<()> {
+/// Commit a batch, retrying with back-off while the database is locked or
+/// briefly unavailable. Returns the row id of the last message inserted.
+fn write_with_retry(
+    connection: &Connection,
+    batch: &[PersistItem],
+    progress: &PersistProgress,
+) -> rusqlite::Result<Option<u64>> {
+    let mut attempt = 0;
+    loop {
+        match write_batch(connection, batch) {
+            Ok(row) => {
+                progress.retrying.store(false, Ordering::SeqCst);
+                return Ok(row);
+            }
+            Err(err) => {
+                let delay = RETRY_BACKOFF_MS
+                    .get(attempt)
+                    .copied()
+                    .filter(|_| is_transient(&err));
+                let Some(delay) = delay else {
+                    progress.retrying.store(false, Ordering::SeqCst);
+                    return Err(err);
+                };
+                progress.retrying.store(true, Ordering::SeqCst);
+                warn!(%err, attempt, retry_in_ms = delay, "history persistence write failed; retrying");
+                thread::sleep(Duration::from_millis(delay));
+                attempt += 1;
+            }
+        }
+    }
+}
+
+/// Errors worth waiting out (another connection holds the lock, or the
+/// disk is briefly full or failing); anything else — a corrupt file, a
+/// schema problem — fails the same way on every attempt.
+fn is_transient(err: &rusqlite::Error) -> bool {
+    use rusqlite::ErrorCode;
+    matches!(
+        err.sqlite_error_code(),
+        Some(
+            ErrorCode::DatabaseBusy
+                | ErrorCode::DatabaseLocked
+                | ErrorCode::SystemIoFailure
+                | ErrorCode::DiskFull
+                | ErrorCode::CannotOpen
+        )
+    )
+}
+
+fn write_batch(connection: &Connection, batch: &[PersistItem]) -> rusqlite::Result<Option<u64>> {
+    let mut last_row = None;
     let tx = connection.unchecked_transaction()?;
     {
         let mut insert = tx.prepare_cached(
@@ -217,6 +320,7 @@ fn write_batch(connection: &Connection, batch: &[PersistItem]) -> rusqlite::Resu
                         message.target,
                         message.text,
                     ])?;
+                    last_row = u64::try_from(tx.last_insert_rowid()).ok();
                 }
                 PersistOp::Delete { folded, msgid } => {
                     tx.prepare_cached("DELETE FROM history WHERE folded = ?1 AND msgid = ?2")?
@@ -238,5 +342,6 @@ fn write_batch(connection: &Connection, batch: &[PersistItem]) -> rusqlite::Resu
             }
         }
     }
-    tx.commit()
+    tx.commit()?;
+    Ok(last_row)
 }

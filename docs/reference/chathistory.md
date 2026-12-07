@@ -93,6 +93,55 @@ live counterpart.
   to an account named like a former guest does not reveal that guest's
   conversations.
 
+## Visibility
+
+`CHATHISTORY` and [`SEARCH`](/guide/history#searching-history) reach the
+same stored messages by different routes. One rule decides what a
+connection may see through either, evaluated **at query time**:
+
+- a **channel message** is visible exactly while the connection is a
+  member of that channel;
+- a **direct message** is visible exactly to the two parties of the
+  conversation, by their *current* [DM identity](#storage-semantics) (the
+  logged-in account, else the guest's nick).
+
+| Message | Querying connection | Visible? |
+| --- | --- | --- |
+| public channel | member | ✅ |
+| public channel | not a member | ❌ (`CHATHISTORY`: `FAIL … INVALID_TARGET`; `SEARCH in=`: `FAIL … INVALID_PARAMS`; plain `SEARCH`: absent) |
+| protected channel (`+s`, `+p`, `+k`, `+i`) | member | ✅ — modes govern *joining*, membership governs history |
+| protected channel | not a member | ❌, and neither interface reveals that the channel or its messages exist |
+| any channel, sent **before** the connection joined | member now | ✅ — channel history belongs to the channel (a member sees the backlog) |
+| any channel, sent **after** the connection left | not a member now | ❌ |
+| any channel, sent **before** the connection left | not a member now | ❌ — leaving ends access to the whole history until the next join |
+| direct message | sender or recipient (current identity) | ✅ |
+| direct message | anyone else | ❌ |
+| direct message | second device of a party's account ([multiclient](/guide/accounts)) | ✅ — the device *is* that user, with its channels |
+| direct message of account A | connection that switched from A to B (SASL re-authentication) | ❌ — only B's conversations; channel access still follows the connection's membership |
+| guest (no account) direct message | whoever holds that nick later | ✅ — a guest conversation is only as private as the nick; log in to keep conversations |
+
+Hidden messages appear neither as results nor in any count: `SEARCH`
+returns no totals, and `CHATHISTORY TARGETS` lists only channels you are in
+and your own conversations. The rule holds after a restart, from the
+persisted history and search index alike.
+
+**Deliberate differences** between the two interfaces:
+
+| | `CHATHISTORY` | `SEARCH` |
+| --- | --- | --- |
+| Source | the in-memory ring (`history_len` per target, reloaded from disk at start) | the whole persisted table (up to 100,000 rows) |
+| Membership events (`JOIN`, `PART`, …) | replayed to `draft/event-playback` clients | never returned |
+| Kept `TAGMSG`s (reactions, `+draft/persist`) | replayed | never returned (no text) |
+| End-to-end encrypted bodies | replayed as ciphertext | never returned (ciphertext is not searchable) |
+| Freshness | immediately | once the write-behind writer commits (milliseconds) |
+
+The rule is pinned by the table-driven integration test
+`search_and_chathistory_share_one_visibility_rule`
+(`crates/ferrixd/tests/integration.rs`), which checks the same planted
+messages through both interfaces as members, uninvolved accounts, after
+`PART`, after an account switch, from a second device and after a
+restart.
+
 ## SQLite schema
 
 With `[persistence]` enabled, history rows are written behind (batches of

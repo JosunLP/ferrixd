@@ -6,6 +6,7 @@
 
 import { batch, signal, type Signal } from '@bquery/bquery/reactive';
 
+import { CALL_FAIL_CODES } from './calls/codes';
 import type { Batch, IrcClient } from './irc/client';
 import { type Message, formatTime, parseTime } from './irc/message';
 
@@ -313,6 +314,8 @@ export class Chat {
         break;
       }
       case 'TAGMSG': {
+        // Call signalling is the call manager's, never a conversation.
+        if ('+ferrix.chat/call' in msg.tags) break;
         const buffer = this.targetBuffer(msg);
         const nick = msg.source?.name ?? '';
         const typing = msg.tags['+typing'];
@@ -492,6 +495,8 @@ export class Chat {
         this.info(`${msg.source?.name} invited you to ${p[1]}`);
         break;
       case 'FAIL':
+        // Call failures are reported by the call UI.
+        if (p[0] === 'CALL' || (p[0] === 'TAGMSG' && CALL_FAIL_CODES.has(p[1] ?? ''))) break;
         this.toast(p.at(-1) ?? 'Error', 'error');
         this.info(`${p[0]} ${p[1]}: ${p.at(-1)}`, 'error');
         break;

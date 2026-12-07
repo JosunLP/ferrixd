@@ -16,6 +16,9 @@
 //! so a density run doesn't turn into an O(N^2) broadcast storm.
 //!
 //! Example: loadtest 127.0.0.1:6667 100000 4 30 100
+//!
+//! `loadtest traffic …` instead measures active message load and end-to-end
+//! delivery latency; see `traffic.rs` and the README.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,6 +30,8 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpSocket;
 use tokio::sync::Semaphore;
 
+mod traffic;
+
 struct Stats {
     connected: AtomicU64,
     registered: AtomicU64,
@@ -37,6 +42,9 @@ struct Stats {
 #[tokio::main(flavor = "multi_thread")]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("traffic") {
+        std::process::exit(traffic::run(&args[2..]).await);
+    }
     let addr: SocketAddr = args
         .get(1)
         .map(String::as_str)
@@ -160,16 +168,13 @@ async fn client(
             break;
         }
         if line.contains(" 433 ") || line.contains(" 432 ") {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "nick rejected",
-            ));
+            return Err(std::io::Error::other("nick rejected"));
         }
     }
 
     // Optionally join a bucketed channel and wait for end-of-names (366).
-    if chan_bucket > 0 {
-        wr.write_all(format!("JOIN #load{}\r\n", id / chan_bucket).as_bytes())
+    if let Some(bucket) = id.checked_div(chan_bucket) {
+        wr.write_all(format!("JOIN #load{bucket}\r\n").as_bytes())
             .await?;
         loop {
             line.clear();

@@ -9,6 +9,7 @@ import { effect } from '@bquery/bquery/reactive';
 import './styles.css';
 import { loadConfig } from './config';
 import { i18n, t } from './i18n';
+import { CallManager } from './calls/manager';
 import { IrcClient } from './irc/client';
 import { Chat } from './state';
 import { appView, applyTheme, theme } from './ui/app';
@@ -66,6 +67,7 @@ async function main(): Promise<void> {
   const start = (login: LoginResult) => {
     const client = new IrcClient();
     const chat = new Chat(client);
+    const calls = new CallManager(client);
     let welcomed = false;
     let pendingRegister = login.register ? { ...login.register } : null;
     if (login.remember) {
@@ -75,6 +77,7 @@ async function main(): Promise<void> {
     }
 
     const logout = () => {
+      calls.hangup();
       client.disconnect();
       saveLogin({ url: login.url, nick: login.nick });
       location.reload();
@@ -84,6 +87,7 @@ async function main(): Promise<void> {
       show((scope) =>
         appView(scope, {
           chat,
+          calls,
           network,
           canUpload: () => Boolean(config.filehost && client.credentials),
           uploadTarget: () => {

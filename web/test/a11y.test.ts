@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { appView } from '../src/ui/app';
 import { Scope } from '../src/ui/dom';
 import { loginView } from '../src/ui/login';
-import { fakeChat } from './helpers';
+import { fakeCalls } from './helpers';
 
 function audit(el: HTMLElement) {
   document.body.replaceChildren(el);
@@ -21,11 +21,27 @@ describe('accessibility', () => {
   });
 
   it('the chat shell has no audit errors', () => {
-    const { chat, feed } = fakeChat();
+    const { chat, feed, calls } = fakeCalls();
     feed(':me!u@h JOIN #rust', ':srv 353 me = #rust :@op me', ':srv 366 me #rust :End', '@msgid=x :op!u@h PRIVMSG #rust :hi https://example.org/a.png');
     chat.select('#rust');
     const scope = new Scope();
-    const el = appView(scope, { chat, network: 'Test', canUpload: () => true, uploadTarget: () => null, logout: () => undefined });
+    const el = appView(scope, { chat, calls, network: 'Test', canUpload: () => true, uploadTarget: () => null, logout: () => undefined });
+    expect(audit(el)).toEqual([]);
+    scope.dispose();
+  });
+
+  it('the call panel and an incoming call have no audit errors', async () => {
+    const { chat, feed, calls } = fakeCalls();
+    feed(':me!u@h JOIN #rust', ':srv 353 me = #rust :@op me bob', ':srv 366 me #rust :End', ':srv CALL STARTED #rust g1 video op');
+    chat.select('#rust');
+    const scope = new Scope();
+    const el = appView(scope, { chat, calls, network: 'Test', canUpload: () => true, uploadTarget: () => null, logout: () => undefined });
+    feed('@+ferrix.chat/call=offer;+ferrix.chat/call-id=c9;+ferrix.chat/call-data=eyJ0eXBlIjoib2ZmZXIiLCJzZHAiOiJ2PTAifQ;+ferrix.chat/call-seq=1/1 :carol!u@h TAGMSG me');
+    await calls.joinGroup('g1', false);
+    feed(':srv CALL JOINED g1 #rust :{"channel":"#rust","media":"video","mode":"mesh","self":{"nick":"me","sid":"me~1","audio":true,"video":false,"muted":false,"conn":"ok"},"participants":[{"nick":"bob","sid":"bob~2","audio":true,"video":true,"muted":false,"conn":"ok"}],"ice":{"iceServers":[]}}');
+    expect(el.querySelector('.call-panel')?.hasAttribute('hidden')).toBe(false);
+    expect(el.querySelectorAll('.tile').length).toBe(2);
+    expect(el.querySelector('.ringing')).not.toBeNull();
     expect(audit(el)).toEqual([]);
     scope.dispose();
   });

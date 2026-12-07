@@ -6,6 +6,215 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.5.0] — 2026-12-07
+
+Calls are complete, and operations become verifiable. Channel calls,
+multi-device 1:1 calls, calls across linked servers, screen sharing and
+end-to-end encrypted media arrive together with a call UI in the web
+client; backups state their recovery point and can be restore-tested in
+isolation, a drain reports its progress, and S2S certificates rotate
+through an overlap of two pins. Every new feature is **off by default**.
+
+### Upgrading from 1.4
+
+- Run `ferrixd check` with your configuration before switching binaries:
+  `[[links]]` pins are now validated at load (64 lowercase hex digits, no
+  certificate pinned by two links), and one invalid block fails the whole
+  load or `REHASH`. Such a pin could never match before, so the link was
+  already broken; it now fails loudly.
+- `ferrix.chat/calls` is advertised as `version=2`. Call frames are now
+  delivered only to connections that negotiated the capability, and call
+  `TAGMSG`s to channels are dropped — channel calls use `CALL`. Update
+  third-party call clients accordingly; the bundled web client already is.
+- Channel calls are opt-in: set `group_calls = true` in `[calls]`. A
+  `turn_secret_env` that is set must not be empty, and `relay_only` is
+  rejected together with `require_account = false` (guests get no TURN
+  credentials, so their media would not be relayed).
+- Channel calls between servers need both sides on 1.5 (older peers ignore
+  the new `SCALL*` frames, so their users simply do not see those calls).
+- Configuration, database, CLI and Plugin ABI stay compatible; no
+  migration step is needed.
+
+### Added
+
+- **Backups with a stated recovery point** (#60). `ferrixd ctl backup`
+  first waits until every message accepted before it started is committed
+  (writes that had already failed are lost and counted in
+  `failed_before_backup`), then copies; the copy carries a manifest
+  (`guaranteed_through`, `high_water`, counts, and whether uploads are `not_included` or an
+  `external_reference`). The durability promise — *accepted*, *committed*,
+  *failed* — is documented in the history guide.
+- **`ferrixd verify-backup <file>`** (#60): an isolated restore test. The
+  backup is restored into an empty scratch directory and booted without
+  listeners, links or plugins; integrity, accounts, channel founders and
+  the guaranteed msgid are checked. The backup file is never written.
+- **Drain progress** (#64). A drain now waits for the persistence backlog
+  after the clients are gone. `ferrixd ctl drain-status` reports whether
+  connections are accepted, how many clients remain and whether persistence
+  has settled, with the open step. `ferrixd ctl drain --wait [--timeout]`
+  exits `0` when it is safe to stop the process, `3` on a timeout (naming
+  the open step) and `4` if writes were lost. New label-free metrics:
+  `ferrixd_draining`, `ferrixd_persist_{enqueued,committed,failed}_total`,
+  `ferrixd_persist_pending`.
+- **S2S certificate rotation with overlapping pins** (#63):
+  `[[links]] next_fingerprint` and `rotation_ends`. Both pins are accepted
+  until the end, only the successor afterwards. Planned rotation and
+  emergency revocation are documented separately.
+- **`loadtest traffic`** (#62): active message load with p50/p95/p99
+  end-to-end latency, separate accounting of expected, received and missing
+  deliveries, and per-group latency for slow receivers. Profiles:
+  `small-channels`, `large-channel`, `slow-receivers`, `reconnect-replay` and
+  `ci`. A new CI job runs the `ci` profile.
+- **One visibility rule for `SEARCH` and `CHATHISTORY`** (#61), with a
+  decision table in the CHATHISTORY reference and a table-driven
+  integration test that also covers restarts, second devices and account
+  switches.
+- **Channel calls and a complete call experience** (`ferrix.chat/calls`,
+  now `version=2`; #58). Channels get audio/video calls with the new
+  `CALL START|JOIN|LEAVE|STATE|LIST|WHO|INVITE` subcommands: one call per
+  channel, visible to and joinable by members only. Media goes through a
+  [LiveKit](https://livekit.io)-compatible SFU (`[calls.sfu]`; the server
+  mints join tokens and enforces moderation through the room-service API)
+  or, for small calls, a peer-to-peer mesh (`group_media`,
+  `mesh_max_participants`). Moderators (`moderate_level`) can
+  `MUTE`/`UNMUTE`, `KICK`, `BAN`/`UNBAN` participants and `END` a call;
+  `start_level` limits who may start one; `+m` channels let only voiced
+  users speak. Ban decisions replicate across linked servers and converge
+  (the latest per identity wins); a call's merged ban list holds 1.5 MiB,
+  room for 256 servers' full lists. Past that the oldest decisions drop
+  out and nothing as old comes back (a burst passes that floor on as
+  `SCALLMOD … FLOOR`), so every server keeps the same newest decisions
+  whatever order they arrive in, across splits too. Each server's
+  moderators can add 6 KiB of identities per call, however many bans
+  other servers replicated; a ban decided while the merged list is full
+  of newer decisions is recorded just after what it pushes out, so it
+  holds. Links accept every identity a server can ban locally, nicks
+  with `\` included.
+- **1:1 calls across several devices.** An offer rings every
+  calls-capable connection of the callee; the first to answer takes the
+  call and the others stop ringing (`answered-elsewhere`). The call is bound
+  to the two answering devices, and survives a short disconnect
+  (`reconnect_grace_secs`) on the same user's next connection. The server
+  ends calls that ring too long (`ring_timeout_secs`, `unanswered`).
+- **Who may call you:** `CALL PRIVACY all|accounts|channels|none`; a
+  `SILENCE`d user cannot ring you. Refusals look like an offline callee
+  (`CALL_UNAVAILABLE`).
+- New `[calls]` settings: `relay_only` (TURN only for 1:1 and mesh calls,
+  hides IP addresses; needs `require_account`), `invites_per_minute`,
+  `ring_timeout_secs`, `reconnect_grace_secs`, `group_calls` (channel calls,
+  off by default), `max_participants` (2–1000), `max_concurrent_calls`,
+  `max_bitrate_kbps`, `group_media`, `mesh_max_participants`, `start_level`,
+  `moderate_level`, `[calls.sfu]`. `CALL INFO` tells clients what the server
+  supports.
+- New call frame kinds `media` (camera/microphone state) and `part`
+  (payload chunks, since SDP exceeds the client-tag limit), and new `FAIL`
+  codes `CALL_UNAVAILABLE`, `CALL_ENDED`, `NO_SUCH_CALL`, `CALL_LIMIT`.
+- **Calls across linked servers.** Channel calls are replicated over S2S
+  (new `SCALL`, `SCALLP`, `SCALLEND`, `SCALLMOD`, `SCALLINV` frames): members
+  on every server of a network see, join, invite and moderate the same call;
+  each server stays authoritative for its own participants, conflicts
+  resolve the same way everywhere, and a netsplit removes the participants
+  behind it (`split`). 1:1 calls to users on another server are tracked and
+  device-bound there too.
+- **End-to-end encrypted call media** (`[calls] e2ee = off|optional|required`).
+  Participants exchange ECDH P-256 public keys through the signalling
+  (`key` in 1:1 offers/answers, `key=` on `CALL START`/`JOIN`, a new `key`
+  frame kind for SFU media keys) and encrypt every media frame with
+  AES-GCM in the browser; the server, the SFU and TURN relays only see
+  ciphertext. SFU media keys change when someone leaves. A safety code over
+  all public keys lets participants rule out a man in the middle.
+  `CALL START … e2ee` starts an encrypted channel call; joining one without
+  a key fails with `E2EE_REQUIRED`.
+- **Screen sharing** in 1:1, mesh and SFU calls (`[calls] screen_share`,
+  `CALL STATE … screen=on|off`, `screen=<stream id>` in `media` frames).
+- **Web client:** voice and video calls — 1:1 and in channels, with a
+  device preview, mute/camera controls (Alt+M/Alt+V), device and speaker
+  selection, speaking indicators, connection quality, invitations,
+  moderation, ringing on every device with notifications, automatic rejoin
+  after a reconnect and a privacy setting. The LiveKit client is loaded only
+  when an SFU call starts. Calls can be end-to-end encrypted — when the
+  server's `[calls] e2ee` policy permits it, encryption is chosen for the
+  call (or required by the server) and every participant's browser can do
+  it (a lock with the safety code in the call
+  header; a switch when starting a channel call), and a screen can be
+  shared and is shown whole above the participants.
+
+### Changed
+
+- The history writer no longer drops a batch on the first SQLite error. It
+  waits on locks (5 s busy timeout) and retries with back-off for about a
+  minute before it gives up and counts the batch as failed. Errors retrying
+  cannot fix (a corrupt file) fail the batch at once.
+- `[[links]]` pins are now validated when the config is loaded. Each pin
+  must be 64 lowercase hex digits, and no two links may pin the same
+  certificate. One invalid block fails the whole `REHASH`.
+- Call frames are only delivered to connections that negotiated
+  `ferrix.chat/calls`, and call `TAGMSG`s to channels are dropped.
+
+### Fixed
+
+- `serde_json` is updated to 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650:
+  a stack overflow on deeply nested untrusted JSON, and `RawValue`
+  deserialization from a map skipping validation).
+- Link lines longer than a classic 512-byte IRC line (a `STAGMSG` with a
+  long client tag, a large call state) were silently dropped by the
+  receiving server; links now parse lines up to their 16 KiB line limit.
+  TS6 links keep a 4 KiB budget, so a message relayed from one (which gains
+  a source, msgid and time) still fits the next native link, and a line
+  over the limit is dropped (and logged) on send instead of breaking the
+  receiving link.
+- A link's burst no longer competes for the bounded send queue: on a large
+  network the end of a burst (later users, channels, call ban decisions,
+  the end-of-burst marker) could be dropped silently. The burst is now
+  written whole before anything queued for the new peer, and a link whose
+  send queue still overflows is closed (as documented) instead of silently
+  losing lines; the peer resynchronises when it relinks. A dropped link's
+  writer gets 5 seconds to flush (a parting `SQUIT`), then is stopped, so a
+  peer that stopped reading cannot keep the connection open. A peer's
+  burst is forwarded to the other links with backpressure, so a large
+  netjoin can no longer overflow (and close) a slower but healthy link;
+  a TS6 `SJOIN` holds room for every member it forwards on every other
+  link before its members join, and joins and relays them in one step
+  that a `KICK` relayed from another link waits for, so no `KICK` can
+  overtake the `SJOIN` that adds its member. Waiting for room holds no queue slots, so the link's
+  other lines still fit meanwhile.
+- Channel-call state from a linked server is checked before use: a call's
+  display name or starter containing line breaks or spaces is refused, and
+  so is a call whose display name names a different channel than the one
+  it is in (membership is checked against that name).
+- A guest (no account) who changes nick during a call keeps its seat in a
+  channel call and its side of a 1:1 call: its call identity is re-keyed to
+  the new nick at once, so switching calls or reconnecting under the new
+  nick still finds it. A user on another server who changes nick during a
+  1:1 call keeps the call too.
+- Turning the camera off while an SFU call is still connecting, then hanging
+  up, no longer brings the ended call's media state back.
+- The traffic load test asks for at most the server's `CHATHISTORY` limit
+  (100) and counts only lines of the history batch as replayed.
+- The irctest controller starts the server again when it exits before it
+  listens itself, up to three times. Only the TLS port the controller picks
+  is picked afresh, so a test no longer fails because another process took
+  that port; a port irctest picked is retried as it is, and the test still
+  fails if it stays taken. On Linux, another process's listener on the port
+  does not pass for the server.
+- A server that links while a TS6 `SJOIN` waits for room on a slower link
+  gets that `SJOIN` too: its burst was taken before the members joined.
+- Room a TS6 `SJOIN` takes on several links and gives back (because one
+  of them filled up meanwhile) no longer makes another line sent at that
+  moment find the queue full and close a healthy link, even when several
+  such give-backs follow one another.
+- A federated call `KICK`, `MUTE` or `UNMUTE` acts only on the participant
+  its target user names, and a `BAN` on the one holding the banned
+  identity, the same network-wide; a record whose user and identity named
+  different participants could act on either (by roster order, or on both
+  when they sat on different servers). A kick or (un)mute, local or
+  federated, follows its target user through a nick change made while it
+  was being applied, and no longer lands on someone who took that user's
+  old nick.
+- A local call ban on a full ban list that had to outlive the newest
+  decision it evicts compared times only: at the newest time peers accept,
+  an identity that sorts after the evicted one (same time) was refused.
+
 ## [1.4.1] — 2026-12-03
 
 Bug-fix release. No configuration, protocol, CLI, S2S or plugin-ABI
@@ -481,7 +690,8 @@ daemon is the product, the crates are its implementation.
 - Bounded SendQ, token-bucket rate limits, per-IP connection throttling, ping
   timeouts, K/D/G-lines, and HMAC host cloaking.
 
-[Unreleased]: https://github.com/josunlp/ferrixd/compare/v1.4.1...HEAD
+[Unreleased]: https://github.com/josunlp/ferrixd/compare/v1.5.0...HEAD
+[1.5.0]: https://github.com/josunlp/ferrixd/releases/tag/v1.5.0
 [1.4.1]: https://github.com/josunlp/ferrixd/releases/tag/v1.4.1
 [1.4.0]: https://github.com/josunlp/ferrixd/releases/tag/v1.4.0
 [1.3.1]: https://github.com/josunlp/ferrixd/releases/tag/v1.3.1

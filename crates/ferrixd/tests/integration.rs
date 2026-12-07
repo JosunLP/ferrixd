@@ -3458,6 +3458,7 @@ fn calls_context(max_duration_secs: u64) -> ConnContext {
     ctx.server.accounts.set_password("bob", "pw").unwrap();
     ctx.server.calls.set_config(ferrixd::config::CallsConfig {
         enabled: true,
+        group_calls: true,
         stun_urls: vec!["stun:stun.test:3478".to_owned()],
         offers_per_minute: 2,
         max_duration_secs,
@@ -3473,7 +3474,8 @@ fn calls_context(max_duration_secs: u64) -> ConnContext {
 }
 
 async fn tagged_login(c: &mut Conn, account: &str) {
-    c.send("CAP REQ :message-tags standard-replies").await;
+    c.send("CAP REQ :message-tags standard-replies ferrix.chat/calls")
+        .await;
     c.expect("ACK").await;
     sasl_register(c, account, "pw", account).await;
 }
@@ -3486,7 +3488,7 @@ async fn call_signalling_is_policed() {
     let mut b = Conn::spawn(ctx.clone(), 9994);
     tagged_login(&mut b, "bob").await;
     let mut anon = Conn::spawn(ctx.clone(), 9995);
-    anon.register_caps("anon", "message-tags standard-replies")
+    anon.register_caps("anon", "message-tags standard-replies ferrix.chat/calls")
         .await;
 
     // The cap is advertised.
@@ -3538,6 +3540,577 @@ async fn call_signalling_is_policed() {
     // Ordinary TAGMSGs are untouched.
     anon.send("@+typing=active TAGMSG bob").await;
     b.expect("+typing=active").await;
+}
+
+fn group_calls_context() -> ConnContext {
+    let ctx = calls_context(3600);
+    for account in ["carol", "dave"] {
+        ctx.server.accounts.set_password(account, "pw").unwrap();
+    }
+    let mut config = ctx.server.calls.config();
+    config.group_media = ferrixd::config::GroupMedia::Mesh;
+    config.start_level = ferrixd::config::ChannelLevel::Voice;
+    config.offers_per_minute = 50;
+    ctx.server.calls.set_config(config);
+    ctx
+}
+
+/// The word after `marker` in `text`.
+fn word_after(text: &str, marker: &str) -> String {
+    let at = text
+        .find(marker)
+        .unwrap_or_else(|| panic!("{marker:?} not in {text}"))
+        + marker.len();
+    text[at..].split_whitespace().next().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn direct_calls_ring_every_device_and_bind_to_one() {
+    let ctx = calls_context(3600);
+    ctx.server
+        .set_multiclient_policy(ferrixd::config::MulticlientConfig {
+            enabled: true,
+            ..Default::default()
+        });
+    let mut config = ctx.server.calls.config();
+    config.offers_per_minute = 50;
+    ctx.server.calls.set_config(config);
+
+    let mut alice = Conn::spawn(ctx.clone(), 9890);
+    tagged_login(&mut alice, "alice").await;
+    let mut phone = Conn::spawn(ctx.clone(), 9891);
+    tagged_login(&mut phone, "bob").await;
+    let mut laptop = Conn::spawn(ctx.clone(), 9892);
+    tagged_login(&mut laptop, "bob").await;
+    // A third device of bob's without call support.
+    let mut old = Conn::spawn(ctx.clone(), 9893);
+    old.send("CAP REQ :message-tags").await;
+    old.expect("ACK").await;
+    sasl_register(&mut old, "bob", "pw", "bob").await;
+
+    // Every capable device rings; the one without the capability never
+    // sees the raw signalling.
+    alice
+        .send(
+            "@+ferrix.chat/call=offer;+ferrix.chat/call-id=d1;+ferrix.chat/call-data=eA TAGMSG bob",
+        )
+        .await;
+    phone.expect("call-id=d1").await;
+    laptop.expect("call-id=d1").await;
+    let seen = old.sync().await;
+    assert!(!seen.contains("ferrix.chat/call"), "{seen}");
+
+    // Answering on the phone stops the laptop ringing and binds the call.
+    phone
+        .send("@+ferrix.chat/call=answer;+ferrix.chat/call-id=d1 TAGMSG alice")
+        .await;
+    alice.expect("+ferrix.chat/call=answer").await;
+    let elsewhere = laptop.expect("call-reason=answered-elsewhere").await;
+    assert!(elsewhere.contains(":irc.test TAGMSG bob"), "{elsewhere}");
+    laptop
+        .send("@+ferrix.chat/call=answer;+ferrix.chat/call-id=d1 TAGMSG alice")
+        .await;
+    laptop.expect("FAIL TAGMSG CALL_NOT_ALLOWED").await;
+    laptop
+        .send("@+ferrix.chat/call=candidate;+ferrix.chat/call-id=d1 TAGMSG alice")
+        .await;
+    laptop.expect("another device").await;
+
+    // Media changes and renegotiation (audio → video) reach the bound device.
+    alice
+        .send("@+ferrix.chat/call=offer;+ferrix.chat/call-id=d1;+ferrix.chat/call-media=video TAGMSG bob")
+        .await;
+    phone.expect("call-media=video").await;
+    let quiet = laptop.sync().await;
+    assert!(!quiet.contains("call-media=video"), "{quiet}");
+
+    // Hanging up ends it; late frames are told so.
+    alice
+        .send("@+ferrix.chat/call=hangup;+ferrix.chat/call-id=d1 TAGMSG bob")
+        .await;
+    phone.expect("+ferrix.chat/call=hangup").await;
+    phone
+        .send("@+ferrix.chat/call=candidate;+ferrix.chat/call-id=d1 TAGMSG alice")
+        .await;
+    phone.expect("FAIL TAGMSG CALL_ENDED").await;
+    assert_eq!(ctx.server.calls.active_count(), 0);
+
+    // Nobody answers: the call stops ringing everywhere. (Only this part
+    // runs with a short ring timeout, so slow machines cannot trip the rest.)
+    let mut config = ctx.server.calls.config();
+    config.ring_timeout_secs = 1;
+    ctx.server.calls.set_config(config);
+    alice
+        .send("@+ferrix.chat/call=offer;+ferrix.chat/call-id=d2 TAGMSG bob")
+        .await;
+    phone.expect("call-id=d2").await;
+    alice.expect("call-reason=unanswered").await;
+    phone.expect("call-reason=unanswered").await;
+    laptop.expect("call-reason=unanswered").await;
+    let mut config = ctx.server.calls.config();
+    config.ring_timeout_secs = 3600;
+    ctx.server.calls.set_config(config);
+
+    // Rejecting on one device stops the others.
+    alice
+        .send("@+ferrix.chat/call=offer;+ferrix.chat/call-id=d3 TAGMSG bob")
+        .await;
+    laptop.expect("call-id=d3").await;
+    laptop
+        .send("@+ferrix.chat/call=reject;+ferrix.chat/call-id=d3 TAGMSG alice")
+        .await;
+    alice.expect("+ferrix.chat/call=reject").await;
+    phone.expect("call-reason=rejected-elsewhere").await;
+
+    // Nobody else may signal on a call.
+    alice
+        .send("@+ferrix.chat/call=offer;+ferrix.chat/call-id=d4 TAGMSG bob")
+        .await;
+    phone.expect("call-id=d4").await;
+    let mut carol = Conn::spawn(ctx.clone(), 9894);
+    ctx.server.accounts.set_password("carol", "pw").unwrap();
+    tagged_login(&mut carol, "carol").await;
+    carol
+        .send("@+ferrix.chat/call=answer;+ferrix.chat/call-id=d4 TAGMSG alice")
+        .await;
+    carol.expect("FAIL TAGMSG CALL_NOT_ALLOWED").await;
+    alice
+        .send("@+ferrix.chat/call=hangup;+ferrix.chat/call-id=d4 TAGMSG bob")
+        .await;
+    phone.expect("call=hangup;+ferrix.chat/call-id=d4").await;
+
+    // Incoming-call privacy: bob takes calls from nobody, then only from
+    // people he shares a channel with. Refusals look like "unreachable".
+    phone.send("CALL PRIVACY none").await;
+    phone.expect("CALL PRIVACY none").await;
+    alice
+        .send("@+ferrix.chat/call=offer;+ferrix.chat/call-id=d5 TAGMSG bob")
+        .await;
+    alice.expect("FAIL TAGMSG CALL_UNAVAILABLE").await;
+    phone.send("CALL PRIVACY channels").await;
+    phone.expect("CALL PRIVACY channels").await;
+    alice
+        .send("@+ferrix.chat/call=offer;+ferrix.chat/call-id=d6 TAGMSG bob")
+        .await;
+    alice.expect("FAIL TAGMSG CALL_UNAVAILABLE").await;
+    phone.send("JOIN #shared").await;
+    phone.expect("366").await;
+    alice.send("JOIN #shared").await;
+    alice.expect("366").await;
+    alice
+        .send("@+ferrix.chat/call=offer;+ferrix.chat/call-id=d7 TAGMSG bob")
+        .await;
+    phone.expect("call-id=d7").await;
+
+    // A SILENCEd (blocked) caller cannot ring either.
+    phone.send("SILENCE +carol!*@*").await;
+    phone.sync().await;
+    phone.send("CALL PRIVACY all").await;
+    phone.expect("CALL PRIVACY all").await;
+    carol
+        .send("@+ferrix.chat/call=offer;+ferrix.chat/call-id=d8 TAGMSG bob")
+        .await;
+    carol.expect("FAIL TAGMSG CALL_UNAVAILABLE").await;
+
+    // Users without call support are unreachable, too.
+    alice
+        .send("@+ferrix.chat/call=offer;+ferrix.chat/call-id=d9 TAGMSG nosuchnick")
+        .await;
+    alice.expect("FAIL TAGMSG CALL_UNAVAILABLE").await;
+}
+
+#[tokio::test]
+async fn channel_calls_are_for_members_and_moderated() {
+    let ctx = group_calls_context();
+    let mut alice = Conn::spawn(ctx.clone(), 9895);
+    tagged_login(&mut alice, "alice").await;
+    let mut bob = Conn::spawn(ctx.clone(), 9896);
+    tagged_login(&mut bob, "bob").await;
+    let mut carol = Conn::spawn(ctx.clone(), 9897);
+    tagged_login(&mut carol, "carol").await;
+    let mut dave = Conn::spawn(ctx.clone(), 9898);
+    tagged_login(&mut dave, "dave").await;
+    alice.send("JOIN #room").await;
+    alice.expect("366").await;
+    for c in [&mut bob, &mut carol] {
+        c.send("JOIN #room").await;
+        c.expect("366").await;
+    }
+
+    alice.send("CALL INFO").await;
+    let info = alice.expect("CALL INFO").await;
+    assert!(
+        info.contains(r#""group":true"#) && info.contains(r#""groupMode":"mesh""#),
+        "{info}"
+    );
+
+    // Starting needs voice here; outsiders learn nothing.
+    bob.send("CALL START #room").await;
+    bob.expect("FAIL CALL NOT_PERMITTED").await;
+    dave.send("CALL LIST #room").await;
+    dave.expect("FAIL CALL NOT_ON_CHANNEL").await;
+    dave.send("CALL START #secret").await;
+    dave.expect("FAIL CALL NOT_ON_CHANNEL").await;
+
+    alice.send("CALL START #room video").await;
+    let started = bob.expect("CALL STARTED #room").await;
+    let id = word_after(&started, "STARTED #room ");
+    assert!(started.contains(&format!("{id} video alice")), "{started}");
+    let joined = alice.expect("CALL JOINED").await;
+    assert!(
+        joined.contains(r#""mode":"mesh""#) && joined.contains("iceServers"),
+        "{joined}"
+    );
+    let quiet = dave.sync().await;
+    assert!(!quiet.contains("CALL"), "{quiet}");
+
+    // A second call in the same channel is refused.
+    alice.send("CALL START #room").await;
+    alice.expect("FAIL CALL ALREADY_ACTIVE").await;
+
+    bob.send("CALL LIST #room").await;
+    let listed = bob.expect("CALL ENDLIST #room").await;
+    assert!(
+        listed.contains(&format!("CALL ACTIVE #room {id} video 1 alice")),
+        "{listed}"
+    );
+
+    // Members join (bob audio-only, carol with video); three in the call.
+    bob.send(&format!("CALL JOIN {id} audio")).await;
+    bob.expect("CALL JOINED").await;
+    let event = alice.expect("PARTICIPANT").await;
+    assert!(
+        event.contains(&format!(
+            "CALL PARTICIPANT {id} bob JOIN audio=on,video=off,muted=no"
+        )),
+        "{event}"
+    );
+    carol.send("CALL JOIN #room").await;
+    let joined = carol.expect("CALL JOINED").await;
+    assert!(
+        joined.contains(r#""nick":"alice""#) && joined.contains(r#""nick":"bob""#),
+        "{joined}"
+    );
+    alice.send(&format!("CALL WHO {id}")).await;
+    let who = alice.expect("CALL ENDWHO").await;
+    assert_eq!(who.matches(" STATE ").count(), 3, "{who}");
+
+    // Outsiders can neither join nor see participants nor signal into it.
+    dave.send(&format!("CALL JOIN {id}")).await;
+    dave.expect("FAIL CALL NOT_ON_CHANNEL").await;
+    dave.send(&format!("CALL WHO {id}")).await;
+    dave.expect("FAIL CALL NOT_ON_CHANNEL").await;
+    dave.send(&format!(
+        "@+ferrix.chat/call=offer;+ferrix.chat/call-id={id} TAGMSG alice"
+    ))
+    .await;
+    dave.expect("FAIL TAGMSG CALL_NOT_ALLOWED").await;
+
+    // Mesh signalling between participants.
+    bob.send(&format!(
+        "@+ferrix.chat/call=offer;+ferrix.chat/call-id={id};+ferrix.chat/call-data=eA TAGMSG carol"
+    ))
+    .await;
+    carol.expect(&format!("call-id={id}")).await;
+
+    // State changes are announced.
+    bob.send(&format!("CALL STATE {id} video=on,conn=poor"))
+        .await;
+    carol
+        .expect("bob UPDATE audio=on,video=on,muted=no,conn=poor")
+        .await;
+
+    // Moderation: only operators; muting never switches a microphone on.
+    bob.send(&format!("CALL MUTE {id} carol")).await;
+    bob.expect("FAIL CALL NOT_PERMITTED").await;
+    alice.send(&format!("CALL MUTE {id} carol")).await;
+    carol.expect(&format!("CALL MUTED {id} alice")).await;
+    bob.expect("carol UPDATE audio=off,video=on,muted=yes")
+        .await;
+    carol.send(&format!("CALL STATE {id} audio=on")).await;
+    carol.expect("FAIL CALL MUTED").await;
+    alice.send(&format!("CALL UNMUTE {id} carol")).await;
+    let unmuted = bob.expect("carol UPDATE").await;
+    assert!(unmuted.contains("audio=off,video=on,muted=no"), "{unmuted}");
+
+    // Invitations ring a member who is not in the call yet.
+    alice.send("CALL INVITE #room dave").await;
+    alice.expect("FAIL CALL USER_NOT_ON_CHANNEL").await;
+
+    // A ban removes and keeps out.
+    alice.send(&format!("CALL BAN {id} carol :enough")).await;
+    carol
+        .expect(&format!("CALL KICKED {id} alice :enough"))
+        .await;
+    carol.expect(&format!("CALL LEFT {id} banned")).await;
+    bob.expect("carol LEAVE reason=banned").await;
+    carol.send(&format!("CALL JOIN {id}")).await;
+    carol.expect("FAIL CALL BANNED_FROM_CALL").await;
+    alice.send(&format!("CALL INVITE {id} carol")).await;
+    alice.expect(&format!("CALL INVITED {id} carol")).await;
+    let invite = carol.expect("CALL INVITE").await;
+    assert!(
+        invite.contains(":alice!") && invite.contains(&format!("CALL INVITE {id} #room video")),
+        "{invite}"
+    );
+    alice.send(&format!("CALL UNBAN {id} carol")).await;
+    alice.expect("CALL UNBANNED").await;
+    carol.send(&format!("CALL JOIN {id}")).await;
+    carol.expect("CALL JOINED").await;
+
+    // A guest renamed mid-call still holds its seat: it can change its
+    // state and leave (its identity is the one it joined with).
+    let mut config = ctx.server.calls.config();
+    config.require_account = false;
+    ctx.server.calls.set_config(config);
+    let mut erin = Conn::spawn(ctx.clone(), 9894);
+    erin.register_caps("erin", "message-tags standard-replies ferrix.chat/calls")
+        .await;
+    erin.send("JOIN #room").await;
+    erin.expect("366").await;
+    erin.send(&format!("CALL JOIN {id} audio")).await;
+    erin.expect("CALL JOINED").await;
+    alice.expect("erin JOIN").await;
+    erin.send("NICK erin2").await;
+    erin.expect("NICK :erin2").await;
+    erin.send(&format!("CALL STATE {id} audio=off")).await;
+    let update = alice.expect(" UPDATE audio=off").await;
+    assert!(update.contains("erin"), "{update}");
+    erin.send(&format!("CALL LEAVE {id}")).await;
+    erin.expect(&format!("CALL LEFT {id} left")).await;
+    alice.expect("LEAVE reason=left").await;
+    let mut config = ctx.server.calls.config();
+    config.require_account = true;
+    ctx.server.calls.set_config(config);
+
+    // Leaving the channel leaves the call.
+    bob.send("PART #room").await;
+    alice.expect("bob LEAVE reason=parted").await;
+    carol.send(&format!("CALL LEAVE {id}")).await;
+    carol.expect(&format!("CALL LEFT {id} left")).await;
+
+    // The last one out ends it.
+    alice.send("CALL LEAVE #room").await;
+    let ended = carol.expect("CALL ENDED").await;
+    assert!(
+        ended.contains(&format!("CALL ENDED #room {id} empty")),
+        "{ended}"
+    );
+    assert_eq!(ctx.server.calls.active_count(), 0);
+
+    // An operator can end a call for everyone.
+    alice.send("CALL START #room audio").await;
+    let started = carol.expect("CALL STARTED #room").await;
+    let id = word_after(&started, "STARTED #room ");
+    carol.send(&format!("CALL JOIN {id}")).await;
+    carol.expect("CALL JOINED").await;
+    carol.send(&format!("CALL END {id}")).await;
+    carol.expect("FAIL CALL NOT_PERMITTED").await;
+    alice.send(&format!("CALL END {id}")).await;
+    carol.expect(&format!("CALL ENDED #room {id} ended")).await;
+}
+
+#[tokio::test]
+async fn channel_call_survives_a_short_disconnect() {
+    let ctx = group_calls_context();
+    let mut alice = Conn::spawn(ctx.clone(), 9899);
+    tagged_login(&mut alice, "alice").await;
+    alice.send("JOIN #room").await;
+    alice.expect("366").await;
+    alice.send("CALL START #room").await;
+    alice.expect("CALL JOINED").await;
+    let id = ctx.server.calls.group_ids().pop().unwrap();
+
+    let mut bob = Conn::spawn(ctx.clone(), 9900);
+    tagged_login(&mut bob, "bob").await;
+    bob.send("JOIN #room").await;
+    bob.expect("366").await;
+    bob.send(&format!("CALL JOIN {id}")).await;
+    bob.expect("CALL JOINED").await;
+    alice.expect("bob JOIN").await;
+
+    // Bob's connection drops: his place is kept (marked lost) …
+    drop(bob);
+    alice
+        .expect("bob UPDATE audio=on,video=off,muted=no,conn=lost")
+        .await;
+    // … and taken back when he returns.
+    let mut bob = Conn::spawn(ctx.clone(), 9901);
+    tagged_login(&mut bob, "bob").await;
+    bob.send("JOIN #room").await;
+    bob.expect("366").await;
+    bob.send(&format!("CALL JOIN {id}")).await;
+    bob.expect("CALL JOINED").await;
+    // The seat of the lost connection goes (its `sid` with it).
+    alice.expect("bob LEAVE reason=moved,sid=bob~").await;
+    alice
+        .expect("bob JOIN audio=on,video=off,muted=no,conn=ok")
+        .await;
+    assert_eq!(ctx.server.calls.group(&id).unwrap().participants.len(), 2);
+
+    // Gone for longer than the grace period: removed.
+    let mut config = ctx.server.calls.config();
+    config.reconnect_grace_secs = 1;
+    ctx.server.calls.set_config(config);
+    drop(bob);
+    alice.expect("conn=lost").await;
+    alice.expect("bob LEAVE reason=lost").await;
+}
+
+#[tokio::test]
+async fn a_renamed_guest_keeps_its_call_identity() {
+    let ctx = group_calls_context();
+    let mut config = ctx.server.calls.config();
+    config.require_account = false;
+    ctx.server.calls.set_config(config);
+    let mut alice = Conn::spawn(ctx.clone(), 9902);
+    tagged_login(&mut alice, "alice").await;
+    alice.send("JOIN #room").await;
+    alice.expect("366").await;
+    alice.send("CALL START #room").await;
+    alice.expect("CALL JOINED").await;
+    let mut bob = Conn::spawn(ctx.clone(), 9903);
+    tagged_login(&mut bob, "bob").await;
+    bob.send("JOIN #other").await;
+    bob.expect("366").await;
+    bob.send("CALL START #other").await;
+    let joined = bob.expect("CALL JOINED").await;
+    let other = word_after(&joined, "JOINED ");
+    let room = ctx.server.calls.channel_call("#room").unwrap().id;
+
+    let guest_caps = "message-tags standard-replies ferrix.chat/calls";
+    let mut erin = Conn::spawn(ctx.clone(), 9904);
+    erin.register_caps("erin", guest_caps).await;
+    for chan in ["#room", "#other"] {
+        erin.send(&format!("JOIN {chan}")).await;
+        erin.expect("366").await;
+    }
+    erin.send(&format!("CALL JOIN {room}")).await;
+    erin.expect("CALL JOINED").await;
+    alice.expect("erin JOIN").await;
+
+    // Renamed mid-call: the seat follows the new nick at once.
+    erin.send("NICK erin2").await;
+    erin.expect("NICK :erin2").await;
+    alice.expect("erin2 UPDATE").await;
+
+    // Reconnecting under the new nick takes back the seat that was made
+    // before the rename.
+    drop(erin);
+    alice
+        .expect("erin2 UPDATE audio=on,video=off,muted=no,conn=lost")
+        .await;
+    let mut erin = Conn::spawn(ctx.clone(), 9905);
+    erin.register_caps("erin2", guest_caps).await;
+    for chan in ["#room", "#other"] {
+        erin.send(&format!("JOIN {chan}")).await;
+        erin.expect("366").await;
+    }
+    erin.send(&format!("CALL JOIN {room}")).await;
+    erin.expect("CALL JOINED").await;
+    alice.expect("erin2 LEAVE reason=moved").await;
+    assert_eq!(ctx.server.calls.group(&room).unwrap().participants.len(), 2);
+
+    // Renamed again, then switching to another call leaves the first one:
+    // no seat is stranded.
+    erin.send("NICK erin3").await;
+    erin.expect("NICK :erin3").await;
+    alice.expect("erin3 UPDATE").await;
+    erin.send(&format!("CALL JOIN {other}")).await;
+    erin.expect("CALL JOINED").await;
+    alice.expect("erin3 LEAVE reason=left").await;
+    assert_eq!(ctx.server.calls.group(&room).unwrap().participants.len(), 1);
+    bob.expect("erin3 JOIN").await;
+    assert_eq!(
+        ctx.server.calls.group(&other).unwrap().participants.len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn sfu_calls_get_tokens_and_moderation_reaches_the_sfu() {
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    let ctx = group_calls_context();
+    let mut config = ctx.server.calls.config();
+    config.group_media = ferrixd::config::GroupMedia::Sfu;
+    config.sfu = Some(ferrixd::config::SfuConfig {
+        url: "wss://sfu.test".into(),
+        api_url: Some(api),
+        api_key: "devkey".into(),
+        // PATH is always set; its value doubles as a test secret.
+        api_secret_env: "PATH".into(),
+        token_ttl_secs: 60,
+    });
+    ctx.server.calls.set_config(config);
+
+    let mut alice = Conn::spawn(ctx.clone(), 9902);
+    tagged_login(&mut alice, "alice").await;
+    alice.send("JOIN #room").await;
+    alice.expect("366").await;
+    let mut bob = Conn::spawn(ctx.clone(), 9903);
+    tagged_login(&mut bob, "bob").await;
+    bob.send("JOIN #room").await;
+    bob.expect("366").await;
+
+    alice.send("CALL START #room video").await;
+    let joined = alice.expect("CALL JOINED").await;
+    assert!(
+        joined.contains(r#""mode":"sfu""#)
+            && joined.contains(r#""url":"wss://sfu.test""#)
+            && joined.contains(r#""token":"ey"#),
+        "{joined}"
+    );
+    let id = ctx.server.calls.group_ids().pop().unwrap();
+    bob.send(&format!("CALL JOIN {id}")).await;
+    bob.expect("CALL JOINED").await;
+
+    // Muting revokes the microphone at the SFU.
+    alice.send(&format!("CALL MUTE {id} bob")).await;
+    let (mut sock, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    // Read the whole request: the headers, then `Content-Length` bytes.
+    let mut request = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let text = String::from_utf8_lossy(&request).to_string();
+        if let Some(end) = text.find("\r\n\r\n") {
+            let length = text[..end]
+                .lines()
+                .find_map(|l| {
+                    let (name, value) = l.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap();
+            if request.len() >= end + 4 + length {
+                break;
+            }
+        }
+        let n = tokio::time::timeout(Duration::from_secs(3), sock.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0);
+        request.extend_from_slice(&buf[..n]);
+    }
+    let request = String::from_utf8_lossy(&request).to_string();
+    assert!(
+        request.starts_with("POST /twirp/livekit.RoomService/UpdateParticipant "),
+        "{request}"
+    );
+    assert!(request.contains("Authorization: Bearer ey"), "{request}");
+    assert!(
+        request.contains(r#""canPublishSources":["CAMERA","SCREEN_SHARE"]"#),
+        "{request}"
+    );
+    sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -4126,6 +4699,7 @@ async fn inbound_links_follow_rehashed_link_config() {
         fingerprint: hub.fingerprint.clone(),
         password: "s3cret".to_owned(),
         protocol: ferrixd::config::LinkProtocol::Ferrix,
+        ..Default::default()
     };
     let dial =
         || ferrixd::link::connect_now(to_hub.clone(), leaf.server.clone(), leaf_client.clone());
@@ -4169,4 +4743,1046 @@ async fn inbound_links_follow_rehashed_link_config() {
         .expect("refused dial should end promptly");
     assert!(refused.is_err(), "a peer removed by REHASH must be refused");
     assert!(hub.server.direct_link("leaf.test").is_none());
+}
+
+/// Two linked servers with calls on: `hub` (1HB, accepting) and `leaf`
+/// (2LF, dialling), plus a client context for each.
+async fn linked_call_servers(tag: &str) -> (LinkNode, LinkNode, ConnContext, ConnContext) {
+    use tokio::net::TcpListener;
+    let hub = LinkNode::new("hub.test", "1HB", tag);
+    let leaf = LinkNode::new("leaf.test", "2LF", tag);
+    hub.write_config_and_rehash(&format!(
+        "[[links]]\nname = \"leaf.test\"\nfingerprint = \"{}\"\npassword = \"s3cret\"\n",
+        leaf.fingerprint
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hub_addr = listener.local_addr().unwrap();
+    let hub_tls = ferrixd::tls::SharedServerTls::new(
+        ferrixd::tls::build_server_config(&hub.tls_config()).unwrap(),
+    );
+    tokio::spawn(ferrixd::link::run_link_listener(
+        listener,
+        hub_tls,
+        hub.server.clone(),
+    ));
+    let leaf_client = ferrixd::tls::build_link_client_config(&leaf.tls_config()).unwrap();
+    let to_hub = ferrixd::config::LinkConfig {
+        name: "hub.test".to_owned(),
+        connect: Some(hub_addr),
+        fingerprint: hub.fingerprint.clone(),
+        password: "s3cret".to_owned(),
+        protocol: ferrixd::config::LinkProtocol::Ferrix,
+        ..Default::default()
+    };
+    tokio::spawn(ferrixd::link::connect_now(
+        to_hub,
+        leaf.server.clone(),
+        leaf_client,
+    ));
+    wait_for("the servers to link", || {
+        hub.server.direct_link("leaf.test").is_some()
+            && leaf.server.direct_link("hub.test").is_some()
+    })
+    .await;
+    let mut ctxs = Vec::new();
+    for node in [&hub, &leaf] {
+        node.server.calls.set_config(ferrixd::config::CallsConfig {
+            enabled: true,
+            group_calls: true,
+            group_media: ferrixd::config::GroupMedia::Mesh,
+            offers_per_minute: 50,
+            ..Default::default()
+        });
+        for account in ["alice", "bob", "carol"] {
+            node.server.accounts.set_password(account, "pw").unwrap();
+        }
+        ctxs.push(ConnContext {
+            server: node.server.clone(),
+            ..test_context()
+        });
+    }
+    let leaf_ctx = ctxs.pop().unwrap();
+    let hub_ctx = ctxs.pop().unwrap();
+    (hub, leaf, hub_ctx, leaf_ctx)
+}
+
+#[tokio::test]
+async fn channel_calls_span_linked_servers() {
+    let (hub, leaf, hub_ctx, leaf_ctx) = linked_call_servers("calls").await;
+    let mut alice = Conn::spawn(hub_ctx.clone(), 9950);
+    tagged_login(&mut alice, "alice").await;
+    let mut bob = Conn::spawn(leaf_ctx.clone(), 9951);
+    tagged_login(&mut bob, "bob").await;
+    let mut carol = Conn::spawn(leaf_ctx.clone(), 9952);
+    tagged_login(&mut carol, "carol").await;
+    alice.send("JOIN #room").await;
+    alice.expect("366").await;
+    for c in [&mut bob, &mut carol] {
+        c.send("JOIN #room").await;
+        c.expect("366").await;
+    }
+    alice.expect("carol!").await;
+
+    // Started on the hub, visible to members on the leaf.
+    alice
+        .send("CALL START #room audio e2ee key=AliceKey1")
+        .await;
+    let joined = alice.expect("CALL JOINED").await;
+    assert!(joined.contains(r#""e2ee":true"#), "{joined}");
+    let id = hub.server.calls.group_ids().pop().unwrap();
+    bob.expect(&format!("CALL STARTED #room {id} audio alice"))
+        .await;
+    wait_for("the leaf to mirror alice", || {
+        leaf.server
+            .calls
+            .group(&id)
+            .is_some_and(|c| c.participants.len() == 1)
+    })
+    .await;
+
+    // An encrypted call needs a key to take part.
+    carol.send(&format!("CALL JOIN {id} audio")).await;
+    carol.expect("FAIL CALL E2EE_REQUIRED").await;
+
+    // Joining on the leaf: bob sees alice (with her key), alice sees bob.
+    bob.send(&format!("CALL JOIN {id} audio key=BobKey2")).await;
+    let joined = bob.expect("CALL JOINED").await;
+    assert!(
+        joined.contains(r#""nick":"alice""#) && joined.contains(r#""key":"AliceKey1""#),
+        "{joined}"
+    );
+    let line = alice.expect(&format!("PARTICIPANT {id} bob JOIN")).await;
+    assert!(line.contains("key=BobKey2"), "{line}");
+
+    // Mesh signalling and media keys cross the link to the bound device …
+    bob.send(&format!(
+        "@+ferrix.chat/call=offer;+ferrix.chat/call-id={id};+ferrix.chat/call-data=eA TAGMSG alice"
+    ))
+    .await;
+    alice.expect("+ferrix.chat/call=offer").await;
+    alice
+        .send(&format!(
+            "@+ferrix.chat/call=key;+ferrix.chat/call-id={id};+ferrix.chat/call-data=a2V5 TAGMSG bob"
+        ))
+        .await;
+    bob.expect("+ferrix.chat/call=key").await;
+    // … but not from someone outside the call.
+    carol
+        .send(&format!(
+            "@+ferrix.chat/call=offer;+ferrix.chat/call-id={id} TAGMSG alice"
+        ))
+        .await;
+    carol.expect("FAIL TAGMSG CALL_NOT_ALLOWED").await;
+
+    // Screen sharing state travels too.
+    bob.send(&format!("CALL STATE {id} screen=on")).await;
+    let line = alice.expect(&format!("PARTICIPANT {id} bob UPDATE")).await;
+    assert!(line.contains("screen=on"), "{line}");
+
+    // Inviting a member of the other server rings it there.
+    alice.send(&format!("CALL INVITE {id} carol")).await;
+    alice.expect(&format!("CALL INVITED {id} carol")).await;
+    carol.expect(&format!("CALL INVITE {id} #room audio")).await;
+
+    // Moderation reaches participants on the other server.
+    alice.send(&format!("CALL MUTE {id} bob")).await;
+    bob.expect(&format!("CALL MUTED {id} alice")).await;
+    let line = alice.expect(&format!("PARTICIPANT {id} bob UPDATE")).await;
+    assert!(line.contains("muted=yes"), "{line}");
+    alice.send(&format!("CALL BAN {id} bob :bye")).await;
+    bob.expect(&format!("CALL KICKED {id} alice :bye")).await;
+    alice
+        .expect(&format!("PARTICIPANT {id} bob LEAVE reason=banned"))
+        .await;
+    bob.send(&format!("CALL JOIN {id} audio key=BobKey2")).await;
+    bob.expect("FAIL CALL BANNED_FROM_CALL").await;
+
+    // A netsplit takes the other server's participants out of the call.
+    carol
+        .send(&format!("CALL JOIN {id} audio key=CarolKey3"))
+        .await;
+    carol.expect("CALL JOINED").await;
+    alice.expect(&format!("PARTICIPANT {id} carol JOIN")).await;
+    assert!(leaf.server.squit_link("hub.test", "test").is_some());
+    alice
+        .expect(&format!("PARTICIPANT {id} carol LEAVE reason=split"))
+        .await;
+    assert_eq!(hub.server.calls.group(&id).unwrap().participants.len(), 1);
+}
+
+#[tokio::test]
+async fn direct_calls_to_another_server_bind_to_one_device() {
+    let (hub, leaf, hub_ctx, leaf_ctx) = linked_call_servers("direct").await;
+    leaf.server
+        .set_multiclient_policy(ferrixd::config::MulticlientConfig {
+            enabled: true,
+            ..Default::default()
+        });
+    let mut alice = Conn::spawn(hub_ctx.clone(), 9960);
+    tagged_login(&mut alice, "alice").await;
+    let mut phone = Conn::spawn(leaf_ctx.clone(), 9961);
+    tagged_login(&mut phone, "bob").await;
+    let mut laptop = Conn::spawn(leaf_ctx.clone(), 9962);
+    tagged_login(&mut laptop, "bob").await;
+    wait_for("bob to be known on the hub", || {
+        hub.server.find_remote_user("bob").is_some()
+    })
+    .await;
+
+    // Both of bob's devices ring; the phone answers, the laptop stops. An
+    // offer chunk is far longer than a classic IRC line: the link must
+    // carry it whole.
+    let sdp = "x".repeat(3000);
+    alice
+        .send(&format!(
+            "@+ferrix.chat/call=offer;+ferrix.chat/call-id=x1;+ferrix.chat/call-data={sdp} TAGMSG bob"
+        ))
+        .await;
+    let rung = phone.expect("call-id=x1").await;
+    assert!(rung.contains(&sdp), "offer cut short: {} bytes", rung.len());
+    laptop.expect("call-id=x1").await;
+    assert!(leaf.server.calls.call("x1").is_some());
+    phone
+        .send("@+ferrix.chat/call=answer;+ferrix.chat/call-id=x1 TAGMSG alice")
+        .await;
+    alice.expect("+ferrix.chat/call=answer").await;
+    laptop.expect("call-reason=answered-elsewhere").await;
+    laptop
+        .send("@+ferrix.chat/call=candidate;+ferrix.chat/call-id=x1 TAGMSG alice")
+        .await;
+    laptop.expect("FAIL TAGMSG CALL_NOT_ALLOWED").await;
+
+    // Alice's renegotiation reaches only the phone.
+    alice
+        .send("@+ferrix.chat/call=offer;+ferrix.chat/call-id=x1;+ferrix.chat/call-media=video TAGMSG bob")
+        .await;
+    phone.expect("call-media=video").await;
+    let quiet = laptop.sync().await;
+    assert!(!quiet.contains("call-media=video"), "{quiet}");
+
+    // Hanging up ends it on both servers.
+    phone
+        .send("@+ferrix.chat/call=hangup;+ferrix.chat/call-id=x1 TAGMSG alice")
+        .await;
+    alice.expect("+ferrix.chat/call=hangup").await;
+    wait_for("both servers to forget the call", || {
+        hub.server.calls.call("x1").is_none() && leaf.server.calls.call("x1").is_none()
+    })
+    .await;
+
+    // A callee who takes no calls is reported unavailable across the link.
+    phone.send("CALL PRIVACY none").await;
+    phone.expect("CALL PRIVACY none").await;
+    alice
+        .send("@+ferrix.chat/call=offer;+ferrix.chat/call-id=x2 TAGMSG bob")
+        .await;
+    alice.expect("call-reason=unavailable").await;
+}
+
+// ---------------------------------------------------------------------------
+// Durability: backups with a recovery point (#60), drain progress (#64)
+// ---------------------------------------------------------------------------
+
+/// A fresh, empty directory for one test's databases.
+fn empty_dir(tag: &str) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("ferrixd-it-{tag}-{}-{nanos:x}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+    dir
+}
+
+/// A test server with SQLite persistence at `db`, opened exactly as
+/// `ferrixd run` opens it.
+fn persistent_context(db: &std::path::Path) -> ConnContext {
+    let ctx = test_context();
+    ferrixd::backup::attach_persistence(
+        &ctx.server,
+        &ferrixd::config::PersistenceConfig {
+            path: db.to_path_buf(),
+            load_limit: 10_000,
+            search: true,
+            search_max_results: 100,
+        },
+    )
+    .unwrap();
+    ctx
+}
+
+/// The `msgid` tag of the first line in `text` containing `needle`.
+fn msgid_of(text: &str, needle: &str) -> String {
+    let line = text
+        .lines()
+        .find(|l| l.contains(needle))
+        .unwrap_or_else(|| panic!("no line with {needle:?} in:\n{text}"));
+    line.split([';', ' ', '@'])
+        .find_map(|part| part.strip_prefix("msgid="))
+        .unwrap_or_else(|| panic!("no msgid on {line}"))
+        .to_owned()
+}
+
+/// Log in with SASL PLAIN and register.
+async fn sasl_register_caps(conn: &mut Conn, nick: &str, password: &str, caps: &str) {
+    conn.send(&format!("CAP REQ :sasl {caps}")).await;
+    conn.expect("ACK").await;
+    conn.send("AUTHENTICATE PLAIN").await;
+    conn.expect("AUTHENTICATE +").await;
+    conn.send(&format!("AUTHENTICATE {}", plain_payload(nick, password)))
+        .await;
+    let ok = conn.expect("903").await;
+    assert!(ok.contains("900"), "login failed: {ok}");
+    conn.send(&format!("NICK {nick}")).await;
+    conn.send(&format!("USER {nick} 0 * :{nick}")).await;
+    conn.send("CAP END").await;
+    conn.expect("001").await;
+}
+
+#[tokio::test]
+async fn online_backup_restores_accounts_founders_and_guaranteed_messages() {
+    let live_dir = empty_dir("backup-live");
+    let ctx = persistent_context(&live_dir.join("ferrixd.db"));
+
+    // An account, a registered channel and messages.
+    let mut alice = Conn::spawn(ctx.clone(), 11001);
+    alice.register_caps("alice", "message-tags").await;
+    alice.send("REGISTER * * s3cret").await;
+    alice.expect("REGISTER SUCCESS").await;
+    alice.send("JOIN #proj").await;
+    alice.expect("366").await;
+    alice.send("REGISTER #proj").await;
+    alice.expect("Channel registered to alice").await;
+    let mut bob = Conn::spawn(ctx.clone(), 11002);
+    bob.register("bob").await;
+    bob.send("JOIN #proj").await;
+    bob.expect("366").await;
+    let mut sent = Vec::new();
+    for i in 0..10 {
+        bob.send(&format!("PRIVMSG #proj :before-{i}")).await;
+        let got = alice.expect(&format!("before-{i}")).await;
+        sent.push((
+            format!("before-{i}"),
+            msgid_of(&got, &format!("before-{i}")),
+        ));
+    }
+
+    // Writes keep coming while the backup runs: one accepted before it
+    // starts, one after its flush barrier is queued. Each is sent and
+    // acknowledged here, between polls of the backup, so the order is
+    // fixed whatever the timing.
+    let mut carol = Conn::spawn(ctx.clone(), 11003);
+    carol.register("carol").await;
+    carol.send("JOIN #proj").await;
+    carol.expect("366").await;
+    // Hold the database's write lock: a write accepted from now on waits
+    // in the persistence queue, and so does the backup's flush barrier
+    // behind it. The backup is thus still pending, whatever the timing,
+    // while the next write is accepted.
+    let lock = rusqlite::Connection::open(live_dir.join("ferrixd.db")).unwrap();
+    lock.busy_timeout(Duration::from_secs(5)).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    carol.send("PRIVMSG #proj :during-0").await;
+    // Accepted by the server (and so queued for persistence).
+    carol.sync().await;
+    // A write lost before the backup started (simulated): the copy cannot
+    // contain it, and its manifest must say so rather than imply a gapless
+    // history.
+    ctx.server
+        .history
+        .persist_progress()
+        .unwrap()
+        .failed
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let backup = live_dir.join("backup.db");
+    // Polled by hand, not spawned: its first poll runs `backup::take` up to
+    // its flush barrier, which waits behind the locked writer. Once that
+    // poll is pending, the barrier is queued; the write accepted after it
+    // overlaps the backup for certain.
+    let args = [backup.display().to_string()];
+    let mut pending = Box::pin(ferrixd::control::execute(
+        &ctx.server,
+        "backup",
+        &args,
+        Default::default(),
+    ));
+    let mut poll_once = async || {
+        std::future::poll_fn(|cx| std::task::Poll::Ready(pending.as_mut().poll(cx)))
+            .await
+            .is_pending()
+    };
+    assert!(poll_once().await, "the backup did not wait for its barrier");
+    carol.send("PRIVMSG #proj :during-1").await;
+    carol.sync().await;
+    assert!(
+        poll_once().await,
+        "the backup finished before a concurrent write"
+    );
+    lock.execute_batch("ROLLBACK").unwrap();
+    drop(lock);
+    let report = pending.await.unwrap();
+
+    // The recovery point is stated and covers everything sent before.
+    let guaranteed_row = report["guaranteed_through"]["row"].as_i64().unwrap();
+    let guaranteed_msgid = report["guaranteed_through"]["msgid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        report["high_water"]["row"].as_i64().unwrap() >= guaranteed_row,
+        "{report}"
+    );
+    assert_eq!(report["failed_before_backup"], 1, "{report}");
+    assert_eq!(report["persist_failed_total"], 1, "{report}");
+    assert_eq!(report["accounts"], 1, "{report}");
+    assert_eq!(report["registered_channels"], 1, "{report}");
+    assert_eq!(report["uploads"]["status"], "not_applicable", "{report}");
+    let manifest = ferrixd::backup::read_manifest(&backup).unwrap().unwrap();
+    assert_eq!(manifest["guaranteed_through"]["msgid"], guaranteed_msgid);
+    // The guarantee reaches the last message sent before the backup (it
+    // may reach further: writes kept coming while it ran).
+    let last_before = &sent.last().unwrap().1;
+    let last_row: i64 = rusqlite::Connection::open(&backup)
+        .unwrap()
+        .query_row(
+            "SELECT id FROM history WHERE msgid = ?1",
+            [last_before],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        last_row <= guaranteed_row,
+        "recovery point {guaranteed_row} stops before {last_before} (row {last_row})"
+    );
+
+    // The offline restore test agrees, without touching the backup.
+    let before = std::fs::read(&backup).unwrap();
+    let verdict = ferrixd::backup::verify(&backup, Some(&live_dir), false, Some(&[])).unwrap();
+    assert_eq!(verdict["ok"], true, "{verdict}");
+    assert_eq!(verdict["guaranteed"]["retrievable"], true, "{verdict}");
+    assert!(
+        verdict["warnings"].as_array().is_some_and(|w| w
+            .iter()
+            .any(|w| w.as_str().is_some_and(|w| w.contains("had failed before")))),
+        "{verdict}"
+    );
+    assert_eq!(
+        std::fs::read(&backup).unwrap(),
+        before,
+        "verify modified the backup"
+    );
+
+    // Restore into an empty data directory and start a server on it.
+    let restore_dir = empty_dir("backup-restore");
+    let restored_db = restore_dir.join("ferrixd.db");
+    std::fs::copy(&backup, &restored_db).unwrap();
+    let restored = persistent_context(&restored_db);
+    assert_eq!(
+        restored.server.link_count(),
+        0,
+        "a restore test must not federate"
+    );
+
+    // Someone else creates the channel first: the founder still gets ops.
+    let mut dave = Conn::spawn(restored.clone(), 11004);
+    dave.register("dave").await;
+    dave.send("JOIN #proj").await;
+    dave.expect("366").await;
+    let mut alice2 = Conn::spawn(restored.clone(), 11005);
+    sasl_register_caps(
+        &mut alice2,
+        "alice",
+        "s3cret",
+        "batch draft/chathistory message-tags server-time",
+    )
+    .await;
+    alice2.send("JOIN #proj").await;
+    let names = alice2.expect("366").await;
+    assert!(names.contains("@alice"), "founder lost ops: {names}");
+    // The registration itself survived: a second REGISTER is refused.
+    alice2.send("REGISTER #proj").await;
+    alice2.expect("ALREADY_REGISTERED").await;
+
+    // Every message up to the recovery point, with its original msgid.
+    alice2.send("CHATHISTORY LATEST #proj * 100").await;
+    let history = alice2.expect("BATCH -").await;
+    for (text, msgid) in &sent {
+        assert!(history.contains(text.as_str()), "{text} missing: {history}");
+        assert_eq!(&msgid_of(&history, text), msgid, "msgid changed for {text}");
+    }
+    assert!(
+        history.contains(&format!("msgid={guaranteed_msgid}")),
+        "guaranteed message {guaranteed_msgid} missing: {history}"
+    );
+    drop(carol);
+    let _ = std::fs::remove_dir_all(&live_dir);
+    let _ = std::fs::remove_dir_all(&restore_dir);
+}
+
+#[tokio::test]
+async fn drain_waits_for_persistence_and_the_last_message_survives_a_restart() {
+    let dir = empty_dir("drain-restart");
+    let db = dir.join("ferrixd.db");
+    let ctx = persistent_context(&db);
+    let mut alice = Conn::spawn(ctx.clone(), 11011);
+    alice
+        .register_caps("alice", "echo-message message-tags")
+        .await;
+    alice.send("JOIN #d").await;
+    alice.expect("366").await;
+    alice.send("PRIVMSG #d :last words").await;
+    let echo = alice.expect("last words").await;
+    let msgid = msgid_of(&echo, "last words");
+
+    // Drain right after the message was accepted.
+    let started = ferrixd::control::execute(
+        &ctx.server,
+        "drain",
+        &[],
+        ferrixd::control::Options {
+            shutdown_grace: Duration::from_millis(200),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(started["accepting_connections"], false);
+    let done = ferrixd::control::execute(
+        &ctx.server,
+        "drain-wait",
+        &["10".to_owned()],
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(done["complete"], true, "{done}");
+    assert_eq!(done["timed_out"], false, "{done}");
+    assert_eq!(done["clients"], 0, "{done}");
+    assert_eq!(done["persistence"]["pending"], 0, "{done}");
+    assert_eq!(done["persistence"]["failed_during_drain"], 0, "{done}");
+
+    // "Restart": a new server on the same database.
+    let restarted = persistent_context(&db);
+    let mut bob = Conn::spawn(restarted.clone(), 11012);
+    bob.register_caps("bob", "batch draft/chathistory message-tags")
+        .await;
+    bob.send("JOIN #d").await;
+    bob.expect("366").await;
+    bob.send("CHATHISTORY LATEST #d * 10").await;
+    let history = bob.expect("BATCH -").await;
+    assert!(history.contains("last words"), "{history}");
+    assert_eq!(msgid_of(&history, "last words"), msgid);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn drain_status_names_a_delayed_sqlite_write_instead_of_completing() {
+    let dir = empty_dir("drain-stall");
+    let db = dir.join("ferrixd.db");
+    let ctx = persistent_context(&db);
+    let opts = ferrixd::control::Options {
+        shutdown_grace: Duration::from_millis(100),
+    };
+    let idle = ferrixd::control::execute(&ctx.server, "drain-status", &[], opts)
+        .await
+        .unwrap();
+    assert_eq!(idle["accepting_connections"], true, "{idle}");
+    assert_eq!(idle["phase"], "serving", "{idle}");
+
+    // Another connection holds the write lock: the writer cannot commit.
+    let blocker = rusqlite::Connection::open(&db).unwrap();
+    blocker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+
+    let mut alice = Conn::spawn(ctx.clone(), 11021);
+    alice.register_caps("alice", "echo-message").await;
+    alice.send("JOIN #stall").await;
+    alice.expect("366").await;
+    alice.send("PRIVMSG #stall :stuck in the queue").await;
+    alice.expect("stuck in the queue").await;
+
+    ferrixd::control::execute(&ctx.server, "drain", &[], opts)
+        .await
+        .unwrap();
+    wait_for("the drain to reach the persistence step", || {
+        ctx.server.drain_status()["phase"] == "flushing_persistence"
+    })
+    .await;
+    let waiting = ferrixd::control::execute(&ctx.server, "drain-wait", &["1".to_owned()], opts)
+        .await
+        .unwrap();
+    assert_eq!(waiting["complete"], false, "{waiting}");
+    assert_eq!(waiting["timed_out"], true, "{waiting}");
+    assert_eq!(waiting["waiting_for"], "persistence", "{waiting}");
+    assert_eq!(waiting["clients"], 0, "{waiting}");
+    assert_eq!(waiting["accepting_connections"], false, "{waiting}");
+    assert!(
+        waiting["persistence"]["pending"].as_u64().unwrap() > 0,
+        "{waiting}"
+    );
+
+    // Metrics expose the backlog without nick or channel labels.
+    let metrics = ferrixd::metrics::render(&ctx.server);
+    assert!(metrics.contains("ferrixd_persist_pending "), "{metrics}");
+    assert!(metrics.contains("ferrixd_draining 1"), "{metrics}");
+    assert!(!metrics.contains("alice") && !metrics.contains("#stall"));
+
+    // Release the lock: the drain finishes without losing anything.
+    blocker.execute_batch("COMMIT").unwrap();
+    drop(blocker);
+    assert!(ctx.server.wait_for_drain(Duration::from_secs(15)).await);
+    let done = ctx.server.drain_status();
+    assert_eq!(done["complete"], true, "{done}");
+    assert_eq!(done["persistence"]["pending"], 0, "{done}");
+    assert_eq!(done["persistence"]["failed_during_drain"], 0, "{done}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// One visibility rule for SEARCH and CHATHISTORY (#61) —
+// docs/reference/chathistory.md#visibility
+// ---------------------------------------------------------------------------
+
+/// Every marker the visibility test plants (each message is `vis <marker>`).
+const VIS_MARKERS: &[&str] = &[
+    "pub-before",
+    "pub-member",
+    "pub-after",
+    "sec-msg",
+    "dm-ab",
+    "dm-cd",
+];
+
+/// Read until a line satisfying any needle, returning everything read.
+async fn expect_any(conn: &mut Conn, needles: &[&str]) -> String {
+    let mut acc = String::new();
+    loop {
+        let mut line = String::new();
+        let n = tokio::time::timeout(Duration::from_secs(3), conn.reader.read_line(&mut line))
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {needles:?}; got:\n{acc}"))
+            .unwrap();
+        assert!(n != 0, "EOF waiting for {needles:?}; got:\n{acc}");
+        acc.push_str(&line);
+        if needles.iter().any(|needle| line.contains(needle)) {
+            return acc;
+        }
+    }
+}
+
+/// The markers in `text`, and how many result lines carried any.
+fn markers_in(text: &str) -> (std::collections::BTreeSet<String>, usize) {
+    let mut found = std::collections::BTreeSet::new();
+    let mut lines = 0;
+    // Every message record counts, marked or not: a foreign result must not
+    // be filtered out before it is counted.
+    for line in text
+        .lines()
+        .filter(|l| l.contains(" PRIVMSG ") || l.contains(" NOTICE "))
+    {
+        lines += 1;
+        for marker in VIS_MARKERS {
+            if line.ends_with(&format!(" :vis {marker}")) {
+                found.insert((*marker).to_owned());
+            }
+        }
+    }
+    (found, lines)
+}
+
+/// What `viewer` (registered as `me`) can see through each interface:
+/// CHATHISTORY over every channel and conversation it could name, and one
+/// SEARCH matching every planted message.
+async fn visible_to(
+    viewer: &mut Conn,
+    me: &str,
+    account: &str,
+) -> (
+    std::collections::BTreeSet<String>,
+    std::collections::BTreeSet<String>,
+) {
+    let mut replayed = String::new();
+    for target in ["#pub", "#sec", "alice", "bob", "carol", "dave"] {
+        if target == me {
+            continue;
+        }
+        viewer
+            .send(&format!("CHATHISTORY LATEST {target} * 100"))
+            .await;
+        let reply = expect_any(viewer, &["BATCH -", "FAIL CHATHISTORY"]).await;
+        // Each target's replay holds only marked messages, each once: an
+        // unmarked record (another conversation leaking in) fails here,
+        // before the markers of all targets are pooled.
+        // (Only the batch itself: live lines read on the way are not part
+        // of the replay.)
+        let batch = reply
+            .find(" BATCH +")
+            .and_then(|at| reply[..at].rfind('\n').map(|nl| nl + 1).or(Some(0)))
+            .map_or("", |start| &reply[start..]);
+        let (found, records) = markers_in(batch);
+        assert_eq!(
+            records,
+            found.len(),
+            "unexpected records replaying {target}: {reply}"
+        );
+        // …and every marker belongs to this target: one leaking from
+        // another target must not hide behind that target's own copy.
+        // (Conversations belong to accounts, not nicks.)
+        let pair =
+            |a: &str, b: &str| (account == a && target == b) || (account == b && target == a);
+        let belongs = |marker: &str| match target {
+            "#pub" => marker.starts_with("pub-"),
+            "#sec" => marker == "sec-msg",
+            _ => {
+                (marker == "dm-ab" && pair("alice", "bob"))
+                    || (marker == "dm-cd" && pair("carol", "dave"))
+            }
+        };
+        assert!(
+            found.iter().all(|m| belongs(m)),
+            "foreign markers replaying {target}: {found:?}"
+        );
+        // Pool the replays only: live lines read on the way are not part.
+        replayed.push_str(batch);
+    }
+    let (history, _) = markers_in(&replayed);
+    viewer.send("SEARCH text=vis").await;
+    let searched = viewer.expect("BATCH -").await;
+    let (search, hits) = markers_in(&searched);
+    // A hidden message must not surface as an extra (unlabelled) hit either.
+    assert_eq!(hits, search.len(), "duplicate or foreign hits: {searched}");
+    assert!(
+        !searched.contains("count") && !searched.contains("total"),
+        "{searched}"
+    );
+    (history, search)
+}
+
+fn marker_set(list: &[&str]) -> std::collections::BTreeSet<String> {
+    list.iter().map(|m| (*m).to_owned()).collect()
+}
+
+/// Assert that SEARCH and CHATHISTORY both show `viewer` exactly `expected`.
+async fn assert_visibility(case: &str, viewer: &mut Conn, me: &str, expected: &[&str]) {
+    assert_visibility_as(case, viewer, me, me, expected).await;
+}
+
+/// [`assert_visibility`] for a viewer whose nick `me` is not its account.
+async fn assert_visibility_as(
+    case: &str,
+    viewer: &mut Conn,
+    me: &str,
+    account: &str,
+    expected: &[&str],
+) {
+    let (history, search) = visible_to(viewer, me, account).await;
+    let expected = marker_set(expected);
+    assert_eq!(history, expected, "{case}: CHATHISTORY");
+    assert_eq!(search, expected, "{case}: SEARCH");
+}
+
+const VIEWER_CAPS: &str = "batch draft/chathistory message-tags soju.im/search";
+
+#[tokio::test]
+async fn search_and_chathistory_share_one_visibility_rule() {
+    let dir = empty_dir("visibility");
+    let db = dir.join("ferrixd.db");
+    let ctx = persistent_context(&db);
+    for name in ["alice", "bob", "carol", "dave"] {
+        ferrixd::control::execute(
+            &ctx.server,
+            "account",
+            &["create".to_owned(), name.to_owned(), format!("pw-{name}")],
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    }
+    let login = |port: u16, ctx: &ConnContext| Conn::spawn(ctx.clone(), port);
+
+    // alice and bob share a public and a protected (+s +k) channel and a DM.
+    let mut alice = login(11101, &ctx);
+    sasl_register_caps(&mut alice, "alice", "pw-alice", VIEWER_CAPS).await;
+    let mut bob = login(11102, &ctx);
+    sasl_register_caps(&mut bob, "bob", "pw-bob", VIEWER_CAPS).await;
+    alice.send("JOIN #pub").await;
+    alice.expect("366").await;
+    alice.send("JOIN #sec").await;
+    alice.expect("366").await;
+    alice.send("MODE #sec +sk door").await;
+    alice.expect("MODE #sec").await;
+    bob.send("JOIN #pub").await;
+    bob.expect("366").await;
+    bob.send("JOIN #sec door").await;
+    bob.expect("366").await;
+    bob.send("PRIVMSG #pub :vis pub-before").await;
+    bob.send("PRIVMSG #sec :vis sec-msg").await;
+    bob.send("PRIVMSG alice :vis dm-ab").await;
+    alice.expect("dm-ab").await;
+
+    // carol joins #pub only after the first message; dave joins nothing.
+    let mut carol = login(11103, &ctx);
+    sasl_register_caps(&mut carol, "carol", "pw-carol", VIEWER_CAPS).await;
+    carol.send("JOIN #pub").await;
+    carol.expect("366").await;
+    bob.send("PRIVMSG #pub :vis pub-member").await;
+    carol.expect("pub-member").await;
+    let mut dave = login(11104, &ctx);
+    sasl_register_caps(&mut dave, "dave", "pw-dave", &format!("sasl {VIEWER_CAPS}")).await;
+    carol.send("PRIVMSG dave :vis dm-cd").await;
+    dave.expect("dm-cd").await;
+    ctx.server.history.flush_barrier().unwrap().await.unwrap();
+
+    // Members see the channel's whole history, including before they joined.
+    let all_ab = ["pub-before", "pub-member", "sec-msg", "dm-ab"];
+    assert_visibility("alice (member, DM party)", &mut alice, "alice", &all_ab).await;
+    assert_visibility(
+        "carol (joined later, not in #sec)",
+        &mut carol,
+        "carol",
+        &["pub-before", "pub-member", "dm-cd"],
+    )
+    .await;
+    assert_visibility("dave (uninvolved)", &mut dave, "dave", &["dm-cd"]).await;
+
+    // After leaving, a channel's history is gone for carol — old and new.
+    carol.send("PART #pub").await;
+    carol.expect("PART #pub").await;
+    bob.send("PRIVMSG #pub :vis pub-after").await;
+    alice.expect("pub-after").await;
+    ctx.server.history.flush_barrier().unwrap().await.unwrap();
+    assert_visibility("carol (after PART)", &mut carol, "carol", &["dm-cd"]).await;
+
+    // A second device of bob's account is the same user with the same rights.
+    ctx.server
+        .set_multiclient_policy(ferrixd::config::MulticlientConfig {
+            enabled: true,
+            ..Default::default()
+        });
+    let mut bob_laptop = login(11105, &ctx);
+    sasl_register_caps(&mut bob_laptop, "bob", "pw-bob", VIEWER_CAPS).await;
+    bob_laptop.sync().await;
+    let all_bob = ["pub-before", "pub-member", "pub-after", "sec-msg", "dm-ab"];
+    assert_visibility("bob's second device", &mut bob_laptop, "bob", &all_bob).await;
+    // (Off again: a connection switching *into* bob's account below must not
+    // turn into one more of bob's devices.)
+    ctx.server
+        .set_multiclient_policy(ferrixd::config::MulticlientConfig::default());
+
+    // Switching accounts switches rights: dave re-authenticates as bob and
+    // sees bob's conversations, none of dave's — and gains no channel.
+    dave.send("AUTHENTICATE PLAIN").await;
+    dave.expect("AUTHENTICATE +").await;
+    dave.send(&format!("AUTHENTICATE {}", plain_payload("bob", "pw-bob")))
+        .await;
+    dave.expect("903").await;
+    assert_visibility_as(
+        "dave after switching to bob",
+        &mut dave,
+        "dave",
+        "bob",
+        &["dm-ab"],
+    )
+    .await;
+
+    // The same rule after a restart, from the persisted history and index.
+    let restarted = persistent_context(&db);
+    assert!(restarted.server.search_index().is_some());
+    let mut alice = login(11111, &restarted);
+    sasl_register_caps(&mut alice, "alice", "pw-alice", VIEWER_CAPS).await;
+    let mut carol = login(11112, &restarted);
+    sasl_register_caps(&mut carol, "carol", "pw-carol", VIEWER_CAPS).await;
+    let mut dave = login(11113, &restarted);
+    sasl_register_caps(&mut dave, "dave", "pw-dave", VIEWER_CAPS).await;
+    for chan in ["#pub", "#sec"] {
+        alice.send(&format!("JOIN {chan}")).await;
+        alice.expect("366").await;
+    }
+    carol.send("JOIN #pub").await;
+    carol.expect("366").await;
+    assert_visibility("alice after restart", &mut alice, "alice", &all_bob).await;
+    assert_visibility(
+        "carol after restart and rejoin",
+        &mut carol,
+        "carol",
+        &["pub-before", "pub-member", "pub-after", "dm-cd"],
+    )
+    .await;
+    assert_visibility("dave after restart", &mut dave, "dave", &["dm-cd"]).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// S2S certificate rotation with overlapping pins (#63)
+// ---------------------------------------------------------------------------
+
+/// A certificate (and its key) for the dialling side of a rotation test.
+fn leaf_identity(dir: &std::path::Path, tag: &str) -> (ferrixd::config::TlsConfig, String) {
+    let generated = ferrixd::tls::generate_self_signed_pem(&["localhost".to_owned()]).unwrap();
+    let cert = dir.join(format!("{tag}-cert.pem"));
+    let key = dir.join(format!("{tag}-key.pem"));
+    std::fs::write(&cert, &generated.cert_pem).unwrap();
+    std::fs::write(&key, &generated.key_pem).unwrap();
+    let tls = ferrixd::config::TlsConfig {
+        cert: Some(cert),
+        key: Some(key),
+        self_signed_dev: false,
+        dev_hostnames: Vec::new(),
+        reload_interval_secs: 0,
+        acme: None,
+    };
+    (tls, generated.fingerprint)
+}
+
+/// Dial `hub` from `leaf` presenting `identity`; on success take the link
+/// down again (SQUIT) and return `true`, on refusal return `false`.
+async fn link_handshake(
+    hub: &LinkNode,
+    leaf: &LinkNode,
+    to_hub: &ferrixd::config::LinkConfig,
+    identity: &ferrixd::config::TlsConfig,
+) -> bool {
+    let client = ferrixd::tls::build_link_client_config(identity).unwrap();
+    let task = tokio::spawn(ferrixd::link::connect_now(
+        to_hub.clone(),
+        leaf.server.clone(),
+        client,
+    ));
+    let mut linked = false;
+    for _ in 0..500 {
+        if hub.server.direct_link("leaf.test").is_some()
+            && leaf.server.direct_link("hub.test").is_some()
+        {
+            linked = true;
+            break;
+        }
+        if task.is_finished() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    if !linked {
+        let outcome = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("a refused handshake should end promptly")
+            .unwrap();
+        assert!(
+            outcome.is_err(),
+            "the dial ended without linking or failing"
+        );
+        return false;
+    }
+    assert!(leaf.server.squit_link("hub.test", "test").is_some());
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("SQUIT should end the link")
+        .unwrap()
+        .expect("a SQUIT is a clean link close");
+    wait_for("the hub to drop the link", || {
+        hub.server.direct_link("leaf.test").is_none()
+    })
+    .await;
+    true
+}
+
+#[tokio::test]
+async fn link_pins_rotate_through_an_explicit_overlap() {
+    use tokio::net::TcpListener;
+
+    let hub = LinkNode::new("hub.test", "1HB", "rotate");
+    let leaf = LinkNode::new("leaf.test", "2LF", "rotate");
+    let old = (leaf.tls_config(), leaf.fingerprint.clone());
+    let new = leaf_identity(&leaf.dir, "new");
+    let unknown = leaf_identity(&leaf.dir, "unknown");
+    let block = |extra: &str| {
+        format!(
+            "[[links]]\nname = \"leaf.test\"\nfingerprint = \"{}\"\npassword = \"s3cret\"\n{extra}",
+            old.1
+        )
+    };
+
+    hub.write_config_and_rehash(&block(""));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let to_hub = ferrixd::config::LinkConfig {
+        name: "hub.test".to_owned(),
+        connect: Some(listener.local_addr().unwrap()),
+        fingerprint: hub.fingerprint.clone(),
+        password: "s3cret".to_owned(),
+        ..Default::default()
+    };
+    let hub_tls = ferrixd::tls::SharedServerTls::new(
+        ferrixd::tls::build_server_config(&hub.tls_config()).unwrap(),
+    );
+    tokio::spawn(ferrixd::link::run_link_listener(
+        listener,
+        hub_tls,
+        hub.server.clone(),
+    ));
+    let phase = |old_ok: bool, new_ok: bool| [(&old, old_ok), (&new, new_ok), (&unknown, false)];
+
+    // Before the rotation: only the old pin.
+    for ((identity, _), expected) in phase(true, false) {
+        assert_eq!(
+            link_handshake(&hub, &leaf, &to_hub, identity).await,
+            expected,
+            "before rotation"
+        );
+    }
+
+    // During the transition: both pins, with an explicit end.
+    let overlap = block(&format!(
+        "next_fingerprint = \"{}\"\nrotation_ends = \"2999-01-01T00:00:00Z\"\n",
+        new.1
+    ));
+    hub.write_config_and_rehash(&overlap);
+    for ((identity, _), expected) in phase(true, true) {
+        assert_eq!(
+            link_handshake(&hub, &leaf, &to_hub, identity).await,
+            expected,
+            "during rotation"
+        );
+    }
+
+    // An invalid REHASH (successor pin without an end; a malformed pin)
+    // activates nothing: the overlap above stays in force.
+    let path = hub.dir.join("ferrixd.toml");
+    let valid = std::fs::read_to_string(&path).unwrap();
+    for broken in [
+        block(&format!("next_fingerprint = \"{}\"\n", new.1)),
+        block("next_fingerprint = \"not-a-pin\"\nrotation_ends = \"2999-01-01T00:00:00Z\"\n"),
+    ] {
+        let text = valid.replace(&overlap, &broken);
+        assert_ne!(text, valid);
+        std::fs::write(&path, text).unwrap();
+        assert!(hub.server.rehash().is_err(), "{broken}");
+    }
+    for ((identity, _), expected) in phase(true, true) {
+        assert_eq!(
+            link_handshake(&hub, &leaf, &to_hub, identity).await,
+            expected,
+            "after a rejected REHASH"
+        );
+    }
+
+    // After the transition ended: new handshakes need the new pin.
+    hub.write_config_and_rehash(&block(&format!(
+        "next_fingerprint = \"{}\"\nrotation_ends = 2000-01-01T00:00:00Z\n",
+        new.1
+    )));
+    for ((identity, _), expected) in phase(false, true) {
+        assert_eq!(
+            link_handshake(&hub, &leaf, &to_hub, identity).await,
+            expected,
+            "after rotation"
+        );
+    }
+
+    // The dialling side enforces the same rule on the hub's certificate.
+    let hub_rotated_away = ferrixd::config::LinkConfig {
+        fingerprint: hub.fingerprint.clone(),
+        next_fingerprint: Some(unknown.1.clone()),
+        rotation_ends_ms: Some(0),
+        ..to_hub.clone()
+    };
+    assert!(!link_handshake(&hub, &leaf, &hub_rotated_away, &new.0).await);
 }

@@ -133,7 +133,7 @@ ferrixd ctl status
 ferrixd ctl kill mallory flooding the network
 ferrixd ctl --json clients | jq '.[] | select(.idle_secs > 3600) | .nick'
 ferrixd ctl backup /backup/ferrixd.db
-ferrixd ctl drain
+ferrixd ctl drain --wait --timeout 120
 ```
 
 | Flag | Description |
@@ -164,12 +164,30 @@ ferrixd ctl drain
 | `bans purge <set-by>` | remove every K/G-Line set by one source, e.g. `plugin:netguard` (G-Line removals propagate) |
 | `plugins` | loaded plugins with their live grants and call/block/trap counters |
 | `plugin revoke <plugin> <capability>` | revoke a grant from a running plugin until the next `REHASH` |
-| `backup <file>` | consistent online copy of the SQLite database (refuses to overwrite) |
-| `drain` | refuse new connections, ask clients to move, shut down after the grace period |
+| `backup <file>` | consistent online copy of the SQLite database (refuses to overwrite); waits for the persistence backlog first and reports the recovery point (`guaranteed_through`, `high_water`, uploads status) |
+| `drain` | refuse new connections, ask clients to move, flush persistence, then shut down |
+| `drain --wait [--timeout <secs>]` | drain and wait for the verdict (client-side; default timeout 300 s): exit `0` done, `3` timed out (stderr names the open step), `4` persistence writes were lost |
+| `drain-status` | accepting connections?, clients left, persistence backlog, current `phase` and `waiting_for` |
+| `drain-wait <secs>` | wait up to `<secs>` (max 60) for a running drain to complete; returns `drain-status` plus `timed_out` |
 | `help` | this list |
 
 Every command is logged as a `control.command` event; passwords are
 redacted. Exit status is `1` when the server reports an error.
+
+## `ferrixd verify-backup`
+
+```sh
+ferrixd verify-backup /backup/ferrixd.db [--json] [--keep] [--scratch <dir>]
+```
+
+An isolated restore test: copies the backup into a new, empty scratch
+directory, boots a server on it without listeners, links, plugins or
+uploads, and checks integrity, accounts (each with a usable credential),
+channel founders (a founder declared in the config's `[[accounts]]` counts)
+and that the backup's guaranteed message is retrievable by its original
+msgid. The
+backup file is never written. Exits `0` when the restore is sound, `1`
+otherwise. See [Deployment → Backup](/guide/deployment#verify-a-backup-before-you-need-it).
 
 ## `ferrixd plugin inspect`
 

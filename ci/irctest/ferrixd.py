@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Optional, Set, Type
+from typing import Any, List, Optional, Set, Type
 
 from irctest.basecontrollers import BaseServerController, DirectoryBasedController
 
@@ -62,6 +62,70 @@ max_per_ip_per_hour = 0
 """
 
 
+# Starts of one server before a test gives up, and the seconds each waits for
+# the server to listen.
+_START_ATTEMPTS = 3
+_START_TIMEOUT = 10.0
+
+
+def _listening_inodes(port: int) -> Set[str]:
+    """Socket inodes listening on TCP `port` (Linux `/proc/net`)."""
+    inodes = set()
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            rows = Path(table).read_text().splitlines()[1:]
+        except OSError:
+            continue
+        for row in rows:
+            fields = row.split()
+            if fields[3] == "0A" and int(fields[1].rsplit(":", 1)[1], 16) == port:
+                inodes.add(fields[9])
+    return inodes
+
+
+def _process_tree(pid: int) -> List[int]:
+    """`pid` and its descendants (Linux `/proc`): `faketime` runs ferrixd
+    as its child."""
+    tree, todo = [], [pid]
+    while todo:
+        current = todo.pop()
+        tree.append(current)
+        try:
+            tasks = list(Path(f"/proc/{current}/task").iterdir())
+        except OSError:
+            continue
+        for task in tasks:
+            try:
+                todo += [int(c) for c in (task / "children").read_text().split()]
+            except (OSError, ValueError):
+                continue
+    return tree
+
+
+def _listens_on(pid: int, port: int) -> Optional[bool]:
+    """Whether process `pid` or one of its descendants listens on TCP
+    `port`; None if this cannot be told here (no `/proc`)."""
+    if not Path(f"/proc/{pid}/fd").is_dir() or not Path("/proc/net/tcp").exists():
+        return None
+    owned = set()
+    for member in _process_tree(pid):
+        try:
+            entries = list(Path(f"/proc/{member}/fd").iterdir())
+        except OSError:
+            # The process exited meanwhile (an unreaped child's fd
+            # directory cannot be listed): it listens on nothing; the
+            # caller looks again.
+            continue
+        for fd in entries:
+            try:
+                target = os.readlink(fd)
+            except OSError:
+                continue
+            if target.startswith("socket:["):
+                owned.add(target[len("socket:[") : -1])
+    return bool(owned & _listening_inodes(port))
+
+
 def _free_port(hostname: str) -> int:
     with socket.socket() as s:
         s.bind((hostname, 0))
@@ -98,6 +162,32 @@ class FerrixdController(BaseServerController, DirectoryBasedController):
         directory = Path(getattr(self, "directory", None) or tempfile.mkdtemp())
         self._ferrixd_dir = directory
         self._control = str(directory / "ctl.sock")
+        self.port = port
+        self.hostname = hostname
+        # Ports are picked by binding to 0 and letting go, so another process
+        # can take one before ferrixd binds it, and ferrixd then exits at
+        # startup. Start again rather than fail the test: on a fresh TLS
+        # port when this controller picked it (plain mode). The ports irctest
+        # picked (`port`, the websocket port) are the ones its clients
+        # connect to, so they stay; a retry helps there only once the
+        # other process lets go.
+        for attempt in range(_START_ATTEMPTS):
+            self._start(hostname, port, password, ssl, faketime, websocket_hostname, websocket_port)
+            if self._started(hostname, port) or attempt == _START_ATTEMPTS - 1:
+                return
+            time.sleep(0.2)
+
+    def _start(
+        self,
+        hostname: str,
+        port: int,
+        password: Optional[str],
+        ssl: bool,
+        faketime: Optional[str],
+        websocket_hostname: Optional[str],
+        websocket_port: Optional[int],
+    ) -> None:
+        directory = self._ferrixd_dir
         if ssl:
             tls_port, plain = port, ""
         else:
@@ -117,8 +207,6 @@ class FerrixdController(BaseServerController, DirectoryBasedController):
             ),
         )
         (directory / "ferrixd.toml").write_text(config)
-        self.port = port
-        self.hostname = hostname
         command = [self._binary(), "run", "--config", str(directory / "ferrixd.toml")]
         # Time-dependent tests (e.g. LIST C<n) run under libfaketime when it
         # is installed; otherwise they wait in real time.
@@ -126,6 +214,30 @@ class FerrixdController(BaseServerController, DirectoryBasedController):
             command = ["faketime", "-f", faketime, *command]
             self.faketime_enabled = True
         self.proc = self.execute(command)
+
+    def _started(self, hostname: str, port: int) -> bool:
+        """Whether the server came up: False only if it exited first. Up
+        means this ferrixd process listens on `port` itself: another
+        process holding the port must not pass for it."""
+        deadline = time.monotonic() + _START_TIMEOUT
+        while time.monotonic() < deadline:
+            assert self.proc
+            if self.proc.poll() is not None:
+                return False
+            listens = _listens_on(self.proc.pid, port)
+            if listens is None:
+                # No /proc to tell whose listener it is: a connection is
+                # the best sign there is.
+                try:
+                    with socket.create_connection((hostname, port), timeout=0.5):
+                        listens = True
+                except OSError:
+                    listens = False
+            if listens:
+                return True
+            time.sleep(0.05)
+        # Still running but not listening yet: leave it to irctest's wait.
+        return True
 
     def _registration_config(self) -> str:
         test_config = getattr(self, "test_config", None)

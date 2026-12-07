@@ -30,7 +30,7 @@ in `[limits]` (see the [configuration reference](/reference/config));
 | Inbound burst | 20 commands | `recv_burst` | token bucket — |
 | Inbound sustained rate | 10 commands/s | `recv_rate` | disconnect (`Excess Flood`) |
 | Outbound SendQ | 2,048 lines | `sendq_lines` | disconnect (`SendQ exceeded`) |
-| S2S link mailbox | 4,096 frames | fixed | link dropped |
+| S2S link mailbox | 4,096 frames | fixed | link dropped (`link.sendq_exceeded`; the peer resynchronises when it relinks). A burst is written ahead of the mailbox and never counts against it; lines forwarded from another peer (its netjoin) wait for room for 64 lines on each slower link in turn, up to 10 s per link, instead of overflowing a slower but healthy link. A TS6 `SJOIN` instead waits, up to 10 s in all, until every other link has room for every member it forwards, holds that room on all of them at once, and only then lets its members join here; a link still without room after 10 s is stalled, and the `SJOIN` is applied and relayed anyway, through ordinary sends on that link. A waiting producer holds no slots meanwhile, so the link's other lines still fit. A timeout alone never closes a link: a line sent into its full queue does. A dropped link's writer gets 5 s to flush, then the connection is closed (`link.writer_stalled`) |
 
 ## Names & content
 
@@ -103,6 +103,8 @@ All of these are off by default; values are the defaults when enabled.
 | Voice message length | 300 s | `[filehost] voice_max_secs` | Ogg/Opus only |
 | Call offers | 5 per user per minute | `[calls] offers_per_minute` | `FAIL TAGMSG RATE_LIMITED` |
 | Call duration | 4 h | `[calls] max_duration_secs` | the server hangs up |
+| Call ban decisions (local) | 6 KiB per call per server | fixed | counts only identities this server's moderators added (not replicated ones); `FAIL CALL CALL_LIMIT` for a new identity past it; changing a recorded decision takes no more of it, and fails only when no later decision time is left (the decision or the eviction floor is already at the latest time peers accept). A new decision on a full merged list is recorded just after the newest decision it pushes out, so it never evicts itself |
+| Call ban decisions (merged) | 1.5 MiB per call | fixed | room for 256 servers' full lists; past it the oldest decisions drop out on every server alike (`calls.ban_limit`), and nothing as old comes back |
 | E2EE devices | 10 per account | `[e2ee] max_devices` | `FAIL KEYS TOO_MANY_DEVICES` |
 | One-time prekeys | 100 per device | `[e2ee] max_prekeys` | `FAIL KEYS TOO_MANY_PREKEYS` |
 | Key-bundle fetches | 30 per user per minute | `[e2ee] fetches_per_minute` | `FAIL KEYS RATE_LIMITED` |
