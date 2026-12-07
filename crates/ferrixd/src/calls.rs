@@ -1284,8 +1284,19 @@ impl Calls {
         key: &str,
         still: impl FnOnce(&Participant, &Bans) -> bool,
     ) -> Option<(Participant, bool)> {
+        self.leave_group_where(id, |p| p.key == key, still)
+    }
+
+    /// [`Self::leave_group_if`] for the seat `seat` picks out (the first
+    /// that matches) instead of one by identity.
+    pub fn leave_group_where(
+        &self,
+        id: &str,
+        seat: impl Fn(&Participant) -> bool,
+        still: impl FnOnce(&Participant, &Bans) -> bool,
+    ) -> Option<(Participant, bool)> {
         let mut call = self.groups.get_mut(id)?;
-        let idx = call.participants.iter().position(|p| p.key == key)?;
+        let idx = call.participants.iter().position(seat)?;
         if !still(&call.participants[idx], &call.banned) {
             return None;
         }
@@ -1797,6 +1808,18 @@ pub fn remove_participant_if(
     reason: &str,
     still: impl FnOnce(&Participant, &Bans) -> bool,
 ) -> Option<Participant> {
+    remove_participant_where(server, id, |p| p.key == key, reason, still)
+}
+
+/// [`remove_participant_if`] for the seat `seat` picks out instead of one
+/// by identity.
+pub fn remove_participant_where(
+    server: &Server,
+    id: &str,
+    seat: impl Fn(&Participant) -> bool,
+    reason: &str,
+    still: impl FnOnce(&Participant, &Bans) -> bool,
+) -> Option<Participant> {
     // A call's media mode and room never change: read them before the
     // seat goes, so its SFU cleanup is scheduled even if the call ends (a
     // sweep, the last seat leaving) right after.
@@ -1807,7 +1830,7 @@ pub fn remove_participant_if(
             crate::casemap::is_local_channel(&g.channel),
         )
     });
-    let (gone, empty) = server.calls.leave_group_if(id, key, still)?;
+    let (gone, empty) = server.calls.leave_group_where(id, seat, still)?;
     if let Some(call) = server.calls.group(id) {
         announce_participant(server, &call, &gone, "LEAVE", reason);
     }
@@ -2347,16 +2370,16 @@ pub fn remote_user_gone(server: &Server, uid: &str, split: bool) {
 }
 
 /// Withhold (or allow again) local participant `p`'s audio; `by` is the
-/// moderator's nick. Only the seat `p` was picked as (its user, under its
-/// identity) is changed: a guest who renamed since leaves its old
-/// identity to someone else, who is not the one the moderator chose.
+/// moderator's nick. It acts on `p`'s user's local seat as it is now,
+/// found by UID under the call's lock: a guest who renamed since is still
+/// muted, and whoever took its old identity is not.
 pub fn apply_mute(server: &Server, call: &GroupCall, p: &Participant, mute: bool, by: &str) {
     let updated = server
         .calls
         .with_group(&call.id, |g| {
             g.participants
                 .iter_mut()
-                .find(|q| q.key == p.key && q.uid == p.uid && !q.remote)
+                .find(|q| q.uid == p.uid && !q.remote)
                 .map(|q| {
                     q.muted = mute;
                     if mute {
@@ -2420,9 +2443,9 @@ pub fn publish_sources(may_speak: bool, screen: bool) -> Vec<&'static str> {
 /// the seat leaves as `banned`, and only if the identity is still banned
 /// when it goes — checked under the call's lock, so a newer unban recorded
 /// meanwhile keeps the participant in the call. Otherwise it leaves as
-/// `kicked`, and only if the seat is still `p`'s user's — checked under
-/// the same lock, so a guest who renamed since does not take the kick
-/// with it to whoever took its old identity.
+/// `kicked`: `p`'s user's local seat as it is now, found by UID under the
+/// same lock, so a guest who renamed since is still kicked, and whoever
+/// took its old identity is not.
 pub fn apply_kick(
     server: &Server,
     call: &GroupCall,
@@ -2432,18 +2455,13 @@ pub fn apply_kick(
     ban: bool,
 ) {
     let notice = call_line(server, &["KICKED", &call.id, by], Some(reason));
-    remove_participant_if(
+    remove_participant_where(
         server,
         &call.id,
-        &p.key,
+        |q| !q.remote && if ban { q.key == p.key } else { q.uid == p.uid },
         if ban { "banned" } else { "kicked" },
         |q, bans| {
-            let go = !q.remote
-                && if ban {
-                    bans.contains(&q.key)
-                } else {
-                    q.uid == p.uid
-                };
+            let go = !ban || bans.contains(&q.key);
             if go {
                 // Before its `LEFT`, to the device that holds the seat now.
                 to_binding(server, q.at, &notice);
@@ -4083,9 +4101,9 @@ mod tests {
 
     /// A kick or (un)mute acts on the user it was picked for: if that guest
     /// renamed and someone else took its old identity in between, the
-    /// newcomer is left alone.
+    /// renamed guest is still acted on and the newcomer is left alone.
     #[tokio::test]
-    async fn a_kick_or_mute_does_not_follow_an_identity_to_its_next_holder() {
+    async fn a_kick_or_mute_follows_its_user_not_the_identity() {
         let server = link_test_server("irc.a", "1AA");
         let call = server
             .calls
@@ -4111,8 +4129,17 @@ mod tests {
             .join_group(&call.id, participant("n:bob", 2))
             .unwrap();
         apply_mute(&server, &call, &picked, true, "mod");
+        let now = server.calls.group(&call.id).unwrap();
+        assert!(
+            now.participant("n:bobby").unwrap().muted,
+            "the renamed guest escaped the mute"
+        );
         apply_kick(&server, &call, &picked, "mod", "", false);
         let now = server.calls.group(&call.id).unwrap();
+        assert!(
+            now.participant("n:bobby").is_none(),
+            "the renamed guest escaped the kick"
+        );
         let newcomer = now.participant("n:bob").unwrap();
         assert_eq!(newcomer.uid, "1AA2");
         assert!(!newcomer.muted, "the newcomer was muted");
@@ -4129,13 +4156,12 @@ mod tests {
                 .muted
         );
         apply_kick(&server, &call, &again, "mod", "", false);
+        // Its last seat gone, the call may have ended.
         assert!(
             server
                 .calls
                 .group(&call.id)
-                .unwrap()
-                .participant("n:bob")
-                .is_none()
+                .is_none_or(|g| g.participant("n:bob").is_none())
         );
     }
 

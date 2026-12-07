@@ -7875,7 +7875,10 @@ mod tests {
             );
             std::thread::yield_now();
         }
+        // Given back as `hold_on_all` does: the slots, then the give-back
+        // count, then the pending mark.
         drop(held);
+        link.given_back.fetch_add(1, Ordering::SeqCst);
         link.tentative.fetch_sub(1, Ordering::SeqCst);
         sender.join().unwrap();
         assert!(
