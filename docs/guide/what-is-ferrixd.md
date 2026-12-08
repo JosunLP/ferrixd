@@ -81,8 +81,10 @@ The primary listener is TLS. A plaintext listener exists for local testing
 only: binding it to a non-loopback address is a **configuration error**
 unless you explicitly set `allow_plain_nonlocal = true`. Every TLS endpoint
 prefers **hybrid post-quantum key exchange** (ML-KEM + ECDHE, as BSI
-TR-02102 recommends), so recorded traffic stays safe from a future quantum
-computer; see [TLS Certificates](/guide/tls#post-quantum-key-exchange).
+TR-02102 recommends): traffic of every connection that negotiates a hybrid
+group stays safe from a future quantum computer. Clients without it still
+connect with classical ECDHE; `post_quantum = "require"` refuses them; see
+[TLS Certificates](/guide/tls#post-quantum-key-exchange).
 Passwords are hashed
 with Argon2id and verified in constant time; hosts can be cloaked with an
 HMAC so they are unforgeable.
