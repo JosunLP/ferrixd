@@ -88,6 +88,8 @@ export interface LocalMedia {
   muted: boolean;
   /** Sharing the screen. */
   screen: boolean;
+  /** The screen share carries sound (tab, window or system audio). */
+  screenAudio?: boolean;
 }
 
 export interface CallInfo {
@@ -124,13 +126,41 @@ export interface CallDeps {
   frameCrypto: () => Promise<FrameCrypto | null>;
 }
 
+/**
+ * Screen capture with the sound of what is shared: a tab's audio, a
+ * window's (where the browser can isolate it) or the whole system's for a
+ * full screen. Sound stays unprocessed (no echo cancellation or noise
+ * suppression, which would mangle music and video) and keeps playing
+ * locally. Unknown members are ignored by browsers that lack them.
+ */
+export function displayConstraints(): DisplayMediaStreamOptions {
+  return {
+    video: { frameRate: { ideal: 30, max: 30 } },
+    audio: {
+      echoCancellation: false,
+      noiseSuppression: false,
+      autoGainControl: false,
+      suppressLocalAudioPlayback: false,
+      // Chrome: 48 kHz stereo keeps music intact.
+      channelCount: { ideal: 2 },
+      sampleRate: { ideal: 48_000 },
+    } as MediaTrackConstraints,
+    // Offer "share audio" for screens and windows too, not only tabs.
+    systemAudio: 'include',
+    windowAudio: 'window',
+    surfaceSwitching: 'include',
+    selfBrowserSurface: 'exclude',
+    preferCurrentTab: false,
+  } as DisplayMediaStreamOptions;
+}
+
 const defaultDeps: CallDeps = {
   capture,
   peer: (options) => new PeerLink(options),
   sfu: (events) => new SfuSession(events),
   display:
     typeof navigator !== 'undefined' && typeof navigator.mediaDevices?.getDisplayMedia === 'function'
-      ? () => navigator.mediaDevices.getDisplayMedia({ video: true, audio: false })
+      ? () => navigator.mediaDevices.getDisplayMedia(displayConstraints())
       : null,
   e2eeSupported: mediaE2eeSupported,
   frameCrypto: () => FrameCrypto.create(),
@@ -203,6 +233,8 @@ export class CallManager {
 
   // Screen sharing.
   private screenTrack: MediaStreamTrack | null = null;
+  /** The shared screen's sound, when the picked surface has any. */
+  private screenAudio: MediaStreamTrack | null = null;
   /** The stream our screen share travels in, one per call. */
   private screenStream: MediaStream | null = null;
   /** Remote streams per participant, by stream id. */
@@ -842,6 +874,7 @@ export class CallManager {
           microphone: !this.local.peek().muted,
         });
         if (this.screenTrack && this.sfu === sfu) await sfu.setScreen(this.screenTrack);
+        if (this.screenAudio && this.sfu === sfu) await sfu.setScreenAudio(this.screenAudio);
       } catch {
         if (this.sfu !== sfu) return; // left (or reconnected) meanwhile
         this.problem.value = e2ee && !this.deps.e2eeSupported() ? 'e2eeUnsupported' : 'sfuUnavailable';
@@ -1185,19 +1218,43 @@ export class CallManager {
       stopStream(display);
       return;
     }
-    track.contentHint = 'detail';
+    const audio = display.getAudioTracks()[0] ?? null;
+    // Motion for video and games, detail for documents and code: a
+    // shared tab or screen with sound is most likely playing something.
+    track.contentHint = audio ? 'motion' : 'detail';
+    if (audio) audio.contentHint = 'music';
     track.addEventListener('ended', () => {
       if (this.screenTrack === track) void this.stopScreen();
+    });
+    audio?.addEventListener('ended', () => {
+      if (this.screenAudio === audio) void this.dropScreenAudio();
     });
     const stream = (this.screenStream ??= new MediaStream());
     for (const old of stream.getTracks()) stream.removeTrack(old);
     stream.addTrack(track);
+    if (audio) stream.addTrack(audio);
     this.screenTrack = track;
-    this.local.value = { ...this.local.peek(), screen: true };
+    this.screenAudio = audio;
+    this.local.value = { ...this.local.peek(), screen: true, screenAudio: !!audio };
     this.setSelfTile();
-    for (const peer of this.peers.values()) await peer.setScreen(track, stream);
+    for (const peer of this.peers.values()) {
+      await peer.setScreen(track, stream);
+      await peer.setScreenAudio(audio, stream);
+    }
     await this.sfu?.setScreen(track);
+    await this.sfu?.setScreenAudio(audio);
     this.sendMedia();
+  }
+
+  /** The shared surface stopped producing sound (e.g. its tab closed). */
+  private async dropScreenAudio(): Promise<void> {
+    const audio = this.screenAudio;
+    if (!audio) return;
+    this.screenAudio = null;
+    this.screenStream?.removeTrack(audio);
+    this.local.value = { ...this.local.peek(), screenAudio: false };
+    for (const peer of this.peers.values()) if (this.screenStream) await peer.setScreenAudio(null, this.screenStream);
+    await this.sfu?.setScreenAudio(null);
   }
 
   private async stopScreen(): Promise<void> {
@@ -1206,10 +1263,21 @@ export class CallManager {
     this.screenTrack = null;
     track.stop();
     this.screenStream?.removeTrack(track);
-    this.local.value = { ...this.local.peek(), screen: false };
+    const audio = this.screenAudio;
+    this.screenAudio = null;
+    if (audio) {
+      audio.stop();
+      this.screenStream?.removeTrack(audio);
+    }
+    this.local.value = { ...this.local.peek(), screen: false, screenAudio: false };
     this.setSelfTile();
-    for (const peer of this.peers.values()) if (this.screenStream) await peer.setScreen(null, this.screenStream);
+    for (const peer of this.peers.values()) {
+      if (!this.screenStream) continue;
+      await peer.setScreen(null, this.screenStream);
+      await peer.setScreenAudio(null, this.screenStream);
+    }
     await this.sfu?.setScreen(null);
+    await this.sfu?.setScreenAudio(null);
     this.sendMedia();
   }
 
@@ -1218,6 +1286,7 @@ export class CallManager {
     const call = this.call.peek();
     if (!this.screenTrack || !this.screenStream || !call) return;
     void peer.setScreen(this.screenTrack, this.screenStream);
+    if (this.screenAudio) void peer.setScreenAudio(this.screenAudio, this.screenStream);
     this.sendFrames(nick, frameTags('media', call.id, undefined, { [MEDIA_TAG]: this.mediaFlags(true) }));
   }
 

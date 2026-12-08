@@ -6164,3 +6164,29 @@ async fn profile_follows_the_account_across_sessions() {
         "{whois}"
     );
 }
+
+#[tokio::test]
+async fn account_token_needs_a_login_and_names_the_account() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 9741);
+    a.register_caps("tok", "standard-replies").await;
+    a.send("ACCOUNT TOKEN").await;
+    assert!(a.expect("FAIL").await.contains("ACCOUNT_REQUIRED"));
+    a.send("REGISTER * * s3cret").await;
+    a.expect("REGISTER").await;
+    a.send("ACCOUNT TOKEN").await;
+    let note = a.expect("NOTE ACCOUNT TOKEN").await;
+    let parts: Vec<&str> = note.split(' ').collect();
+    let at = parts.iter().position(|p| *p == "TOKEN").unwrap();
+    assert_eq!(parts[at + 1], "tok", "{note}");
+    assert!(parts[at + 2].len() >= 32, "{note}");
+    let expires: u64 = parts[at + 3].parse().unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert!(
+        expires > now + 11 * 3600 && expires <= now + 12 * 3600 + 5,
+        "{note}"
+    );
+}

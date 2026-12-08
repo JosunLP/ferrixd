@@ -326,6 +326,20 @@ track; `screen_share = false` forbids it.
 
 The web client shows a shared screen whole, above the participants.
 
+**Sound.** The share asks the browser for the audio of what is shared — a
+tab's sound, a window's sound where the platform supports it, or the
+system's sound for a whole screen — without echo cancellation, noise
+suppression or gain control, in stereo at 48 kHz. It travels as a second
+audio track next to the microphone (1:1 and mesh: on the same peer
+connection, sent at up to 128 kbit/s; SFU: the LiveKit source
+`screen_share_audio`), so the microphone can stay muted while the shared
+sound plays. Viewers get a speaker button on the shared screen to mute or
+unmute it; the sharer sees a hint when no sound is being shared (for
+example when "Share audio" was left unticked in the browser's picker).
+Which surfaces can share sound is up to the browser: Chromium shares tab
+audio everywhere and system audio on Windows and ChromeOS; Firefox and
+Safari currently share no screen audio.
+
 ### End-to-end encrypted media
 
 `e2ee = "optional"` (the default) lets clients encrypt calls end to end;

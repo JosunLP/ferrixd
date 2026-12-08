@@ -14,6 +14,8 @@ export interface ServerConfig {
   registration: boolean;
   calls: boolean;
   e2ee: boolean;
+  /** Passkey login (SASL `WEBAUTHN`); undefined when unknown. */
+  passkeys?: boolean;
 }
 
 export async function loadConfig(): Promise<ServerConfig> {
@@ -31,6 +33,7 @@ export async function loadConfig(): Promise<ServerConfig> {
     if (typeof raw.server === 'string') config.server = raw.server;
     if (typeof raw.version === 'string') config.version = raw.version;
     if (typeof raw.filehost === 'string') config.filehost = raw.filehost;
+    if (typeof raw.passkeys === 'boolean') config.passkeys = raw.passkeys;
     if (typeof raw.websocket_path === 'string') {
       const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
       config.websocketUrl = `${scheme}//${location.host}${raw.websocket_path}`;

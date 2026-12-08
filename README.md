@@ -127,8 +127,11 @@ to 100 targets. Channel modes `+o/+v/+i/+m/+n/+s/+t/+k/+l` plus `+b/+e/+I` lists
 
 ### Accounts & authentication
 
-SASL `PLAIN`, `EXTERNAL`, and `SCRAM-SHA-256` (challenge/response, stored
-keys); passwords are Argon2id-hashed and verified in constant time. Users can
+SASL `PLAIN`, `EXTERNAL`, `SCRAM-SHA-256` (challenge/response, stored
+keys) and **`WEBAUTHN` — passwordless login with passkeys**; passwords are
+Argon2id-hashed and verified in constant time. Account-bound **profiles**
+(display name, pronouns, status, bio, avatar, time zone, …) follow a user
+to every device and linked server. Users can
 self-register with `REGISTER` (`draft/account-registration`), optionally
 confirmed by an e-mail code (`VERIFY`), and manage their account themselves
 (`ACCOUNT PASSWORD|CERT|EMAIL|DROP`); accounts are persisted in SQLite,
@@ -172,11 +175,13 @@ connections.
 
 One HTTPS port (`[web]`) serves a mobile-first, installable **web client**
 (TypeScript on bQuery — history, read markers, replies, reactions, uploads,
-voice messages, light/dark, EN/DE), **IRC over WebSocket** at `/irc`, and
+voice messages with waveform player, profiles with avatars, passkey login,
+light/dark, EN/DE), **IRC over WebSocket** at `/irc`, and
 **file uploads** (`soju.im/FILEHOST`) to a local directory or any S3-compatible
 store with quotas and retention. **Voice and video calls** — 1:1 across
 several devices and in channels, through a peer-to-peer mesh or a
-LiveKit-compatible SFU, with screen sharing, moderation and end-to-end
+LiveKit-compatible SFU, with screen sharing (including the shared app's
+or window's sound), moderation and end-to-end
 encrypted media — work across linked servers and are built into the web
 client. An experimental **E2EE key directory** brokers Signal-style prekey
 bundles.
@@ -237,6 +242,10 @@ checked at load and an audit trail for network actions — see the
 ### Hardening
 
 - `unsafe_code = "forbid"` across the whole workspace.
+- **Post-quantum TLS** on every endpoint: hybrid ML-KEM + ECDHE
+  (`SecP384r1MLKEM1024`, `SecP256r1MLKEM768`, `X25519MLKEM768`) as BSI
+  TR-02102 recommends, preferred by default and enforceable with
+  `post_quantum = "require"`.
 - No `panic!`/`unwrap`/`expect` in the data path — enforced as clippy lints
   promoted to errors in CI.
 - The parser lives in its own dependency-light crate

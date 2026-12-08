@@ -83,6 +83,14 @@ dev_hostnames = ["localhost", "irc.example.test"]
 # Renewed certificate files are picked up automatically (0 disables).
 # reload_interval_secs = 60
 
+# Post-quantum key exchange (BSI TR-02102-1/-2): hybrid ML-KEM + ECDHE groups
+# SecP384r1MLKEM1024, SecP256r1MLKEM768 and X25519MLKEM768, used for IRC,
+# WebSocket, HTTPS and S2S links.
+#   "prefer"  (default) offer the hybrids first, fall back to classical ECDHE
+#   "require" hybrids only, TLS 1.3 only: peers without one fail the handshake
+#   "off"     classical ECDHE only
+# post_quantum = "prefer"
+
 # Option C — let ferrixd obtain and renew its certificate itself (ACME,
 # HTTP-01). Replaces cert/key; http_bind must be reachable as port 80.
 # [tls.acme]
@@ -364,3 +372,14 @@ recv_rate = 10
 # password = "shared-link-secret"
 # protocol = "ferrix"             # or "ts6" to bridge a charybdis-family
 #                                 # IRCd (solanum, …) into the network
+
+# ---------------------------------------------------------------------------
+# Passkeys (WebAuthn): passwordless login with SASL WEBAUTHN, enrolled with
+# ACCOUNT PASSKEY. Needs the web client ([web]); the RP ID and origins default
+# to [web] public_url.
+# [passkeys]
+# enabled = true
+# rp_id = "chat.example.org"
+# rp_name = "ferrixnet"
+# origins = ["https://chat.example.org"]
+# require_user_verification = true

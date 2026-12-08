@@ -11,6 +11,7 @@ import { loadConfig } from './config';
 import { i18n, t } from './i18n';
 import { CallManager } from './calls/manager';
 import { IrcClient } from './irc/client';
+import { assertPasskey } from './passkey';
 import { Chat } from './state';
 import { appView, applyTheme, theme } from './ui/app';
 import { Scope, h } from './ui/dom';
@@ -70,10 +71,12 @@ async function main(): Promise<void> {
     const calls = new CallManager(client);
     let welcomed = false;
     let pendingRegister = login.register ? { ...login.register } : null;
+    client.passkeyAsserter = (request) => assertPasskey(request);
+    const passkey = login.passkey ? { passkey: true } : {};
     if (login.remember) {
-      saveLogin({ url: login.url, nick: login.nick, ...(login.account ? { account: login.account } : {}), ...(login.password && !login.register ? { password: login.password } : {}) });
+      saveLogin({ url: login.url, nick: login.nick, ...(login.account ? { account: login.account } : {}), ...(login.password && !login.register ? { password: login.password } : {}), ...passkey });
     } else {
-      saveLogin({ url: login.url, nick: login.nick, ...(login.account ? { account: login.account } : {}) });
+      saveLogin({ url: login.url, nick: login.nick, ...(login.account ? { account: login.account } : {}), ...passkey });
     }
 
     const logout = () => {
@@ -89,10 +92,13 @@ async function main(): Promise<void> {
           chat,
           calls,
           network,
-          canUpload: () => Boolean(config.filehost && client.credentials),
+          canUpload: () => Boolean(config.filehost && client.account.value && (client.credentials?.password || client.uploadToken.value)),
           uploadTarget: () => {
+            if (!config.filehost || !client.account.value) return null;
             const creds = client.credentials;
-            return config.filehost && creds ? { endpoint: config.filehost, account: creds.account, password: creds.password } : null;
+            if (creds?.password) return { endpoint: config.filehost, auth: { account: creds.account, password: creds.password } };
+            const token = client.uploadToken.value;
+            return token ? { endpoint: config.filehost, auth: { token } } : null;
           },
           logout,
         }),
@@ -160,7 +166,11 @@ async function main(): Promise<void> {
       };
     };
 
-    const credentials = login.account && login.password && !login.register ? { account: login.account, password: login.password } : undefined;
+    const credentials = login.passkey
+      ? { account: login.account ?? '', passkey: true }
+      : login.account && login.password && !login.register
+        ? { account: login.account, password: login.password }
+        : undefined;
     client.connect({ url: login.url, nick: login.nick, ...(credentials ? { credentials } : {}) });
     loginError = null;
     showApp();

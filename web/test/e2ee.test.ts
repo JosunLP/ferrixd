@@ -125,7 +125,7 @@ describe('encrypted calls', () => {
 
   it('hand SFU media keys to every participant and rotate them', async () => {
     const setKey = vi.fn(async (_identity: string, _raw: Uint8Array, _idx: number) => undefined);
-    const sfu = { connect: async () => undefined, disconnect: () => undefined, setTrack: async () => undefined, setScreen: async () => undefined, setKey, setOutput: async () => undefined } as unknown as SfuSession;
+    const sfu = { connect: async () => undefined, disconnect: () => undefined, setTrack: async () => undefined, setScreen: async () => undefined, setScreenAudio: async () => undefined, setKey, setOutput: async () => undefined } as unknown as SfuSession;
     const me = fakeCalls('me', { e2eeSupported: () => true, sfu: () => sfu });
     const alice = await CallKeys.create();
     await me.calls.joinGroup('g1', false);

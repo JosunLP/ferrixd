@@ -148,6 +148,10 @@ Direction, not commitment:
   (where enabled — see [Calls & E2EE](/guide/calls-e2ee#end-to-end-encrypted-media));
   for text, ferrixd follows the IRCv3 end-to-end encryption work as it
   stabilises, including group sessions for channels.
+- **Post-quantum call encryption**: TLS already uses hybrid ML-KEM key
+  exchange; end-to-end encrypted call media still agrees its keys with
+  ECDH P-256. A hybrid ML-KEM exchange needs room for 1–1.5 KB keys in call
+  signalling, which today's `key=` parameters do not have.
 - **Latency thresholds in CI**: `loadtest traffic` gates only on lost
   deliveries until repeated measurements on a comparable runner allow
   stable latency budgets.

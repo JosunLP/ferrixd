@@ -21,6 +21,10 @@ defenses layer by layer.
   ([details](/guide/tls#plaintext-and-why-it-is-caged)).
 - **Handshake budget** (`handshake_timeout_secs`) — slow-handshake
   connection-slot exhaustion doesn't work.
+- **Post-quantum key exchange**: every TLS endpoint prefers the hybrid
+  groups `SecP384r1MLKEM1024`, `SecP256r1MLKEM768` and `X25519MLKEM768`
+  (ML-KEM + ECDHE, per BSI TR-02102); `[tls] post_quantum = "require"`
+  refuses classical-only peers ([details](/guide/tls#post-quantum-key-exchange)).
 - **S2S links** are mutual TLS with **pinned certificate fingerprints** on
   both sides plus a shared secret compared in **constant time** — no CA
   trust, no plaintext link mode.
@@ -37,6 +41,16 @@ defenses layer by layer.
 
 Passwords never appear in logs. `ferrixd hash-password` exists so
 plaintext never needs to touch a production config.
+
+## Passkeys
+
+- Passkey logins (SASL `WEBAUTHN`) verify an ES256/ES384/EdDSA/RS256
+  signature over a single-use, 5-minute challenge, the origin, the RP ID
+  hash, the user-presence and (by default) user-verification flags, and a
+  sign counter that must increase (a cloned authenticator is refused).
+  Only public keys are stored.
+- Upload tokens (`ACCOUNT TOKEN`) are 256-bit random, expire after 12 hours,
+  and are revoked when the account is dropped.
 
 ## DoS controls
 

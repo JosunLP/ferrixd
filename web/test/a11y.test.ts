@@ -4,6 +4,9 @@ import { describe, expect, it } from 'vitest';
 import { appView } from '../src/ui/app';
 import { Scope } from '../src/ui/dom';
 import { loginView } from '../src/ui/login';
+import { openProfileCard } from '../src/ui/profile';
+import { settingsView } from '../src/ui/settings';
+import { voicePlayer } from '../src/ui/voice';
 import { fakeCalls } from './helpers';
 
 function audit(el: HTMLElement) {
@@ -44,5 +47,32 @@ describe('accessibility', () => {
     expect(el.querySelector('.ringing')).not.toBeNull();
     expect(audit(el)).toEqual([]);
     scope.dispose();
+  });
+
+  it('every settings tab has no audit errors', () => {
+    const { chat, feed, calls } = fakeCalls();
+    (chat.client as unknown as { caps: Set<string> }).caps.add('draft/metadata-2');
+    feed(':srv 900 me me!u@h me :Logged in', ':srv 001 me :Welcome', ':srv METADATA me display-name * :Me');
+    const scope = new Scope();
+    const sig = <T,>(v: T) => ({ value: v, peek: () => v });
+    const el = settingsView(scope, { chat, calls, uploadTarget: () => null, theme: sig('system' as const), applyTheme: () => undefined, density: sig('comfortable' as const), showEvents: sig(true), logout: () => undefined }, () => undefined);
+    for (const tab of [...el.querySelectorAll<HTMLButtonElement>('[role=tab]')]) {
+      tab.click();
+      expect(audit(el), tab.id).toEqual([]);
+    }
+    scope.dispose();
+  });
+
+  it('the profile card and the voice player have no audit errors', () => {
+    const { chat, feed } = fakeCalls();
+    feed(':srv METADATA bob display-name * :Bob', ':srv METADATA bob homepage * :https://bob.example', ':srv METADATA bob timezone * :Europe/Berlin');
+    (HTMLDialogElement.prototype as { showModal?: () => void }).showModal ??= function (this: HTMLDialogElement) {
+      this.setAttribute('open', '');
+    };
+    openProfileCard(chat, 'bob', { message: () => undefined });
+    const card = document.querySelector('dialog.profile-card') as HTMLElement;
+    expect(card.textContent).toContain('Bob');
+    expect(audit(card)).toEqual([]);
+    expect(audit(voicePlayer('https://x.example/voice-1.ogg', { duration: 4000, peaks: [0.2, 1, 0.5] }))).toEqual([]);
   });
 });
