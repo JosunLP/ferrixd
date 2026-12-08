@@ -3404,6 +3404,20 @@ impl Session {
                 if remote.bot {
                     self.numeric(RPL_WHOISBOT, &[&remote.nick], Some("is a bot"));
                 }
+                // A linked user's profile travels with its account record
+                // (`SACCT`), so it answers for the remote connection.
+                if let Some(account) = &remote.account {
+                    let stored = self.server.accounts.profile(account);
+                    for (key, label) in profile::WHOIS {
+                        if let Some(value) = stored.get(*key) {
+                            self.numeric(
+                                RPL_WHOISSPECIAL,
+                                &[&remote.nick],
+                                Some(&format!("{label}: {value}")),
+                            );
+                        }
+                    }
+                }
                 self.numeric(
                     RPL_WHOISSERVER,
                     &[&remote.nick, &remote.server_sid],

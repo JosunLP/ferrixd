@@ -4915,6 +4915,39 @@ async fn channel_calls_span_linked_servers() {
 }
 
 #[tokio::test]
+async fn whois_shows_the_profile_of_a_user_on_another_server() {
+    let (hub, _leaf, hub_ctx, leaf_ctx) = linked_call_servers("whois-profile").await;
+    // A self-registered account: its record, profile included, syncs.
+    let mut dora = Conn::spawn(leaf_ctx.clone(), 9965);
+    dora.register_caps("dora", "draft/metadata-2 standard-replies")
+        .await;
+    dora.send("REGISTER * * s3cret").await;
+    dora.expect("REGISTER").await;
+    dora.send("METADATA * SET pronouns :they/them").await;
+    dora.expect("761").await;
+    wait_for("dora's profile to reach the hub", || {
+        hub.server.find_remote_user("dora").is_some()
+            && hub
+                .server
+                .accounts
+                .profile("dora")
+                .get("pronouns")
+                .map(String::as_str)
+                == Some("they/them")
+    })
+    .await;
+
+    let mut alice = Conn::spawn(hub_ctx.clone(), 9966);
+    tagged_login(&mut alice, "alice").await;
+    alice.send("WHOIS dora").await;
+    let whois = alice.expect("318").await;
+    assert!(
+        whois.contains("320 alice dora :pronouns: they/them"),
+        "{whois}"
+    );
+}
+
+#[tokio::test]
 async fn direct_calls_to_another_server_bind_to_one_device() {
     let (hub, leaf, hub_ctx, leaf_ctx) = linked_call_servers("direct").await;
     leaf.server
