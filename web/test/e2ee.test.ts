@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { CallKeys, type FrameCrypto, fromBase64url, newMediaKey, safetyCode, toBase64url } from '../src/calls/e2ee';
+import { CallKeys, type FrameCrypto, KEM_TIMEOUT_MS, type KemMessage, fromBase64url, newMediaKey, safetyCode, toBase64url } from '../src/calls/e2ee';
 import { frameTags, decodePayload } from '../src/calls/frames';
 import type { SfuSession } from '../src/calls/sfu';
 import { parse } from '../src/irc/message';
@@ -36,9 +36,39 @@ function payloadOf(lines: string[], kind: string): unknown {
   return decodePayload(msgs.slice(first, first + total).map((m) => m.tags['+ferrix.chat/call-data'] ?? ''));
 }
 
+/** Every decoded payload of the frames of `kind` in `lines`, in order. */
+function payloadsOf(lines: string[], kind: string): unknown[] {
+  const msgs = lines
+    .filter((l) => l.includes(' TAGMSG '))
+    .map((l) => parse(l)!)
+    .filter((m) => m.tags['+ferrix.chat/call'] === kind);
+  const out: unknown[] = [];
+  for (let i = 0; i < msgs.length; ) {
+    const total = Number((msgs[i]!.tags['+ferrix.chat/call-seq'] ?? '1/1').split('/')[1]);
+    out.push(decodePayload(msgs.slice(i, i + total).map((m) => m.tags['+ferrix.chat/call-data'] ?? '')));
+    i += total;
+  }
+  return out;
+}
+
+/** The lines `to` receives when `from` sends it frame `kind` of call `id`. */
+function frameLines(from: string, to: string, kind: Parameters<typeof frameTags>[0], id: string, payload: unknown): string[] {
+  return frameTags(kind, id, payload).map((t) => `@${Object.entries(t).map(([k, v]) => `${k}=${v}`).join(';')} :${from}!u@h TAGMSG ${to}`);
+}
+
+/** Run the ML-KEM exchange between two key sets, as two clients would. */
+async function exchange(a: CallKeys, b: CallKeys): Promise<void> {
+  const first = a.kemOutbox(b.pub)!;
+  const reply = (await b.kemReceive(a.pub, first))!;
+  const last = (await a.kemReceive(b.pub, reply))!;
+  expect(await b.kemReceive(a.pub, last)).toBeNull();
+}
+
 describe('call keys', () => {
   it('derive mirrored link keys and hand media keys over', async () => {
     const [a, b] = await Promise.all([CallKeys.create('c1'), CallKeys.create('c1')]);
+    await exchange(a, b);
+    expect(a.kemDone(b.pub) && b.kemDone(a.pub)).toBe(true);
     const [ab, ba] = await Promise.all([a.linkKeys(b.pub), b.linkKeys(a.pub)]);
     expect(toBase64url(ab.send)).toBe(toBase64url(ba.recv));
     expect(toBase64url(ab.recv)).toBe(toBase64url(ba.send));
@@ -51,8 +81,39 @@ describe('call keys', () => {
     expect(await b.unwrap(a.pub, { ...wrapped, idx: 4 })).toBeNull();
     expect(await b.unwrap(a.pub, { ...wrapped, from: 'm~9' })).toBeNull();
     const other = await CallKeys.create('c2');
+    await exchange(a, other);
     expect(await other.unwrap(a.pub, wrapped)).toBeNull();
-    expect(fromBase64url(a.pub).length).toBe(65);
+    // A P-384 point and a 16-byte commitment to the ML-KEM key.
+    expect(fromBase64url(a.pub).length).toBe(113);
+    expect(fromBase64url(a.ek).length).toBe(1568);
+  });
+
+  it('refuse an ML-KEM key the announced key does not commit to', async () => {
+    const [a, b, mallory] = await Promise.all([CallKeys.create('c1'), CallKeys.create('c1'), CallKeys.create('c1')]);
+    // Mallory swaps in her ML-KEM key under a's announced key.
+    await expect(b.kemReceive(a.pub, { ek: mallory.ek })).rejects.toThrow(/does not match/);
+    await expect(b.kemReceive(a.pub, { ct: 'AAAA' })).rejects.toThrow(/malformed/);
+    expect(b.kemDone(a.pub)).toBe(false);
+  });
+
+  it('refuse old (ECDH-only) keys and give up on a stalled exchange', async () => {
+    const [a, b] = await Promise.all([CallKeys.create('c1'), CallKeys.create('c1')]);
+    await expect(a.linkKeys(toBase64url(new Uint8Array(65).fill(4)))).rejects.toThrow(/hybrid/);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const stalled = a.linkKeys(b.pub);
+      const failed = expect(stalled).rejects.toThrow(/timed out/);
+      // The timer starts once the ECDH half is derived.
+      await vi.waitFor(() => expect(vi.getTimerCount()).toBeGreaterThan(0));
+      await vi.advanceTimersByTimeAsync(KEM_TIMEOUT_MS + 10);
+      await failed;
+    } finally {
+      vi.useRealTimers();
+    }
+    // A later, complete exchange still works.
+    await exchange(a, b);
+    const [ab, ba] = await Promise.all([a.linkKeys(b.pub), b.linkKeys(a.pub)]);
+    expect(toBase64url(ab.send)).toBe(toBase64url(ba.recv));
   });
 
   it('show one safety code whatever the order', async () => {
@@ -75,24 +136,61 @@ describe('encrypted calls', () => {
     await alice.calls.startDirect('bob', false);
     const id = alice.calls.call.peek()!.id;
     expect(alice.peers[0]?.crypto).toBe(true);
-    const offer = payloadOf(alice.sent, 'offer') as { key?: string };
+    const offer = payloadOf(alice.sent, 'offer') as { key?: string; kem?: KemMessage };
     expect(typeof offer.key).toBe('string');
+    expect(offer.kem?.ek).toBeTruthy();
+    expect(offer.kem?.ct).toBeUndefined();
 
     bob.feed(...relay(alice.sent, 'alice', 'bob'));
     await bob.calls.accept(id, false);
     expect(bob.peers[0]?.accepted).toEqual({ type: 'offer', sdp: 'v=0 fake' });
     expect(bob.calls.call.peek()?.e2ee).toBe(true);
-    const answer = payloadOf(bob.sent, 'answer') as { key?: string };
+    const answer = payloadOf(bob.sent, 'answer') as { key?: string; kem?: KemMessage };
     expect(typeof answer.key).toBe('string');
+    // Bob's ML-KEM key, and what he encapsulated for alice.
+    expect(answer.kem?.ek && answer.kem.ct).toBeTruthy();
+    // No media keys before the exchange completes.
+    expect(fb.keys.get(id)).toBeUndefined();
 
     alice.feed(...relay(bob.sent, 'bob', 'alice'));
     await vi.waitFor(() => expect(alice.calls.call.peek()?.e2ee).toBe(true));
     expect(alice.peers[0]?.handled[0]).toEqual(['answer', { type: 'answer', sdp: 'v=0 answer' }]);
+    // Alice answers with what she encapsulated for bob.
+    await vi.waitFor(() => expect(payloadOf(alice.sent, 'key')).toBeTruthy());
+    const last = payloadOf(alice.sent, 'key') as { kem?: KemMessage };
+    expect(last.kem?.ct && !last.kem.ek).toBeTruthy();
+    bob.feed(...frameLines('alice', 'bob', 'key', id, last));
+    await vi.waitFor(() => expect(fa.keys.get(id) && fb.keys.get(id)).toBeTruthy());
     const ka = fa.keys.get(id);
     const kb = fb.keys.get(id);
     expect(ka !== 'plain' && kb !== 'plain' && ka?.send === kb?.recv && ka?.recv === kb?.send).toBe(true);
     await vi.waitFor(() => expect(alice.calls.safety.peek()).toMatch(/^\d{5}/));
     await vi.waitFor(() => expect(bob.calls.safety.peek()).toBe(alice.calls.safety.peek()));
+  });
+
+  it('refuse a peer whose key comes without ML-KEM (an older client)', async () => {
+    const fa = fakeFrameCrypto();
+    const alice = fakeCalls('alice', { e2eeSupported: () => true, frameCrypto: async () => fa.crypto });
+    alice.feed(':srv CALL ICE :{"iceServers":[],"ttl":600}');
+    await alice.calls.startDirect('bob', false);
+    const id = alice.calls.call.peek()!.id;
+    const bob = await CallKeys.create(id);
+    alice.feed(...frameLines('bob', 'alice', 'answer', id, { type: 'answer', sdp: 'x', key: bob.pub }));
+    await vi.waitFor(() => expect(alice.calls.call.peek()).toBeNull());
+    expect(alice.calls.problem.peek()).toBe('e2eePeerUnsupported');
+    expect(fa.keys.get(id)).toBeUndefined();
+  });
+
+  it('end a 1:1 call whose ML-KEM key does not match the announced key', async () => {
+    const fa = fakeFrameCrypto();
+    const alice = fakeCalls('alice', { e2eeSupported: () => true, frameCrypto: async () => fa.crypto });
+    alice.feed(':srv CALL ICE :{"iceServers":[],"ttl":600}');
+    await alice.calls.startDirect('bob', false);
+    const id = alice.calls.call.peek()!.id;
+    const [bob, mallory] = await Promise.all([CallKeys.create(id), CallKeys.create(id)]);
+    alice.feed(...frameLines('bob', 'alice', 'answer', id, { type: 'answer', sdp: 'x', key: bob.pub, kem: { ek: mallory.ek } }));
+    await vi.waitFor(() => expect(alice.calls.call.peek()).toBeNull());
+    expect(alice.calls.problem.peek()).toBe('e2eeFailed');
   });
 
   it('fall back to plain media when the other side cannot encrypt', async () => {
@@ -146,9 +244,21 @@ describe('encrypted calls', () => {
       })}`,
     );
     expect(me.calls.call.peek()?.e2ee).toBe(true);
+    /** The ML-KEM exchange between us and `keys` (participant `sid`). */
+    const kem = async (keys: CallKeys, nick: string, sid: string) => {
+      const kemTo = (has: 'ek' | 'ct') => payloadsOf(me.sent, 'key').find((p) => (p as { to?: string; kem?: KemMessage }).to === sid && (p as { kem?: KemMessage }).kem?.[has]) as { kem: KemMessage } | undefined;
+      await vi.waitFor(() => expect(kemTo('ek')).toBeTruthy());
+      const reply = await keys.kemReceive(myPub, kemTo('ek')!.kem);
+      me.feed(...frameLines(nick, 'me', 'key', 'g1', { from: sid, to: 'me~1', kem: reply }));
+      await vi.waitFor(() => expect(kemTo('ct')).toBeTruthy());
+      expect(await keys.kemReceive(myPub, kemTo('ct')!.kem)).toBeNull();
+    };
+    /** The wrapped media keys we handed out. */
+    const wrappedKeys = () => payloadsOf(me.sent, 'key').filter((p) => typeof (p as { idx?: unknown }).idx === 'number') as Parameters<CallKeys['unwrap']>[1][];
+    await kem(alice, 'alice', 'alice~2');
     // Our key for alice: she can unwrap it.
-    await vi.waitFor(() => expect(payloadOf(me.sent, 'key')).toBeTruthy());
-    const wrapped = payloadOf(me.sent, 'key') as Parameters<CallKeys['unwrap']>[1];
+    await vi.waitFor(() => expect(wrappedKeys()[0]).toBeTruthy());
+    const wrapped = wrappedKeys()[0]!;
     expect(wrapped).toMatchObject({ from: 'me~1', to: 'alice~2', idx: 0 });
     const mine = await alice.unwrap(myPub, wrapped);
     expect(mine).not.toBeNull();
@@ -165,15 +275,23 @@ describe('encrypted calls', () => {
     const bob = await CallKeys.create('g1');
     me.sent.length = 0;
     me.feed(`:srv CALL PARTICIPANT g1 bob JOIN audio=on,video=off,muted=no,conn=ok,screen=off,sid=bob~3,key=${bob.pub}`);
-    await vi.waitFor(() => expect((payloadOf(me.sent, 'key') as { to?: string } | undefined)?.to).toBe('bob~3'));
+    await kem(bob, 'bob', 'bob~3');
+    await vi.waitFor(() => expect(wrappedKeys().at(-1)?.to).toBe('bob~3'));
+    expect(await bob.unwrap(myPub, wrappedKeys().at(-1)!)).not.toBeNull();
     const safetyWithBob = me.calls.safety.peek();
     me.sent.length = 0;
     me.feed(':srv CALL PARTICIPANT g1 bob LEAVE reason=left,sid=bob~3');
-    await vi.waitFor(() => expect(payloadOf(me.sent, 'key')).toMatchObject({ to: 'alice~2', idx: 1 }));
+    await vi.waitFor(() => expect(wrappedKeys()[0]).toMatchObject({ to: 'alice~2', idx: 1 }));
     expect(me.sent.some((l) => l.includes('TAGMSG bob'))).toBe(false);
     await vi.waitFor(() => expect(setKey.mock.calls.some(([id, , idx]) => id === 'me~1' && idx === 1)).toBe(true), { timeout: 3000 });
     expect(setKey.mock.calls.filter(([id]) => id === 'alice~2')).toHaveLength(1);
     await vi.waitFor(() => expect(me.calls.safety.peek()).not.toBe(safetyWithBob));
+
+    // Carol's ML-KEM key must be the one her announced key commits to.
+    const [carol, mallory] = await Promise.all([CallKeys.create('g1'), CallKeys.create('g1')]);
+    me.feed(`:srv CALL PARTICIPANT g1 carol JOIN audio=on,video=off,muted=no,conn=ok,screen=off,sid=carol~4,key=${carol.pub}`);
+    me.feed(...frameLines('carol', 'me', 'key', 'g1', { from: 'carol~4', to: 'me~1', kem: { ek: mallory.ek } }));
+    await vi.waitFor(() => expect(me.calls.problem.peek()).toBe('e2eeFailed'));
   });
 
   it('refuse to join an encrypted call without keys', async () => {

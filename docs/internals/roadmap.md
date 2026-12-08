@@ -128,7 +128,7 @@ holding the 1.x stability promise:
     **1:1 calls** that ring every device and survive a short reconnect;
     `CALL PRIVACY`;
   - calls **across linked servers** (`SCALL*` frames), **screen sharing** and
-    **end-to-end encrypted media** (ECDH P-256 + AES-GCM in the browser, with
+    **end-to-end encrypted media** (ECDH + AES-GCM in the browser, with
     a safety code) — all of it in the **web client**;
   - **backups with a recovery point** (`ferrixd ctl backup` waits for the
     persistence backlog and writes a manifest) and
@@ -148,10 +148,6 @@ Direction, not commitment:
   (where enabled — see [Calls & E2EE](/guide/calls-e2ee#end-to-end-encrypted-media));
   for text, ferrixd follows the IRCv3 end-to-end encryption work as it
   stabilises, including group sessions for channels.
-- **Post-quantum call encryption**: TLS already uses hybrid ML-KEM key
-  exchange; end-to-end encrypted call media still agrees its keys with
-  ECDH P-256. A hybrid ML-KEM exchange needs room for 1–1.5 KB keys in call
-  signalling, which today's `key=` parameters do not have.
 - **Latency thresholds in CI**: `loadtest traffic` gates only on lost
   deliveries until repeated measurements on a comparable runner allow
   stable latency budgets.

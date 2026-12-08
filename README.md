@@ -182,7 +182,7 @@ store with quotas and retention. **Voice and video calls** — 1:1 across
 several devices and in channels, through a peer-to-peer mesh or a
 LiveKit-compatible SFU, with screen sharing (including the shared app's
 or window's sound), moderation and end-to-end
-encrypted media — work across linked servers and are built into the web
+encrypted media (post-quantum hybrid: ML-KEM-1024 + ECDH P-384) — work across linked servers and are built into the web
 client. An experimental **E2EE key directory** brokers Signal-style prekey
 bundles.
 
@@ -245,7 +245,8 @@ checked at load and an audit trail for network actions — see the
 - **Post-quantum TLS** on every endpoint: hybrid ML-KEM + ECDHE
   (`SecP384r1MLKEM1024`, `SecP256r1MLKEM768`, `X25519MLKEM768`) as BSI
   TR-02102 recommends, preferred by default and enforceable with
-  `post_quantum = "require"`.
+  `post_quantum = "require"`. End-to-end encrypted calls agree their keys
+  with ML-KEM-1024 + ECDH P-384 as well.
 - No `panic!`/`unwrap`/`expect` in the data path — enforced as clippy lints
   promoted to errors in CI.
 - The parser lives in its own dependency-light crate

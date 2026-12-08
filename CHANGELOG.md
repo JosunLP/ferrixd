@@ -15,6 +15,10 @@ exchange, which is preferred by default and falls back to classical ECDHE.
 - TLS endpoints now **prefer hybrid post-quantum key exchange**. Clients
   without it negotiate classical ECDHE as before; set
   `[tls] post_quantum = "off"` to restore the old behaviour exactly.
+- **End-to-end encrypted calls use a new key format** (hybrid P-384 +
+  ML-KEM-1024). Web clients from 1.5 cannot take part in encrypted calls
+  with updated ones; reload open tabs after upgrading. Unencrypted calls
+  are unaffected.
 - The account store gains an `extra` column (passkeys, profile); the
   migration runs automatically. Linked servers on 1.5 ignore the new
   `SACCT` fields, so passkeys and profiles sync only between upgraded
@@ -28,6 +32,12 @@ exchange, which is preferred by default and falls back to classical ECDHE.
   `[tls] post_quantum = "prefer" | "require" | "off"`. `WHOIS` names the
   negotiated group; links log it. Interoperability tested against
   OpenSSL 3.5 in both directions.
+- **Post-quantum call encryption.** End-to-end encrypted calls agree their
+  keys with a hybrid of ECDH P-384 and ML-KEM-1024 (FIPS 203): each pair of
+  participants combines the ECDH secret with one ML-KEM secret encapsulated
+  by each side, so call media stays secret as long as either holds. The
+  announced public key commits to the ML-KEM key, so the safety code covers
+  both; ML-KEM keys and ciphertexts travel in chunked call frames.
 - **Passkeys (WebAuthn).** `[passkeys]` enables passkey enrolment
   (`ACCOUNT PASSKEY CHALLENGE|DATA|ADD|LIST|DEL|RENAME`) and passwordless
   login with the SASL mechanism `WEBAUTHN` (ES256, ES384, EdDSA, RS256;

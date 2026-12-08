@@ -25,6 +25,11 @@ defenses layer by layer.
   groups `SecP384r1MLKEM1024`, `SecP256r1MLKEM768` and `X25519MLKEM768`
   (ML-KEM + ECDHE, per BSI TR-02102); `[tls] post_quantum = "require"`
   refuses classical-only peers ([details](/guide/tls#post-quantum-key-exchange)).
+- **End-to-end encrypted calls** agree their media keys with a hybrid of
+  ECDH P-384 and ML-KEM-1024 between each pair of participants, so the server
+  never holds them and recorded media stays secret as long as either half
+  holds; the safety code exposes a server swapping keys
+  ([details](/guide/calls-e2ee#end-to-end-encrypted-media)).
 - **S2S links** are mutual TLS with **pinned certificate fingerprints** on
   both sides plus a shared secret compared in **constant time** — no CA
   trust, no plaintext link mode.

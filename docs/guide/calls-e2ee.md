@@ -348,13 +348,35 @@ take part, and a call mirrored from a linked server that is not encrypted
 cannot be joined from here — `FAIL CALL E2EE_REQUIRED`); `"off"` leaves media with transport encryption only. Clients see
 the setting in `CALL INFO` (`"e2ee"`).
 
-Every participant makes a fresh ECDH P-256 key pair for each call and
-publishes the public half (raw point, base64url) through the server:
+Every participant makes two fresh key pairs for each call — **ECDH P-384**
+and **ML-KEM-1024** (FIPS 203) — and agrees keys with each other participant
+through both, a hybrid as BSI TR-02102 recommends: the result stays secret
+as long as either half holds, so recorded calls stay safe from a future
+quantum computer ("harvest now, decrypt later") without trusting ML-KEM
+alone. The **public key** a participant announces is the raw P-384 point
+followed by the first 16 bytes of SHA-256 over its ML-KEM encapsulation key
+(113 bytes, base64url — 151 characters):
 
 | Call | Where the public key travels |
 | --- | --- |
 | 1:1 | in the JSON of the SDP payload of `offer` and `answer`: `{"type":"offer","sdp":"…","key":"<public key>"}` |
 | channel | `key=` on `CALL START`/`JOIN` (also `CALL STATE … key=`); the server hands it out in `JOINED` (`"key"`) and in the participant flags (`key=`) |
+
+The ML-KEM keys themselves (1568 bytes) are too large for `key=`, so they
+travel in call frames, which are chunked:
+
+| Call | ML-KEM exchange |
+| --- | --- |
+| 1:1 | the offer carries `"kem":{"ek":"<caller's encapsulation key>"}`; the first answer `"kem":{"ek":"<callee's key>","ct":"<ciphertext for the caller>"}`; the caller finishes with a `key` frame `{"kem":{"ct":"<ciphertext for the callee>"}}` |
+| channel | `key` frames to the participant's nick: `{"from":"<sid>","to":"<sid>","kem":{"ek":"…"}}`, then `{"from":…,"to":…,"kem":{"ct":"…"}}` once the other side's key arrived |
+
+Each side checks that a received encapsulation key matches the commitment
+in the public key it announced (otherwise the call fails with an encryption
+error), encapsulates a secret to it and sends the ciphertext. A pair is
+ready once both secrets exist — one encapsulated by each side — and gives
+up after 20 seconds. Until then, no media is sent or accepted on that link.
+Keys of clients from before the hybrid scheme (a bare P-256 point) are
+refused: such clients cannot join encrypted calls with current ones.
 
 A channel call is end-to-end encrypted when it was started with the `e2ee`
 option (or the policy is `required`): `JOINED` says `"e2ee":true`, and a
@@ -363,8 +385,10 @@ both sides announced a key; if only one did, it continues with transport
 encryption only — unless the policy is `required`, in which case the client
 hangs up with `call-reason=e2ee`.
 
-Each pair of participants derives a shared secret with ECDH; HKDF-SHA-256
-(salt: both public keys, sorted and joined with `.`) turns it into keys:
+Each pair of participants combines the ECDH secret (48 bytes) and both
+ML-KEM secrets (32 bytes each, the one encapsulated by the holder of the
+smaller public key first); HKDF-SHA-256 (salt: both public keys, sorted and
+joined with `.`) turns that into keys:
 
 - **1:1 and mesh calls** — one peer connection per pair: the media key of
   each direction is `HKDF(info = "ferrix.chat/call-media|<sender's public key>|<call id>")`.
@@ -397,7 +421,8 @@ a fingerprint of the keys: when it matches for everyone, they saw the same
 keys (a shortened hash, so a match is overwhelming evidence, not a
 mathematical proof) — compare it out of band (the web client shows it on the lock in the call
 header). It covers the set of keys, not which participant holds which.
-It changes whenever someone joins or leaves.
+Because each public key commits to its
+ML-KEM key, the code covers both halves of the hybrid. It changes whenever someone joins or leaves.
 
 ### Across linked servers
 
