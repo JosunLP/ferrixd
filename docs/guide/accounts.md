@@ -361,7 +361,8 @@ How profile keys behave:
   `http://` or `https://` URL, and `color` exactly `#rrggbb`. A refused value
   fails with `FAIL METADATA VALUE_INVALID <target> <key> :<reason>`.
 - **Every session of the account.** Setting or deleting a profile key
-  (`METADATA * SET <key>` without a value deletes it) changes it on the
+  (`METADATA * SET <key>` without a value deletes it; `METADATA * CLEAR`
+  deletes all of them) changes it on the account itself and on the
   account's other connections too, and subscribers see the change for each
   of them. At login the account's profile replaces the connection's profile
   keys; a key set before logging in that the account does not have yet is

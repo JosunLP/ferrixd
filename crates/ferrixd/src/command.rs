@@ -5094,8 +5094,14 @@ impl Session {
                     .map(|m| m.keys().cloned().collect())
                     .unwrap_or_default();
                 if self.metadata_clear(target) {
-                    for key in keys {
-                        self.announce_metadata(target, &key, None);
+                    for key in &keys {
+                        self.announce_metadata(target, key, None);
+                    }
+                    // Profile keys live on the account: clearing them only
+                    // on this connection would bring them back at the next
+                    // login, and leave them on the account's other sessions.
+                    if self.is_self_target(target) {
+                        self.clear_profile();
                     }
                     self.numeric(RPL_METADATAEND, &[], Some("End of metadata"));
                 } else {
@@ -5256,22 +5262,47 @@ impl Session {
     /// Save a profile key on the logged-in account (persisted and synced to
     /// linked servers), and mirror it to the account's other local sessions.
     fn store_profile_key(&self, key: &str, value: Option<&str>) {
+        self.store_profile_keys(&[(key, value)]);
+    }
+
+    /// `METADATA * CLEAR` for a logged-in user: remove every profile key
+    /// from the account (persisted and synced once), and from the account's
+    /// other local sessions.
+    fn clear_profile(&self) {
         let Some(account) = self.account() else {
             return;
         };
-        let synced = self
-            .server
-            .accounts
-            .update_profile(&account, |p| match value {
-                Some(v) => {
-                    if p.len() < profile::KEYS.len() || p.contains_key(key) {
-                        p.insert(key.to_owned(), v.to_owned());
+        let stored = self.server.accounts.profile(&account);
+        let removals: Vec<(&str, Option<&str>)> = profile::KEYS
+            .iter()
+            .filter(|k| stored.contains_key(**k))
+            .map(|k| (*k, None))
+            .collect();
+        if !removals.is_empty() {
+            self.store_profile_keys(&removals);
+        }
+    }
+
+    /// [`Self::store_profile_key`] for several keys, with one account
+    /// update and one S2S sync.
+    fn store_profile_keys(&self, changes: &[(&str, Option<&str>)]) {
+        let Some(account) = self.account() else {
+            return;
+        };
+        let synced = self.server.accounts.update_profile(&account, |p| {
+            for &(key, value) in changes {
+                match value {
+                    Some(v) => {
+                        if p.len() < profile::KEYS.len() || p.contains_key(key) {
+                            p.insert(key.to_owned(), v.to_owned());
+                        }
+                    }
+                    None => {
+                        p.remove(key);
                     }
                 }
-                None => {
-                    p.remove(key);
-                }
-            });
+            }
+        });
         if synced {
             self.server.sync_account(&account);
         }
@@ -5287,8 +5318,10 @@ impl Session {
                 .as_deref()
                 .is_some_and(|a| self.server.fold(a) == folded);
             if same {
-                apply_metadata(&mut other.data.lock().metadata, key, value);
-                announce_user_metadata(&self.server, &other, key, value);
+                for &(key, value) in changes {
+                    apply_metadata(&mut other.data.lock().metadata, key, value);
+                    announce_user_metadata(&self.server, &other, key, value);
+                }
             }
         }
     }

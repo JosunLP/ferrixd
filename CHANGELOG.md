@@ -78,6 +78,10 @@ exchange, which is preferred by default and falls back to classical ECDHE.
 
 - Shared screens from other participants played no sound: the screen
   video element was always muted.
+- `METADATA * CLEAR` removed profile keys only from the current
+  connection: they stayed on the account, on its other sessions and on
+  linked servers, and came back at the next login. It now clears them on
+  the account, like `METADATA * SET <key>` without a value.
 
 ## [1.5.0] — 2026-12-07
 
