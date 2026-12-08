@@ -55,7 +55,7 @@ as the server offers them:
 | Path | What it is |
 | --- | --- |
 | `/` | the web client (`client = true`) |
-| `/config.json` | discovery for the client: network and server name, version, WebSocket path, upload URL, and whether registration, calls and E2EE are available |
+| `/config.json` | discovery for the client: network and server name, version, WebSocket path, upload URL, and whether registration, calls, E2EE and passkeys (`"passkeys"`) are available |
 | `/irc` | IRC over WebSocket (`irc = true`) |
 | `/upload`, `/files/…` | file uploads and downloads (`[filehost]`) |
 

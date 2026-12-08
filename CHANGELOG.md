@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.6.0] — 2026-12-08
+
 Post-quantum transport security, passwordless login, profiles and voice
 messages. Every new server feature is opt-in except post-quantum key
 exchange, which is preferred by default and falls back to classical ECDHE.
@@ -23,6 +25,8 @@ exchange, which is preferred by default and falls back to classical ECDHE.
   migration runs automatically. Linked servers on 1.5 ignore the new
   `SACCT` fields, so passkeys and profiles sync only between upgraded
   servers.
+- Configuration, CLI, client protocol and Plugin ABI stay compatible;
+  `[tls] post_quantum` and `[passkeys]` are both `REHASH`-reloadable.
 
 ### Added
 
@@ -43,11 +47,14 @@ exchange, which is preferred by default and falls back to classical ECDHE.
   login with the SASL mechanism `WEBAUTHN` (ES256, ES384, EdDSA, RS256;
   discoverable credentials; user verification required by default; sign
   counters checked). `ACCOUNT TOKEN` issues a 12-hour bearer token for
-  uploads to sessions logged in without a password.
+  uploads to sessions logged in without a password; `/upload` and
+  `DELETE /files/<id>` accept it as `Authorization: Bearer`, and
+  `/config.json` reports whether passkeys are enabled.
 - **Profiles.** The `draft/metadata-2` keys `display-name`, `pronouns`,
   `status`, `bio`, `homepage`, `location`, `timezone`, `avatar` and `color`
   are validated, saved on the account, restored at login, synced across
-  linked servers, and shown in `WHOIS`.
+  linked servers (new `SACCT` fields `pk`, `uh`, `pf`), and shown in
+  `WHOIS`; invalid values fail with `FAIL METADATA VALUE_INVALID`.
 - **Web client**
   - Passkey login on the login screen; passkey management and a
     connection-security panel (post-quantum or classical) under
@@ -71,6 +78,10 @@ exchange, which is preferred by default and falls back to classical ECDHE.
 
 - Shared screens from other participants played no sound: the screen
   video element was always muted.
+- `METADATA * CLEAR` removed profile keys only from the current
+  connection: they stayed on the account, on its other sessions and on
+  linked servers, and came back at the next login. It now clears them on
+  the account, like `METADATA * SET <key>` without a value.
 
 ## [1.5.0] — 2026-12-07
 
@@ -756,7 +767,8 @@ daemon is the product, the crates are its implementation.
 - Bounded SendQ, token-bucket rate limits, per-IP connection throttling, ping
   timeouts, K/D/G-lines, and HMAC host cloaking.
 
-[Unreleased]: https://github.com/josunlp/ferrixd/compare/v1.5.0...HEAD
+[Unreleased]: https://github.com/josunlp/ferrixd/compare/v1.6.0...HEAD
+[1.6.0]: https://github.com/josunlp/ferrixd/releases/tag/v1.6.0
 [1.5.0]: https://github.com/josunlp/ferrixd/releases/tag/v1.5.0
 [1.4.1]: https://github.com/josunlp/ferrixd/releases/tag/v1.4.1
 [1.4.0]: https://github.com/josunlp/ferrixd/releases/tag/v1.4.0

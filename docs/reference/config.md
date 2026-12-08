@@ -468,10 +468,13 @@ S2S peer definitions. See [Federation](/guide/federation).
 
 | Reloadable at runtime | Restart required |
 | --- | --- |
-| `[[accounts]]`, `[[operators]]`, `[[bans]]`, `[[webirc]]`, `[[services]]`, `[nicks]`, `[dnsbl]`, `[account_registration]`, `[multiclient]`, `[calls]`, `[e2ee]`, `[filehost]` limits, `[plugins.grants]`, `server.motd`, `server.password`, `[tls]` certificate/key, `[[links]]` definitions | listener bind addresses, `[limits]`, `[persistence]`, `[metrics]`, `[web]`, `[admin]`, `[control]`, `[filehost.storage]`, the rest of `[plugins]` (plugins are loaded at startup), `sid`, `cloak_key`, `casemapping` |
+| `[[accounts]]`, `[[operators]]`, `[[bans]]`, `[[webirc]]`, `[[services]]`, `[nicks]`, `[dnsbl]`, `[account_registration]`, `[multiclient]`, `[calls]`, `[e2ee]`, `[passkeys]`, `[filehost]` limits, `[plugins.grants]`, `server.motd`, `server.password`, `[tls]` certificate/key and `post_quantum`, `[[links]]` definitions | listener bind addresses, `[limits]`, `[persistence]`, `[metrics]`, `[web]`, `[admin]`, `[control]`, `[filehost.storage]`, the rest of `[plugins]` (plugins are loaded at startup), `sid`, `cloak_key`, `casemapping` |
 
 `[tls]` certificate/key reload is live for every TLS listener (no dropped
-connections; a bad PEM leaves the previous material armed).
+connections; a bad PEM leaves the previous material armed). A changed
+`post_quantum` applies the same way: to every handshake after the reload
+(listeners and outbound links), while connections already up keep the
+group they negotiated.
 
 `[[links]]` after a `REHASH`:
 

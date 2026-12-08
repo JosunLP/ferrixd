@@ -28,7 +28,8 @@ A single static binary that is:
   [irctest](https://github.com/progval/irctest) conformance suite. See the
   [capability reference](/reference/capabilities).
 - **Its own services.** Accounts, SASL (`PLAIN`, `EXTERNAL`,
-  `SCRAM-SHA-256`), account self-registration with optional e-mail
+  `SCRAM-SHA-256`, and `WEBAUTHN` for passwordless passkey login),
+  account-bound profiles, account self-registration with optional e-mail
   verification, account self-service (`ACCOUNT`), nick protection and
   channel registration are built into the daemon — there is no bolted-on
   NickServ/ChanServ pseudo-server to keep in sync or crash independently.
@@ -36,7 +37,7 @@ A single static binary that is:
   always-on like a bouncer. See [Accounts & SASL](/guide/accounts).
 - **A web chat platform.** One HTTPS port serves a first-party,
   installable **web client** (history, read markers, replies, reactions,
-  file and voice uploads), IRC over WebSocket and **file uploads** to a
+  file uploads, voice messages, profiles with avatars, passkey login), IRC over WebSocket and **file uploads** to a
   local directory or S3. **Voice and video calls** (1:1 and in channels,
   with screen sharing and end-to-end encrypted media) and an experimental
   **E2EE key directory** sit on top. See
@@ -78,7 +79,11 @@ build errors.
 
 The primary listener is TLS. A plaintext listener exists for local testing
 only: binding it to a non-loopback address is a **configuration error**
-unless you explicitly set `allow_plain_nonlocal = true`. Passwords are hashed
+unless you explicitly set `allow_plain_nonlocal = true`. Every TLS endpoint
+prefers **hybrid post-quantum key exchange** (ML-KEM + ECDHE, as BSI
+TR-02102 recommends), so recorded traffic stays safe from a future quantum
+computer; see [TLS Certificates](/guide/tls#post-quantum-key-exchange).
+Passwords are hashed
 with Argon2id and verified in constant time; hosts can be cloaked with an
 HMAC so they are unforgeable.
 

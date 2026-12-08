@@ -287,6 +287,15 @@ Accepted algorithms are ES256, ES384, EdDSA and RS256; an account holds at
 most 10 passkeys. Passkeys are kept with the account (persisted, synced to
 linked servers, deleted with `ACCOUNT DROP`).
 
+Passkeys belong to **self-managed accounts** (registered with `REGISTER` or
+created with `ferrixd ctl account create`): an account seeded from `[[accounts]]`
+answers `ACCOUNT PASSKEY` with `FAIL ACCOUNT ACCOUNT_READONLY`. Only a
+verified account can log in with a passkey. The passkeys are bound to the
+relying-party ID — changing `[passkeys] rp_id` (or the host of
+`[web] public_url` it defaults to) makes every enrolled passkey unusable.
+Every linked server that should accept passkey logins needs the same
+`rp_id` and `origins`.
+
 ### Login: SASL `WEBAUTHN`
 
 `CAP LS` lists `WEBAUTHN` in `sasl=` while passkeys are enabled.
@@ -344,6 +353,29 @@ METADATA * SET avatar :https://files.example.org/u/alice/avatar.webp
 
 `WHOIS` shows display name, pronouns, status, homepage, location and time
 zone (`320` lines). Other keys work as before and last for the connection.
+
+How profile keys behave:
+
+- **Validation.** Besides the length limits above, values may not contain
+  control characters, `avatar` must be an `https://` URL, `homepage` an
+  `http://` or `https://` URL, and `color` exactly `#rrggbb`. A refused value
+  fails with `FAIL METADATA VALUE_INVALID <target> <key> :<reason>`.
+- **Every session of the account.** Setting or deleting a profile key
+  (`METADATA * SET <key>` without a value deletes it; `METADATA * CLEAR`
+  deletes all of them) changes it on the account itself and on the
+  account's other connections too, and subscribers see the change for each
+  of them. At login the account's profile replaces the connection's profile
+  keys; a key set before logging in that the account does not have yet is
+  kept and saved to the account.
+- **Across linked servers.** The profile travels with the account record
+  (`SACCT`), so `METADATA <nick> GET` and `WHOIS` for a user on another
+  server answer from that user's account profile. Servers on 1.5 ignore
+  the profile fields.
+- **Config-seeded accounts** (`[[accounts]]`) keep their profile in memory
+  only: it is shared by their sessions on this server, but is neither
+  persisted nor synced, and is gone after a restart.
+- Guests (not logged in) can set the same keys, with the same validation;
+  they last for the connection, as any other metadata.
 
 ## What an account changes
 

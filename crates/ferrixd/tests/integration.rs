@@ -6166,6 +6166,58 @@ async fn profile_follows_the_account_across_sessions() {
 }
 
 #[tokio::test]
+async fn metadata_clear_removes_the_profile_from_the_account() {
+    async fn login(ctx: &ConnContext, port: u16, nick: &str) -> Conn {
+        let mut c = Conn::spawn(ctx.clone(), port);
+        c.send("CAP REQ :sasl draft/metadata-2 standard-replies")
+            .await;
+        c.expect("ACK").await;
+        c.send(&format!("NICK {nick}")).await;
+        c.send("USER a 0 * :A").await;
+        c.send("AUTHENTICATE PLAIN").await;
+        c.expect("AUTHENTICATE +").await;
+        c.send(&format!(
+            "AUTHENTICATE {}",
+            plain_payload("alice", "s3cret")
+        ))
+        .await;
+        c.expect("903").await;
+        c.send("CAP END").await;
+        c.expect("001").await;
+        c
+    }
+
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 9734);
+    a.register_caps("alice", "draft/metadata-2 standard-replies")
+        .await;
+    a.send("REGISTER * * s3cret").await;
+    a.expect("REGISTER").await;
+    a.send("METADATA * SET display-name :Alice Liddell").await;
+    a.expect("761").await;
+    a.send("METADATA * SET pronouns :she/her").await;
+    a.expect("761").await;
+
+    // A second session of the account has the profile.
+    let mut b = login(&ctx, 9735, "alice2").await;
+    b.send("METADATA * GET display-name").await;
+    assert!(b.expect("761").await.contains("Alice Liddell"));
+
+    a.send("METADATA * CLEAR").await;
+    a.expect("762").await;
+
+    // Cleared on the account's other session …
+    b.send("METADATA * GET display-name").await;
+    let got = b.expect("FAIL").await;
+    assert!(got.contains("KEY_NOT_SET"), "{got}");
+    // … and on the account: a new login does not bring it back.
+    let mut c = login(&ctx, 9736, "alice3").await;
+    c.send("METADATA * GET pronouns").await;
+    let got = c.expect("FAIL").await;
+    assert!(got.contains("KEY_NOT_SET"), "{got}");
+}
+
+#[tokio::test]
 async fn account_token_needs_a_login_and_names_the_account() {
     let ctx = test_context();
     let mut a = Conn::spawn(ctx.clone(), 9741);

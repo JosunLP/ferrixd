@@ -178,11 +178,11 @@ Release images are published to the GitHub Container Registry for
 `linux/amd64` and `linux/arm64`, with the web client already inside:
 
 ```sh
-docker pull ghcr.io/josunlp/ferrixd:latest   # or a version: :1.5.0, :1.5, :1
+docker pull ghcr.io/josunlp/ferrixd:latest   # or a version: :1.6.0, :1.6, :1
 ```
 
 To use it with the repository's compose file, replace `build: .` with
-`image: ghcr.io/josunlp/ferrixd:1.5.0`. To build locally instead, the
+`image: ghcr.io/josunlp/ferrixd:1.6.0`. To build locally instead, the
 repository's `docker-compose.yml` is production-usable as-is:
 
 ```sh
