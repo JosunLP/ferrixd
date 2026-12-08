@@ -1,6 +1,6 @@
 /**
  * An IRC-over-WebSocket session: CAP 302 negotiation, SASL (PLAIN /
- * SCRAM-SHA-256), batches (chathistory, draft/multiline) and automatic
+ * SCRAM-SHA-256 / WEBAUTHN passkeys), batches (chathistory, draft/multiline) and automatic
  * reconnection with backoff. UI-independent: consumers subscribe to
  * messages and state changes.
  */
@@ -8,14 +8,21 @@
 import { signal, type Signal } from '@bquery/bquery/reactive';
 
 import { type Message, type Tags, fold, parse, serialize } from './message';
-import { ScramSha256, chunkAuthenticate, plainPayload } from './sasl';
+import { ScramSha256, chunkAuthenticate, fromBase64, plainPayload, toBase64 } from './sasl';
 
 export type ConnectionState = 'disconnected' | 'connecting' | 'registering' | 'connected';
 
 export interface Credentials {
   account: string;
-  password: string;
+  /** Absent for passkey logins. */
+  password?: string;
+  /** Log in with a passkey (SASL `WEBAUTHN`); `account` may then be empty
+   * to pick any passkey for this site. */
+  passkey?: boolean;
 }
+
+/** Answers a `WEBAUTHN` challenge with an assertion (JSON). */
+export type PasskeyAsserter = (request: import('../passkey').PasskeyRequest) => Promise<string>;
 
 export interface ConnectOptions {
   url: string;
@@ -59,6 +66,7 @@ export const WANTED_CAPS = [
   'draft/channel-rename',
   'soju.im/search',
   'ferrix.chat/calls',
+  'draft/metadata-2',
 ];
 
 type Listener<T> = (value: T) => void;
@@ -77,6 +85,15 @@ export class IrcClient {
   readonly available = new Map<string, string>();
   /** RPL_ISUPPORT tokens. */
   readonly isupport = new Map<string, string>();
+  /** A bearer token for uploads (`ACCOUNT TOKEN`), while logged in. */
+  readonly uploadToken: Signal<string | null> = signal(null);
+  /** Runs the WebAuthn prompt for a passkey login (set by the UI). */
+  passkeyAsserter: PasskeyAsserter | null = null;
+  private passkeyStep = 0;
+  /** A passkey reconnect needs a click (browsers want a user gesture). */
+  private needsGesture = false;
+  private welcomedOnce = false;
+  private tokenTimer: ReturnType<typeof setTimeout> | undefined;
 
   private ws: WebSocket | null = null;
   private options: ConnectOptions | null = null;
@@ -153,6 +170,11 @@ export class IrcClient {
     return this.options?.credentials;
   }
 
+  /** Ask for a fresh upload token (`ACCOUNT TOKEN`). */
+  fetchUploadToken(): void {
+    this.send('ACCOUNT', ['TOKEN']);
+  }
+
   /** Close for good. */
   disconnect(reason = 'Leaving'): void {
     this.wantReconnect = false;
@@ -165,6 +187,7 @@ export class IrcClient {
 
   /** Reconnect now if we should be connected but are not. */
   kick(): void {
+    this.needsGesture = false;
     if (this.wantReconnect && this.state.value === 'disconnected') {
       clearTimeout(this.retryTimer);
       this.open();
@@ -266,7 +289,7 @@ export class IrcClient {
   }
 
   private scheduleReconnect(): void {
-    if (!this.wantReconnect) return;
+    if (!this.wantReconnect || this.needsGesture) return;
     const delay = Math.min(60_000, 1000 * 2 ** this.attempt) * (0.75 + Math.random() * 0.5);
     this.attempt = Math.min(this.attempt + 1, 6);
     clearTimeout(this.retryTimer);
@@ -306,9 +329,11 @@ export class IrcClient {
         return;
       case '900':
         this.account.value = msg.params[2] ?? null;
+        if (this.state.value === 'connected') this.fetchUploadToken();
         break;
       case '901':
         this.account.value = null;
+        this.uploadToken.value = null;
         break;
       case '903':
         this.send('CAP', ['END']);
@@ -331,6 +356,16 @@ export class IrcClient {
         this.state.value = 'connected';
         this.attempt = 0;
         this.lastError.value = null;
+        this.welcomedOnce = true;
+        if (this.account.value) this.fetchUploadToken();
+        break;
+      case 'NOTE':
+        if (msg.params[0] === 'ACCOUNT' && msg.params[1] === 'TOKEN' && msg.params[3]) {
+          this.uploadToken.value = msg.params[3];
+          // Renew well before the 12-hour expiry.
+          clearTimeout(this.tokenTimer);
+          this.tokenTimer = setTimeout(() => this.fetchUploadToken(), 6 * 60 * 60 * 1000);
+        }
         break;
       case '005':
         for (const token of msg.params.slice(1, -1)) {
@@ -447,8 +482,15 @@ export class IrcClient {
     const creds = this.options?.credentials;
     if (creds && this.caps.has('sasl')) {
       const mechs = (this.available.get('sasl') ?? '').split(',');
+      if (creds.passkey) {
+        if (!mechs.includes('WEBAUTHN')) throw new FatalError('This server does not offer passkey login');
+        this.scram = null;
+        this.passkeyStep = 0;
+        this.send('AUTHENTICATE', ['WEBAUTHN']);
+        return;
+      }
       if (mechs.includes('SCRAM-SHA-256') && typeof crypto !== 'undefined' && crypto.subtle) {
-        this.scram = new ScramSha256(creds.account, creds.password);
+        this.scram = new ScramSha256(creds.account, creds.password ?? '');
         this.send('AUTHENTICATE', ['SCRAM-SHA-256']);
       } else {
         this.scram = null;
@@ -468,8 +510,28 @@ export class IrcClient {
     const creds = this.options?.credentials;
     if (!creds) return;
     let reply: string;
-    if (!this.scram) {
-      reply = plainPayload(creds.account, creds.password);
+    if (creds.passkey) {
+      if (this.passkeyStep++ === 0) {
+        // Name the account (or none: any passkey for this site).
+        reply = creds.account ? toBase64(creds.account) : '';
+      } else {
+        try {
+          const request = JSON.parse(new TextDecoder().decode(fromBase64(payload))) as import('../passkey').PasskeyRequest;
+          if (!this.passkeyAsserter) throw new Error('Passkeys are not available');
+          reply = toBase64(await this.passkeyAsserter(request));
+        } catch (err) {
+          this.send('AUTHENTICATE', ['*']);
+          // Before the first login this ends the attempt; on a reconnect the
+          // user clicks "Reconnect" to try again.
+          if (this.welcomedOnce) this.needsGesture = true;
+          else this.wantReconnect = false;
+          this.lastError.value = (err as { name?: string }).name === 'NotAllowedError' ? 'Passkey login was cancelled' : String((err as Error).message ?? err);
+          this.ws?.close();
+          return;
+        }
+      }
+    } else if (!this.scram) {
+      reply = plainPayload(creds.account, creds.password ?? '');
     } else if (payload === '') {
       reply = this.scram.first();
     } else if (payload.startsWith('dj')) {

@@ -4,34 +4,39 @@
  * member list become drawers (buttons, edge swipes, Escape to close).
  */
 
+import type { UploadTarget } from '../upload';
 import { trapFocus, releaseFocus } from '@bquery/bquery/a11y';
 import { mediaQuery } from '@bquery/bquery/media';
 import { computed, persistedSignal, signal } from '@bquery/bquery/reactive';
 
 import type { CallManager } from '../calls/manager';
-import { LOCALES, type Locale, i18n, setLocale, t } from '../i18n';
+import { t } from '../i18n';
 import type { Buffer, Chat, Member } from '../state';
-import { callButtons, callPanel, privacyField, ringingView } from './call';
+import { callButtons, callPanel, ringingView } from './call';
 import { Scope, h, icon } from './dom';
 import { messagePane, nickColour } from './messages';
+import { avatar, openProfileCard } from './profile';
+import { type Density, type Theme, settingsView } from './settings';
 
-export type Theme = 'system' | 'light' | 'dark';
+export type { Theme } from './settings';
 
 export interface AppOptions {
   chat: Chat;
   calls: CallManager;
   network: string;
   canUpload: () => boolean;
-  uploadTarget: () => { endpoint: string; account: string; password: string } | null;
+  uploadTarget: () => UploadTarget | null;
   logout: () => void;
 }
 
 export const theme = persistedSignal<Theme>('ferrix.theme', 'system');
+export const density = persistedSignal<Density>('ferrix.density', 'comfortable');
 const showEvents = persistedSignal('ferrix.showEvents', true);
 
 export function applyTheme(value: Theme): void {
   if (value === 'system') delete document.documentElement.dataset.theme;
   else document.documentElement.dataset.theme = value;
+  document.documentElement.dataset.density = density.peek();
 }
 
 function prefixRank(member: Member, prefixes: string): number {
@@ -135,13 +140,23 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
     quickForm(t('nav.message'), t('nav.messagePlaceholder'), (v) => chat.openQuery(v)),
     h(
       'footer',
-      {},
-      h('button', { type: 'button', class: 'link', onclick: () => openSettings() }, icon('gear'), t('nav.settings')),
-      h('span', { class: 'me' }, (() => {
-        const span = h('span', {});
-        scope.text(span, () => client.nick.value + (client.account.value && client.account.value !== client.nick.value ? ` (${client.account.value})` : ''));
-        return span;
-      })()),
+      { class: 'me-card' },
+      (() => {
+        const name = h('strong', {});
+        const sub = h('span', { class: 'muted small' });
+        scope.text(name, () => chat.profiles.displayName(client.nick.value));
+        scope.text(sub, () => {
+          const p = chat.profiles.get(client.nick.value);
+          return p.status || (client.account.value ? `@${client.account.value}` : client.nick.value);
+        });
+        return h(
+          'button',
+          { type: 'button', class: 'me', title: t('profile.edit'), onclick: () => openSettings('profile') },
+          avatar(scope, chat, () => client.nick.value, 'sm'),
+          h('span', { class: 'me-text' }, name, sub),
+        );
+      })(),
+      h('button', { type: 'button', class: 'icon-button', title: t('nav.settings'), 'aria-label': t('nav.settings'), onclick: () => openSettings() }, icon('gear')),
     ),
   );
 
@@ -177,26 +192,48 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
   // ----- members ------------------------------------------------------------
 
   const membersList = h('ul', { class: 'members-list' });
+  let memberScopes: Scope[] = [];
+  scope.onCleanup(() => memberScopes.forEach((s) => s.dispose()));
   const membersCount = h('h2', {});
   scope.effect(() => {
     const buf = active.value;
     const members = [...buf.members.value.values()];
+    memberScopes.forEach((s) => s.dispose());
+    memberScopes = [];
     const prefixes = (client.isupport.get('PREFIX') ?? '(ov)@+').split(')')[1] ?? '@+';
     members.sort((a, b) => prefixRank(a, prefixes) - prefixRank(b, prefixes) || a.nick.localeCompare(b.nick, undefined, { sensitivity: 'base' }));
     membersCount.textContent = `${t('nav.members')} (${members.length})`;
+    const profiles = chat.profiles.all.value;
     membersList.replaceChildren(
-      ...members.slice(0, 500).map((m) =>
-        h(
+      ...members.slice(0, 500).map((m) => {
+        const p = profiles.get(client.fold(m.nick)) ?? {};
+        const display = p['display-name']?.trim() || m.nick;
+        const memberScope = new Scope();
+        memberScopes.push(memberScope);
+        return h(
           'li',
           { class: m.away ? 'away' : '' },
           h(
             'button',
-            { type: 'button', class: `member c${nickColour(m.nick)}`, title: m.away ? t('chat.away') : m.nick, onclick: () => { chat.openQuery(m.nick); if (narrow.value) membersOpen.value = false; } },
-            h('span', { class: 'prefix' }, m.prefix.slice(0, 1)),
-            m.nick,
+            {
+              type: 'button',
+              class: `member c${nickColour(m.nick)}`,
+              title: m.away ? `${m.nick} (${t('chat.away')})` : m.nick,
+              onclick: () => {
+                if (narrow.peek()) membersOpen.value = false;
+                openProfileCard(chat, m.nick, { message: () => chat.openQuery(m.nick) });
+              },
+            },
+            h('span', { class: 'presence' }, avatar(memberScope, chat, m.nick, 'sm')),
+            h(
+              'span',
+              { class: 'member-text' },
+              h('span', { class: 'member-name' }, m.prefix ? h('span', { class: 'prefix', title: m.prefix }, m.prefix.slice(0, 1)) : null, display),
+              p.status ? h('span', { class: 'member-status' }, p.status) : null,
+            ),
           ),
-        ),
-      ),
+        );
+      }),
     );
   });
   const membersPanel = h('aside', { class: 'members', id: 'members', 'aria-label': t('nav.members') }, membersCount, membersList);
@@ -228,14 +265,35 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
 
   const settings = h('dialog', { class: 'settings', 'aria-label': t('settings.heading') });
   let trap: ReturnType<typeof trapFocus> | null = null;
-  const openSettings = () => {
-    settings.replaceChildren(settingsForm(scope, chat, options, () => settings.close()));
+  let settingsScope: Scope | null = null;
+  const openSettings = (tab?: 'profile') => {
+    settingsScope?.dispose();
+    settingsScope = new Scope();
+    settings.replaceChildren(
+      settingsView(
+        settingsScope,
+        { chat, calls: options.calls, uploadTarget: options.uploadTarget, theme, applyTheme, density, showEvents, logout: options.logout },
+        () => settings.close(),
+        tab,
+      ),
+    );
     settings.showModal();
     trap = trapFocus(settings);
   };
   settings.addEventListener('close', () => {
     if (trap) releaseFocus(trap);
     trap = null;
+    settingsScope?.dispose();
+    settingsScope = null;
+  });
+  settings.addEventListener('click', (e) => {
+    if (e.target === settings) settings.close();
+  });
+  settings.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && settings.open) {
+      e.preventDefault();
+      settings.close();
+    }
   });
 
   // ----- layout and drawers ---------------------------------------------------
@@ -266,6 +324,8 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
 
   const onKey = (e: KeyboardEvent) => {
     if (e.key === 'Escape') {
+      // Focus can leave the dialog (e.g. after a passkey prompt).
+      if (settings.open) settings.close();
       sidebarOpen.value = false;
       if (narrow.peek()) membersOpen.value = false;
     }
@@ -299,56 +359,4 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
   }, { passive: true });
 
   return shell;
-}
-
-function settingsForm(scope: Scope, chat: Chat, options: AppOptions, close: () => void): HTMLElement {
-  const client = chat.client;
-  const themeSelect = h('select', { id: 'set-theme' });
-  for (const [value, label] of [['system', t('settings.themeSystem')], ['light', t('settings.themeLight')], ['dark', t('settings.themeDark')]] as const) {
-    themeSelect.append(h('option', { value, selected: theme.peek() === value }, label));
-  }
-  themeSelect.addEventListener('change', () => {
-    theme.value = themeSelect.value as Theme;
-    applyTheme(theme.value);
-  });
-  const langSelect = h('select', { id: 'set-lang' });
-  for (const [value, label] of Object.entries(LOCALES)) {
-    langSelect.append(h('option', { value, selected: i18n.$locale.peek() === value }, label));
-  }
-  langSelect.addEventListener('change', () => {
-    setLocale(langSelect.value as Locale);
-    location.reload();
-  });
-  const nick = h('input', { id: 'set-nick', value: client.nick.peek(), autocapitalize: 'off', spellcheck: 'false' });
-  const away = h('input', { id: 'set-away' });
-  const events = h('input', { id: 'set-events', type: 'checkbox', checked: showEvents.peek() });
-  events.addEventListener('change', () => (showEvents.value = events.checked));
-  const notify = h('button', {
-    type: 'button',
-    onclick: async () => {
-      if ('Notification' in window) await Notification.requestPermission();
-      notify.disabled = !('Notification' in window) || Notification.permission !== 'default';
-    },
-  }, t('settings.enable'));
-  notify.disabled = !('Notification' in window) || Notification.permission !== 'default';
-  void scope;
-
-  return h(
-    'form',
-    { method: 'dialog', class: 'card' },
-    h('h2', { id: 'settings-title' }, t('settings.heading')),
-    h('div', { class: 'field' }, h('label', { for: 'set-theme' }, t('settings.theme')), themeSelect),
-    h('div', { class: 'field' }, h('label', { for: 'set-lang' }, t('settings.language')), langSelect),
-    h('div', { class: 'field' }, h('label', { for: 'set-nick' }, t('settings.nick')), h('div', { class: 'row' }, nick, h('button', { type: 'button', onclick: () => nick.value.trim() && client.send('NICK', [nick.value.trim()]) }, t('settings.changeNick')))),
-    h(
-      'div',
-      { class: 'field' },
-      h('label', { for: 'set-away' }, t('settings.away')),
-      h('div', { class: 'row' }, away, h('button', { type: 'button', onclick: () => away.value.trim() && client.send('AWAY', [away.value.trim()]) }, t('settings.setAway')), h('button', { type: 'button', onclick: () => client.send('AWAY', []) }, t('settings.back'))),
-    ),
-    h('div', { class: 'field inline' }, events, h('label', { for: 'set-events' }, t('settings.showEvents'))),
-    h('div', { class: 'field' }, h('span', {}, t('settings.notifications')), notify),
-    privacyField(options.calls),
-    h('div', { class: 'row end' }, h('button', { type: 'button', class: 'danger', onclick: () => { close(); options.logout(); } }, t('nav.logout')), h('button', { type: 'submit', class: 'primary' }, t('nav.close'))),
-  );
 }

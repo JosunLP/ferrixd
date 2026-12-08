@@ -4,7 +4,9 @@
  * clickable links, and inline previews for image/audio/video links.
  */
 
+import type { VoiceMeta } from '../voice';
 import { h } from './dom';
+import { voicePlayer } from './voice';
 
 const URL_RE = /\bhttps?:\/\/[^\s<>"']+[^\s<>"'.,;:!?)\]}]/g;
 
@@ -129,8 +131,9 @@ export function mediaKind(url: string): MediaKind | null {
   return null;
 }
 
-/** Inline previews for the media links in `text` (https only). */
-export function previews(text: string): HTMLElement[] {
+/** Inline previews for the media links in `text` (https only). Audio
+ * gets the voice player; `voice` is the sender's duration and waveform. */
+export function previews(text: string, voice: VoiceMeta | null = null): HTMLElement[] {
   const out: HTMLElement[] = [];
   for (const match of text.matchAll(URL_RE)) {
     const url = match[0];
@@ -141,7 +144,7 @@ export function previews(text: string): HTMLElement[] {
         h('a', { href: url, target: '_blank', rel: 'noopener noreferrer', class: 'preview' }, h('img', { src: url, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer' })),
       );
     } else if (kind === 'audio') {
-      out.push(h('audio', { src: url, controls: true, preload: 'none', class: 'preview' }));
+      out.push(voicePlayer(url, voice));
     } else if (kind === 'video') {
       out.push(h('video', { src: url, controls: true, preload: 'metadata', class: 'preview' }));
     }

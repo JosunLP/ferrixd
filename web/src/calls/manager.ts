@@ -20,7 +20,7 @@ import { CALL_FAIL_CODES } from './codes';
 import type { Message, Tags } from '../irc/message';
 import { CALL_TAG, MEDIA_TAG, REASON_TAG, type Frame, Reassembler, frameTags, newCallId, parseFlags, readFrame } from './frames';
 import { type DeviceChoice, MediaError, SpeakingDetector, capture, stopStream } from './media';
-import { CallKeys, FrameCrypto, type WrappedKey, isWrappedKey, mediaE2eeSupported, newMediaKey, safetyCode, validPublicKey } from './e2ee';
+import { CallKeys, FrameCrypto, type KemMessage, isKemMessage, isWrappedKey, mediaE2eeSupported, newMediaKey, safetyCode, validPublicKey } from './e2ee';
 import { type IceConfig, type LinkCrypto, PeerLink, type PeerOptions, type PeerState, type SessionDescription } from './peer';
 import { SFU_KEYRING, type SfuEvents, SfuSession } from './sfu';
 
@@ -28,6 +28,20 @@ export const CALLS_CAP = 'ferrix.chat/calls';
 
 /** Keys from participants not known yet, kept at most. */
 const MAX_PENDING_KEYS = 32;
+/** Key messages kept per unknown sender (ML-KEM key, ciphertext, media key). */
+const MAX_PENDING_PER_SENDER = 4;
+
+/** An ML-KEM message between two participants of a channel call. */
+interface KemFrame {
+  from: string;
+  to: string;
+  kem: KemMessage;
+}
+
+function isKemFrame(value: unknown): value is KemFrame {
+  const v = value as KemFrame | null;
+  return typeof v === 'object' && v !== null && typeof v.from === 'string' && typeof v.to === 'string' && isKemMessage(v.kem);
+}
 
 export type CallStatus = 'outgoing' | 'connecting' | 'connected' | 'reconnecting';
 export type Privacy = 'all' | 'accounts' | 'channels' | 'none';
@@ -88,6 +102,8 @@ export interface LocalMedia {
   muted: boolean;
   /** Sharing the screen. */
   screen: boolean;
+  /** The screen share carries sound (tab, window or system audio). */
+  screenAudio?: boolean;
 }
 
 export interface CallInfo {
@@ -124,13 +140,41 @@ export interface CallDeps {
   frameCrypto: () => Promise<FrameCrypto | null>;
 }
 
+/**
+ * Screen capture with the sound of what is shared: a tab's audio, a
+ * window's (where the browser can isolate it) or the whole system's for a
+ * full screen. Sound stays unprocessed (no echo cancellation or noise
+ * suppression, which would mangle music and video) and keeps playing
+ * locally. Unknown members are ignored by browsers that lack them.
+ */
+export function displayConstraints(): DisplayMediaStreamOptions {
+  return {
+    video: { frameRate: { ideal: 30, max: 30 } },
+    audio: {
+      echoCancellation: false,
+      noiseSuppression: false,
+      autoGainControl: false,
+      suppressLocalAudioPlayback: false,
+      // Chrome: 48 kHz stereo keeps music intact.
+      channelCount: { ideal: 2 },
+      sampleRate: { ideal: 48_000 },
+    } as MediaTrackConstraints,
+    // Offer "share audio" for screens and windows too, not only tabs.
+    systemAudio: 'include',
+    windowAudio: 'window',
+    surfaceSwitching: 'include',
+    selfBrowserSurface: 'exclude',
+    preferCurrentTab: false,
+  } as DisplayMediaStreamOptions;
+}
+
 const defaultDeps: CallDeps = {
   capture,
   peer: (options) => new PeerLink(options),
   sfu: (events) => new SfuSession(events),
   display:
     typeof navigator !== 'undefined' && typeof navigator.mediaDevices?.getDisplayMedia === 'function'
-      ? () => navigator.mediaDevices.getDisplayMedia({ video: true, audio: false })
+      ? () => navigator.mediaDevices.getDisplayMedia(displayConstraints())
       : null,
   e2eeSupported: mediaE2eeSupported,
   frameCrypto: () => FrameCrypto.create(),
@@ -176,8 +220,10 @@ export class CallManager {
   private readonly pubkeys = new Map<string, string>();
   /** Our media key in SFU calls. */
   private mediaKey: { raw: Uint8Array<ArrayBuffer>; idx: number } | null = null;
-  /** Keys handed to us before we knew their sender. */
-  private readonly pendingKeys = new Map<string, { nick: string; key: WrappedKey }>();
+  /** Key messages handed to us before we knew their sender. */
+  private readonly pendingKeys = new Map<string, { nick: string; payload: unknown }[]>();
+  /** The ML-KEM reply that rides along in our 1:1 answer (by call id). */
+  private readonly kemReplies = new Map<string, KemMessage>();
   private rotateTimer: ReturnType<typeof setTimeout> | undefined;
   private safetySeq = 0;
   /** 1:1 offers and answers, applied one after the other (each may first
@@ -203,6 +249,8 @@ export class CallManager {
 
   // Screen sharing.
   private screenTrack: MediaStreamTrack | null = null;
+  /** The shared screen's sound, when the picked surface has any. */
+  private screenAudio: MediaStreamTrack | null = null;
   /** The stream our screen share travels in, one per call. */
   private screenStream: MediaStream | null = null;
   /** Remote streams per participant, by stream id. */
@@ -406,8 +454,10 @@ export class CallManager {
         this.dismiss(frame.callId);
         if (ours) this.finish(frame.tags[REASON_TAG] === 'e2ee' ? 'e2ee' : call?.status === 'outgoing' ? 'cancelled' : 'hangup');
         break;
-      case 'ringing':
       case 'key':
+        if (ours) void this.directKem(frame.callId, payload);
+        break;
+      case 'ringing':
         break;
     }
   }
@@ -633,7 +683,7 @@ export class CallManager {
     this.setTile(nick, () => ({ sid: nick, nick, self: false, audio: true, video, muted: false, conn: 'ok', speaking: false, stream: null, screen: null }));
     let first = true;
     const peer = this.createPeer(id, nick, false, ice, (kind, payload) => {
-      const body = this.withKey(kind, payload);
+      const body = this.withKey(id, kind, payload);
       const tags = first && kind === 'offer' ? frameTags('offer', id, body, { [MEDIA_TAG]: video ? 'video' : 'audio' }) : frameTags(kind, id, body);
       if (kind === 'offer') first = false;
       this.sendFrames(nick, tags);
@@ -663,7 +713,7 @@ export class CallManager {
     // Without media we still connect (and can listen); the user may retry.
     await this.openMedia(true, video);
     if (epoch !== this.epoch) return;
-    const { key: offerKey, ...description } = offer as SessionDescription & { key?: unknown };
+    const { key: offerKey, kem: offerKem, ...description } = offer as SessionDescription & { key?: unknown; kem?: unknown };
     // Encrypt when the caller does (and we can); the server may insist.
     const secure = validPublicKey(offerKey) || this.e2eePolicy() === 'required' ? await this.prepareE2ee(id, true) : false;
     if (epoch !== this.epoch) return;
@@ -676,13 +726,13 @@ export class CallManager {
     if (epoch !== this.epoch) return;
     this.setSelfTile();
     this.setTile(ring.from, () => ({ sid: ring.from, nick: ring.from, self: false, audio: true, video: ring.video, muted: false, conn: 'ok', speaking: false, stream: null, screen: null }));
-    if (secure && (!(await this.directKey(id, ring.from, offerKey)) || epoch !== this.epoch)) return;
+    if (secure && (!(await this.directKey(id, ring.from, offerKey, offerKem, 'offer')) || epoch !== this.epoch)) return;
     const peer = this.createPeer(
       id,
       ring.from,
       true,
       ice,
-      (kind, payload) => this.sendFrames(ring.from, frameTags(kind, id, this.withKey(kind, payload))),
+      (kind, payload) => this.sendFrames(ring.from, frameTags(kind, id, this.withKey(id, kind, payload))),
       secure ? this.linkCrypto(id) : undefined,
     );
     // Each step re-checks that this call (and this peer) is still current:
@@ -802,7 +852,10 @@ export class CallManager {
     for (const p of info.participants) {
       const { key, screen, ...rest } = p;
       this.setTile(p.sid, (t) => ({ ...rest, self: false, speaking: t?.speaking ?? false, stream: t?.stream ?? null, screen: screen ? (t?.screen ?? null) : null }));
-      if (e2ee && validPublicKey(key)) this.pubkeys.set(p.sid, key);
+      if (e2ee && validPublicKey(key)) {
+        this.pubkeys.set(p.sid, key);
+        this.sendKem(p.sid, p.nick);
+      }
     }
     void this.updateSafety();
     this.ice = { config: info.ice, until: Date.now() + 5 * 60 * 1000 };
@@ -842,6 +895,7 @@ export class CallManager {
           microphone: !this.local.peek().muted,
         });
         if (this.screenTrack && this.sfu === sfu) await sfu.setScreen(this.screenTrack);
+        if (this.screenAudio && this.sfu === sfu) await sfu.setScreenAudio(this.screenAudio);
       } catch {
         if (this.sfu !== sfu) return; // left (or reconnected) meanwhile
         this.problem.value = e2ee && !this.deps.e2eeSupported() ? 'e2eeUnsupported' : 'sfuUnavailable';
@@ -908,7 +962,7 @@ export class CallManager {
       call?.e2ee ? this.linkCrypto(sid) : undefined,
     );
     const key = this.pubkeys.get(sid);
-    if (call?.e2ee && key) void this.keyLink(sid, key);
+    if (call?.e2ee && key) this.meshLink(sid, key);
     return peer;
   }
 
@@ -1006,9 +1060,18 @@ export class CallManager {
     return this.keys ? [`key=${this.keys.pub}`] : [];
   }
 
-  /** Our public key rides along in 1:1 offers and answers. */
-  private withKey(kind: 'offer' | 'answer' | 'candidate', payload: unknown): unknown {
-    return this.keys && (kind === 'offer' || kind === 'answer') ? { ...(payload as object), key: this.keys.pub } : payload;
+  /** Our public key rides along in 1:1 offers and answers; offers carry our
+   * ML-KEM key, the first answer what we encapsulated for the caller. */
+  private withKey(id: string, kind: 'offer' | 'answer' | 'candidate', payload: unknown): unknown {
+    if (!this.keys || kind === 'candidate') return payload;
+    const body: Record<string, unknown> = { ...(payload as object), key: this.keys.pub };
+    if (kind === 'offer') body.kem = { ek: this.keys.ek };
+    const reply = kind === 'answer' ? this.kemReplies.get(id) : undefined;
+    if (reply) {
+      body.kem = reply;
+      this.kemReplies.delete(id);
+    }
+    return body;
   }
 
   private linkCrypto(link: string): LinkCrypto | undefined {
@@ -1035,19 +1098,20 @@ export class CallManager {
    * (in the order they arrived). */
   private directDescription(id: string, kind: 'offer' | 'answer', payload: unknown): Promise<void> {
     const run = this.directChain.then(async () => {
-      const { key, ...description } = (payload ?? {}) as SessionDescription & { key?: unknown };
+      const { key, kem, ...description } = (payload ?? {}) as SessionDescription & { key?: unknown; kem?: unknown };
       const call = this.call.peek();
       if (call?.id !== id) return;
-      if (this.frameCrypto && !(await this.directKey(id, call.peer, key))) return;
+      if (this.frameCrypto && !(await this.directKey(id, call.peer, key, kem, kind))) return;
       await this.peers.get(id)?.handle(kind, description);
     });
     this.directChain = run.catch((err) => console.warn('call signalling failed', err));
     return this.directChain;
   }
 
-  /** The other side of 1:1 call `id` announced `key` (or none); `false`
-   * when the call cannot go on. */
-  private async directKey(id: string, peer: string, key: unknown): Promise<boolean> {
+  /** The other side of 1:1 call `id` announced `key` (or none) and its
+   * ML-KEM message `kem` in an offer or answer; `false` when the call cannot
+   * go on. */
+  private async directKey(id: string, peer: string, key: unknown, kem: unknown, kind: 'offer' | 'answer'): Promise<boolean> {
     const known = this.pubkeys.get(peer);
     if (!validPublicKey(key)) {
       // Once encrypted, a call never falls back to plain media.
@@ -1060,40 +1124,103 @@ export class CallManager {
       this.frameCrypto?.setPlain(id);
       return true;
     }
-    if (known === key) return true;
-    const epoch = this.epoch;
-    const linked = !known && (await this.keyLink(id, key));
-    // The call may have ended while the key was derived: neither its
-    // failure nor its key belongs to whatever call is current now.
-    if (epoch !== this.epoch || this.call.peek()?.id !== id) return false;
-    if (!linked) {
-      // A key that changes mid-call (or is no key at all) is an attack.
+    if (known === key) return true; // a renegotiation: nothing new
+    const keys = this.keys;
+    if (known || !keys) {
+      // A key that changes mid-call is an attack.
       this.problem.value = 'e2eeFailed';
       this.hangup('e2ee');
       return false;
     }
+    if (!isKemMessage(kem)) {
+      // A client from before hybrid keys: it cannot agree on one with us.
+      this.problem.value = 'e2eePeerUnsupported';
+      this.hangup('e2ee');
+      return false;
+    }
+    const epoch = this.epoch;
+    let reply: KemMessage | null;
+    try {
+      // An answer means the caller's offer (with our ML-KEM key) arrived.
+      if (kind === 'answer') keys.kemSentKey(key);
+      reply = await keys.kemReceive(key, kem);
+    } catch {
+      if (epoch === this.epoch && this.call.peek()?.id === id) {
+        this.problem.value = 'e2eeFailed';
+        this.hangup('e2ee');
+      }
+      return false;
+    }
+    // The call may have ended meanwhile: its key belongs to no other call.
+    if (epoch !== this.epoch || this.call.peek()?.id !== id) return false;
     this.pubkeys.set(peer, key);
     const call = this.call.peek();
     if (call?.id === id) this.call.value = { ...call, e2ee: true };
     void this.updateSafety();
+    if (reply) {
+      // Our answer carries it; after an answer it goes on its own.
+      if (kind === 'offer') this.kemReplies.set(id, reply);
+      else this.sendFrames(peer, frameTags('key', id, { kem: reply }));
+    }
+    // The link keys need the other half of the exchange: wait for it in
+    // the background (media stays dropped, never plain, until then).
+    void this.keyLink(id, key).then((linked) => {
+      if (linked || epoch !== this.epoch || this.call.peek()?.id !== id) return;
+      this.problem.value = 'e2eeFailed';
+      this.hangup('e2ee');
+    });
     return true;
+  }
+
+  /** An ML-KEM message from the other side of 1:1 call `id`. */
+  private async directKem(id: string, payload: unknown): Promise<void> {
+    const call = this.call.peek();
+    const keys = this.keys;
+    const kem = (payload as { kem?: unknown } | null)?.kem;
+    if (call?.id !== id || !keys || !isKemMessage(kem)) return;
+    const pub = this.pubkeys.get(call.peer);
+    if (!pub) return;
+    const epoch = this.epoch;
+    try {
+      const reply = await keys.kemReceive(pub, kem);
+      if (reply && epoch === this.epoch) this.sendFrames(call.peer, frameTags('key', id, { kem: reply }));
+    } catch {
+      if (epoch !== this.epoch || this.call.peek()?.id !== id) return;
+      this.problem.value = 'e2eeFailed';
+      this.hangup('e2ee');
+    }
+  }
+
+  /** Send participant `sid` of the channel call what we owe them of the
+   * ML-KEM exchange (our key; later the ciphertext). */
+  private sendKem(sid: string, nick: string): void {
+    const keys = this.keys;
+    const call = this.call.peek();
+    const pub = this.pubkeys.get(sid);
+    if (!keys || !call?.e2ee || !pub) return;
+    const kem = keys.kemOutbox(pub);
+    if (kem) this.sendFrames(nick, frameTags('key', call.id, { from: this.selfSid, to: sid, kem }));
+  }
+
+  /** Key mesh link `sid` once the exchange with `key` completes. */
+  private meshLink(sid: string, key: string): void {
+    const epoch = this.epoch;
+    void this.keyLink(sid, key).then((linked) => {
+      if (!linked && epoch === this.epoch && this.pubkeys.get(sid) === key) this.problem.value = 'e2eeFailed';
+    });
   }
 
   /** A participant of the channel call announced a (new) public key. */
   private peerKeyChanged(sid: string, nick: string, key: string): void {
     this.pubkeys.set(sid, key);
     void this.updateSafety();
+    this.sendKem(sid, nick);
     const call = this.call.peek();
-    if (call?.mode === 'sfu') {
-      void this.sendMediaKey(sid, nick);
-      const pending = this.pendingKeys.get(sid);
-      if (pending) {
-        this.pendingKeys.delete(sid);
-        void this.receivedKey(pending.nick, pending.key);
-      }
-    } else if (this.peers.has(sid)) {
-      void this.keyLink(sid, key);
-    }
+    if (call?.mode === 'sfu') void this.sendMediaKey(sid, nick);
+    else if (this.peers.has(sid)) this.meshLink(sid, key);
+    const pending = this.pendingKeys.get(sid);
+    this.pendingKeys.delete(sid);
+    for (const p of pending ?? []) void this.receivedKey(p.nick, p.payload);
   }
 
   /** Hand our SFU media key to participant `sid`. */
@@ -1124,19 +1251,25 @@ export class CallManager {
     }, 1500);
   }
 
-  /** Another participant's SFU media key, wrapped for us. */
+  /** Another participant's ML-KEM message or SFU media key, for us. */
   private async receivedKey(from: string, payload: unknown): Promise<void> {
-    if (!isWrappedKey(payload) || payload.to !== this.selfSid || !this.keys) return;
+    const kem = isKemFrame(payload);
+    if ((!kem && !isWrappedKey(payload)) || payload.to !== this.selfSid || !this.keys) return;
     const tile = this.tiles.peek().get(payload.from);
     const pub = this.pubkeys.get(payload.from);
     if (!tile || !pub) {
       // Their PARTICIPANT line has not arrived yet (keep a few, not a flood).
-      if (this.pendingKeys.size < MAX_PENDING_KEYS || this.pendingKeys.has(payload.from)) {
-        this.pendingKeys.set(payload.from, { nick: from, key: payload });
+      const list = this.pendingKeys.get(payload.from) ?? [];
+      if ((this.pendingKeys.size < MAX_PENDING_KEYS || list.length) && list.length < MAX_PENDING_PER_SENDER) {
+        this.pendingKeys.set(payload.from, [...list, { nick: from, payload }]);
       }
       return;
     }
     if (tile.self || this.client.fold(tile.nick) !== this.client.fold(from)) return;
+    if (kem) {
+      await this.groupKem(payload.from, tile.nick, pub, payload.kem);
+      return;
+    }
     // The unwrap is asynchronous: remember which session and call asked,
     // and drop the result if the user moved on or the sender's key changed.
     const epoch = this.epoch;
@@ -1145,6 +1278,22 @@ export class CallManager {
     if (epoch !== this.epoch || sfu !== this.sfu || this.pubkeys.get(payload.from) !== pub || !this.tiles.peek().has(payload.from)) return;
     if (raw) await sfu?.setKey(payload.from, raw, payload.idx);
     else this.problem.value = 'e2eeFailed';
+  }
+
+  /** Participant `sid`'s ML-KEM message: answer it, if anything is due. */
+  private async groupKem(sid: string, nick: string, pub: string, kem: KemMessage): Promise<void> {
+    const keys = this.keys;
+    const epoch = this.epoch;
+    if (!keys) return;
+    try {
+      const reply = await keys.kemReceive(pub, kem);
+      const call = this.call.peek();
+      if (!reply || epoch !== this.epoch || this.keys !== keys || this.pubkeys.get(sid) !== pub || !call) return;
+      this.sendFrames(nick, frameTags('key', call.id, { from: this.selfSid, to: sid, kem: reply }));
+    } catch {
+      // Their ML-KEM key does not match the key they announced.
+      if (epoch === this.epoch && this.pubkeys.get(sid) === pub) this.problem.value = 'e2eeFailed';
+    }
   }
 
   /** Recompute the safety code over every public key in the call. */
@@ -1185,19 +1334,43 @@ export class CallManager {
       stopStream(display);
       return;
     }
-    track.contentHint = 'detail';
+    const audio = display.getAudioTracks()[0] ?? null;
+    // Motion for video and games, detail for documents and code: a
+    // shared tab or screen with sound is most likely playing something.
+    track.contentHint = audio ? 'motion' : 'detail';
+    if (audio) audio.contentHint = 'music';
     track.addEventListener('ended', () => {
       if (this.screenTrack === track) void this.stopScreen();
+    });
+    audio?.addEventListener('ended', () => {
+      if (this.screenAudio === audio) void this.dropScreenAudio();
     });
     const stream = (this.screenStream ??= new MediaStream());
     for (const old of stream.getTracks()) stream.removeTrack(old);
     stream.addTrack(track);
+    if (audio) stream.addTrack(audio);
     this.screenTrack = track;
-    this.local.value = { ...this.local.peek(), screen: true };
+    this.screenAudio = audio;
+    this.local.value = { ...this.local.peek(), screen: true, screenAudio: !!audio };
     this.setSelfTile();
-    for (const peer of this.peers.values()) await peer.setScreen(track, stream);
+    for (const peer of this.peers.values()) {
+      await peer.setScreen(track, stream);
+      await peer.setScreenAudio(audio, stream);
+    }
     await this.sfu?.setScreen(track);
+    await this.sfu?.setScreenAudio(audio);
     this.sendMedia();
+  }
+
+  /** The shared surface stopped producing sound (e.g. its tab closed). */
+  private async dropScreenAudio(): Promise<void> {
+    const audio = this.screenAudio;
+    if (!audio) return;
+    this.screenAudio = null;
+    this.screenStream?.removeTrack(audio);
+    this.local.value = { ...this.local.peek(), screenAudio: false };
+    for (const peer of this.peers.values()) if (this.screenStream) await peer.setScreenAudio(null, this.screenStream);
+    await this.sfu?.setScreenAudio(null);
   }
 
   private async stopScreen(): Promise<void> {
@@ -1206,10 +1379,21 @@ export class CallManager {
     this.screenTrack = null;
     track.stop();
     this.screenStream?.removeTrack(track);
-    this.local.value = { ...this.local.peek(), screen: false };
+    const audio = this.screenAudio;
+    this.screenAudio = null;
+    if (audio) {
+      audio.stop();
+      this.screenStream?.removeTrack(audio);
+    }
+    this.local.value = { ...this.local.peek(), screen: false, screenAudio: false };
     this.setSelfTile();
-    for (const peer of this.peers.values()) if (this.screenStream) await peer.setScreen(null, this.screenStream);
+    for (const peer of this.peers.values()) {
+      if (!this.screenStream) continue;
+      await peer.setScreen(null, this.screenStream);
+      await peer.setScreenAudio(null, this.screenStream);
+    }
     await this.sfu?.setScreen(null);
+    await this.sfu?.setScreenAudio(null);
     this.sendMedia();
   }
 
@@ -1218,6 +1402,7 @@ export class CallManager {
     const call = this.call.peek();
     if (!this.screenTrack || !this.screenStream || !call) return;
     void peer.setScreen(this.screenTrack, this.screenStream);
+    if (this.screenAudio) void peer.setScreenAudio(this.screenAudio, this.screenStream);
     this.sendFrames(nick, frameTags('media', call.id, undefined, { [MEDIA_TAG]: this.mediaFlags(true) }));
   }
 
@@ -1604,6 +1789,7 @@ export class CallManager {
     this.frameCrypto = null;
     this.pubkeys.clear();
     this.pendingKeys.clear();
+    this.kemReplies.clear();
     this.mediaKey = null;
     clearTimeout(this.rotateTimer);
     this.safetySeq++;

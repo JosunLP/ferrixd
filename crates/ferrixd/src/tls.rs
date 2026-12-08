@@ -182,19 +182,30 @@ pub fn cert_not_after(der: &[u8]) -> Option<u64> {
     crate::state::parse_server_time(&iso).map(|ms| ms / 1000)
 }
 
+/// TLS 1.2 + 1.3, or TLS 1.3 alone when post-quantum key exchange is
+/// required (TLS 1.2 has no hybrid groups).
+fn protocol_versions(cfg: &TlsConfig) -> &'static [&'static rustls::SupportedProtocolVersion] {
+    if cfg.post_quantum == crate::pqtls::PostQuantum::Require {
+        static TLS13_ONLY: [&rustls::SupportedProtocolVersion; 1] = [&rustls::version::TLS13];
+        &TLS13_ONLY
+    } else {
+        rustls::DEFAULT_VERSIONS
+    }
+}
+
 /// Build a shared [`ServerConfig`] from the daemon's TLS configuration.
 pub fn build_server_config(cfg: &TlsConfig) -> Result<Arc<ServerConfig>> {
     let (certs, key) = cert_material(cfg)?;
 
     // Pin the crypto provider explicitly rather than relying on the global
     // default, and restrict to safe protocol versions (TLS 1.2 + 1.3).
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = crate::pqtls::provider_arc(cfg.post_quantum);
     // Request (but do not require) a client certificate so SASL EXTERNAL and S2S
     // links can use its fingerprint. We deliberately do NOT validate the chain —
     // trust is established later by matching the fingerprint.
     let verifier = Arc::new(client_verifier::AcceptAnyClientCert(provider.clone()));
     let config = ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(protocol_versions(cfg))
         .context("selecting TLS protocol versions")?
         .with_client_cert_verifier(verifier)
         .with_single_cert(certs, key)
@@ -208,15 +219,22 @@ pub fn build_server_config(cfg: &TlsConfig) -> Result<Arc<ServerConfig>> {
 /// without chain validation (trust is the pinned fingerprint).
 pub fn build_link_client_config(cfg: &TlsConfig) -> Result<Arc<rustls::ClientConfig>> {
     let (certs, key) = cert_material(cfg)?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = crate::pqtls::provider_arc(cfg.post_quantum);
     let config = rustls::ClientConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(protocol_versions(cfg))
         .context("selecting TLS protocol versions")?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(link_verifier::AcceptAnyServerCert(provider)))
         .with_client_auth_cert(certs, key)
         .context("installing link client certificate")?;
     Ok(Arc::new(config))
+}
+
+/// The key exchange group a TLS connection negotiated, by name.
+#[must_use]
+pub fn kx_group<D>(conn: &rustls::ConnectionCommon<D>) -> Option<String> {
+    conn.negotiated_key_exchange_group()
+        .map(|g| crate::pqtls::group_name(g.name()))
 }
 
 /// The SHA-256 fingerprint (lowercase hex) of a certificate's DER encoding —
@@ -452,6 +470,7 @@ pub(crate) mod tests {
             dev_hostnames: vec!["localhost".to_owned()],
             reload_interval_secs: 0,
             acme: None,
+            post_quantum: Default::default(),
         }
     }
 
@@ -495,11 +514,75 @@ pub(crate) mod tests {
             dev_hostnames: Vec::new(),
             reload_interval_secs: 0,
             acme: None,
+            post_quantum: Default::default(),
         };
         assert!(shared.reload(&bad).is_err());
         // The armed config is unchanged after the failed reload.
         assert_eq!(armed, Arc::as_ptr(&shared.config.read().clone()));
         // And an acceptor is still obtainable.
         let _ = shared.acceptor();
+    }
+
+    /// Run an in-memory handshake; returns the negotiated group's name.
+    fn handshake(server: &TlsConfig, client: &TlsConfig) -> Option<String> {
+        let server = build_server_config(server).unwrap();
+        let client = build_link_client_config(client).unwrap();
+        let mut s = rustls::ServerConnection::new(server).unwrap();
+        let mut c = rustls::ClientConnection::new(
+            client,
+            rustls::pki_types::ServerName::try_from("ferrixd-link").unwrap(),
+        )
+        .unwrap();
+        for _ in 0..10 {
+            let mut buf = Vec::new();
+            while c.wants_write() {
+                c.write_tls(&mut buf).unwrap();
+            }
+            if !buf.is_empty() {
+                s.read_tls(&mut buf.as_slice()).unwrap();
+                if s.process_new_packets().is_err() {
+                    return None;
+                }
+            }
+            let mut buf = Vec::new();
+            while s.wants_write() {
+                s.write_tls(&mut buf).unwrap();
+            }
+            if !buf.is_empty() {
+                c.read_tls(&mut buf.as_slice()).unwrap();
+                if c.process_new_packets().is_err() {
+                    return None;
+                }
+            }
+            if !c.is_handshaking() && !s.is_handshaking() {
+                break;
+            }
+        }
+        kx_group(&s)
+    }
+
+    #[test]
+    fn links_negotiate_the_strongest_hybrid() {
+        use crate::pqtls::PostQuantum;
+        let prefer = dev_config();
+        assert_eq!(
+            handshake(&prefer, &prefer).as_deref(),
+            Some("SecP384r1MLKEM1024")
+        );
+        let off = TlsConfig {
+            post_quantum: PostQuantum::Off,
+            ..dev_config()
+        };
+        assert_eq!(handshake(&prefer, &off).as_deref(), Some("X25519"));
+        let require = TlsConfig {
+            post_quantum: PostQuantum::Require,
+            ..dev_config()
+        };
+        assert_eq!(
+            handshake(&require, &prefer).as_deref(),
+            Some("SecP384r1MLKEM1024")
+        );
+        // A classical-only peer cannot reach a server that requires PQ.
+        assert_eq!(handshake(&require, &off), None);
     }
 }

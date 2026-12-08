@@ -1,10 +1,16 @@
 /**
  * End-to-end encryption of call media (`ferrix.chat/calls`, `key`).
  *
- * Every participant makes a fresh ECDH P-256 key pair per call and
- * announces the public half through the server (`key` in 1:1 offers and
- * answers, `key=` on `CALL START`/`JOIN`). Each pair of participants derives
- * a shared secret the server never sees:
+ * Every participant makes fresh keys per call: an ECDH P-384 key pair and an
+ * ML-KEM-1024 key pair (FIPS 203). It announces its public key through the
+ * server (`key` in 1:1 offers and answers, `key=` on `CALL START`/`JOIN`):
+ * the P-384 point followed by a 16-byte SHA-256 commitment to its ML-KEM
+ * encapsulation key. The ML-KEM keys and ciphertexts themselves travel
+ * pairwise (in 1:1 offers and answers and in `key` frames). Each pair of
+ * participants derives a secret the server never sees from the ECDH secret
+ * and two ML-KEM secrets, one encapsulated by each side — the hybrid
+ * construction BSI TR-02102 recommends, which stays secret as long as
+ * either ECDH or ML-KEM does:
  *
  * - 1:1 and mesh calls run one peer connection per pair, so the media keys
  *   of both directions come straight from that secret (HKDF-SHA-256).
@@ -16,9 +22,13 @@
  * The server could still swap public keys (a man in the middle); the safety
  * code — a shortened digest of the sorted set of public keys in the call —
  * reveals that: if everyone sees the same code, everyone saw the same set
- * of keys (barring a collision of the shortened digest). It does not say
- * which participant owns which key; that binding rests on the signalling.
+ * of keys (barring a collision of the shortened digest). Since each public
+ * key commits to its ML-KEM key, the code covers both halves of the
+ * agreement. It does not say which participant owns which key; that binding
+ * rests on the signalling.
  */
+
+import { ml_kem1024 } from '@noble/post-quantum/ml-kem.js';
 
 /** A media key handed to another participant (the `key` frame payload). */
 export interface WrappedKey {
@@ -97,33 +107,192 @@ export async function safetyCode(keys: Iterable<string>): Promise<string> {
   return groups.join(' ');
 }
 
-/** The key pair of one call and what it shares with each other party. */
+/** ML-KEM-1024 sizes (FIPS 203). */
+const KEM_PUBLIC = 1568;
+const KEM_CIPHERTEXT = 1568;
+/** ECDH P-384 uncompressed point. */
+const EC_POINT = 97;
+/** Truncated SHA-256 of the ML-KEM key, committed in the public key. */
+const KEM_COMMIT = 16;
+/** How long a pair waits for the other side's ML-KEM messages. */
+export const KEM_TIMEOUT_MS = 20_000;
+
+/**
+ * The post-quantum half of the key agreement between two participants,
+ * carried in `key` frames (or 1:1 offers and answers): each side sends its
+ * ML-KEM encapsulation key and, once it has the other's, a ciphertext
+ * encapsulated to it.
+ */
+export interface KemMessage {
+  /** Our ML-KEM-1024 encapsulation key (base64url). */
+  ek?: string;
+  /** A ciphertext encapsulated to the recipient's key (base64url). */
+  ct?: string;
+}
+
+/** Whether `value` is a well-formed {@link KemMessage}. */
+export function isKemMessage(value: unknown): value is KemMessage {
+  const v = value as KemMessage | null;
+  if (!v || typeof v !== 'object') return false;
+  const ok = (x: unknown, max: number) => x === undefined || (typeof x === 'string' && x.length <= max && /^[A-Za-z0-9_-]+$/.test(x));
+  return (v.ek !== undefined || v.ct !== undefined) && ok(v.ek, 2200) && ok(v.ct, 2200);
+}
+
+interface KemPeer {
+  /** The other side's encapsulation key, once received and checked. */
+  ek?: Uint8Array;
+  /** The secret we encapsulated to them, and its ciphertext until sent. */
+  toThem?: Uint8Array;
+  ct?: string;
+  ctSent?: boolean;
+  ekSent?: boolean;
+  /** The secret they encapsulated to us. */
+  toUs?: Uint8Array;
+  done: Promise<void>;
+  resolve: () => void;
+}
+
+async function sha256(data: Uint8Array<ArrayBuffer>): Promise<Uint8Array> {
+  return new Uint8Array(await crypto.subtle.digest('SHA-256', data));
+}
+
+/**
+ * The key pair of one call and what it shares with each other party.
+ *
+ * The agreement is hybrid, following BSI TR-02102: ECDH P-384 combined with
+ * ML-KEM-1024, so a pair's secret holds as long as either does — including
+ * against "harvest now, decrypt later" with a future quantum computer. Each
+ * side encapsulates a secret to the other, so neither direction rests on
+ * one party's ciphertext alone, and the public key a participant announces
+ * commits to its ML-KEM key, so the safety code covers both halves.
+ */
 export class CallKeys {
   private readonly secrets = new Map<string, Promise<CryptoKey>>();
+  private readonly kem = new Map<string, KemPeer>();
 
   private constructor(
     /** The call the keys belong to (bound into every derivation); a
      * channel call's id is only known once joined. */
     public callId: string,
     private readonly pair: CryptoKeyPair,
-    /** Our public key (raw P-256 point, base64url). */
+    private readonly kemKeys: { publicKey: Uint8Array; secretKey: Uint8Array },
+    /** Our public key: the P-384 point and the ML-KEM commitment (base64url). */
     readonly pub: string,
   ) {}
 
   static async create(callId = ''): Promise<CallKeys> {
-    const pair = (await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits'])) as CryptoKeyPair;
-    const raw = new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey));
-    return new CallKeys(callId, pair, toBase64url(raw));
+    const pair = (await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-384' }, false, ['deriveBits'])) as CryptoKeyPair;
+    const point = new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey));
+    const kemKeys = ml_kem1024.keygen();
+    const commit = (await sha256(kemKeys.publicKey as Uint8Array<ArrayBuffer>)).slice(0, KEM_COMMIT);
+    const pub = new Uint8Array(EC_POINT + KEM_COMMIT);
+    pub.set(point);
+    pub.set(commit, EC_POINT);
+    return new CallKeys(callId, pair, kemKeys, toBase64url(pub));
   }
 
-  /** The HKDF base key shared with the holder of `peer`. */
+  /** Our encapsulation key, as it goes into a 1:1 offer. */
+  get ek(): string {
+    return toBase64url(this.kemKeys.publicKey);
+  }
+
+  private kemPeer(peer: string): KemPeer {
+    let state = this.kem.get(peer);
+    if (!state) {
+      let resolve = (): void => undefined;
+      const done = new Promise<void>((r) => (resolve = r));
+      state = { done, resolve };
+      this.kem.set(peer, state);
+    }
+    return state;
+  }
+
+  /**
+   * What we still owe the holder of `peer` in the ML-KEM exchange: our
+   * encapsulation key until sent, then the ciphertext once we have theirs.
+   * `null` when nothing is due. Marks what it returns as sent.
+   */
+  kemOutbox(peer: string): KemMessage | null {
+    const state = this.kemPeer(peer);
+    const out: KemMessage = {};
+    if (!state.ekSent) {
+      out.ek = this.ek;
+      state.ekSent = true;
+    }
+    if (state.ct && !state.ctSent) {
+      out.ct = state.ct;
+      state.ctSent = true;
+    }
+    return out.ek || out.ct ? out : null;
+  }
+
+  /** Note that our encapsulation key already reached `peer` (a 1:1 offer). */
+  kemSentKey(peer: string): void {
+    this.kemPeer(peer).ekSent = true;
+  }
+
+  /**
+   * Take the ML-KEM message `msg` from the holder of `peer`. Returns what to
+   * send back, if anything; throws on a key that does not match the
+   * commitment in `peer` or a malformed ciphertext.
+   */
+  async kemReceive(peer: string, msg: KemMessage): Promise<KemMessage | null> {
+    const state = this.kemPeer(peer);
+    if (msg.ek && !state.ek) {
+      const ek = fromBase64url(msg.ek);
+      const announced = fromBase64url(peer);
+      const commit = (await sha256(ek)).slice(0, KEM_COMMIT);
+      if (ek.length !== KEM_PUBLIC || announced.length !== EC_POINT + KEM_COMMIT || !commit.every((b, i) => b === announced[EC_POINT + i])) {
+        throw new Error('ML-KEM key does not match the announced key');
+      }
+      const { cipherText, sharedSecret } = ml_kem1024.encapsulate(ek);
+      state.ek = ek;
+      state.toThem = sharedSecret;
+      state.ct = toBase64url(cipherText);
+    }
+    if (msg.ct && !state.toUs) {
+      const ct = fromBase64url(msg.ct);
+      if (ct.length !== KEM_CIPHERTEXT) throw new Error('malformed ML-KEM ciphertext');
+      state.toUs = ml_kem1024.decapsulate(ct, this.kemKeys.secretKey);
+    }
+    if (state.toThem && state.toUs) state.resolve();
+    return this.kemOutbox(peer);
+  }
+
+  /** Whether the ML-KEM exchange with the holder of `peer` is complete. */
+  kemDone(peer: string): boolean {
+    const state = this.kem.get(peer);
+    return !!state?.toThem && !!state.toUs;
+  }
+
+  /**
+   * The HKDF base key shared with the holder of `peer`: ECDH and both
+   * ML-KEM secrets. Waits for the ML-KEM exchange (rejects after
+   * {@link KEM_TIMEOUT_MS}).
+   */
   private secret(peer: string): Promise<CryptoKey> {
     let secret = this.secrets.get(peer);
     if (!secret) {
       secret = (async () => {
-        const key = await crypto.subtle.importKey('raw', fromBase64url(peer), { name: 'ECDH', namedCurve: 'P-256' }, false, []);
-        const bits = await crypto.subtle.deriveBits({ name: 'ECDH', public: key }, this.pair.privateKey, 256);
-        return crypto.subtle.importKey('raw', bits, 'HKDF', false, ['deriveBits', 'deriveKey']);
+        const announced = fromBase64url(peer);
+        if (announced.length !== EC_POINT + KEM_COMMIT) throw new Error('not a hybrid call key');
+        const key = await crypto.subtle.importKey('raw', announced.slice(0, EC_POINT), { name: 'ECDH', namedCurve: 'P-384' }, false, []);
+        const ecdh = new Uint8Array(await crypto.subtle.deriveBits({ name: 'ECDH', public: key }, this.pair.privateKey, 384));
+        const state = this.kemPeer(peer);
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          state.done,
+          new Promise((_, reject) => (timer = setTimeout(() => reject(new Error('ML-KEM exchange timed out')), KEM_TIMEOUT_MS))),
+        ]).finally(() => clearTimeout(timer));
+        // Both directions, in an order both sides agree on.
+        const mineFirst = this.pub < peer;
+        const first = mineFirst ? state.toUs! : state.toThem!;
+        const second = mineFirst ? state.toThem! : state.toUs!;
+        const ikm = new Uint8Array(ecdh.length + first.length + second.length);
+        ikm.set(ecdh);
+        ikm.set(first, ecdh.length);
+        ikm.set(second, ecdh.length + first.length);
+        return crypto.subtle.importKey('raw', ikm, 'HKDF', false, ['deriveBits', 'deriveKey']);
       })();
       // A bad key must not stay cached as a rejected promise forever.
       secret.catch(() => this.secrets.delete(peer));

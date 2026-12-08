@@ -64,6 +64,7 @@ export interface FakePeer {
   handled: [string, unknown][];
   closed: boolean;
   screen?: MediaStreamTrack | null;
+  screenAudio?: MediaStreamTrack | null;
   crypto: boolean;
   /** While set, `setTrack` waits for it (a slow renegotiation). */
   gate?: Promise<void>;
@@ -101,6 +102,9 @@ export function fakeCalls(nick = 'me', overrides: Partial<CallDeps> = {}) {
         setScreen: async (track: MediaStreamTrack | null) => {
           peer.screen = track;
         },
+        setScreenAudio: async (track: MediaStreamTrack | null) => {
+          peer.screenAudio = track;
+        },
         restart: () => undefined,
         close: () => {
           peer.closed = true;
@@ -113,6 +117,7 @@ export function fakeCalls(nick = 'me', overrides: Partial<CallDeps> = {}) {
         disconnect: () => undefined,
         setTrack: async () => undefined,
         setScreen: async () => undefined,
+        setScreenAudio: async () => undefined,
         setKey: async () => undefined,
         setOutput: async () => undefined,
       }) as unknown as SfuSession,

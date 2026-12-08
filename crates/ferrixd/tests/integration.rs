@@ -127,7 +127,9 @@ impl Conn {
     fn spawn_from(ctx: ConnContext, peer: &str, secure: bool) -> Self {
         let (client, server) = tokio::io::duplex(64 * 1024);
         let peer = peer.parse().unwrap();
-        let task = tokio::spawn(ferrixd::connection::serve(server, peer, ctx, None, secure));
+        let task = tokio::spawn(ferrixd::connection::serve(
+            server, peer, ctx, None, secure, None,
+        ));
         let (rd, writer) = tokio::io::split(client);
         Self {
             writer,
@@ -308,6 +310,7 @@ async fn tls_registration_end_to_end() {
         dev_hostnames: vec!["localhost".to_owned()],
         reload_interval_secs: 0,
         acme: None,
+        post_quantum: Default::default(),
     })
     .expect("server TLS config");
     // run_tls takes the hot-swappable holder (REHASH cert rotation).
@@ -2358,7 +2361,7 @@ async fn websocket_transport_registers_and_delivers() {
         let ws = ferrixd::websocket::accept(server_io, max_line)
             .await
             .expect("ws handshake");
-        ferrixd::connection::serve(ws, peer, ctx, None, false).await;
+        ferrixd::connection::serve(ws, peer, ctx, None, false, None).await;
     });
 
     let mut client = WsTestClient::connect(client_io, "text.ircv3.net").await;
@@ -4636,6 +4639,7 @@ impl LinkNode {
             dev_hostnames: Vec::new(),
             reload_interval_secs: 0,
             acme: None,
+            post_quantum: Default::default(),
         }
     }
 
@@ -5630,6 +5634,7 @@ fn leaf_identity(dir: &std::path::Path, tag: &str) -> (ferrixd::config::TlsConfi
         dev_hostnames: Vec::new(),
         reload_interval_secs: 0,
         acme: None,
+        post_quantum: Default::default(),
     };
     (tls, generated.fingerprint)
 }
@@ -5785,4 +5790,403 @@ async fn link_pins_rotate_through_an_explicit_overlap() {
         ..to_hub.clone()
     };
     assert!(!link_handshake(&hub, &leaf, &hub_rotated_away, &new.0).await);
+}
+
+// ---------------------------------------------------------------------------
+// Passkeys (WebAuthn): ACCOUNT PASSKEY enrollment and SASL WEBAUTHN login.
+// ---------------------------------------------------------------------------
+
+mod passkey_support {
+    use base64::Engine;
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+    use ring::rand::SystemRandom;
+    use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+    use sha2::{Digest, Sha256};
+
+    pub(super) const RP_ID: &str = "chat.test";
+    pub(super) const ORIGIN: &str = "https://chat.test";
+
+    fn head(major: u8, n: usize, out: &mut Vec<u8>) {
+        let m = major << 5;
+        if n < 24 {
+            out.push(m | n as u8);
+        } else if n < 256 {
+            out.extend([m | 24, n as u8]);
+        } else {
+            out.push(m | 25);
+            out.extend((n as u16).to_be_bytes());
+        }
+    }
+    fn int(v: i64, out: &mut Vec<u8>) {
+        if v >= 0 {
+            head(0, v as usize, out);
+        } else {
+            head(1, (-1 - v) as usize, out);
+        }
+    }
+    fn bytes(b: &[u8], out: &mut Vec<u8>) {
+        head(2, b.len(), out);
+        out.extend_from_slice(b);
+    }
+    fn text(t: &str, out: &mut Vec<u8>) {
+        head(3, t.len(), out);
+        out.extend_from_slice(t.as_bytes());
+    }
+
+    /// A software authenticator holding one ES256 credential.
+    pub(super) struct Authenticator {
+        pair: EcdsaKeyPair,
+        pub(super) id: Vec<u8>,
+        count: u32,
+    }
+
+    impl Authenticator {
+        pub(super) fn new() -> Self {
+            let rng = SystemRandom::new();
+            let pkcs8 =
+                EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+            let pair =
+                EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
+                    .unwrap();
+            Self {
+                pair,
+                id: b"soft-credential-1".to_vec(),
+                count: 0,
+            }
+        }
+
+        fn auth_data(&self, attested: bool) -> Vec<u8> {
+            let mut out = Sha256::digest(RP_ID.as_bytes()).to_vec();
+            out.push(if attested { 0x45 } else { 0x05 }); // UP | UV (| AT)
+            out.extend(self.count.to_be_bytes());
+            if attested {
+                let point = self.pair.public_key().as_ref();
+                out.extend([0u8; 16]);
+                out.extend((self.id.len() as u16).to_be_bytes());
+                out.extend_from_slice(&self.id);
+                head(5, 5, &mut out);
+                int(1, &mut out);
+                int(2, &mut out);
+                int(3, &mut out);
+                int(-7, &mut out);
+                int(-1, &mut out);
+                int(1, &mut out);
+                int(-2, &mut out);
+                bytes(&point[1..33], &mut out);
+                int(-3, &mut out);
+                bytes(&point[33..65], &mut out);
+            }
+            out
+        }
+
+        fn client_data(kind: &str, challenge: &str) -> Vec<u8> {
+            format!(r#"{{"type":"{kind}","challenge":"{challenge}","origin":"{ORIGIN}","crossOrigin":false}}"#)
+                .into_bytes()
+        }
+
+        /// `clientDataJSON.attestationObject` (base64url), the `DATA` payload.
+        pub(super) fn register(&self, challenge: &str) -> String {
+            let mut att = Vec::new();
+            head(5, 3, &mut att);
+            text("fmt", &mut att);
+            text("none", &mut att);
+            text("attStmt", &mut att);
+            head(5, 0, &mut att);
+            text("authData", &mut att);
+            bytes(&self.auth_data(true), &mut att);
+            format!(
+                "{}.{}",
+                URL_SAFE_NO_PAD.encode(Self::client_data("webauthn.create", challenge)),
+                URL_SAFE_NO_PAD.encode(att)
+            )
+        }
+
+        /// The base64 SASL payload answering a `WEBAUTHN` challenge.
+        pub(super) fn assert(&mut self, challenge: &str) -> String {
+            self.count += 1;
+            let cd = Self::client_data("webauthn.get", challenge);
+            let auth = self.auth_data(false);
+            let mut msg = auth.clone();
+            msg.extend_from_slice(&Sha256::digest(&cd));
+            let sig = self.pair.sign(&SystemRandom::new(), &msg).unwrap();
+            let json = serde_json::json!({
+                "id": URL_SAFE_NO_PAD.encode(&self.id),
+                "clientDataJSON": URL_SAFE_NO_PAD.encode(&cd),
+                "authenticatorData": URL_SAFE_NO_PAD.encode(&auth),
+                "signature": URL_SAFE_NO_PAD.encode(sig.as_ref()),
+            });
+            STANDARD.encode(json.to_string())
+        }
+    }
+}
+
+fn passkey_context() -> ConnContext {
+    let ctx = test_context();
+    ctx.server
+        .passkeys
+        .set(Some(ferrixd::passkey::RelyingParty {
+            id: passkey_support::RP_ID.to_owned(),
+            name: "TestNet".to_owned(),
+            origins: vec![passkey_support::ORIGIN.to_owned()],
+            require_uv: true,
+        }));
+    ctx
+}
+
+/// Send a SASL payload in 400-byte lines (with a final `+` if needed).
+async fn send_sasl_chunks(conn: &mut Conn, payload: &str) {
+    for chunk in payload.as_bytes().chunks(400) {
+        conn.send(&format!(
+            "AUTHENTICATE {}",
+            std::str::from_utf8(chunk).unwrap()
+        ))
+        .await;
+    }
+    if payload.len().is_multiple_of(400) {
+        conn.send("AUTHENTICATE +").await;
+    }
+}
+
+/// Read a (possibly chunked) server `AUTHENTICATE` payload.
+async fn read_sasl_payload(conn: &mut Conn) -> Vec<u8> {
+    let mut b64 = String::new();
+    loop {
+        let got = conn.expect("AUTHENTICATE").await;
+        let line = got.lines().last().unwrap();
+        let chunk = line.rsplit(' ').next().unwrap();
+        if chunk != "+" {
+            b64.push_str(chunk);
+        }
+        if chunk.len() < 400 {
+            break;
+        }
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .unwrap()
+}
+
+async fn passkey_login(
+    ctx: ConnContext,
+    port: u16,
+    auth: &mut passkey_support::Authenticator,
+    user: Option<&str>,
+) -> String {
+    let mut b = Conn::spawn(ctx, port);
+    b.send("CAP LS 302").await;
+    let ls = b.expect("CAP").await;
+    assert!(ls.contains("WEBAUTHN"), "mechanism not advertised: {ls}");
+    b.send("CAP REQ :sasl").await;
+    b.expect("ACK").await;
+    b.send("NICK bob").await;
+    b.send("USER bob 0 * :B").await;
+    b.send("AUTHENTICATE WEBAUTHN").await;
+    b.expect("AUTHENTICATE +").await;
+    match user {
+        Some(u) => {
+            b.send(&format!(
+                "AUTHENTICATE {}",
+                base64::engine::general_purpose::STANDARD.encode(u)
+            ))
+            .await
+        }
+        None => b.send("AUTHENTICATE +").await,
+    }
+    let request: serde_json::Value =
+        serde_json::from_slice(&read_sasl_payload(&mut b).await).unwrap();
+    assert_eq!(request["rpId"], passkey_support::RP_ID);
+    assert_eq!(request["userVerification"], "required");
+    let challenge = request["challenge"].as_str().unwrap().to_owned();
+    if user == Some("alice") {
+        assert_eq!(request["allowCredentials"].as_array().unwrap().len(), 1);
+    }
+    send_sasl_chunks(&mut b, &auth.assert(&challenge)).await;
+    let mut out = String::new();
+    loop {
+        let got = b.expect(" 90").await;
+        out.push_str(&got);
+        if got.contains(" 903 ") || got.contains(" 904 ") {
+            return out;
+        }
+    }
+}
+
+#[tokio::test]
+async fn passkey_enrollment_and_webauthn_login() {
+    let ctx = passkey_context();
+    let mut a = Conn::spawn(ctx.clone(), 9701);
+    a.register_caps("alice", "standard-replies").await;
+    a.send("REGISTER * * s3cret").await;
+    a.expect("REGISTER").await;
+
+    a.send("ACCOUNT PASSKEY CHALLENGE").await;
+    let note = a.expect("PASSKEY_CHALLENGE").await;
+    let line = note.lines().last().unwrap();
+    let words: Vec<&str> = line.split(' ').collect();
+    let at = words
+        .iter()
+        .position(|w| *w == "PASSKEY_CHALLENGE")
+        .unwrap();
+    assert_eq!(words[at + 1], "alice");
+    let challenge = words[at + 2].to_owned();
+    assert_eq!(words[at + 3], passkey_support::RP_ID);
+
+    let mut auth = passkey_support::Authenticator::new();
+    let payload = auth.register(&challenge);
+    for chunk in payload.as_bytes().chunks(400) {
+        a.send(&format!(
+            "ACCOUNT PASSKEY DATA {}",
+            std::str::from_utf8(chunk).unwrap()
+        ))
+        .await;
+    }
+    a.send("ACCOUNT PASSKEY ADD :My laptop").await;
+    let added = a.expect("PASSKEY_").await;
+    assert!(
+        added.contains("PASSKEY_ADDED"),
+        "enrollment failed: {added}"
+    );
+
+    a.send("ACCOUNT PASSKEY LIST").await;
+    let list = a.expect("PASSKEY_END").await;
+    assert!(
+        list.contains("ES256") && list.contains("My laptop"),
+        "LIST: {list}"
+    );
+
+    // Named-account login.
+    let ok = passkey_login(ctx.clone(), 9702, &mut auth, Some("alice")).await;
+    assert!(
+        ok.contains(" 900 ") && ok.contains("alice") && ok.contains(" 903 "),
+        "login: {ok}"
+    );
+    // Usernameless (discoverable) login.
+    let ok = passkey_login(ctx.clone(), 9703, &mut auth, None).await;
+    assert!(ok.contains(" 903 "), "discoverable login: {ok}");
+    // Another account's name with alice's passkey is refused.
+    ctx.server
+        .accounts
+        .register("carol", "pw", None, None)
+        .unwrap();
+    let bad = passkey_login(ctx.clone(), 9704, &mut auth, Some("carol")).await;
+    assert!(
+        bad.contains(" 904 "),
+        "cross-account login must fail: {bad}"
+    );
+}
+
+#[tokio::test]
+async fn passkey_registration_rejects_a_wrong_challenge() {
+    let ctx = passkey_context();
+    let mut a = Conn::spawn(ctx, 9711);
+    a.register_caps("alice", "standard-replies").await;
+    a.send("REGISTER * * s3cret").await;
+    a.expect("REGISTER").await;
+    a.send("ACCOUNT PASSKEY CHALLENGE").await;
+    a.expect("PASSKEY_CHALLENGE").await;
+    let auth = passkey_support::Authenticator::new();
+    let payload = auth.register("bm90LXRoZS1jaGFsbGVuZ2U");
+    for chunk in payload.as_bytes().chunks(400) {
+        a.send(&format!(
+            "ACCOUNT PASSKEY DATA {}",
+            std::str::from_utf8(chunk).unwrap()
+        ))
+        .await;
+    }
+    a.send("ACCOUNT PASSKEY ADD :x").await;
+    let reply = a.expect("PASSKEY_").await;
+    assert!(reply.contains("PASSKEY_INVALID"), "{reply}");
+}
+
+#[tokio::test]
+async fn webauthn_is_not_offered_without_passkeys() {
+    let mut b = Conn::spawn(test_context(), 9721);
+    b.send("CAP LS 302").await;
+    let ls = b.expect("CAP").await;
+    assert!(!ls.contains("WEBAUTHN"), "{ls}");
+}
+
+#[tokio::test]
+async fn profile_follows_the_account_across_sessions() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 9731);
+    a.register_caps("alice", "draft/metadata-2 standard-replies")
+        .await;
+    a.send("METADATA * SET pronouns :she/her").await; // before login: kept
+    a.expect("761").await;
+    a.send("REGISTER * * s3cret").await;
+    a.expect("REGISTER").await;
+    a.send("METADATA * SET display-name :Alice Liddell").await;
+    a.expect("761").await;
+    a.send("METADATA * SET color :red").await;
+    assert!(a.expect("FAIL").await.contains("VALUE_INVALID"));
+
+    // A watcher sharing a channel sees the profile on JOIN.
+    let mut w = Conn::spawn(ctx.clone(), 9732);
+    w.register_caps("watch", "draft/metadata-2").await;
+    w.send("METADATA * SUB display-name pronouns").await;
+    w.expect("770").await;
+    a.send("JOIN #tea").await;
+    a.expect("366").await;
+    w.send("JOIN #tea").await;
+    let joined = w.expect("366").await + &w.sync().await;
+    assert!(
+        joined.contains("METADATA alice display-name * :Alice Liddell"),
+        "{joined}"
+    );
+
+    // A new session logging in gets the stored profile back.
+    let mut b = Conn::spawn(ctx.clone(), 9733);
+    b.send("CAP REQ :sasl draft/metadata-2").await;
+    b.expect("ACK").await;
+    b.send("NICK alice2").await;
+    b.send("USER a 0 * :A").await;
+    b.send("AUTHENTICATE PLAIN").await;
+    b.expect("AUTHENTICATE +").await;
+    b.send(&format!(
+        "AUTHENTICATE {}",
+        plain_payload("alice", "s3cret")
+    ))
+    .await;
+    b.expect("903").await;
+    b.send("CAP END").await;
+    b.expect("001").await;
+    b.send("METADATA * GET pronouns display-name").await;
+    let got = b.expect("761").await + &b.sync().await;
+    assert!(
+        got.contains("she/her") && got.contains("Alice Liddell"),
+        "{got}"
+    );
+    w.send("WHOIS alice2").await;
+    let whois = w.expect("318").await;
+    assert!(
+        whois.contains("pronouns: she/her") && whois.contains("display name: Alice Liddell"),
+        "{whois}"
+    );
+}
+
+#[tokio::test]
+async fn account_token_needs_a_login_and_names_the_account() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 9741);
+    a.register_caps("tok", "standard-replies").await;
+    a.send("ACCOUNT TOKEN").await;
+    assert!(a.expect("FAIL").await.contains("ACCOUNT_REQUIRED"));
+    a.send("REGISTER * * s3cret").await;
+    a.expect("REGISTER").await;
+    a.send("ACCOUNT TOKEN").await;
+    let note = a.expect("NOTE ACCOUNT TOKEN").await;
+    let parts: Vec<&str> = note.split(' ').collect();
+    let at = parts.iter().position(|p| *p == "TOKEN").unwrap();
+    assert_eq!(parts[at + 1], "tok", "{note}");
+    assert!(parts[at + 2].len() >= 32, "{note}");
+    let expires: u64 = parts[at + 3].parse().unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert!(
+        expires > now + 11 * 3600 && expires <= now + 12 * 3600 + 5,
+        "{note}"
+    );
 }

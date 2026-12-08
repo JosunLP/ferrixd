@@ -6,6 +6,72 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+Post-quantum transport security, passwordless login, profiles and voice
+messages. Every new server feature is opt-in except post-quantum key
+exchange, which is preferred by default and falls back to classical ECDHE.
+
+### Upgrading from 1.5
+
+- TLS endpoints now **prefer hybrid post-quantum key exchange**. Clients
+  without it negotiate classical ECDHE as before; set
+  `[tls] post_quantum = "off"` to restore the old behaviour exactly.
+- **End-to-end encrypted calls use a new key format** (hybrid P-384 +
+  ML-KEM-1024). Web clients from 1.5 cannot take part in encrypted calls
+  with updated ones; reload open tabs after upgrading. Unencrypted calls
+  are unaffected.
+- The account store gains an `extra` column (passkeys, profile); the
+  migration runs automatically. Linked servers on 1.5 ignore the new
+  `SACCT` fields, so passkeys and profiles sync only between upgraded
+  servers.
+
+### Added
+
+- **Post-quantum TLS (BSI TR-02102).** Hybrid ML-KEM + ECDHE key exchange
+  — `SecP384r1MLKEM1024`, `SecP256r1MLKEM768`, `X25519MLKEM768` — on client
+  listeners, WebSocket, HTTPS and both directions of S2S links, with
+  `[tls] post_quantum = "prefer" | "require" | "off"`. `WHOIS` names the
+  negotiated group; links log it. Interoperability tested against
+  OpenSSL 3.5 in both directions.
+- **Post-quantum call encryption.** End-to-end encrypted calls agree their
+  keys with a hybrid of ECDH P-384 and ML-KEM-1024 (FIPS 203): each pair of
+  participants combines the ECDH secret with one ML-KEM secret encapsulated
+  by each side, so call media stays secret as long as either holds. The
+  announced public key commits to the ML-KEM key, so the safety code covers
+  both; ML-KEM keys and ciphertexts travel in chunked call frames.
+- **Passkeys (WebAuthn).** `[passkeys]` enables passkey enrolment
+  (`ACCOUNT PASSKEY CHALLENGE|DATA|ADD|LIST|DEL|RENAME`) and passwordless
+  login with the SASL mechanism `WEBAUTHN` (ES256, ES384, EdDSA, RS256;
+  discoverable credentials; user verification required by default; sign
+  counters checked). `ACCOUNT TOKEN` issues a 12-hour bearer token for
+  uploads to sessions logged in without a password.
+- **Profiles.** The `draft/metadata-2` keys `display-name`, `pronouns`,
+  `status`, `bio`, `homepage`, `location`, `timezone`, `avatar` and `color`
+  are validated, saved on the account, restored at login, synced across
+  linked servers, and shown in `WHOIS`.
+- **Web client**
+  - Passkey login on the login screen; passkey management and a
+    connection-security panel (post-quantum or classical) under
+    Settings → Security.
+  - Profiles: avatars in messages and the member list, profile cards with
+    local time, and a profile editor with avatar upload (cropped to a
+    256 px square).
+  - Voice messages: recording bar with timer, live waveform, discard and
+    send; a player with seekable waveform, duration and 1×/1.5×/2× speed;
+    duration and waveform travel in the `+ferrix.chat/voice` client tag.
+  - Screen sharing transmits the sound of the shared tab, window or screen
+    (unprocessed stereo, 48 kHz, up to 128 kbit/s) as its own track in
+    1:1, mesh and SFU calls; viewers can mute it, and the sharer is told
+    when no sound is shared.
+  - A redesigned interface: new design tokens and typography, a settings
+    dialog with tabs (profile, appearance, notifications, calls, security),
+    a compact density option, reply jumps, own-reaction highlighting,
+    presence dots, refreshed login screen and admin dashboard.
+
+### Fixed
+
+- Shared screens from other participants played no sound: the screen
+  video element was always muted.
+
 ## [1.5.0] — 2026-12-07
 
 Calls are complete, and operations become verifiable. Channel calls,

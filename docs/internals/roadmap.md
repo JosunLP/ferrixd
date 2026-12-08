@@ -128,7 +128,7 @@ holding the 1.x stability promise:
     **1:1 calls** that ring every device and survive a short reconnect;
     `CALL PRIVACY`;
   - calls **across linked servers** (`SCALL*` frames), **screen sharing** and
-    **end-to-end encrypted media** (ECDH P-256 + AES-GCM in the browser, with
+    **end-to-end encrypted media** (ECDH + AES-GCM in the browser, with
     a safety code) — all of it in the **web client**;
   - **backups with a recovery point** (`ferrixd ctl backup` waits for the
     persistence backlog and writes a manifest) and

@@ -13,7 +13,10 @@ use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use dashmap::DashMap;
 use subtle::ConstantTimeEq;
 
+use std::collections::BTreeMap;
+
 use crate::casemap::CaseMapping;
+use crate::passkey::Credential;
 use crate::scram::{self, ScramCreds};
 
 /// PBKDF2 iterations for SCRAM credential derivation.
@@ -48,6 +51,12 @@ struct Account {
     created_ms: u64,
     /// Last change (epoch ms) — the S2S sync's last-writer-wins clock.
     updated_ms: u64,
+    /// Registered passkeys (WebAuthn).
+    passkeys: Vec<Credential>,
+    /// The WebAuthn user handle (base64url), fixed at the first passkey.
+    user_handle: Option<String>,
+    /// Profile fields (`draft/metadata-2` keys bound to the account).
+    profile: BTreeMap<String, String>,
 }
 
 impl Account {
@@ -63,6 +72,9 @@ impl Account {
             pending: None,
             created_ms: 0,
             updated_ms: 0,
+            passkeys: Vec::new(),
+            user_handle: None,
+            profile: BTreeMap::new(),
         }
     }
 
@@ -77,6 +89,9 @@ impl Account {
             pending: self.pending.clone(),
             created_ms: self.created_ms,
             updated_ms: self.updated_ms,
+            passkeys: self.passkeys.clone(),
+            user_handle: self.user_handle.clone(),
+            profile: self.profile.clone(),
         }
     }
 
@@ -92,6 +107,9 @@ impl Account {
             pending: record.pending,
             created_ms: record.created_ms,
             updated_ms: record.updated_ms,
+            passkeys: record.passkeys,
+            user_handle: record.user_handle,
+            profile: record.profile,
         }
     }
 }
@@ -130,6 +148,12 @@ pub struct AccountRecord {
     pub created_ms: u64,
     /// Last change (epoch ms).
     pub updated_ms: u64,
+    /// Registered passkeys.
+    pub passkeys: Vec<Credential>,
+    /// WebAuthn user handle (base64url).
+    pub user_handle: Option<String>,
+    /// Profile fields.
+    pub profile: BTreeMap<String, String>,
 }
 
 impl AccountRecord {
@@ -164,7 +188,38 @@ impl AccountRecord {
             }
         }
         push("cr", &self.created_ms.to_string());
+        if !self.passkeys.is_empty() {
+            push("pk", &crate::passkey::encode_list(&self.passkeys));
+        }
+        if let Some(handle) = &self.user_handle {
+            push("uh", handle);
+        }
+        if !self.profile.is_empty()
+            && let Ok(json) = serde_json::to_string(&self.profile)
+        {
+            push("pf", &json);
+        }
         parts.join(";")
+    }
+
+    /// The 1.6 additions alone (passkeys, user handle, profile), in the
+    /// same `key=value;…` form — the `extra` column of the accounts table.
+    #[must_use]
+    pub fn encode_extra(&self) -> String {
+        self.encode_fields()
+            .split(';')
+            .filter(|p| p.starts_with("pk=") || p.starts_with("uh=") || p.starts_with("pf="))
+            .collect::<Vec<_>>()
+            .join(";")
+    }
+
+    /// Apply an `extra` column value (see [`AccountRecord::encode_extra`]).
+    pub fn apply_extra(&mut self, extra: &str) {
+        if let Some(parsed) = Self::decode_fields(&self.display, self.updated_ms, extra) {
+            self.passkeys = parsed.passkeys;
+            self.user_handle = parsed.user_handle;
+            self.profile = parsed.profile;
+        }
     }
 
     /// The inverse of [`AccountRecord::encode_fields`].
@@ -181,6 +236,9 @@ impl AccountRecord {
             pending: None,
             created_ms: 0,
             updated_ms,
+            passkeys: Vec::new(),
+            user_handle: None,
+            profile: BTreeMap::new(),
         };
         let (mut code, mut expires, mut new_email) = (None, None, None);
         for part in fields.split(';').filter(|p| !p.is_empty()) {
@@ -202,6 +260,9 @@ impl AccountRecord {
                 "pe" => expires = value.parse().ok(),
                 "pn" => new_email = Some(value),
                 "cr" => record.created_ms = value.parse().unwrap_or(0),
+                "pk" => record.passkeys = crate::passkey::decode_list(&value),
+                "uh" => record.user_handle = Some(value),
+                "pf" => record.profile = serde_json::from_str(&value).unwrap_or_default(),
                 _ => {}
             }
         }
@@ -547,6 +608,56 @@ impl AccountStore {
         } else {
             Err("not a self-managed account".to_owned())
         }
+    }
+
+    /// An account's passkeys and WebAuthn user handle.
+    #[must_use]
+    pub fn passkeys(&self, name: &str) -> (Vec<Credential>, Option<String>) {
+        self.accounts
+            .get(&self.casemapping.fold(name))
+            .map(|a| (a.passkeys.clone(), a.user_handle.clone()))
+            .unwrap_or_default()
+    }
+
+    /// The account holding a passkey with this credential id, and the
+    /// credential.
+    #[must_use]
+    pub fn passkey_owner(&self, id: &[u8]) -> Option<(String, Credential)> {
+        self.accounts.iter().find_map(|a| {
+            if !a.verified {
+                return None;
+            }
+            a.passkeys
+                .iter()
+                .find(|c| c.id == id)
+                .map(|c| (a.display.clone(), c.clone()))
+        })
+    }
+
+    /// An account's profile fields.
+    #[must_use]
+    pub fn profile(&self, name: &str) -> BTreeMap<String, String> {
+        self.accounts
+            .get(&self.casemapping.fold(name))
+            .map(|a| a.profile.clone())
+            .unwrap_or_default()
+    }
+
+    /// Change an account's profile. A self-managed account's change is
+    /// clocked for the S2S sync (returns `true`: persist and sync it); a
+    /// config-defined account keeps its profile in memory (returns `false`).
+    pub fn update_profile(
+        &self,
+        name: &str,
+        change: impl FnOnce(&mut BTreeMap<String, String>),
+    ) -> bool {
+        if self.is_managed(name) {
+            return self.update_managed(name, |r| change(&mut r.profile));
+        }
+        if let Some(mut a) = self.accounts.get_mut(&self.casemapping.fold(name)) {
+            change(&mut a.profile);
+        }
+        false
     }
 
     /// The account a certificate fingerprint is registered to, if any.

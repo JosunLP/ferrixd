@@ -1,0 +1,359 @@
+/**
+ * The settings dialog: tabs for the profile, appearance, notifications,
+ * calls and security (passkeys, connection encryption).
+ */
+
+import { signal } from '@bquery/bquery/reactive';
+
+import { LOCALES, type Locale, i18n, setLocale, t } from '../i18n';
+import { type PasskeyInfo, cancelled, defaultPasskeyName, listPasskeys, passkeySupported, registerPasskey, removePasskey, renamePasskey } from '../passkey';
+import type { Chat } from '../state';
+import type { UploadTarget } from '../upload';
+import type { CallManager } from '../calls/manager';
+import { privacyField } from './call';
+import { Scope, h, icon } from './dom';
+import { profileEditor } from './profile';
+
+export type Theme = 'system' | 'light' | 'dark';
+export type Density = 'comfortable' | 'compact';
+
+export interface SettingsOptions {
+  chat: Chat;
+  calls: CallManager;
+  uploadTarget: () => UploadTarget | null;
+  theme: { value: Theme; peek(): Theme };
+  applyTheme: (theme: Theme) => void;
+  density: { value: Density; peek(): Density };
+  showEvents: { value: boolean; peek(): boolean };
+  logout: () => void;
+}
+
+type Tab = 'profile' | 'appearance' | 'notifications' | 'calls' | 'security';
+const TABS: { id: Tab; icon: string }[] = [
+  { id: 'profile', icon: 'user' },
+  { id: 'appearance', icon: 'palette' },
+  { id: 'notifications', icon: 'bell' },
+  { id: 'calls', icon: 'phone' },
+  { id: 'security', icon: 'shield' },
+];
+
+export function settingsView(scope: Scope, options: SettingsOptions, close: () => void, initial: Tab = 'profile'): HTMLElement {
+  const tab = signal<Tab>(initial);
+  const panel = h('div', { class: 'settings-panel', role: 'tabpanel', id: 'settings-panel', tabindex: '0' });
+  let panelScope: Scope | null = null;
+  scope.onCleanup(() => panelScope?.dispose());
+
+  const tabButtons = TABS.map(({ id, icon: ic }) => {
+    const b = h('button', { type: 'button', role: 'tab', id: `settings-tab-${id}`, 'aria-controls': 'settings-panel', onclick: () => (tab.value = id) }, icon(ic), h('span', {}, t(`settings.tabs.${id}`)));
+    scope.attr(b, 'aria-selected', () => String(tab.value === id));
+    scope.attr(b, 'tabindex', () => (tab.value === id ? '0' : '-1'));
+    return b;
+  });
+  const tabList = h('div', { class: 'settings-tabs', role: 'tablist', 'aria-orientation': 'vertical' }, ...tabButtons);
+  tabList.addEventListener('keydown', (e) => {
+    const idx = TABS.findIndex((x) => x.id === tab.peek());
+    const step = e.key === 'ArrowDown' || e.key === 'ArrowRight' ? 1 : e.key === 'ArrowUp' || e.key === 'ArrowLeft' ? -1 : 0;
+    if (!step) return;
+    e.preventDefault();
+    const next = TABS[(idx + step + TABS.length) % TABS.length];
+    if (next) {
+      tab.value = next.id;
+      tabButtons[TABS.indexOf(next)]?.focus();
+    }
+  });
+
+  scope.effect(() => {
+    const current = tab.value;
+    panelScope?.dispose();
+    panelScope = new Scope();
+    panel.setAttribute('aria-labelledby', `settings-tab-${current}`);
+    panel.replaceChildren(section(panelScope, options, current));
+  });
+
+  return h(
+    'div',
+    { class: 'settings-shell' },
+    h(
+      'header',
+      { class: 'settings-header' },
+      h('h2', { id: 'settings-title' }, t('settings.heading')),
+      h('button', { type: 'button', class: 'icon-button', 'aria-label': t('nav.close'), title: t('nav.close'), onclick: close }, icon('close')),
+    ),
+    h('div', { class: 'settings-body' }, h('nav', { class: 'settings-nav' }, tabList, h('button', { type: 'button', class: 'danger ghost logout', onclick: () => { close(); options.logout(); } }, icon('logout'), t('nav.logout'))), panel),
+  );
+}
+
+function section(scope: Scope, options: SettingsOptions, tab: Tab): HTMLElement {
+  switch (tab) {
+    case 'profile':
+      return h('div', {}, accountSection(scope, options), profileEditor(scope, options.chat, options.uploadTarget));
+    case 'appearance':
+      return appearanceSection(options);
+    case 'notifications':
+      return notificationsSection(options);
+    case 'calls':
+      return h('section', { class: 'settings-section' }, h('h3', {}, t('settings.tabs.calls')), privacyField(options.calls) ?? h('p', { class: 'muted' }, t('settings.noCalls')));
+    case 'security':
+      return h('div', {}, connectionSection(scope, options), passkeySection(scope, options));
+  }
+}
+
+function accountSection(scope: Scope, options: SettingsOptions): HTMLElement {
+  const client = options.chat.client;
+  const nick = h('input', { id: 'set-nick', value: client.nick.peek(), autocapitalize: 'off', spellcheck: 'false', autocomplete: 'nickname' });
+  const away = h('input', { id: 'set-away', placeholder: t('settings.awayPlaceholder') });
+  const who = h('p', { class: 'muted' });
+  scope.text(who, () => (client.account.value ? t('settings.loggedInAs', { account: client.account.value }) : t('settings.guest')));
+  return h(
+    'section',
+    { class: 'settings-section' },
+    h('h3', {}, t('settings.identity')),
+    who,
+    h(
+      'div',
+      { class: 'field' },
+      h('label', { for: 'set-nick' }, t('settings.nick')),
+      h('div', { class: 'row' }, nick, h('button', { type: 'button', onclick: () => nick.value.trim() && client.send('NICK', [nick.value.trim()]) }, t('settings.changeNick'))),
+    ),
+    h(
+      'div',
+      { class: 'field' },
+      h('label', { for: 'set-away' }, t('settings.away')),
+      h(
+        'div',
+        { class: 'row' },
+        away,
+        h('button', { type: 'button', onclick: () => away.value.trim() && client.send('AWAY', [away.value.trim()]) }, t('settings.setAway')),
+        h('button', { type: 'button', class: 'ghost', onclick: () => client.send('AWAY', []) }, t('settings.back')),
+      ),
+    ),
+  );
+}
+
+function choice<T extends string>(name: string, value: T, items: readonly (readonly [T, string, string?])[], change: (v: T) => void): HTMLElement {
+  const group = h('div', { class: 'segmented', role: 'radiogroup', 'aria-label': name });
+  for (const [v, label, ic] of items) {
+    const id = `${name}-${v}`;
+    const input = h('input', { type: 'radio', name, id, value: v, checked: v === value });
+    input.addEventListener('change', () => input.checked && change(v));
+    group.append(input, h('label', { for: id }, ic ? icon(ic) : null, label));
+  }
+  return group;
+}
+
+function appearanceSection(options: SettingsOptions): HTMLElement {
+  const langSelect = h('select', { id: 'set-lang' });
+  for (const [value, label] of Object.entries(LOCALES)) {
+    langSelect.append(h('option', { value, selected: i18n.$locale.peek() === value }, label));
+  }
+  langSelect.addEventListener('change', () => {
+    setLocale(langSelect.value as Locale);
+    location.reload();
+  });
+  const events = h('input', { id: 'set-events', type: 'checkbox', role: 'switch', checked: options.showEvents.peek() });
+  events.addEventListener('change', () => (options.showEvents.value = events.checked));
+  return h(
+    'section',
+    { class: 'settings-section' },
+    h('h3', {}, t('settings.tabs.appearance')),
+    h(
+      'div',
+      { class: 'field' },
+      h('span', { class: 'label' }, t('settings.theme')),
+      choice('theme', options.theme.peek(), [['system', t('settings.themeSystem'), 'monitor'], ['light', t('settings.themeLight')], ['dark', t('settings.themeDark')]] as const, (v) => {
+        options.theme.value = v;
+        options.applyTheme(v);
+      }),
+    ),
+    h(
+      'div',
+      { class: 'field' },
+      h('span', { class: 'label' }, t('settings.density')),
+      choice('density', options.density.peek(), [['comfortable', t('settings.comfortable')], ['compact', t('settings.compact')]] as const, (v) => {
+        options.density.value = v;
+        document.documentElement.dataset.density = v;
+      }),
+    ),
+    h('div', { class: 'field' }, h('label', { for: 'set-lang' }, t('settings.language')), langSelect),
+    h('div', { class: 'field switch' }, events, h('label', { for: 'set-events' }, t('settings.showEvents'))),
+  );
+}
+
+function notificationsSection(options: SettingsOptions): HTMLElement {
+  void options;
+  const state = h('p', { class: 'muted' });
+  const button = h('button', { type: 'button', class: 'primary' }, icon('bell'), t('settings.enable'));
+  const refresh = () => {
+    const supported = 'Notification' in window;
+    const permission = supported ? Notification.permission : 'denied';
+    button.hidden = !supported || permission !== 'default';
+    state.textContent = !supported ? t('settings.notifyUnsupported') : permission === 'granted' ? t('settings.notifyOn') : permission === 'denied' ? t('settings.notifyBlocked') : t('settings.notifyOff');
+  };
+  button.addEventListener('click', async () => {
+    if ('Notification' in window) await Notification.requestPermission();
+    refresh();
+  });
+  refresh();
+  return h('section', { class: 'settings-section' }, h('h3', {}, t('settings.notifications')), h('p', {}, t('settings.notifyHelp')), state, button);
+}
+
+/** How this connection is encrypted, from the server's WHOIS 671 line. */
+function connectionSection(scope: Scope, options: SettingsOptions): HTMLElement {
+  const client = options.chat.client;
+  const status = h('div', { class: 'security-status', role: 'status' }, h('span', { class: 'spinner', 'aria-hidden': 'true' }));
+  let alive = true;
+  scope.onCleanup(() => (alive = false));
+  void client.request('WHOIS', [client.nick.peek()]).then((reply) => {
+    if (!alive) return;
+    const secure = reply.find((m) => m.command === '671');
+    const text = secure?.params.at(-1) ?? '';
+    const group = /post-quantum key exchange (\S+)/.exec(text)?.[1];
+    const tls = location.protocol === 'https:';
+    let tone: 'pq' | 'tls' | 'none';
+    let title: string;
+    let detail: string;
+    if (group) {
+      tone = 'pq';
+      title = t('security.pq');
+      detail = t('security.pqDetail', { group });
+    } else if (secure || tls) {
+      tone = 'tls';
+      title = t('security.tls');
+      detail = t('security.tlsDetail');
+    } else {
+      tone = 'none';
+      title = t('security.plain');
+      detail = t('security.plainDetail');
+    }
+    status.className = `security-status ${tone}`;
+    status.replaceChildren(icon(tone === 'none' ? 'unlock' : 'shield'), h('div', {}, h('strong', {}, title), h('p', {}, detail)));
+  });
+  return h('section', { class: 'settings-section' }, h('h3', {}, t('security.connection')), status);
+}
+
+function passkeySection(scope: Scope, options: SettingsOptions): HTMLElement {
+  const client = options.chat.client;
+  const section = h('section', { class: 'settings-section', 'aria-labelledby': 'passkeys-heading' });
+  section.append(h('h3', { id: 'passkeys-heading' }, icon('key'), t('passkey.heading')), h('p', { class: 'muted' }, t('passkey.intro')));
+  if (!client.account.peek()) {
+    section.append(h('p', { class: 'hint' }, t('passkey.needAccount')));
+    return section;
+  }
+  if (!passkeySupported()) {
+    section.append(h('p', { class: 'hint' }, t('passkey.unsupported')));
+    return section;
+  }
+  if (!(client.available.get('sasl') ?? '').split(',').includes('WEBAUTHN')) {
+    section.append(h('p', { class: 'hint' }, t('passkey.serverOff')));
+    return section;
+  }
+
+  const list = h('ul', { class: 'passkey-list', 'aria-live': 'polite' });
+  const keys = signal<PasskeyInfo[] | null>(null);
+  const busy = signal(false);
+  let alive = true;
+  scope.onCleanup(() => (alive = false));
+  const load = async () => {
+    try {
+      const { passkeys } = await listPasskeys(client);
+      if (alive) keys.value = passkeys;
+    } catch (err) {
+      if (alive) {
+        keys.value = [];
+        options.chat.toast(String((err as Error).message ?? err), 'error');
+      }
+    }
+  };
+  void load();
+
+  const date = (ms: number) => (ms ? new Date(ms).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }) : t('passkey.never'));
+  scope.effect(() => {
+    const items = keys.value;
+    if (items === null) {
+      list.replaceChildren(h('li', { class: 'muted' }, h('span', { class: 'spinner', 'aria-hidden': 'true' })));
+      return;
+    }
+    if (items.length === 0) {
+      list.replaceChildren(h('li', { class: 'empty' }, t('passkey.none')));
+      return;
+    }
+    list.replaceChildren(
+      ...items.map((key) => {
+        const name = key.name || t('passkey.unnamed');
+        const rename = h('button', {
+          type: 'button',
+          class: 'icon-button',
+          title: t('passkey.rename'),
+          'aria-label': `${t('passkey.rename')}: ${name}`,
+          onclick: async () => {
+            const label = prompt(t('passkey.renamePrompt'), key.name)?.trim();
+            if (!label || label === key.name) return;
+            try {
+              await renamePasskey(client, key.id, label);
+              await load();
+            } catch (err) {
+              options.chat.toast(String((err as Error).message ?? err), 'error');
+            }
+          },
+        }, icon('edit'));
+        const remove = h('button', {
+          type: 'button',
+          class: 'icon-button danger',
+          title: t('passkey.remove'),
+          'aria-label': `${t('passkey.remove')}: ${name}`,
+          onclick: async () => {
+            if (!confirm(t('passkey.removeConfirm', { name }))) return;
+            try {
+              await removePasskey(client, key.id);
+              await load();
+              options.chat.toast(t('passkey.removed'));
+            } catch (err) {
+              options.chat.toast(String((err as Error).message ?? err), 'error');
+            }
+          },
+        }, icon('trash'));
+        return h(
+          'li',
+          { class: 'passkey' },
+          h('span', { class: 'passkey-icon' }, icon('key')),
+          h(
+            'div',
+            { class: 'passkey-main' },
+            h('strong', {}, name),
+            h(
+              'span',
+              { class: 'muted small' },
+              t('passkey.meta', { created: date(key.created), used: date(key.lastUsed) }),
+              ' · ',
+              key.synced ? t('passkey.synced') : t('passkey.device'),
+              ' · ',
+              key.alg,
+            ),
+          ),
+          rename,
+          remove,
+        );
+      }),
+    );
+  });
+
+  const label = h('input', { id: 'passkey-label', value: defaultPasskeyName(), maxlength: 64, autocomplete: 'off' });
+  const add = h('button', { type: 'button', class: 'primary' }, icon('plus'), t('passkey.add'));
+  scope.effect(() => {
+    add.disabled = busy.value;
+  });
+  add.addEventListener('click', async () => {
+    busy.value = true;
+    try {
+      await registerPasskey(client, label.value.trim(), (keys.peek() ?? []).map((k) => k.id));
+      options.chat.toast(t('passkey.added'));
+      await load();
+    } catch (err) {
+      if (!cancelled(err)) options.chat.toast(String((err as Error).message ?? err), 'error');
+    } finally {
+      busy.value = false;
+    }
+  });
+  section.append(list, h('div', { class: 'field' }, h('label', { for: 'passkey-label' }, t('passkey.label')), h('div', { class: 'row' }, label, add)));
+  return section;
+}

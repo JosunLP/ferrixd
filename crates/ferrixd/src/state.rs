@@ -657,6 +657,10 @@ pub struct Server {
     pub calls: crate::calls::Calls,
     /// The E2EE key directory (`[e2ee]`).
     pub keys: crate::e2ee::KeyDirectory,
+    /// The passkey relying party (`[passkeys]`).
+    pub passkeys: crate::passkey::Passkeys,
+    /// Bearer tokens for the web upload endpoint (`ACCOUNT TOKEN`).
+    pub web_tokens: crate::passkey::WebTokens,
     /// File uploads (`[filehost]`), set at startup when enabled.
     pub filehost: std::sync::OnceLock<Arc<crate::filehost::FileHost>>,
     /// Runtime setting overrides and where they persist.
@@ -830,6 +834,8 @@ impl Server {
             multiclient: RwLock::new(crate::config::MulticlientConfig::default()),
             calls: crate::calls::Calls::default(),
             keys: crate::e2ee::KeyDirectory::default(),
+            passkeys: crate::passkey::Passkeys::default(),
+            web_tokens: crate::passkey::WebTokens::default(),
             filehost: std::sync::OnceLock::new(),
             overrides: RwLock::new(crate::overrides::Overrides::default()),
             overrides_path: RwLock::new(None),
@@ -3939,6 +3945,7 @@ impl Server {
         *self.multiclient.write() = config.multiclient.clone();
         self.calls.set_config(config.calls.clone());
         self.keys.set_config(config.e2ee.clone());
+        self.passkeys.set(config.relying_party().ok().flatten());
         if let Some(host) = self.filehost.get() {
             host.set_config(config.filehost.clone());
         }
@@ -4038,6 +4045,7 @@ impl Server {
         if !self.accounts.remove_managed(name, older_than) {
             return false;
         }
+        self.web_tokens.revoke_account(&folded, |a| self.fold(a));
         if let Some(store) = self.chanreg.get() {
             store.delete_account(&folded);
         }
@@ -6672,6 +6680,8 @@ pub struct ClientData {
     pub oper: bool,
     /// Whether the connection is TLS-secured (`RPL_WHOISSECURE`).
     pub secure: bool,
+    /// The TLS key exchange group (e.g. `X25519MLKEM768`), when known.
+    pub tls_kx: Option<String>,
     /// Umode `+i`: invisible (excluded from the LUSERS visible count and from
     /// mask-based WHO by non-co-members).
     pub invisible: bool,
@@ -6718,6 +6728,7 @@ impl ClientData {
             account: None,
             oper: false,
             secure: false,
+            tls_kx: None,
             invisible: false,
             wallops: false,
             bot: false,
@@ -8135,6 +8146,7 @@ mod tests {
             dev_hostnames: vec!["localhost".to_owned()],
             reload_interval_secs: 0,
             acme: None,
+            post_quantum: Default::default(),
         };
         let server = test_server();
         assert!(server.link_client_config().is_none());

@@ -9,6 +9,8 @@ import { batch, signal, type Signal } from '@bquery/bquery/reactive';
 import { CALL_FAIL_CODES } from './calls/codes';
 import type { Batch, IrcClient } from './irc/client';
 import { type Message, formatTime, parseTime } from './irc/message';
+import { Profiles } from './profiles';
+import { VOICE_TAG, type VoiceMeta, decodeVoice } from './voice';
 
 export type LineKind =
   | 'privmsg'
@@ -38,6 +40,8 @@ export interface Line {
   replyTo?: string;
   reactions: Record<string, string[]>;
   redacted: boolean;
+  /** A voice message's duration and waveform (`+ferrix.chat/voice`). */
+  voice?: VoiceMeta;
 }
 
 export interface Member {
@@ -155,8 +159,11 @@ export class Chat {
   private pendingNames = new Map<string, Map<string, Member>>();
   private toastSeq = 0;
   readonly server: Buffer;
+  /** Everyone's profiles (`draft/metadata-2`). */
+  readonly profiles: Profiles;
 
   constructor(readonly client: IrcClient) {
+    this.profiles = new Profiles(client);
     this.server = this.buffer('*', 'server');
     this.active.value = this.key('*');
     client.onMessage((msg) => this.handle(msg));
@@ -239,6 +246,8 @@ export class Chat {
     if (msg.tags.account) line.account = msg.tags.account;
     const reply = replyTag(msg.tags);
     if (reply) line.replyTo = reply;
+    const voice = decodeVoice(msg.tags[VOICE_TAG]);
+    if (voice) line.voice = voice;
     if (isMessage(kind) && !line.self) line.highlight = this.mentions(text);
     return line;
   }
@@ -639,9 +648,9 @@ export class Chat {
   }
 
   /** Send text to a buffer: one message per line, or a multiline batch. */
-  say(buffer: Buffer, text: string, replyTo?: string): void {
+  say(buffer: Buffer, text: string, replyTo?: string, extraTags: Record<string, string> = {}): void {
     const target = buffer.name.peek();
-    const tags: Record<string, string> = replyTo ? replyTags(replyTo) : {};
+    const tags: Record<string, string> = { ...(replyTo ? replyTags(replyTo) : {}), ...(this.client.has('message-tags') ? extraTags : {}) };
     const lines = text.replace(/\r/g, '').split('\n');
     const action = lines.length === 1 && text.startsWith('/me ');
     const send = (line: string, extra: Record<string, string> = {}) =>
@@ -667,6 +676,7 @@ export class Chat {
         reactions: {},
         redacted: false,
         ...(replyTo ? { replyTo } : {}),
+        ...(extraTags[VOICE_TAG] && decodeVoice(extraTags[VOICE_TAG]) ? { voice: decodeVoice(extraTags[VOICE_TAG]) as VoiceMeta } : {}),
       });
     }
   }

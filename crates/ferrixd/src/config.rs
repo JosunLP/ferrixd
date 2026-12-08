@@ -74,6 +74,9 @@ pub struct Config {
     /// End-to-end encryption key directory (`ferrix.chat/e2ee`).
     #[serde(default)]
     pub e2ee: E2eeConfig,
+    /// Passkey (WebAuthn) registration and the `WEBAUTHN` SASL mechanism.
+    #[serde(default)]
+    pub passkeys: crate::passkey::PasskeyConfig,
     /// Multiclient, always-on sessions and channel rejoin per account.
     #[serde(default)]
     pub multiclient: MulticlientConfig,
@@ -1516,6 +1519,11 @@ pub struct TlsConfig {
     /// `cert`/`key`: the certificate lives in `acme.dir`.
     #[serde(default)]
     pub acme: Option<AcmeConfig>,
+    /// Post-quantum hybrid key exchange (ML-KEM + ECDH, per BSI TR-02102):
+    /// `prefer` (default) offers it first, `require` offers nothing else
+    /// (TLS 1.3 only), `off` keeps classical ECDHE only.
+    #[serde(default)]
+    pub post_quantum: crate::pqtls::PostQuantum,
 }
 
 /// Built-in ACME certificate management (`[tls.acme]`), see [`crate::acme`].
@@ -1750,6 +1758,21 @@ impl Config {
         Ok(config)
     }
 
+    /// The passkey relying party (`None` when passkeys are off).
+    ///
+    /// # Errors
+    ///
+    /// Invalid `[passkeys]` settings.
+    pub fn relying_party(&self) -> Result<Option<crate::passkey::RelyingParty>, ConfigError> {
+        let public_url = self.web.as_ref().map(|w| w.base_url(&self.server.name));
+        crate::passkey::RelyingParty::resolve(
+            &self.passkeys,
+            public_url.as_deref(),
+            &self.server.network,
+        )
+        .map_err(ConfigError::Invalid)
+    }
+
     /// Check cross-field invariants that the type system cannot.
     fn validate(&self) -> Result<(), ConfigError> {
         // Link pins: each block valid as a unit, and no certificate pinned by
@@ -1814,6 +1837,7 @@ impl Config {
             )));
         }
         self.calls.validate()?;
+        self.relying_party()?;
         if self.filehost.enabled {
             if self.web.is_none() {
                 return Err(ConfigError::Invalid(
