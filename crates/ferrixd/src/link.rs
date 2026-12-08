@@ -130,6 +130,12 @@ async fn connect_once(
         .peer_certificates()
         .and_then(<[_]>::first)
         .map(crate::tls::cert_fingerprint);
+    info!(
+        event = "link.tls",
+        peer = %peer.name,
+        kx = crate::tls::kx_group(tls.get_ref().1).as_deref().unwrap_or("?"),
+        "outbound link TLS established"
+    );
     let pin = fingerprint
         .as_deref()
         .and_then(|fp| peer.pin_match(fp, crate::state::now_millis()));
@@ -195,6 +201,8 @@ pub async fn run_link_listener(
                 warn!(%peer, "inbound link presented no certificate");
                 return;
             };
+            let kx = crate::tls::kx_group(tls.get_ref().1);
+            debug!(%peer, kx = kx.as_deref().unwrap_or("?"), "inbound link TLS established");
             let Some(link) = server.link_config_by_fingerprint(&fingerprint) else {
                 if let Some(expired) = server.link_with_expired_pin(&fingerprint) {
                     warn!(%peer, link = %expired.name, "inbound link presented a rotated-out certificate (rotation_ends has passed)");

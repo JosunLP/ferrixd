@@ -25,6 +25,9 @@ pub enum Mechanism {
     External,
     /// `SCRAM-SHA-256`: challenge/response (RFC 5802).
     Scram,
+    /// `WEBAUTHN`: a passkey assertion over a server challenge (ferrixd;
+    /// offered only with `[passkeys] enabled`, see [`crate::passkey`]).
+    WebAuthn,
 }
 
 impl Mechanism {
@@ -35,6 +38,7 @@ impl Mechanism {
             "PLAIN" => Some(Mechanism::Plain),
             "EXTERNAL" => Some(Mechanism::External),
             "SCRAM-SHA-256" => Some(Mechanism::Scram),
+            "WEBAUTHN" => Some(Mechanism::WebAuthn),
             _ => None,
         }
     }
@@ -54,6 +58,42 @@ pub enum ScramPhase {
     AwaitingFinalAck(String),
 }
 
+/// The multi-step state of a `WEBAUTHN` exchange.
+#[derive(Debug, Default)]
+pub enum PasskeyPhase {
+    /// None in progress.
+    #[default]
+    Idle,
+    /// Awaiting the account name (or `+` for a discoverable passkey).
+    AwaitingUser,
+    /// Challenge sent; awaiting the assertion.
+    AwaitingAssertion {
+        /// The challenge issued.
+        challenge: crate::passkey::Challenge,
+        /// The account named, if any.
+        account: Option<String>,
+    },
+}
+
+/// Split a server-to-client SASL payload into `AUTHENTICATE` lines: base64
+/// in 400-byte pieces, with a trailing `+` when the last piece is full.
+#[must_use]
+pub fn server_chunks(payload: &[u8]) -> Vec<String> {
+    let encoded = STANDARD.encode(payload);
+    if encoded.is_empty() {
+        return vec!["+".to_owned()];
+    }
+    let mut out: Vec<String> = encoded
+        .as_bytes()
+        .chunks(CHUNK_LEN)
+        .map(|c| String::from_utf8_lossy(c).into_owned())
+        .collect();
+    if encoded.len().is_multiple_of(CHUNK_LEN) {
+        out.push("+".to_owned());
+    }
+    out
+}
+
 /// Per-connection SASL negotiation state.
 #[derive(Debug, Default)]
 pub struct SaslSession {
@@ -61,6 +101,8 @@ pub struct SaslSession {
     pub mechanism: Option<Mechanism>,
     /// SCRAM sub-state (for `Mechanism::Scram`).
     pub scram: ScramPhase,
+    /// WEBAUTHN sub-state (for `Mechanism::WebAuthn`).
+    pub passkey: PasskeyPhase,
     /// Accumulated base64 response chunks.
     buffer: String,
     /// The account name established on success (used to gate registration).
@@ -86,6 +128,7 @@ impl SaslSession {
     pub fn reset(&mut self) {
         self.mechanism = None;
         self.scram = ScramPhase::Idle;
+        self.passkey = PasskeyPhase::Idle;
         self.buffer.clear();
     }
 
@@ -139,6 +182,18 @@ pub fn decode_plain(data: &[u8]) -> Option<(String, String, String)> {
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_chunking() {
+        assert_eq!(server_chunks(b""), ["+"]);
+        let lines = server_chunks(&[7u8; 300]); // 400 base64 chars exactly
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].len(), 400);
+        assert_eq!(lines[1], "+");
+        let lines = server_chunks(&[7u8; 301]);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].len() < 400);
+    }
 
     #[test]
     fn mechanism_parsing() {

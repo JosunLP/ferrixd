@@ -53,6 +53,9 @@ pub struct Session {
     /// Wrong current passwords given to `ACCOUNT PASSWORD|DROP` on this
     /// connection (brute-force guard for a session logged in another way).
     pub password_failures: u8,
+    /// A passkey registration in progress (`ACCOUNT PASSKEY CHALLENGE` →
+    /// `DATA` → `ADD`): the challenge and the payload received so far.
+    pub passkey_reg: Option<(crate::passkey::Challenge, String)>,
     /// Registered as an RFC 2812 service (`SERVICE`), not a user — dispatch
     /// restricts the commands it may use.
     pub is_service: bool,
@@ -142,6 +145,7 @@ impl Session {
             verify_failures: 0,
             attempted_nick: None,
             password_failures: 0,
+            passkey_reg: None,
             isupport_sent: false,
             quit: None,
             first_command_received: false,

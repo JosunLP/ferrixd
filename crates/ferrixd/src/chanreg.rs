@@ -208,6 +208,10 @@ impl ChanRegStore {
             ("pending_email", "pending_email TEXT"),
             ("created_ms", "created_ms INTEGER NOT NULL DEFAULT 0"),
             ("updated_ms", "updated_ms INTEGER NOT NULL DEFAULT 0"),
+            // 1.6: passkeys and the account profile, as `SACCT`-style
+            // fields (`pk`, `uh`, `pf`) so the record can keep growing
+            // without further columns.
+            ("extra", "extra TEXT NOT NULL DEFAULT ''"),
         ] {
             if !existing.iter().any(|c| c == column) {
                 connection.execute_batch(&format!("ALTER TABLE accounts ADD COLUMN {ddl}"))?;
@@ -232,8 +236,8 @@ impl ChanRegStore {
             "INSERT OR REPLACE INTO accounts
                 (folded, display, password_hash, scram_salt, scram_iterations,
                  scram_stored_key, scram_server_key, email, verified, fingerprints,
-                 pending_code, pending_expires, pending_email, created_ms, updated_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                 pending_code, pending_expires, pending_email, created_ms, updated_ms, extra)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 folded,
                 record.display,
@@ -250,6 +254,7 @@ impl ChanRegStore {
                 pending.and_then(|p| p.new_email.clone()),
                 record.created_ms as i64,
                 record.updated_ms as i64,
+                record.encode_extra(),
             ],
         );
         if let Err(err) = result {
@@ -358,7 +363,7 @@ impl ChanRegStore {
         let Ok(mut stmt) = connection.prepare(
             "SELECT display, password_hash, scram_salt, scram_iterations,
                     scram_stored_key, scram_server_key, email, verified, fingerprints,
-                    pending_code, pending_expires, pending_email, created_ms, updated_ms
+                    pending_code, pending_expires, pending_email, created_ms, updated_ms, extra
              FROM accounts",
         ) else {
             return Vec::new();
@@ -393,7 +398,8 @@ impl ChanRegStore {
                 }),
                 _ => None,
             };
-            Ok(AccountRecord {
+            let extra: String = row.get(14)?;
+            let mut record = AccountRecord {
                 display: row.get(0)?,
                 password_hash: row.get(1)?,
                 scram,
@@ -407,7 +413,12 @@ impl ChanRegStore {
                 pending,
                 created_ms: row.get::<_, i64>(12)? as u64,
                 updated_ms: row.get::<_, i64>(13)? as u64,
-            })
+                passkeys: Vec::new(),
+                user_handle: None,
+                profile: std::collections::BTreeMap::new(),
+            };
+            record.apply_extra(&extra);
+            Ok(record)
         });
         match rows {
             Ok(rows) => rows.flatten().collect(),
@@ -511,6 +522,18 @@ mod tests {
             }),
             created_ms: 1,
             updated_ms: 2,
+            passkeys: vec![crate::passkey::Credential {
+                id: vec![9, 8, 7],
+                alg: crate::passkey::ES256,
+                public_key: vec![4; 65],
+                sign_count: 3,
+                name: "Phone; with spaces".to_owned(),
+                created_ms: 5,
+                last_used_ms: 6,
+                synced: true,
+            }],
+            user_handle: Some("aGFuZGxl".to_owned()),
+            profile: [("pronouns".to_owned(), "they/them; ok".to_owned())].into(),
         };
 
         {
@@ -524,6 +547,9 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         let got = &loaded[0];
         assert_eq!(got.display, "Alice");
+        assert_eq!(got.passkeys, record.passkeys);
+        assert_eq!(got.user_handle, record.user_handle);
+        assert_eq!(got.profile, record.profile);
         assert_eq!(got.password_hash.as_deref(), Some("$argon2id$fake"));
         let got_scram = got.scram.as_ref().unwrap();
         assert_eq!(got_scram.salt, creds.salt);

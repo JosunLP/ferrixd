@@ -47,6 +47,8 @@ pub struct Request {
     pub peer: SocketAddr,
     /// Whether the connection was TLS.
     pub secure: bool,
+    /// The TLS key exchange group, when TLS.
+    pub kx: Option<String>,
     /// The raw bytes read so far (head and any body), for upgrades.
     raw: Vec<u8>,
 }
@@ -283,7 +285,10 @@ pub async fn serve<S: Service>(
                 Some(tls) => {
                     let acceptor = tls.acceptor();
                     match tokio::time::timeout(HEAD_TIMEOUT, acceptor.accept(stream)).await {
-                        Ok(Ok(stream)) => connection(stream, peer, true, service).await,
+                        Ok(Ok(stream)) => {
+                            let kx = crate::tls::kx_group(stream.get_ref().1);
+                            connection_kx(stream, peer, true, kx, service).await;
+                        }
                         _ => debug!(%peer, "http TLS handshake failed"),
                     }
                 }
@@ -294,13 +299,27 @@ pub async fn serve<S: Service>(
 }
 
 /// Serve one request on an established stream (also the test entry point).
-pub async fn connection<St, S>(mut stream: St, peer: SocketAddr, secure: bool, service: Arc<S>)
+pub async fn connection<St, S>(stream: St, peer: SocketAddr, secure: bool, service: Arc<S>)
 where
     St: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     S: Service,
 {
+    connection_kx(stream, peer, secure, None, service).await;
+}
+
+/// [`connection`], recording the TLS key exchange group.
+async fn connection_kx<St, S>(
+    mut stream: St,
+    peer: SocketAddr,
+    secure: bool,
+    kx: Option<String>,
+    service: Arc<S>,
+) where
+    St: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    S: Service,
+{
     let mut head_only = false;
-    let response = match read_request(&mut stream, peer, secure, &*service).await {
+    let response = match read_request(&mut stream, peer, secure, kx, &*service).await {
         Ok(mut request) if service.wants_upgrade(&request) => {
             let upgraded = Upgraded {
                 prefix: std::mem::take(&mut request.raw),
@@ -334,6 +353,7 @@ async fn read_request<St, S>(
     stream: &mut St,
     peer: SocketAddr,
     secure: bool,
+    kx: Option<String>,
     service: &S,
 ) -> Result<Request, Option<Response>>
 where
@@ -392,6 +412,7 @@ where
         body: Vec::new(),
         peer,
         secure,
+        kx,
         raw: Vec::new(),
     };
 

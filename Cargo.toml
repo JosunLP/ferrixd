@@ -53,6 +53,10 @@ webpki-roots = "1"
 # Signing for the built-in ACME client (ES256 JWS) — already in the tree as
 # rustls' crypto provider, so this adds no new code.
 ring = "0.17"
+# Post-quantum hybrid TLS key exchange (FIPS 203 ML-KEM, pure Rust) — see
+# crates/ferrixd/src/pqtls.rs. `hazmat` only exposes encapsulation from
+# caller-supplied randomness, which pqtls draws from ring's CSPRNG.
+ml-kem = { version = "0.3", default-features = false, features = ["hazmat", "zeroize"] }
 
 # --- data structures & parsing helpers ---
 smallvec = { version = "1", features = ["union", "const_generics"] }

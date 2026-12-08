@@ -89,13 +89,15 @@ impl TokenBucket {
 /// Drive a single client connection to completion. `cert_fp` is the SHA-256
 /// fingerprint of the client's TLS certificate, if it presented one (SASL
 /// EXTERNAL); `None` for plaintext or certless connections. `secure` records
-/// whether the transport is TLS (for `RPL_WHOISSECURE`).
+/// whether the transport is TLS (for `RPL_WHOISSECURE`), `kx` the TLS key
+/// exchange group it negotiated (post-quantum hybrid or classical).
 pub async fn serve<S>(
     stream: S,
     peer: SocketAddr,
     ctx: ConnContext,
     cert_fp: Option<String>,
     secure: bool,
+    kx: Option<String>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -177,6 +179,7 @@ pub async fn serve<S>(
     {
         let mut d = entry.data.lock();
         d.secure = secure;
+        d.tls_kx = kx;
         d.dnsbl_mark = dnsbl_mark;
     }
     let mut writer_task = tokio::spawn(writer_loop(writer, rx));

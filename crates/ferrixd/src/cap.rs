@@ -8,6 +8,10 @@
 /// SASL mechanisms advertised in `CAP LS` and accepted by `AUTHENTICATE`.
 pub const SASL_MECHANISMS: &[&str] = &["PLAIN", "EXTERNAL", "SCRAM-SHA-256"];
 
+/// The passkey mechanism, appended to the `sasl` value while `[passkeys]`
+/// is enabled.
+pub const SASL_PASSKEY: &str = "WEBAUTHN";
+
 /// `draft/multiline` limits, advertised as the capability's value and enforced
 /// when a batch is assembled (a client cannot honour a limit it is not told).
 pub const MULTILINE_MAX_BYTES: usize = 4096;
