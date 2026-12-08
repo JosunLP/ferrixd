@@ -54,8 +54,9 @@ features:
     details: >-
       One HTTPS port serves an installable, mobile-first web client, IRC
       over WebSocket and file uploads (local or S3) — plus a loopback admin
-      dashboard. Voice/video calls with E2EE media and an E2EE key directory
-      are opt-in.
+      dashboard — with passkey login, profiles and voice messages.
+      Voice/video calls with post-quantum E2EE media and an E2EE key
+      directory are opt-in.
   - icon: 🧱
     title: History that survives restarts
     details: >-
@@ -72,8 +73,9 @@ features:
     title: Built to be attacked
     details: >-
       Bounded SendQ, token-bucket rate limits, per-IP throttling, ping
-      timeouts, K/D/G-lines, HMAC host cloaking, and fail-closed
-      configuration — a typo is an error, not a silent misconfiguration.
+      timeouts, K/D/G-lines, HMAC host cloaking, post-quantum TLS on every
+      endpoint, and fail-closed configuration — a typo is an error, not a
+      silent misconfiguration.
   - icon: ⚡
     title: 100k connections per node
     details: >-

@@ -184,7 +184,7 @@ post_quantum = "prefer"   # default: hybrids first, classical ECDHE as fallback
 clients, TLS 1.2), so turn it on only once your users' clients support it;
 OpenSSL 3.5+, Chrome/Edge 131+, Firefox 132+ and Safari 26+ do.
 
-To see what a connection got: `WHOIS` shows it to the user and operators
+To see what a connection got: `WHOIS` shows it (to anyone who asks, like the secure-connection line itself)
 (`671 … :is using a secure connection (post-quantum key exchange
 X25519MLKEM768)`), S2S links log the group when they come up, and from a
 shell:

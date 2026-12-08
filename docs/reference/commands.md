@@ -56,7 +56,7 @@ Status-targeted messages are not recorded in the shared channel history.
 | Command | | Description |
 | --- | --- | --- |
 | `WHO <mask> [%fields]` | | classic (352) or WHOX (354) with field selection; mask-based and network-wide |
-| `WHOIS <nick>` | | user details incl. account (330), idle (317), operator (313), secure connection (671), actual host for privileged viewers (338); works cross-server |
+| `WHOIS <nick>` | | user details incl. account (330), idle (317), operator (313), secure connection (671, naming the TLS key exchange group, e.g. `post-quantum key exchange X25519MLKEM768`), profile fields — display name, pronouns, status, homepage, location, time zone — (320), actual host for privileged viewers (338); works cross-server |
 | `WHOWAS <nick> [count]` | | recently-departed identities (314/369); fed by disconnects and nick changes |
 | `USERHOST <nick>…` | | up to 5 nicks, short form |
 | `ISON <nick>…` | | presence poll |
