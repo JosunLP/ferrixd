@@ -373,12 +373,15 @@ How profile keys behave:
   re-authentication) never carries the old account's profile into the new
   one, and after a logout the profile keys leave the connection. Profile
   keys do not count against the 20-key metadata limit.
-- **Saved before acknowledged.** A profile key is written to the database
-  before the server answers. If that fails, or the account was meanwhile
-  replaced by a new registration of the same name (dropped and registered
-  again on a linked server), the change fails with
-  `FAIL METADATA TEMPORARILY_UNAVAILABLE <target> <key>` and nothing
-  changes.
+- **Saved before acknowledged.** With `[persistence]` configured, a
+  profile key is written to the database before the server answers
+  (without it, accounts and their profiles live in this server's memory
+  only). If the write fails, or the account was meanwhile replaced by a new
+  registration of the same name (dropped and registered again on a linked
+  server), the change fails with
+  `FAIL METADATA TEMPORARILY_UNAVAILABLE <target> [<key>]` and nothing
+  changes; `METADATA * CLEAR` then leaves the connection's metadata as it
+  was too.
 - **Hidden members.** In quiet (`+q`) and anonymous (`+a`) channels members
   learn nothing about each other's metadata, neither at `JOIN` nor on a
   change.

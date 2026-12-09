@@ -129,18 +129,18 @@ describe('profiles', () => {
     expect(sent.at(-1)?.split(' ').slice(1).join(' ').trim()).toBe('METADATA * SET status :on a walk');
     expect(chat.profiles.peek('me').status).toBe('on a walk');
     feed(`@label=${label()} :srv 761 me * status * :on a walk`);
-    expect(await setting).toBe(true);
+    expect(await setting).toBe('saved');
     const clearing = chat.profiles.set('status', '');
     expect(sent.at(-1)?.split(' ').slice(1).join(' ').trim()).toBe('METADATA * SET status');
-    feed(`@label=${label()} :srv 766 me * status :Key not set`);
-    expect(await clearing).toBe(true);
+    feed(`@label=${label()} :srv 761 me * status *`);
+    expect(await clearing).toBe('saved');
     expect(chat.profiles.peek('me').status).toBeUndefined();
   });
 
   it('does not count an unanswered save as saved', async () => {
     // Without labeled-response there is no answer to wait for.
     const { chat } = fakeChat();
-    expect(await chat.profiles.set('status', 'away')).toBe(false);
+    expect(await chat.profiles.set('status', 'away')).toBe('unconfirmed');
     expect(chat.profiles.peek('me').status).toBe('away');
   });
 
@@ -153,7 +153,23 @@ describe('profiles', () => {
     const label = /label=([^; ]+)/.exec(sent.at(-1) ?? '')?.[1];
     expect(label).toBeTruthy();
     feed(`@label=${label} :srv FAIL METADATA TEMPORARILY_UNAVAILABLE * status :The profile could not be saved; try again later`);
-    expect(await saving).toBe(false);
+    expect(await saving).toBe('refused');
+    expect(chat.profiles.peek('me').status).toBe('busy');
+  });
+
+  it('goes back to the confirmed value, never another pending edit', async () => {
+    const { chat, feed, sent } = fakeChat();
+    (chat.client as unknown as { caps: Set<string> }).caps.add('labeled-response');
+    const label = () => /label=([^; ]+)/.exec(sent.at(-1) ?? '')?.[1];
+    feed(':srv 761 me * status * :busy');
+    const first = chat.profiles.set('status', 'away');
+    const firstLabel = label();
+    const second = chat.profiles.set('status', 'gone');
+    feed(`@label=${label()} :srv FAIL METADATA TEMPORARILY_UNAVAILABLE * status :The profile could not be saved; try again later`);
+    expect(await second).toBe('refused');
+    expect(chat.profiles.peek('me').status).toBe('busy');
+    feed(`@label=${firstLabel} :srv FAIL METADATA TEMPORARILY_UNAVAILABLE * status :The profile could not be saved; try again later`);
+    expect(await first).toBe('refused');
     expect(chat.profiles.peek('me').status).toBe('busy');
   });
 

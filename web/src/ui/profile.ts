@@ -4,7 +4,7 @@
  */
 
 import { t } from '../i18n';
-import { PROFILE_KEYS, PROFILE_LIMITS, type Profile, type ProfileKey, initials, localTime, validateProfile } from '../profiles';
+import { PROFILE_KEYS, PROFILE_LIMITS, type Profile, type ProfileKey, type SaveResult, initials, localTime, validateProfile } from '../profiles';
 import type { Chat } from '../state';
 import { UploadError, type UploadTarget, upload } from '../upload';
 import { Scope, h, icon } from './dom';
@@ -123,6 +123,22 @@ function markEdited(input: HTMLInputElement | HTMLTextAreaElement): void {
   input.dataset.rev = String(Number(input.dataset.rev ?? '0') + 1);
 }
 
+/** Save `key` from `input`, clearing its edited mark only if the server
+ * confirmed this very edit (not one made while the save was pending). */
+async function saveField(profiles: Chat['profiles'], key: ProfileKey, input: HTMLInputElement | HTMLTextAreaElement, value: string): Promise<SaveResult> {
+  const rev = input.dataset.rev;
+  const result = await profiles.set(key, value);
+  if (result === 'saved' && input.dataset.rev === rev) delete input.dataset.touched;
+  return result;
+}
+
+/** The toast for the worst of some save results (none: nothing). */
+function saveToast(chat: Chat, results: SaveResult[]): void {
+  if (results.includes('refused')) chat.toast(t('profile.saveFailed'), 'error');
+  else if (results.includes('unconfirmed')) chat.toast(t('profile.saveUnconfirmed'), 'error');
+  else chat.toast(t('profile.saved'));
+}
+
 /** The profile editor (settings). */
 export function profileEditor(scope: Scope, chat: Chat, uploadTarget: () => UploadTarget | null): HTMLElement {
   const profiles = chat.profiles;
@@ -163,15 +179,17 @@ export function profileEditor(scope: Scope, chat: Chat, uploadTarget: () => Uplo
       const blob = await squareAvatar(file).catch(() => file);
       const url = await upload(target.endpoint, target.auth, blob, blob === file ? file.name : 'avatar.webp');
       avatarInput.value = url;
-      void profiles.set('avatar', url);
-      chat.toast(t('profile.saved'));
+      // Marked as an edit until confirmed, so Save can retry it without
+      // uploading the picture again.
+      markEdited(avatarInput);
+      saveToast(chat, [await saveField(profiles, 'avatar', avatarInput, url)]);
     } catch (err) {
       chat.toast(err instanceof UploadError ? err.message : String(err), 'error');
     } finally {
       uploadButton.disabled = false;
     }
   });
-  const removeButton = h('button', { type: 'button', class: 'ghost', onclick: () => { avatarInput.value = ''; void profiles.set('avatar', ''); } }, t('profile.removeAvatar'));
+  const removeButton = h('button', { type: 'button', class: 'ghost', onclick: async () => { avatarInput.value = ''; markEdited(avatarInput); saveToast(chat, [await saveField(profiles, 'avatar', avatarInput, '')]); } }, t('profile.removeAvatar'));
   section.append(
     h(
       'div',
@@ -234,8 +252,7 @@ export function profileEditor(scope: Scope, chat: Chat, uploadTarget: () => Uplo
     class: 'primary',
     onclick: async () => {
       let failed = false;
-      let refused = false;
-      const pending: Promise<void>[] = [];
+      const pending: Promise<SaveResult>[] = [];
       for (const [key, input] of inputs) {
         // Only fields edited here are saved: an untouched field may hold a
         // value another session has changed since this dialog opened.
@@ -254,17 +271,10 @@ export function profileEditor(scope: Scope, chat: Chat, uploadTarget: () => Uplo
         // The field counts as saved only once the server has confirmed
         // it, and only if it was not edited again meanwhile: otherwise it
         // stays marked, so the next Save sends it (again).
-        const rev = input.dataset.rev;
-        pending.push(
-          profiles.set(key, value).then((ok) => {
-            if (!ok) refused = true;
-            else if (input.dataset.rev === rev) delete input.dataset.touched;
-          }),
-        );
+        pending.push(saveField(profiles, key, input, value));
       }
-      await Promise.all(pending);
-      if (refused) chat.toast(t('profile.saveFailed'), 'error');
-      else if (!failed) chat.toast(t('profile.saved'));
+      const results = await Promise.all(pending);
+      if (!failed || results.some((r) => r !== 'saved')) saveToast(chat, results);
     },
   }, icon('check'), t('profile.save'));
   const clearColour = h('button', { type: 'button', class: 'ghost', onclick: () => { void profiles.set('color', ''); const c = inputs.get('color'); if (c) c.value = '#6d5dfc'; } }, t('profile.resetColour'));

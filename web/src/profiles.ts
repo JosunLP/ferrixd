@@ -15,6 +15,8 @@ import type { Message } from './irc/message';
 export const PROFILE_KEYS = ['display-name', 'pronouns', 'status', 'bio', 'homepage', 'location', 'timezone', 'avatar', 'color'] as const;
 export type ProfileKey = (typeof PROFILE_KEYS)[number];
 export type Profile = Partial<Record<ProfileKey, string>>;
+/** How a profile save ended (see `Profiles.set`). */
+export type SaveResult = 'saved' | 'refused' | 'unconfirmed';
 
 /** Longest value the server accepts per key (mirrors ferrixd). */
 export const PROFILE_LIMITS: Record<ProfileKey, number> = {
@@ -73,6 +75,12 @@ export class Profiles {
   /** Whether the server supports profiles (`draft/metadata-2`). */
   readonly supported = signal(false);
 
+  /**
+   * My keys as the server last confirmed them (its `METADATA`/`761` replies),
+   * never an optimistic edit: what a refused save goes back to.
+   */
+  private readonly confirmed = new Map<ProfileKey, string | undefined>();
+
   constructor(private readonly client: IrcClient) {
     client.onMessage((msg) => this.handle(msg));
   }
@@ -99,23 +107,23 @@ export class Profiles {
 
   /**
    * Set (or clear, with an empty value) one of my profile keys. Resolves
-   * true only when the server confirmed it (a labelled reply without
-   * `FAIL`). A refusal puts the shown value back; no answer (timeout, or
-   * no `labeled-response`) leaves it unconfirmed. Either way it resolves
-   * false, so the edit can be retried.
+   * `saved` only when the server confirmed it (a labelled reply without
+   * `FAIL`); `refused` puts the shown value back; `unconfirmed` (no answer
+   * in time, or no `labeled-response`) leaves it, as the server may have
+   * stored it. Both of the latter leave the edit to retry.
    */
-  async set(key: ProfileKey, value: string): Promise<boolean> {
+  async set(key: ProfileKey, value: string): Promise<SaveResult> {
     const trimmed = value.trim() || undefined;
-    const before = this.peek(this.client.nick.peek())[key];
     // The server echoes the change (we are subscribed); show it now.
     this.store(this.client.nick.peek(), key, trimmed);
     const reply = await this.client.request('METADATA', trimmed ? ['*', 'SET', key, trimmed] : ['*', 'SET', key]);
     const refused = reply.some((m) => m.command === 'FAIL');
-    if (reply.length > 0 && !refused) return true;
-    if (!refused) return false;
-    // Undo the optimistic value, unless something newer replaced it.
-    if (this.peek(this.client.nick.peek())[key] === trimmed) this.store(this.client.nick.peek(), key, before);
-    return false;
+    if (reply.length > 0 && !refused) return 'saved';
+    if (!refused) return 'unconfirmed';
+    // Back to what the server last confirmed, unless something newer
+    // replaced the optimistic value meanwhile.
+    if (this.peek(this.client.nick.peek())[key] === trimmed) this.store(this.client.nick.peek(), key, this.confirmed.get(key));
+    return 'refused';
   }
 
   /** Ask for `nick`'s profile (when no shared channel delivered it). */
@@ -134,6 +142,13 @@ export class Profiles {
     this.all.value = map;
   }
 
+  /** A value the server reported for `target`: kept, and confirmed if mine. */
+  private heard(target: string, key: string, value: string | undefined): void {
+    const me = target === '*' || this.client.fold(target) === this.client.fold(this.client.nick.peek());
+    if (me && isKey(key)) this.confirmed.set(key, value || undefined);
+    this.store(me ? this.client.nick.peek() : target, key, value);
+  }
+
   private rename(from: string, to: string): void {
     const map = new Map(this.all.peek());
     const profile = map.get(this.client.fold(from));
@@ -148,6 +163,7 @@ export class Profiles {
     switch (msg.command) {
       case '001':
         this.all.value = new Map();
+        this.confirmed.clear();
         this.supported.value = this.client.has('draft/metadata-2');
         if (this.supported.peek()) {
           this.client.send('METADATA', ['*', 'SUB', ...PROFILE_KEYS]);
@@ -156,11 +172,11 @@ export class Profiles {
         break;
       case 'METADATA':
         // METADATA <target> <key> <visibility> [:<value>]
-        if (p[0] && p[1] && !this.client.isChannel(p[0])) this.store(p[0] === '*' ? this.client.nick.peek() : p[0], p[1], p[3]);
+        if (p[0] && p[1] && !this.client.isChannel(p[0])) this.heard(p[0], p[1], p[3]);
         break;
       case '761':
         // RPL_KEYVALUE <me> <target> <key> <visibility> :<value>
-        if (p[1] && p[2] && !this.client.isChannel(p[1])) this.store(p[1] === '*' ? this.client.nick.peek() : p[1], p[2], p[4]);
+        if (p[1] && p[2] && !this.client.isChannel(p[1])) this.heard(p[1], p[2], p[4]);
         break;
       case 'NICK':
         if (msg.source?.name && p[0]) this.rename(msg.source.name, p[0]);

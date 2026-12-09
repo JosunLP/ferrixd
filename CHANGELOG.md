@@ -145,11 +145,23 @@ exchange, which is preferred by default and falls back to classical ECDHE.
   concurrent save stored in the meantime (even of the same value).
 - Profile changes apply only to the account registration the connection
   logged in to: after a linked server replaced the account with a new
-  registration of the same name, they fail instead of editing it.
+  registration of the same name, they (and `METADATA * CLEAR`) fail instead
+  of editing it, and the new registration's profile is no longer copied to
+  a session still logged in to the old one. `METADATA * CLEAR` removes the
+  profile from the account before clearing the connection, and changes
+  nothing when that fails.
+- Local profile saves are serialized (including their copies to the
+  account's other sessions and a failed save's recovery), and a linked
+  server's newer profile
+  is never undone by a failed local save; deleted accounts leave no
+  bookkeeping behind.
 - The web client keeps a refused or unanswered profile edit (and puts a
   refused one's old value back) so Save can retry it, and reports the
-  failure instead of "Profile saved"; an edit made while a save is pending
-  is not lost when that save is confirmed.
+  failure instead of "Profile saved" (a missing confirmation is reported as
+  such, not as a refusal); an edit made while a save is pending is not lost
+  when that save is confirmed, and an uploaded avatar whose save was not
+  confirmed stays in the editor to save again. A refused save goes back to
+  the value the server last confirmed, never to another unconfirmed edit.
 - `[passkeys] origins` ports are compared by number (`:08443` is `:8443`).
 - Web client: an avatar URL typed into the profile editor is saved again,
   and a refused one shows why.

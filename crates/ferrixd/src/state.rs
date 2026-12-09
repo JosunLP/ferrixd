@@ -6723,6 +6723,11 @@ pub struct ClientData {
     /// The folded account whose profile keys this connection's metadata
     /// holds (`None`: any profile keys were set as a guest).
     pub profile_account: Option<String>,
+    /// The registration (creation time) of the account this connection is
+    /// logged in to: profile changes are mirrored only between sessions of
+    /// the same registration, not to a login to an earlier account of the
+    /// same name.
+    pub account_created_ms: Option<u64>,
     /// `SILENCE` list: `nick!user@host` globs whose private messages this
     /// client refuses (a personal, server-side ignore).
     pub silence: HashSet<String>,
@@ -6760,6 +6765,7 @@ impl ClientData {
             metadata: HashMap::new(),
             metadata_subs: HashSet::new(),
             profile_account: None,
+            account_created_ms: None,
             silence: HashSet::new(),
             service: false,
             dnsbl_mark: None,
