@@ -281,7 +281,7 @@ enabled = true            # rp_id and origins default to public_url
 | `ACCOUNT PASSKEY DATA <chunk>` | the attestation as `<clientDataJSON>.<attestationObject>` (base64url), sent in pieces of up to 400 bytes |
 | `ACCOUNT PASSKEY ADD [name]` | verify the uploaded attestation against the challenge, origin and RP ID and store the key (`NOTE ACCOUNT PASSKEY_ADDED`) |
 | `ACCOUNT PASSKEY LIST` | one `NOTE ACCOUNT PASSKEY <account> <id> <alg> <created> <lastUsed> synced\|device :<id> (<alg>): <name>` per key, then `PASSKEY_END <account> <rpId>` |
-| `ACCOUNT PASSKEY DEL <id>` / `RENAME <id> <name>` | remove / rename one |
+| `ACCOUNT PASSKEY DEL <id>` / `RENAME <id> <name>` | remove / rename one (`PASSKEY_TOO_LONG` when the new name would not leave the account room to sync) |
 
 Accepted algorithms are ES256, ES384, EdDSA and RS256; an account holds at
 most 10 passkeys. Passkeys are kept with the account (persisted, synced to

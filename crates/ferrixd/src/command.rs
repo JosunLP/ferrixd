@@ -5153,7 +5153,13 @@ impl Session {
                 // A profile key is saved on the account first: if that
                 // fails, nothing changes and the client is told.
                 if profile_write && !self.store_profile_key(key, value) {
-                    apply_metadata(&mut self.entry.data.lock().metadata, key, before.as_deref());
+                    // Undo only this write: a later SET that replaced the
+                    // value in the meantime stays.
+                    let mut data = self.entry.data.lock();
+                    if data.metadata.get(key).map(String::as_str) == value {
+                        apply_metadata(&mut data.metadata, key, before.as_deref());
+                    }
+                    drop(data);
                     self.fail(
                         "METADATA",
                         "TEMPORARILY_UNAVAILABLE",
@@ -5366,10 +5372,12 @@ impl Session {
         let Some(account) = self.account() else {
             return true;
         };
-        let mut previous: Vec<(String, Option<String>)> = Vec::new();
+        // Per key: the value before this change and the value it wrote.
+        type Undo = (String, Option<String>, Option<String>);
+        let mut previous: Vec<Undo> = Vec::new();
         let synced = self.server.accounts.update_profile(&account, |p| {
             for &(key, value) in changes {
-                previous.push((key.to_owned(), p.get(key).cloned()));
+                let old = p.get(key).cloned();
                 match value {
                     Some(v) => {
                         if p.len() < profile::KEYS.len() || p.contains_key(key) {
@@ -5380,14 +5388,20 @@ impl Session {
                         p.remove(key);
                     }
                 }
+                previous.push((key.to_owned(), old, p.get(key).cloned()));
             }
         });
         if synced {
-            // A change that could not be saved is undone (only these keys,
-            // so a concurrent change to others survives) and not mirrored.
+            // A change that could not be saved is undone and not mirrored:
+            // only these keys, and only where the value is still the one
+            // written here, so a concurrent change (to these keys or
+            // others) survives.
             if !self.server.persist_account(&account) {
                 self.server.accounts.update_profile(&account, |p| {
-                    for (key, old) in previous {
+                    for (key, old, written) in previous {
+                        if p.get(&key) != written.as_ref() {
+                            continue;
+                        }
                         match old {
                             Some(v) => p.insert(key, v),
                             None => p.remove(&key),

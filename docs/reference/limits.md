@@ -73,7 +73,7 @@ refuse control characters (`FAIL METADATA VALUE_INVALID`); see
 | Password hashing | Argon2id | constant-time verify |
 | SCRAM iterations | 4,096 | PBKDF2, stored-key scheme |
 | Passkeys per account | 10 | `FAIL ACCOUNT TOO_MANY_PASSKEYS` beyond, also when the account record with one more would not fit one 16 KiB `SACCT` link line |
-| Passkey name | 64 characters | longer names are truncated |
+| Passkey name | 64 characters | longer names are truncated; `RENAME` fails with `FAIL ACCOUNT PASSKEY_TOO_LONG` when the account record with the new name would not fit one 16 KiB `SACCT` link line |
 | Passkey challenge | 5 minutes, single use | enrolment (`ACCOUNT PASSKEY CHALLENGE`) and SASL `WEBAUTHN` |
 | Passkey enrolment data | 16,384 B | sum of `ACCOUNT PASSKEY DATA` chunks; `FAIL ACCOUNT PASSKEY_TOO_LONG` beyond |
 | Upload tokens (`ACCOUNT TOKEN`) | 12 hours; 100,000 live per server | kept in memory as SHA-256 hashes; a restart revokes them |

@@ -138,6 +138,13 @@ exchange, which is preferred by default and falls back to classical ECDHE.
   being acknowledged and lost at the next restart.
 - Profile values are limited in characters, as documented, not in bytes: a
   bio of 300 emoji is accepted.
+- A passkey rename that would make the account record too large for one
+  `SACCT` link line fails with `PASSKEY_TOO_LONG` and keeps the old name,
+  instead of being saved but never reaching linked servers.
+- A profile save that fails only takes back its own value, never one a
+  concurrent save stored in the meantime.
+- The web client keeps a refused profile edit (and its old value) so Save
+  can retry it, and reports the failure instead of "Profile saved".
 - `[passkeys] origins` ports are compared by number (`:08443` is `:8443`).
 - Web client: an avatar URL typed into the profile editor is saved again,
   and a refused one shows why.

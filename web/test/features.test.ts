@@ -121,14 +121,27 @@ describe('profiles', () => {
     expect(chat.profiles.peek('#chan')).toEqual({});
   });
 
-  it('sets and clears my keys', () => {
+  it('sets and clears my keys', async () => {
     const { chat, sent } = fakeChat();
-    chat.profiles.set('status', '  on a walk ');
+    expect(await chat.profiles.set('status', '  on a walk ')).toBe(true);
     expect(sent.at(-1)?.trim()).toBe('METADATA * SET status :on a walk');
     expect(chat.profiles.peek('me').status).toBe('on a walk');
-    chat.profiles.set('status', '');
+    expect(await chat.profiles.set('status', '')).toBe(true);
     expect(sent.at(-1)?.trim()).toBe('METADATA * SET status');
     expect(chat.profiles.peek('me').status).toBeUndefined();
+  });
+
+  it('puts the old value back when the server refuses a save', async () => {
+    const { chat, feed, sent } = fakeChat();
+    (chat.client as unknown as { caps: Set<string> }).caps.add('labeled-response');
+    feed(':srv 761 me * status * :busy');
+    const saving = chat.profiles.set('status', 'away');
+    expect(chat.profiles.peek('me').status).toBe('away');
+    const label = /label=([^; ]+)/.exec(sent.at(-1) ?? '')?.[1];
+    expect(label).toBeTruthy();
+    feed(`@label=${label} :srv FAIL METADATA TEMPORARILY_UNAVAILABLE * status :The profile could not be saved; try again later`);
+    expect(await saving).toBe(false);
+    expect(chat.profiles.peek('me').status).toBe('busy');
   });
 
   it('validates like the server', () => {

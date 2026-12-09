@@ -6135,6 +6135,81 @@ async fn passkey_enrollment_and_webauthn_login() {
 }
 
 #[tokio::test]
+async fn passkey_rename_must_fit_the_sync_line() {
+    let ctx = passkey_context();
+    let mut a = Conn::spawn(ctx.clone(), 9706);
+    a.register_caps("alice", "standard-replies").await;
+    a.send("REGISTER * * s3cret").await;
+    a.expect("REGISTER").await;
+    a.send("ACCOUNT PASSKEY CHALLENGE").await;
+    let note = a.expect("PASSKEY_CHALLENGE").await;
+    let line = note.lines().last().unwrap();
+    let words: Vec<&str> = line.split(' ').collect();
+    let at = words
+        .iter()
+        .position(|w| *w == "PASSKEY_CHALLENGE")
+        .unwrap();
+    let challenge = words[at + 2].to_owned();
+    let auth = passkey_support::Authenticator::new();
+    let payload = auth.register(&challenge);
+    for chunk in payload.as_bytes().chunks(400) {
+        a.send(&format!(
+            "ACCOUNT PASSKEY DATA {}",
+            std::str::from_utf8(chunk).unwrap()
+        ))
+        .await;
+    }
+    a.send("ACCOUNT PASSKEY ADD :My laptop").await;
+    let added = a.expect("PASSKEY_").await;
+    assert!(
+        added.contains("PASSKEY_ADDED"),
+        "enrollment failed: {added}"
+    );
+
+    // Fill the record until a few bytes short of the SACCT line limit.
+    ctx.server.accounts.update_managed("alice", |r| {
+        let mut filler = r.passkeys[0].clone();
+        filler.name = String::new();
+        for n in 0u8.. {
+            filler.id = vec![0xA0, n];
+            filler.public_key = vec![7; 1000];
+            r.passkeys.push(filler.clone());
+            if !ferrixd::account::fits_sync_line(r) {
+                while !ferrixd::account::fits_sync_line(r) {
+                    r.passkeys.last_mut().unwrap().public_key.pop();
+                }
+                break;
+            }
+        }
+    });
+
+    a.send("ACCOUNT PASSKEY LIST").await;
+    let list = a.expect("PASSKEY_END").await;
+    let row = list
+        .lines()
+        .find(|l| l.contains("My laptop"))
+        .expect("LIST shows the passkey");
+    let words: Vec<&str> = row.split(' ').collect();
+    let at = words.iter().position(|w| *w == "PASSKEY").unwrap();
+    let id = words[at + 2].to_owned();
+    let long = "\u{1F600}".repeat(64);
+    a.send(&format!("ACCOUNT PASSKEY RENAME {id} :{long}"))
+        .await;
+    let refused = a.expect("PASSKEY_").await;
+    assert!(
+        refused.contains("FAIL ACCOUNT PASSKEY_TOO_LONG"),
+        "an oversized rename must fail: {refused}"
+    );
+    let (keys, _) = ctx.server.accounts.passkeys("alice");
+    assert_eq!(keys[0].name, "My laptop", "the old name stays");
+
+    // A rename that fits still works.
+    a.send(&format!("ACCOUNT PASSKEY RENAME {id} :Work")).await;
+    let renamed = a.expect("PASSKEY_").await;
+    assert!(renamed.contains("PASSKEY_RENAMED"), "rename: {renamed}");
+}
+
+#[tokio::test]
 async fn passkey_registration_rejects_a_wrong_challenge() {
     let ctx = passkey_context();
     let mut a = Conn::spawn(ctx, 9711);
