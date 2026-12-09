@@ -5124,6 +5124,11 @@ impl Session {
                     return;
                 }
                 let profile_write = self.is_self_target(target) && profile::is_profile_key(key);
+                // A profile write holds the profile save lock from the local
+                // change through the save and the replies, so no other save
+                // (or CLEAR) lands in between and leaves this connection
+                // showing something the account does not hold.
+                let _saving = profile_write.then(|| self.server.accounts.profile_save_lock());
                 let before = if profile_write {
                     self.entry.data.lock().metadata.get(key).cloned()
                 } else {
@@ -5152,7 +5157,7 @@ impl Session {
                 }
                 // A profile key is saved on the account first: if that
                 // fails, nothing changes and the client is told.
-                if profile_write && !self.store_profile_key(key, value) {
+                if profile_write && !self.store_profile_keys_locked(&[(key, value)]) {
                     // Undo only this write: a later SET that replaced the
                     // value in the meantime stays.
                     let mut data = self.entry.data.lock();
@@ -5160,10 +5165,8 @@ impl Session {
                         apply_metadata(&mut data.metadata, key, before.as_deref());
                     }
                     drop(data);
-                    // Then follow the account (what a newer save left there),
-                    // in step with saves: one finishing meanwhile has already
-                    // mirrored its value here, and this reads it back.
-                    let _saving = self.server.accounts.profile_save_lock();
+                    // Then follow the account (what a linked server may have
+                    // left there meanwhile).
                     if let Some(account) = self.account()
                         && self
                             .server
@@ -5178,7 +5181,6 @@ impl Session {
                             stored.get(key).map(String::as_str),
                         );
                     }
-                    drop(_saving);
                     self.fail(
                         "METADATA",
                         "TEMPORARILY_UNAVAILABLE",
@@ -5373,12 +5375,6 @@ impl Session {
         )
     }
 
-    /// Save a profile key on the logged-in account (persisted and synced to
-    /// linked servers), and mirror it to the account's other local sessions.
-    fn store_profile_key(&self, key: &str, value: Option<&str>) -> bool {
-        self.store_profile_keys(&[(key, value)])
-    }
-
     /// `METADATA * CLEAR` for a logged-in user: remove every profile key
     /// from the account (persisted and synced once), and from the account's
     /// other local sessions.
@@ -5396,18 +5392,16 @@ impl Session {
         removals.is_empty() || self.store_profile_keys_locked(&removals)
     }
 
-    /// [`Self::store_profile_key`] for several keys, with one account
-    /// update and one S2S sync.
-    fn store_profile_keys(&self, changes: &[(&str, Option<&str>)]) -> bool {
-        // Write, save, (on failure) undo and mirror as one step, so one
-        // failed save never takes another's unsaved value as its baseline,
-        // and a failed save's recovery (which reads the account under the
-        // same lock) never puts an older value over a mirrored one.
-        let _saving = self.server.accounts.profile_save_lock();
-        self.store_profile_keys_locked(changes)
-    }
-
-    /// [`Self::store_profile_keys`]; the caller holds the profile save lock.
+    /// Save profile keys on the logged-in account (persisted and synced to
+    /// linked servers, with one account update and one S2S sync), and
+    /// mirror them to the account's other local sessions.
+    ///
+    /// The caller holds the profile save lock
+    /// ([`crate::account::AccountStore::profile_save_lock`]) through its whole
+    /// change: write, save, (on failure) undo and mirror happen as one step,
+    /// so one failed save never takes another's unsaved value as its
+    /// baseline, and no other save lands between this connection's own
+    /// change and the account's.
     fn store_profile_keys_locked(&self, changes: &[(&str, Option<&str>)]) -> bool {
         let Some(account) = self.account() else {
             return true;
@@ -5496,6 +5490,10 @@ impl Session {
         // Logging in to the same account again still reconciles: the record
         // may have changed meanwhile (a linked server's update).
         let from_guest = previous.is_none();
+        // Read, compare and apply in step with saves: one landing in between
+        // would otherwise be mirrored here and then overwritten by the older
+        // value read before it.
+        let _saving = self.server.accounts.profile_save_lock();
         let stored = self.server.accounts.profile(account);
         let mut imported: Vec<(&str, Option<&str>)> = Vec::new();
         let olds: Vec<Option<String>> = {
@@ -5520,7 +5518,7 @@ impl Session {
             }
         }
         if !imported.is_empty() {
-            self.store_profile_keys(&imported);
+            self.store_profile_keys_locked(&imported);
         }
     }
 
