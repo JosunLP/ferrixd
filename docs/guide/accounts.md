@@ -369,7 +369,9 @@ How profile keys behave:
   account's other connections too, and subscribers see the change for each
   of them. At login the account's profile replaces the connection's profile
   keys; a key set as a guest before logging in that the account does not
-  have yet is kept and saved to the account. Switching accounts (SASL
+  have yet is kept and saved to the account (if that save fails, the keys
+  leave the connection too and the client gets
+  `FAIL METADATA TEMPORARILY_UNAVAILABLE *`). Switching accounts (SASL
   re-authentication) never carries the old account's profile into the new
   one, and after a logout the profile keys leave the connection. Profile
   keys do not count against the 20-key metadata limit.

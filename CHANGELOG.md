@@ -153,7 +153,9 @@ exchange, which is preferred by default and falls back to classical ECDHE.
 - Local profile saves are serialized (including their copies to the
   account's other sessions, a failed save's recovery, the whole of
   `METADATA * SET` and `METADATA * CLEAR` on a profile key, and the
-  profile reconciliation at login), a session that switches accounts is never handed the
+  profile reconciliation at login; a guest's keys that cannot be saved to
+  the account at login leave the connection and are reported with
+  `FAIL METADATA TEMPORARILY_UNAVAILABLE`), a session that switches accounts is never handed the
   previous account's profile, and a linked
   server's newer profile
   is never undone by a failed local save; deleted accounts leave no
