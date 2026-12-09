@@ -1488,6 +1488,9 @@ fn print_summary(config: &Config, style: &Style) {
             };
             value.push_str(&format!(" · uploads → {storage} ({encryption})"));
         }
+        if config.webpush.enabled {
+            value.push_str(" · web push");
+        }
         banner_row(style, "web", &value);
     }
     if let Some(admin) = &config.admin {

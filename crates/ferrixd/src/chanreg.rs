@@ -118,6 +118,22 @@ impl ChanRegStore {
                  );",
             )
             .context("initialising the key directory table")?;
+        connection
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS webpush_vapid (
+                    id    INTEGER PRIMARY KEY CHECK (id = 1),
+                    pkcs8 BLOB NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS webpush_subscriptions (
+                    account    TEXT NOT NULL,
+                    endpoint   TEXT NOT NULL,
+                    p256dh     BLOB NOT NULL,
+                    auth       BLOB NOT NULL,
+                    updated_ms INTEGER NOT NULL,
+                    PRIMARY KEY (account, endpoint)
+                 );",
+            )
+            .context("initialising the Web Push tables")?;
         let loaded = Self::load(&connection).context("loading channel registrations")?;
         Ok((
             ChanRegStore {
@@ -318,6 +334,83 @@ impl ChanRegStore {
         );
         if let Err(err) = result {
             warn!(%err, %account, %device, "saving an E2EE device failed");
+        }
+    }
+
+    /// The stored VAPID key (PKCS#8), if any.
+    #[must_use]
+    pub fn load_vapid(&self) -> Option<Vec<u8>> {
+        self.connection
+            .lock()
+            .query_row("SELECT pkcs8 FROM webpush_vapid WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .ok()
+    }
+
+    /// Store the VAPID key (PKCS#8).
+    pub fn save_vapid(&self, pkcs8: &[u8]) {
+        let result = self.connection.lock().execute(
+            "INSERT OR REPLACE INTO webpush_vapid (id, pkcs8) VALUES (1, ?1)",
+            params![pkcs8],
+        );
+        if let Err(err) = result {
+            warn!(%err, "saving the VAPID key failed");
+        }
+    }
+
+    /// Store (or renew) a push subscription.
+    pub fn save_push(&self, account: &str, sub: &crate::webpush::Subscription) {
+        let result = self.connection.lock().execute(
+            "INSERT OR REPLACE INTO webpush_subscriptions (account, endpoint, p256dh, auth, updated_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![account, sub.endpoint, sub.p256dh, sub.auth, sub.updated_ms as i64],
+        );
+        if let Err(err) = result {
+            warn!(%err, %account, "saving a push subscription failed");
+        }
+    }
+
+    /// Delete push subscriptions of `account`: one `endpoint`, or all.
+    pub fn delete_push(&self, account: &str, endpoint: Option<&str>) {
+        let connection = self.connection.lock();
+        let result = match endpoint {
+            Some(endpoint) => connection.execute(
+                "DELETE FROM webpush_subscriptions WHERE account = ?1 AND endpoint = ?2",
+                params![account, endpoint],
+            ),
+            None => connection.execute(
+                "DELETE FROM webpush_subscriptions WHERE account = ?1",
+                params![account],
+            ),
+        };
+        if let Err(err) = result {
+            warn!(%err, %account, "deleting a push subscription failed");
+        }
+    }
+
+    /// Every stored push subscription: (account, subscription).
+    #[must_use]
+    pub fn load_pushes(&self) -> Vec<(String, crate::webpush::Subscription)> {
+        let connection = self.connection.lock();
+        let Ok(mut stmt) = connection.prepare(
+            "SELECT account, endpoint, p256dh, auth, updated_ms FROM webpush_subscriptions",
+        ) else {
+            return Vec::new();
+        };
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                crate::webpush::Subscription {
+                    endpoint: row.get(1)?,
+                    p256dh: row.get(2)?,
+                    auth: row.get(3)?,
+                    updated_ms: row.get::<_, i64>(4)? as u64,
+                },
+            ))
+        });
+        match rows {
+            Ok(rows) => rows.flatten().collect(),
+            Err(_) => Vec::new(),
         }
     }
 

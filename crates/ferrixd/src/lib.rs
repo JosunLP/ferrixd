@@ -52,5 +52,6 @@ pub mod tls;
 pub mod ts6;
 pub mod verify;
 pub mod web;
+pub mod webpush;
 pub mod websocket;
 pub mod wire;

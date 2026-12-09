@@ -133,6 +133,9 @@ caveats:
 - **Mobile-first**: single-pane layout with drawers and edge swipes on
   phones, safe-area insets, the composer stays above the on-screen keyboard,
   44 px touch targets.
+- **Push notifications** (opt-in, Settings → Notifications) for mentions
+  and direct messages while the tab is closed, when the server enables
+  [Web Push](/guide/web-push); payloads are encrypted for the browser.
 - **Installable PWA** with an offline app shell; reconnects with backoff and
   on network change or when the tab becomes visible again.
 - Light/dark theme, comfortable or compact density, English and German, keyboard navigation (Alt+↑/↓ switches

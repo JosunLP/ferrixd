@@ -1,9 +1,11 @@
 # IRCv3 Capabilities
 
-ferrixd implements **32 negotiable capabilities**. 29 of them are always
-advertised in `CAP LS 302`; the other three — `soju.im/search`,
-`ferrix.chat/calls` and `ferrix.chat/e2ee` — only when their feature is
-enabled (search is on by default whenever `[persistence]` is configured).
+ferrixd implements **33 negotiable capabilities**. 29 of them are always
+advertised in `CAP LS 302`; the other four — `soju.im/search`,
+`draft/webpush`, `ferrix.chat/calls` and `ferrix.chat/e2ee` — only when
+their feature is enabled (search is on by default whenever `[persistence]`
+is configured). `draft/webpush` is also advertised under the soju vendor
+name `soju.im/webpush` (an alias, not counted).
 `sts` is advertised as well when a policy is configured, but it is not
 negotiable and not counted. They are implemented
 against the [IRCv3 specifications](https://ircv3.net/ircv3.html). Negotiation
@@ -52,6 +54,7 @@ notes:
 | `draft/channel-rename` | draft | rename channels in place via `RENAME`; non-supporting members get a PART/JOIN resync |
 | `draft/pre-away` | draft | set `AWAY` before registration completes (bouncers, multi-connection clients) |
 | `draft/extended-isupport` | draft | receive `RPL_ISUPPORT` during CAP negotiation, before `RPL_WELCOME` |
+| `draft/webpush` | proposed | Web Push subscriptions via `WEBPUSH REGISTER`/`UNREGISTER`; direct messages and mentions are pushed, encrypted for the browser (RFC 8291), to a closed tab. Also offered as `soju.im/webpush`; the VAPID key is in `ISUPPORT VAPID` — [guide](/guide/web-push). Offered only with `[webpush] enabled = true` |
 | `soju.im/search` | vendor | server-side full-text message search via `SEARCH` — [guide](/guide/history#searching-history). Offered only when `[persistence]` is configured with `search = true` (the default); otherwise neither advertised nor grantable |
 | `ferrix.chat/calls` | vendor | voice/video calls: 1:1 signalling over `TAGMSG` and channel calls via `CALL`, across linked servers, with screen sharing and end-to-end encrypted media (advertised as `ferrix.chat/calls=version=2`) — [guide](/guide/calls-e2ee#calls). Offered only with `[calls] enabled = true` |
 | `ferrix.chat/e2ee` | vendor (experimental) | end-to-end encryption key directory via `KEYS` — [guide](/guide/calls-e2ee#end-to-end-encryption-key-directory). Offered only with `[e2ee] enabled = true` |
@@ -65,6 +68,7 @@ rather than `CAP`, so clients never `REQ` them:
 | --- | --- | --- |
 | File uploads | `ISUPPORT soju.im/FILEHOST=<url>` | the HTTPS upload endpoint when `[filehost]` is enabled — [guide](/guide/uploads) |
 | Encrypted uploads | `ISUPPORT ferrix.chat/FILEHOST-E2EE=required\|optional` | whether uploads must be end-to-end encrypted client-side (`application/vnd.ferrix.encrypted`) — [guide](/guide/uploads#end-to-end-encryption) |
+| Web Push key | `ISUPPORT VAPID=<base64url>` | the server's VAPID public key (P-256), for `PushManager.subscribe`; present while Web Push is offered — [guide](/guide/web-push) |
 | Bot mode | `ISUPPORT BOT=B`, umode `+B` | a user sets `MODE <nick> +B` to declare itself a bot; shown in `WHOIS` (`RPL_WHOISBOT`, 335), the `WHO` flags, and a bare `@bot` message tag on its messages (for `message-tags` clients). Synced across S2S links |
 | UTF8ONLY | `ISUPPORT UTF8ONLY` | the wire protocol is UTF-8-validated at parse time, so non-UTF-8 content is never relayed |
 | Network icon | `ISUPPORT draft/ICON=<url>` | set via `[server].icon`; a URL (ideally HTTPS, square) to the network's icon, with an optional `{size}` template |

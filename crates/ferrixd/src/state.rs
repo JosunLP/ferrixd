@@ -661,6 +661,8 @@ pub struct Server {
     pub calls: crate::calls::Calls,
     /// The E2EE key directory (`[e2ee]`).
     pub keys: crate::e2ee::KeyDirectory,
+    /// Web Push subscriptions and the VAPID key (`[webpush]`).
+    pub webpush: crate::webpush::WebPush,
     /// The passkey relying party (`[passkeys]`).
     pub passkeys: crate::passkey::Passkeys,
     /// Bearer tokens for the web upload endpoint (`ACCOUNT TOKEN`).
@@ -839,6 +841,7 @@ impl Server {
             multiclient: RwLock::new(crate::config::MulticlientConfig::default()),
             calls: crate::calls::Calls::default(),
             keys: crate::e2ee::KeyDirectory::default(),
+            webpush: crate::webpush::WebPush::default(),
             passkeys: crate::passkey::Passkeys::default(),
             web_tokens: crate::passkey::WebTokens::default(),
             filehost: std::sync::OnceLock::new(),
@@ -922,6 +925,7 @@ impl Server {
             crate::cap::Cap::Search => self.search.get().is_some(),
             crate::cap::Cap::Calls => self.calls.config().enabled,
             crate::cap::Cap::E2ee => self.keys.config().enabled,
+            crate::cap::Cap::WebPush => self.webpush.available(),
             _ => true,
         }
     }
@@ -1259,6 +1263,145 @@ impl Server {
                 record: json.unwrap_or_else(|| "*".to_owned()),
             };
             self.propagate_to_links(&msg.to_line());
+        }
+    }
+
+    /// Load or create the VAPID key once Web Push is enabled (saved with
+    /// persistence, so subscriptions stay valid across restarts).
+    pub fn ensure_vapid(&self) {
+        if !self.webpush.config().enabled || self.webpush.vapid().is_some() {
+            return;
+        }
+        let stored = self.chanreg.get().and_then(ChanRegStore::load_vapid);
+        match crate::webpush::Vapid::load_or_generate(stored.as_deref()) {
+            Ok((vapid, generated)) => {
+                if let Some(pkcs8) = generated {
+                    match self.chanreg.get() {
+                        Some(store) => store.save_vapid(&pkcs8),
+                        None => tracing::warn!(
+                            "webpush: no persistence; the VAPID key and subscriptions last until restart"
+                        ),
+                    }
+                }
+                self.webpush.set_vapid(vapid);
+            }
+            Err(err) => tracing::error!(%err, "webpush: no VAPID key, Web Push stays off"),
+        }
+    }
+
+    /// Persist a registered push subscription.
+    pub fn save_push(&self, account: &str, sub: &crate::webpush::Subscription) {
+        if let Some(store) = self.chanreg.get() {
+            store.save_push(account, sub);
+        }
+    }
+
+    /// Forget a push subscription (unregistered, gone or expired).
+    pub fn drop_push(&self, account: &str, endpoint: &str) {
+        self.webpush.unregister(account, endpoint);
+        if let Some(store) = self.chanreg.get() {
+            store.delete_push(account, Some(endpoint));
+        }
+    }
+
+    /// Push `event` to the subscriptions of `dest`'s account (Web Push):
+    /// a direct message, or a channel message that mentions it. Nothing
+    /// for a user without an account, or for the account's own messages.
+    pub fn push_to(
+        &self,
+        dest: &ClientEntry,
+        event: &crate::deliver::Event,
+        sender_account: Option<&str>,
+    ) {
+        if !self.webpush.available() {
+            return;
+        }
+        let Some(account) = dest.data.lock().account.clone() else {
+            return;
+        };
+        let folded = self.fold(&account);
+        if sender_account.is_some_and(|s| self.fold(s) == folded) || !self.webpush.has(&folded) {
+            return;
+        }
+        let (targets, expired) = self.webpush.take_targets(&folded, now_millis());
+        for endpoint in expired {
+            self.drop_push(&folded, &endpoint);
+        }
+        let (Some(vapid), false) = (self.webpush.vapid(), targets.is_empty()) else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let Some(server) = self.self_ref.upgrade() else {
+            return;
+        };
+        let rendered = event.render_for(dest.caps());
+        let payload = crate::webpush::fit_payload(&String::from_utf8_lossy(&rendered));
+        let subject = self
+            .webpush
+            .config()
+            .subject
+            .unwrap_or_else(|| format!("https://{}", self.info.name));
+        let permits = self.webpush.inflight();
+        for sub in targets {
+            let (server, vapid, subject, payload, permits, folded) = (
+                server.clone(),
+                vapid.clone(),
+                subject.clone(),
+                payload.clone(),
+                permits.clone(),
+                folded.clone(),
+            );
+            runtime.spawn(async move {
+                // Bounded concurrency; a push that cannot get a slot within
+                // the timeout of the ones ahead of it waits its turn.
+                let Ok(_permit) = permits.acquire_owned().await else {
+                    return;
+                };
+                let outcome = crate::webpush::deliver(&vapid, &subject, &sub, &payload).await;
+                if outcome == crate::webpush::Outcome::Gone {
+                    tracing::info!(event = "webpush.gone", account = %folded, "push subscription expired at the push service");
+                    server.drop_push(&folded, &sub.endpoint);
+                }
+                server.metrics.labelled.incr(
+                    "webpush_total",
+                    "Web Push deliveries by outcome",
+                    "outcome",
+                    match outcome {
+                        crate::webpush::Outcome::Delivered => "delivered",
+                        crate::webpush::Outcome::Gone => "gone",
+                        crate::webpush::Outcome::Failed => "failed",
+                    },
+                );
+            });
+        }
+    }
+
+    /// Push a channel message to the local members it mentions (except the
+    /// sender `except`). Cheap when nobody has a push subscription.
+    pub fn push_mentions(
+        &self,
+        channel: &ChannelEntry,
+        event: &crate::deliver::Event,
+        text: &str,
+        except: Option<u64>,
+        sender_account: Option<&str>,
+    ) {
+        if !self.webpush.available() || !self.webpush.any() {
+            return;
+        }
+        let members: Vec<u64> = channel.data.lock().members.keys().copied().collect();
+        for id in members {
+            if Some(id) == except {
+                continue;
+            }
+            let Some(member) = self.client_by_id(id) else {
+                continue;
+            };
+            if crate::webpush::mentions(text, &member.nick()) {
+                self.push_to(&member, event, sender_account);
+            }
         }
     }
 
@@ -3566,6 +3709,7 @@ impl Server {
         let source_nick = source.split('!').next().unwrap_or(source);
         if let Some(client) = self.find_client(&folded_target) {
             let (account, bot) = self.remote_source_meta(source_nick);
+            let push_account = account.clone();
             // Keep the origin's msgid/time when the wire carried them, so the
             // message is identical on every server (cross-server msgid refs).
             let msgid = msgid.unwrap_or_else(|| self.history.next_msgid());
@@ -3602,6 +3746,9 @@ impl Server {
                 return;
             }
             crate::deliver::to_client(&client, &event);
+            if !notice && crate::webpush::pushable(text) {
+                self.push_to(&client, &event, push_account.as_deref());
+            }
         } else if let Some(remote) = self.find_remote_user(&folded_target) {
             // Multi-hop: pass the message on towards the target's server,
             // keeping the origin msgid/time/tags intact.
@@ -3954,6 +4101,12 @@ impl Server {
         *self.multiclient.write() = config.multiclient.clone();
         self.calls.set_config(config.calls.clone());
         self.keys.set_config(config.e2ee.clone());
+        self.webpush.set_config(config.webpush.clone());
+        // With persistence, the key is loaded (or created and saved) once
+        // the store is attached; without, it is created here.
+        if config.persistence.is_none() || self.chanreg.get().is_some() {
+            self.ensure_vapid();
+        }
         self.passkeys.set(config.relying_party().ok().flatten());
         if let Some(host) = self.filehost.get() {
             host.set_config(config.filehost.clone());
@@ -4087,6 +4240,11 @@ impl Server {
             tokio::spawn(async move {
                 host.purge_account(&account).await;
             });
+        }
+        if !self.webpush.forget_account(&folded).is_empty()
+            && let Some(store) = self.chanreg.get()
+        {
+            store.delete_push(&folded, None);
         }
         for (device, clock) in self.keys.forget_account(&folded) {
             if let Some(store) = self.chanreg.get() {
@@ -4788,6 +4946,9 @@ impl Server {
         for (account, channels) in store.load_account_channels() {
             self.account_channels.insert(account, channels);
         }
+        for (account, sub) in store.load_pushes() {
+            self.webpush.restore(&account, sub);
+        }
         for (account, device, json, updated_ms) in store.load_devices() {
             if json == "*" {
                 self.keys.apply(&account, &device, None, updated_ms);
@@ -4800,6 +4961,7 @@ impl Server {
                 .insert(record.folded.clone(), record);
         }
         let _ = self.chanreg.set(store);
+        self.ensure_vapid();
     }
 
     /// Every registered channel's (display name, founder).
@@ -6033,6 +6195,7 @@ impl Server {
         let text = plugin_replacement.as_deref().unwrap_or(text);
         let display = channel.data.lock().name.clone();
         let (account, bot) = self.remote_source_meta(source_nick);
+        let push_account = account.clone();
         // Keep the origin's msgid/time when the wire carried them, so the
         // message is identical on every server (cross-server msgid refs).
         let msgid = msgid.unwrap_or_else(|| self.history.next_msgid());
@@ -6077,6 +6240,9 @@ impl Server {
         match status {
             Some(op_only) => crate::deliver::to_channel_status(&channel, &event, op_only, None),
             None => crate::deliver::to_channel(&channel, &event, None),
+        }
+        if status.is_none() && !notice && crate::webpush::pushable(text) {
+            self.push_mentions(&channel, &event, text, None, push_account.as_deref());
         }
         self.relay_channel_message(
             source,

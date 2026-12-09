@@ -57,6 +57,9 @@ pub enum Cap {
     Calls,
     /// `ferrix.chat/e2ee` — the E2EE key directory (`[e2ee] enabled`).
     E2ee,
+    /// `draft/webpush` (also offered as `soju.im/webpush`) — Web Push
+    /// notifications (`[webpush] enabled`).
+    WebPush,
 }
 
 impl Cap {
@@ -94,6 +97,7 @@ impl Cap {
         Cap::Search,
         Cap::Calls,
         Cap::E2ee,
+        Cap::WebPush,
     ];
 
     /// This capability's bit in a [`CapSet`].
@@ -138,6 +142,7 @@ impl Cap {
             Cap::Search => "soju.im/search",
             Cap::Calls => "ferrix.chat/calls",
             Cap::E2ee => "ferrix.chat/e2ee",
+            Cap::WebPush => "draft/webpush",
         }
     }
 
@@ -233,16 +238,33 @@ impl CapSet {
 /// release, announced in the changelog. Tracked by `ci/ircv3-drafts.toml`.
 pub const RATIFIED: &[(Cap, &str)] = &[];
 
+/// Vendor names of capabilities that implement the same specification and
+/// are offered alongside it, so clients written against either name work:
+/// `soju.im/webpush` is the name soju, gamja and Goguma use for what the
+/// IRCv3 draft calls `draft/webpush`. Listed, requested and dropped
+/// exactly like a ratified alias.
+pub const VENDOR_ALIASES: &[(Cap, &str)] = &[(Cap::WebPush, "soju.im/webpush")];
+
 fn resolve(name: &str, ratified: &[(Cap, &str)]) -> Option<Cap> {
     Cap::ALL
         .iter()
         .copied()
         .find(|c| c.name() == name)
         .or_else(|| ratified.iter().find(|(_, n)| *n == name).map(|(c, _)| *c))
+        .or_else(|| {
+            VENDOR_ALIASES
+                .iter()
+                .find(|(_, n)| *n == name)
+                .map(|(c, _)| *c)
+        })
 }
 
 fn alias_of(cap: Cap, ratified: &[(Cap, &'static str)]) -> Option<&'static str> {
-    ratified.iter().find(|(c, _)| *c == cap).map(|(_, n)| *n)
+    ratified
+        .iter()
+        .chain(VENDOR_ALIASES)
+        .find(|(c, _)| *c == cap)
+        .map(|(_, n)| *n)
 }
 
 /// The `CAP LS` tokens of `cap`: its own, plus its ratified alias (with the
@@ -430,6 +452,18 @@ mod tests {
             availability_change(&[Cap::Batch], &[Cap::Batch], false),
             (None, None)
         );
+    }
+
+    #[test]
+    fn webpush_is_offered_under_both_names() {
+        assert_eq!(Cap::from_name("draft/webpush"), Some(Cap::WebPush));
+        assert_eq!(Cap::from_name("soju.im/webpush"), Some(Cap::WebPush));
+        assert_eq!(Cap::WebPush.ratified_alias(), Some("soju.im/webpush"));
+        let (new, del) = availability_change(&[], &[Cap::WebPush], false);
+        assert_eq!(new.as_deref(), Some("draft/webpush soju.im/webpush"));
+        assert_eq!(del, None);
+        let (_, del) = availability_change(&[Cap::WebPush], &[], false);
+        assert_eq!(del.as_deref(), Some("draft/webpush soju.im/webpush"));
     }
 
     #[test]

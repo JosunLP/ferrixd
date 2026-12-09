@@ -9,7 +9,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [1.7.0] — 2026-12-09
 
 Zero-knowledge file uploads: everything the web client uploads is end-to-end
-encrypted in the browser, and the server stores only ciphertext.
+encrypted in the browser, and the server stores only ciphertext. Plus Web
+Push, so mentions and direct messages reach a closed tab.
 
 ### Upgrading from 1.6
 
@@ -30,8 +31,12 @@ encrypted in the browser, and the server stores only ciphertext.
 - Behind a caching reverse proxy, honour `Vary: Sec-Fetch-Dest` on
   `/files/` (or don't cache it): the same URL serves the viewer to a
   browser tab and the ciphertext to everything else.
+- Web Push is off until `[webpush] enabled = true`; it needs
+  `[multiclient] always_on` (or another connected device) to reach a closed
+  tab, `[persistence]` to keep subscriptions across restarts, and HTTPS
+  egress to the browsers' push services.
 - Configuration, CLI, S2S protocol and Plugin ABI stay compatible; the new
-  key is `REHASH`-reloadable.
+  keys are `REHASH`-reloadable.
 
 ### Added
 
@@ -54,6 +59,21 @@ encrypted in the browser, and the server stores only ciphertext.
   malicious encrypted file cannot run script in the server's origin.
 - The container format is documented for other client developers
   ([File Uploads → Implementing the format](https://josunlp.github.io/ferrixd/guide/uploads#encrypted-upload-format)).
+- **Web Push** (`[webpush]`): the `draft/webpush` capability (also
+  advertised as `soju.im/webpush`, so goguma and gamja work unchanged),
+  `ISUPPORT VAPID` and the `WEBPUSH REGISTER`/`UNREGISTER` command. Direct
+  messages and whole-word mentions are pushed to every registered browser
+  of the account (not notices, CTCP other than `ACTION`, or the account's
+  own messages), encrypted for the browser per RFC 8291 and signed with a
+  VAPID key (RFC 8292) the server generates and persists. Endpoints must be
+  `https://` and resolve to public addresses only (SSRF protection);
+  gone subscriptions are dropped, idle ones expire after 30 days; limits
+  `max_subscriptions` and `pushes_per_minute`; metric
+  `ferrixd_webpush_total{outcome}`
+  ([guide](https://josunlp.github.io/ferrixd/guide/web-push)).
+- The web client offers opt-in push notifications (Settings →
+  Notifications); its service worker shows them when no ferrix window is
+  focused and opens the conversation on click.
 
 ### Changed
 

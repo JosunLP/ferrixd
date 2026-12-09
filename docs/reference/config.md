@@ -340,6 +340,22 @@ The experimental end-to-end encryption key directory (`ferrix.chat/e2ee`).
 | `max_prekeys` | int | `100` | one-time prekeys per device |
 | `fetches_per_minute` | int | `30` | bundle fetches per user per minute |
 
+## `[webpush]` — optional {#webpush-optional}
+
+Web Push notifications for direct messages and mentions
+(`draft/webpush`, alias `soju.im/webpush`). `REHASH`-reloadable. See
+[Web Push](/guide/web-push).
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `enabled` | bool | `false` | offer the capability, `ISUPPORT VAPID` and the `WEBPUSH` command, and send pushes |
+| `subject` | string | `https://<server name>` | VAPID contact sent to push services: a `mailto:` or `https://` URL |
+| `max_subscriptions` | int | `10` | push subscriptions (browsers) per account |
+| `pushes_per_minute` | int | `30` | pushes per account per minute; further messages are not pushed |
+
+The VAPID key is generated on first use and stored with `[persistence]`
+(without it, key and subscriptions last until restart).
+
 ## `[passkeys]` — optional {#passkeys-optional}
 
 Passwordless login with passkeys (WebAuthn): enrolment with
@@ -469,7 +485,7 @@ S2S peer definitions. See [Federation](/guide/federation).
 
 | Reloadable at runtime | Restart required |
 | --- | --- |
-| `[[accounts]]`, `[[operators]]`, `[[bans]]`, `[[webirc]]`, `[[services]]`, `[nicks]`, `[dnsbl]`, `[account_registration]`, `[multiclient]`, `[calls]`, `[e2ee]`, `[passkeys]`, `[filehost]` limits and `encryption`, `[plugins.grants]`, `server.motd`, `server.password`, `[tls]` certificate/key and `post_quantum`, `[[links]]` definitions | listener bind addresses, `[limits]`, `[persistence]`, `[metrics]`, `[web]`, `[admin]`, `[control]`, `[filehost.storage]`, the rest of `[plugins]` (plugins are loaded at startup), `sid`, `cloak_key`, `casemapping` |
+| `[[accounts]]`, `[[operators]]`, `[[bans]]`, `[[webirc]]`, `[[services]]`, `[nicks]`, `[dnsbl]`, `[account_registration]`, `[multiclient]`, `[calls]`, `[e2ee]`, `[webpush]`, `[passkeys]`, `[filehost]` limits and `encryption`, `[plugins.grants]`, `server.motd`, `server.password`, `[tls]` certificate/key and `post_quantum`, `[[links]]` definitions | listener bind addresses, `[limits]`, `[persistence]`, `[metrics]`, `[web]`, `[admin]`, `[control]`, `[filehost.storage]`, the rest of `[plugins]` (plugins are loaded at startup), `sid`, `cloak_key`, `casemapping` |
 
 `[tls]` certificate/key reload is live for every TLS listener (no dropped
 connections; a bad PEM leaves the previous material armed). A changed

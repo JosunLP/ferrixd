@@ -783,6 +783,12 @@ impl Session {
                 host.config().encryption.as_str()
             ));
         }
+        // draft/webpush: the VAPID public key pushes are signed with.
+        if self.server.cap_available(Cap::WebPush)
+            && let Some(vapid) = self.server.webpush.vapid()
+        {
+            tokens.push(format!("VAPID={}", vapid.public_key()));
+        }
         for chunk in tokens.chunks(13) {
             let refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
             self.numeric(RPL_ISUPPORT, &refs, Some("are supported by this server"));

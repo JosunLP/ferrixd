@@ -14,7 +14,7 @@ TLS-first, federated over mutual TLS, and load-tested to
 [![CI](https://github.com/josunlp/ferrixd/actions/workflows/ci.yml/badge.svg)](https://github.com/josunlp/ferrixd/actions/workflows/ci.yml)
 ![Rust](https://img.shields.io/badge/rust-stable-d4581e?logo=rust&logoColor=white)
 ![unsafe_code](https://img.shields.io/badge/unsafe__code-forbid-1b1815)
-![IRCv3](https://img.shields.io/badge/IRCv3-32_capabilities-d4581e)
+![IRCv3](https://img.shields.io/badge/IRCv3-33_capabilities-d4581e)
 ![License](https://img.shields.io/badge/license-MIT_%2F_Apache--2.0-1b1815)
 
 **[📖 Documentation](https://josunlp.github.io/ferrixd/)** ·
@@ -80,9 +80,10 @@ constant time.
 </td>
 <td width="33%" valign="top">
 <b>📡 IRCv3-complete</b><br>
-32 negotiable capabilities, from <code>server-time</code> and
+33 negotiable capabilities, from <code>server-time</code> and
 <code>message-tags</code> to <code>draft/chathistory</code>,
-<code>soju.im/search</code> and live <code>CAP NEW/DEL</code>.
+<code>soju.im/search</code>, encrypted Web Push and live
+<code>CAP NEW/DEL</code>.
 </td>
 </tr>
 <tr>
@@ -298,11 +299,12 @@ reload when they change, or come from the built-in **ACME** client.
 `draft/multiline` · `draft/account-registration` · `draft/read-marker` ·
 `draft/event-playback` · `draft/message-redaction` ·
 `draft/channel-rename` · `draft/pre-away` · `draft/extended-isupport` ·
-`soju.im/search` · `ferrix.chat/calls` · `ferrix.chat/e2ee`
+`soju.im/search` · `draft/webpush` (also as `soju.im/webpush`) ·
+`ferrix.chat/calls` · `ferrix.chat/e2ee`
 
 Plus `sts` (strict transport security): advertised per connection when a policy
-is configured, but never `REQ`able — so it is not counted among the 32. The
-last three are offered only when their feature is enabled.
+is configured, but never `REQ`able — so it is not counted among the 33. The
+last four are offered only when their feature is enabled.
 
 Beyond the negotiable set, ferrixd also implements the IRCv3 server features that
 are **not** capabilities: **bot-mode** (`ISUPPORT BOT=B`, umode `+B`, `RPL_WHOISBOT`,

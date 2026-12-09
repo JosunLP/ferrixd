@@ -159,7 +159,7 @@ holding the 1.x stability promise:
   - in the web client: passkey login and management, profiles with
     avatars, **voice messages** with a waveform player, **screen sharing
     with sound**, and a redesigned interface.
-- **1.7 — zero-knowledge uploads.**
+- **1.7 — zero-knowledge uploads and Web Push.**
   - **end-to-end encrypted uploads** by default: the web client encrypts
     files, voice messages and avatars (AES-256-GCM, a fresh key per file,
     name and type inside the ciphertext, Padmé padding) and puts the key
@@ -168,13 +168,15 @@ holding the 1.x stability promise:
     `ISUPPORT ferrix.chat/FILEHOST-E2EE`; the server discards client file
     names and serves ciphertext as an opaque attachment;
   - a decrypting **viewer page** for encrypted links opened in any
-    browser, so people on other IRC clients can open them too.
+    browser, so people on other IRC clients can open them too;
+  - **Web Push** (`draft/webpush`, alias `soju.im/webpush`): mentions and
+    direct messages reach a closed tab, encrypted for the browser
+    (RFC 8291, VAPID per RFC 8292); opt-in in the web client.
 
 ## Horizon
 
 Direction, not commitment:
 
-- **Web Push** for the web client, so mentions reach a closed tab.
 - **E2EE for messages**: calls can already encrypt their media end to end
   (where enabled — see [Calls & E2EE](/guide/calls-e2ee#end-to-end-encrypted-media));
   for text, ferrixd follows the IRCv3 end-to-end encryption work as it

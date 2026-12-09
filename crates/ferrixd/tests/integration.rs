@@ -6785,3 +6785,119 @@ async fn account_token_needs_a_login_and_names_the_account() {
         "{note}"
     );
 }
+
+#[tokio::test]
+async fn webpush_registers_and_pushes_dms_and_mentions_only() {
+    use base64::Engine as _;
+    let ctx = multiclient_context(true, false);
+    ctx.server
+        .webpush
+        .set_config(ferrixd::config::WebPushConfig {
+            enabled: true,
+            ..Default::default()
+        });
+    ctx.server.ensure_vapid();
+    let vapid = ctx.server.webpush.vapid().unwrap().public_key().to_owned();
+    let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+    // A real P-256 point, so encryption gets as far as the network.
+    let rng = ring::rand::SystemRandom::new();
+    let ua = ring::agreement::EphemeralPrivateKey::generate(&ring::agreement::ECDH_P256, &rng)
+        .unwrap()
+        .compute_public_key()
+        .unwrap();
+    let keys = format!("p256dh={};auth={}", b64(ua.as_ref()), b64(&[5; 16]));
+
+    let mut a = Conn::spawn(ctx.clone(), 9930);
+    a.send("CAP LS 302").await;
+    let ls = a.expect("CAP * LS").await;
+    assert!(
+        ls.contains("draft/webpush") && ls.contains("soju.im/webpush"),
+        "{ls}"
+    );
+    a.send("CAP REQ :sasl standard-replies soju.im/webpush")
+        .await;
+    a.expect("ACK").await;
+    a.send("AUTHENTICATE PLAIN").await;
+    a.expect("AUTHENTICATE +").await;
+    a.send(&format!("AUTHENTICATE {}", plain_payload("alice", "pw")))
+        .await;
+    a.expect("903").await;
+    a.send("NICK alice").await;
+    a.send("USER alice 0 * :alice").await;
+    a.send("CAP END").await;
+    let isupport = a.expect(" 422 ").await;
+    assert!(isupport.contains(&format!("VAPID={vapid}")), "{isupport}");
+    a.send("JOIN #room").await;
+    a.expect("366").await;
+
+    // Only https endpoints, only well-formed keys.
+    a.send(&format!("WEBPUSH REGISTER http://push.example/x {keys}"))
+        .await;
+    a.expect("FAIL WEBPUSH INVALID_PARAMS REGISTER http://push.example/x")
+        .await;
+    a.send("WEBPUSH REGISTER https://push.example/x p256dh=AAAA;auth=BBBB")
+        .await;
+    a.expect("FAIL WEBPUSH INVALID_PARAMS REGISTER").await;
+    // A loopback endpoint registers (the address is checked when pushing).
+    let endpoint = "https://127.0.0.1:9/push/alice";
+    a.send(&format!("WEBPUSH REGISTER {endpoint} {keys}")).await;
+    let ok = a.expect("WEBPUSH REGISTER").await;
+    assert!(ok.contains(&format!("WEBPUSH REGISTER {endpoint}")), "{ok}");
+    assert_eq!(ctx.server.webpush.subscriptions("alice").len(), 1);
+
+    let mut bob = Conn::spawn(ctx.clone(), 9931);
+    bob.register_caps("bob", "standard-replies").await;
+    bob.send("WEBPUSH REGISTER https://push.example/b").await;
+    bob.expect("FAIL WEBPUSH INVALID_PARAMS REGISTER").await;
+    bob.send(&format!("WEBPUSH REGISTER https://push.example/b {keys}"))
+        .await;
+    bob.expect("FAIL WEBPUSH ACCOUNT_REQUIRED").await;
+    bob.send("JOIN #room").await;
+    bob.expect("366").await;
+
+    // alice closes her tab; her always-on user stays.
+    a.send("QUIT :closed").await;
+    a.expect("ERROR").await;
+
+    let pushes = |ctx: &ConnContext| {
+        ["delivered", "gone", "failed"]
+            .iter()
+            .map(|o| ctx.server.metrics.labelled.get("webpush_total", o))
+            .sum::<u64>()
+    };
+    let settle = || tokio::time::sleep(Duration::from_millis(300));
+
+    // Channel chatter without her nick: no push.
+    bob.send("PRIVMSG #room :just talking").await;
+    bob.send("PRIVMSG #room :\u{1}PING 1\u{1}").await;
+    bob.send("NOTICE alice :a notice").await;
+    settle().await;
+    assert_eq!(pushes(&ctx), 0);
+
+    // A mention and a direct message each push; the loopback endpoint is
+    // refused at connect time (no SSRF), which counts as a failed push.
+    bob.send("PRIVMSG #room :alice: are you there?").await;
+    settle().await;
+    assert_eq!(pushes(&ctx), 1);
+    bob.send("PRIVMSG alice :ping").await;
+    settle().await;
+    assert_eq!(pushes(&ctx), 2);
+    assert_eq!(
+        ctx.server.metrics.labelled.get("webpush_total", "failed"),
+        2
+    );
+
+    // UNREGISTER removes it (and is silent for unknown endpoints).
+    let mut a2 = Conn::spawn(ctx.clone(), 9932);
+    sasl_register_caps(&mut a2, "alice", "pw", "standard-replies").await;
+    a2.send(&format!("WEBPUSH UNREGISTER {endpoint}")).await;
+    a2.expect(&format!("WEBPUSH UNREGISTER {endpoint}")).await;
+    a2.send("WEBPUSH UNREGISTER https://push.example/unknown")
+        .await;
+    a2.expect("WEBPUSH UNREGISTER https://push.example/unknown")
+        .await;
+    assert!(ctx.server.webpush.subscriptions("alice").is_empty());
+    bob.send("PRIVMSG alice :again").await;
+    settle().await;
+    assert_eq!(pushes(&ctx), 2);
+}

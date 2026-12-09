@@ -74,6 +74,9 @@ pub struct Config {
     /// End-to-end encryption key directory (`ferrix.chat/e2ee`).
     #[serde(default)]
     pub e2ee: E2eeConfig,
+    /// Web Push notifications (`draft/webpush`, `soju.im/webpush`).
+    #[serde(default)]
+    pub webpush: WebPushConfig,
     /// Passkey (WebAuthn) registration and the `WEBAUTHN` SASL mechanism.
     #[serde(default)]
     pub passkeys: crate::passkey::PasskeyConfig,
@@ -874,6 +877,45 @@ fn default_moderate_level() -> ChannelLevel {
 }
 fn default_sfu_token_ttl() -> u64 {
     600
+}
+
+/// Web Push notifications (`[webpush]`), see [`crate::webpush`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebPushConfig {
+    /// Offer `draft/webpush` / `soju.im/webpush` and send pushes.
+    #[serde(default)]
+    pub enabled: bool,
+    /// The VAPID contact (`sub` claim, RFC 8292): a `mailto:` or `https:`
+    /// URL push services may use to reach the operator. Defaults to
+    /// `https://<server name>`.
+    #[serde(default)]
+    pub subject: Option<String>,
+    /// Push subscriptions one account may register (one per browser).
+    #[serde(default = "default_push_subscriptions")]
+    pub max_subscriptions: usize,
+    /// Pushes one account may receive per minute (further messages in the
+    /// minute are not pushed; they are still in the history).
+    #[serde(default = "default_pushes_per_minute")]
+    pub pushes_per_minute: u32,
+}
+
+impl Default for WebPushConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            subject: None,
+            max_subscriptions: default_push_subscriptions(),
+            pushes_per_minute: default_pushes_per_minute(),
+        }
+    }
+}
+
+fn default_push_subscriptions() -> usize {
+    10
+}
+fn default_pushes_per_minute() -> u32 {
+    30
 }
 
 /// End-to-end encryption key directory (`[e2ee]`), see [`crate::e2ee`].
@@ -1868,6 +1910,13 @@ impl Config {
         }
         self.calls.validate()?;
         self.relying_party()?;
+        if let Some(subject) = &self.webpush.subject
+            && !(subject.starts_with("mailto:") || subject.starts_with("https://"))
+        {
+            return Err(ConfigError::Invalid(
+                "[webpush] subject must be a mailto: or https:// URL".to_owned(),
+            ));
+        }
         if self.filehost.enabled {
             if self.web.is_none() {
                 return Err(ConfigError::Invalid(

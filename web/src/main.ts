@@ -12,6 +12,7 @@ import { i18n, t } from './i18n';
 import { CallManager } from './calls/manager';
 import { IrcClient } from './irc/client';
 import { assertPasskey } from './passkey';
+import { syncPush } from './webpush';
 import { Chat } from './state';
 import { appView, applyTheme, theme } from './ui/app';
 import { Scope, h } from './ui/dom';
@@ -52,6 +53,9 @@ function trackViewport(): void {
   window.addEventListener('resize', update);
   update();
 }
+
+/** Opens a buffer for a clicked push notification, once the app runs. */
+let openFromPush: ((target: string) => void) | null = null;
 
 async function main(): Promise<void> {
   applyTheme(theme.peek());
@@ -104,7 +108,15 @@ async function main(): Promise<void> {
         }),
       );
 
+    // A notification from the service worker was clicked: show its buffer.
+    openFromPush = (target) => {
+      if (client.isChannel(target)) chat.select(chat.key(target));
+      else chat.openQuery(target);
+    };
+
     client.onMessage((msg) => {
+      // The burst (ISUPPORT, account) is complete: renew the push subscription.
+      if (msg.command === '376' || msg.command === '422') void syncPush(client);
       if (msg.command === '001') {
         welcomed = true;
         if (pendingRegister && login.account && login.password) {
@@ -187,6 +199,10 @@ async function main(): Promise<void> {
 if ('serviceWorker' in navigator && import.meta.env.PROD) {
   window.addEventListener('load', () => {
     void navigator.serviceWorker.register('/sw.js').catch(() => undefined);
+  });
+  navigator.serviceWorker.addEventListener('message', (event: MessageEvent<unknown>) => {
+    const data = event.data as { type?: unknown; target?: unknown } | null;
+    if (data?.type === 'ferrix-open' && typeof data.target === 'string' && data.target) openFromPush?.(data.target);
   });
 }
 

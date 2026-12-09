@@ -64,6 +64,19 @@ plaintext never needs to touch a production config.
 - The link (with its key) is part of a chat message: message
   confidentiality against the server needs end-to-end encrypted messages.
 
+## Web Push
+
+- Push payloads are encrypted for the subscribing browser (RFC 8291,
+  `aes128gcm`, fresh ephemeral key and salt per push); push services only
+  relay ciphertext. Requests are signed with the server's VAPID key
+  (RFC 8292), which never leaves the server.
+- Registered endpoints are untrusted URLs: only `https://`, at most 1024
+  bytes, and at push time every resolved address must be public; the
+  connection goes to the checked address, so endpoints cannot be used to
+  reach loopback, private or link-local services (SSRF). Concurrency (32)
+  and a per-account rate bound the outbound traffic.
+- Web Push is opt-in in the web client, per browser.
+
 ## Passkeys
 
 - Passkey logins (SASL `WEBAUTHN`) verify an ES256/ES384/EdDSA/RS256

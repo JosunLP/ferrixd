@@ -120,6 +120,12 @@ All of these are off by default; values are the defaults when enabled.
 | E2EE devices | 10 per account | `[e2ee] max_devices` | `FAIL KEYS TOO_MANY_DEVICES` |
 | One-time prekeys | 100 per device | `[e2ee] max_prekeys` | `FAIL KEYS TOO_MANY_PREKEYS` |
 | Key-bundle fetches | 30 per user per minute | `[e2ee] fetches_per_minute` | `FAIL KEYS RATE_LIMITED` |
+| Push subscriptions | 10 per account | `[webpush] max_subscriptions` | `FAIL WEBPUSH MAX_REGISTRATIONS` |
+| Pushes | 30 per account per minute | `[webpush] pushes_per_minute` | further messages are not pushed |
+| Push endpoint | 1024 bytes, `https://`, public addresses only | fixed | `FAIL WEBPUSH INVALID_PARAMS`; a non-public address is refused when pushing |
+| Push payload | one 4096-byte record | fixed | tags other than `msgid`, then the text's tail, are dropped |
+| Idle push subscription | 30 days | fixed | expires unless the client renews it |
+| Concurrent push requests | 32 | fixed | further pushes wait |
 | Devices per account | 4 | `[multiclient] max_connections` | multiclient only |
 | Self-registrations | 5 per IP per hour | `[account_registration] max_per_ip_per_hour` | `0` = unlimited |
 | Admin login failures | 5 per IP per 15 min | fixed | the IP is locked out for the rest of the window |

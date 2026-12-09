@@ -295,6 +295,15 @@ recv_rate = 10
 # max_prekeys = 100
 # fetches_per_minute = 30
 
+# --- Web Push for direct messages and mentions, draft/webpush (optional) ---
+# Pushes reach a closed tab while the account stays on the server
+# ([multiclient] always_on). Payloads are encrypted for the browser.
+# [webpush]
+# enabled = true
+# subject = "mailto:ops@example.org"   # VAPID contact; default https://<server name>
+# max_subscriptions = 10               # browsers per account
+# pushes_per_minute = 30
+
 # --- Local control endpoint for `ferrixd ctl` (optional) ---
 # [control]
 # socket = "/run/ferrixd/ctl.sock"   # mode 0600; Unix only

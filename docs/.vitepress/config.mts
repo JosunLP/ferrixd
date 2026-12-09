@@ -74,6 +74,7 @@ export default defineConfig({
             { text: 'Message History', link: '/guide/history' },
             { text: 'Web Client & Admin', link: '/guide/web-client' },
             { text: 'File Uploads', link: '/guide/uploads' },
+            { text: 'Web Push', link: '/guide/web-push' },
             { text: 'Calls & E2EE', link: '/guide/calls-e2ee' },
           ],
         },

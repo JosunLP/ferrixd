@@ -37,6 +37,7 @@ mod accounts;
 mod calls;
 mod rfc2812;
 mod search;
+mod webpush;
 
 /// Uppercase a short ASCII command verb into a stack buffer, avoiding a heap
 /// allocation on every inbound message. A verb longer than the buffer is never
@@ -83,6 +84,7 @@ pub fn metric_label(msg: &Message<'_>) -> &'static str {
         "SEARCH" => "SEARCH",
         "CALL" => "CALL",
         "KEYS" => "KEYS",
+        "WEBPUSH" => "WEBPUSH",
         "ACCOUNT" => "ACCOUNT",
         "JOIN" => "JOIN",
         "PART" => "PART",
@@ -220,6 +222,7 @@ pub fn dispatch(session: &mut Session, msg: &Message<'_>) {
         Some("SEARCH") => session.cmd_search(params),
         Some("CALL") => session.cmd_call(params),
         Some("KEYS") => session.cmd_keys(params),
+        Some("WEBPUSH") => session.cmd_webpush(params),
         Some("JOIN") => session.cmd_join(params),
         Some("PART") => session.cmd_part(params),
         // Client-only tags ride along with the message across servers, so they
@@ -531,6 +534,13 @@ static HELP_TOPICS: &[(&str, &[&str])] = &[
         &[
             "KEYS PUBLISH|PREKEYS|DEVICES|FETCH|REMOVE ...",
             "The end-to-end encryption key directory (ferrix.chat/e2ee).",
+        ],
+    ),
+    (
+        "WEBPUSH",
+        &[
+            "WEBPUSH REGISTER <endpoint> <keys> | UNREGISTER <endpoint>",
+            "Web Push notifications for direct messages and mentions (draft/webpush).",
         ],
     ),
     (
@@ -2658,6 +2668,8 @@ impl Session {
             // RFC 2811 `+a`: everyone — the sender's own echo and the history
             // included — sees the message as from the anonymous identity, with
             // no account or bot tag that would unmask the author.
+            // An anonymous message has no account to compare with.
+            let push_account = if anonymous { None } else { account.clone() };
             let (nick, user, host, source_mask, account, is_bot) = if anonymous {
                 let (n, u, h) = state::ANONYMOUS;
                 (
@@ -2727,6 +2739,17 @@ impl Session {
                     deliver::to_channel_status(&channel, &event, op_only, Some(self.entry.id));
                 }
                 None => deliver::to_channel(&channel, &event, Some(self.entry.id)),
+            }
+            // Web Push: members this message mentions (never STATUSMSG).
+            if status.is_none() && !is_notice && !blank_batch_line && crate::webpush::pushable(text)
+            {
+                self.server.push_mentions(
+                    &channel,
+                    &event,
+                    text,
+                    Some(self.entry.id),
+                    push_account.as_deref(),
+                );
             }
             // The sender's own copy goes through the session, so a labeled
             // PRIVMSG gets a labeled echo instead of a bare ACK. A multiclient
@@ -2867,6 +2890,14 @@ impl Session {
                 && !(blank_batch_line && !dest.caps().has(Cap::Multiline))
             {
                 deliver::to_client(&dest, &event);
+                if !is_notice
+                    && !blank_batch_line
+                    && dest.id != self.entry.id
+                    && crate::webpush::pushable(text)
+                {
+                    self.server
+                        .push_to(&dest, &event, self.account().as_deref());
+                }
             }
             if blank_batch_line && !self.caps().has(Cap::Multiline) {
                 // A blank batch line does not exist outside the batch.
