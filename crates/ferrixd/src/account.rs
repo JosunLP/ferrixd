@@ -128,7 +128,7 @@ pub struct PendingVerification {
 
 /// The portable form of a self-managed account: what persistence stores and
 /// what the S2S account sync carries.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct AccountRecord {
     /// Display name.
     pub display: String,
@@ -156,6 +156,11 @@ pub struct AccountRecord {
     pub profile: BTreeMap<String, String>,
 }
 
+/// Room an account's profile can take in a `SACCT` line once JSON-encoded
+/// and tag-escaped, with every key at its limit and every character the
+/// costliest (4 bytes: a backslash, or a 4-byte UTF-8 character).
+const PROFILE_RESERVE: usize = 5120;
+
 /// Whether `record` still fits in one `SACCT` link line, so it can be
 /// synced: with room for the source prefix and the frame's other
 /// parameters, and for a profile filled to every limit (profile changes are
@@ -163,7 +168,6 @@ pub struct AccountRecord {
 #[must_use]
 pub fn fits_sync_line(record: &AccountRecord) -> bool {
     const FRAME_OVERHEAD: usize = 128;
-    const PROFILE_RESERVE: usize = 4096;
     let without_profile = AccountRecord {
         profile: BTreeMap::new(),
         ..record.clone()
@@ -562,7 +566,10 @@ impl AccountStore {
                 if !current.managed || current.updated_ms >= record.updated_ms {
                     return false;
                 }
-                if !extensions {
+                // A record from an older peer lacks the extension fields:
+                // keep ours, but only for the same account (not one that was
+                // dropped and registered again meanwhile).
+                if !extensions && current.created_ms == record.created_ms {
                     record.passkeys = current.passkeys.clone();
                     record.user_handle = current.user_handle.clone();
                     record.profile = current.profile.clone();
@@ -810,6 +817,37 @@ fn random_salt_bytes() -> Result<[u8; 16], String> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+
+    #[test]
+    fn the_profile_reserve_covers_the_costliest_profile() {
+        // The profile limits (`command::profile::validate`).
+        let limits = [
+            ("display-name", 64),
+            ("pronouns", 32),
+            ("status", 128),
+            ("bio", 300),
+            ("homepage", 256),
+            ("location", 64),
+            ("timezone", 64),
+            ("avatar", 256),
+            ("color", 7),
+        ];
+        let empty = AccountRecord {
+            display: "a".into(),
+            ..AccountRecord::default()
+        };
+        let base = empty.encode_fields().len();
+        for c in ['\\', '"', ';', ' ', '\u{1F600}', '\u{FFFF}'] {
+            let mut record = empty.clone();
+            for (key, max) in limits {
+                record
+                    .profile
+                    .insert(key.to_owned(), std::iter::repeat_n(c, max).collect());
+            }
+            let cost = record.encode_fields().len() - base;
+            assert!(cost <= super::PROFILE_RESERVE, "{c:?}: {cost}");
+        }
+    }
     use super::*;
 
     fn store() -> AccountStore {

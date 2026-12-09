@@ -3801,8 +3801,10 @@ impl Server {
             .lock()
             .clone()
             .ok_or_else(|| "no config path recorded".to_owned())?;
-        let config = Config::load(&path).map_err(|e| e.to_string())?;
+        // Held from reading the file on: two REHASHes (or a REHASH and a
+        // certificate reload) install in the order they read.
         let _tls_reload = self.tls_reload.lock();
+        let config = Config::load(&path).map_err(|e| e.to_string())?;
 
         // Stage every reloadable piece first — nothing is committed until all
         // of them validate, so a failed REHASH leaves the prior configuration
@@ -3995,9 +3997,11 @@ impl Server {
         let Some(store) = self.chanreg.get() else {
             return true;
         };
+        // A record that vanished meanwhile (a concurrent REHASH or drop)
+        // was not written: the caller must not report it as saved.
         match self.accounts.record(name) {
             Some(record) => store.upsert_account(&self.fold(name), &record),
-            None => true,
+            None => false,
         }
     }
 
@@ -8072,6 +8076,24 @@ mod tests {
         cleared.updated_ms = after.updated_ms + 10;
         assert!(server.apply_remote_account("Alice", cleared.updated_ms, &cleared.encode_fields()));
         assert!(server.accounts.profile("alice").is_empty());
+
+        // A legacy record of another account of the same name (dropped and
+        // registered again on the 1.5 side) does not inherit ours.
+        server.accounts.update_managed("alice", |r| {
+            r.profile = [("pronouns".to_owned(), "she/her".to_owned())].into();
+        });
+        let mut other = server.accounts.record("alice").expect("managed");
+        other.created_ms += 1;
+        other.updated_ms += 100;
+        let fields: String = other
+            .encode_fields()
+            .split(';')
+            .filter(|p| !["x=", "uh=", "pf=", "pk="].iter().any(|k| p.starts_with(k)))
+            .collect::<Vec<_>>()
+            .join(";");
+        assert!(server.apply_remote_account("Alice", other.updated_ms, &fields));
+        let after = server.accounts.record("alice").expect("managed");
+        assert!(after.profile.is_empty() && after.user_handle.is_none());
     }
 
     #[test]

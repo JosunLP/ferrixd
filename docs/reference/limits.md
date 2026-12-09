@@ -54,7 +54,7 @@ in `[limits]` (see the [configuration reference](/reference/config));
 
 | Limit | Value |
 | --- | --- |
-| Keys per target | 20 (`FAIL METADATA LIMIT_REACHED` beyond); a user's profile keys do not count |
+| Keys per target | 20 (`FAIL METADATA LIMIT_REACHED` beyond); a user's profile keys do not count (a channel's do) |
 | Key length | 32 |
 | Value length | 300 |
 

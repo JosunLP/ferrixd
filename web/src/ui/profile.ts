@@ -137,6 +137,7 @@ export function profileEditor(scope: Scope, chat: Chat, uploadTarget: () => Uplo
   // Avatar row: preview, upload, remove.
   const avatarInput = h('input', { id: id('avatar'), type: 'url', value: current.avatar ?? '', placeholder: 'https://…', maxlength: PROFILE_LIMITS.avatar });
   inputs.set('avatar', avatarInput);
+  avatarInput.addEventListener('input', () => (avatarInput.dataset.touched = 'yes'));
   const picker = h('input', { type: 'file', accept: 'image/png,image/jpeg,image/webp,image/gif,image/avif', hidden: true, tabindex: '-1', 'aria-label': t('profile.uploadAvatar') });
   const uploadButton = h('button', { type: 'button', onclick: () => picker.click() }, icon('upload'), t('profile.uploadAvatar'));
   uploadButton.hidden = !uploadTarget();

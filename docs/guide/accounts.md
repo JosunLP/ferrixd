@@ -328,7 +328,8 @@ a bearer token instead:
 The token is valid for 12 hours and is revoked with the account: it is
 accepted only while the account it was issued to exists and is verified, so
 a token of a dropped account never works for a later account of the same
-name. The web client renews it automatically.
+name. A client without `standard-replies` gets the token in the notice text
+instead. The web client renews it automatically.
 
 ## Profiles
 

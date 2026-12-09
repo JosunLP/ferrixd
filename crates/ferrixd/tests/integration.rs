@@ -6393,6 +6393,41 @@ async fn profile_keys_do_not_count_against_the_metadata_limit() {
 }
 
 #[tokio::test]
+async fn channel_metadata_counts_profile_keys_against_the_limit() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 9011);
+    a.register_caps("chanop", "draft/metadata-2 standard-replies")
+        .await;
+    a.send("JOIN #meta").await;
+    a.expect("366").await;
+    for i in 0..20 {
+        a.send(&format!("METADATA #meta SET k{i} v")).await;
+        a.expect("761").await;
+    }
+    a.send("METADATA #meta SET pronouns :x").await;
+    let got = a.expect("FAIL").await;
+    assert!(got.contains("LIMIT_REACHED"), "{got}");
+}
+
+#[tokio::test]
+async fn account_token_reaches_clients_without_standard_replies() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 9012);
+    a.register("plain").await;
+    a.send("REGISTER * * s3cret").await;
+    a.expect("REGISTER").await;
+    a.send("ACCOUNT TOKEN").await;
+    let notice = a.expect("Upload token for plain").await;
+    assert!(notice.contains("NOTICE"), "{notice}");
+    assert!(
+        notice.split(' ').any(|w| w.len() >= 32
+            && w.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')),
+        "no token in {notice}"
+    );
+}
+
+#[tokio::test]
 async fn account_token_needs_a_login_and_names_the_account() {
     let ctx = test_context();
     let mut a = Conn::spawn(ctx.clone(), 9741);
