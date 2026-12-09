@@ -130,7 +130,17 @@ exchange, which is preferred by default and falls back to classical ECDHE.
 - A certificate reload (file watch, ACME) running alongside `REHASH`, or two
   `REHASH`es, can no longer reinstall a TLS policy from an older read of the
   configuration.
-- Web client: an avatar URL typed into the profile editor is saved again.
+- Passkey removal and renaming are refused for a login to an earlier
+  account of the same name, and a failed save undoes only that change
+  (never a concurrent one).
+- A profile key that cannot be saved on the account fails with
+  `FAIL METADATA TEMPORARILY_UNAVAILABLE` and changes nothing, instead of
+  being acknowledged and lost at the next restart.
+- Profile values are limited in characters, as documented, not in bytes: a
+  bio of 300 emoji is accepted.
+- `[passkeys] origins` ports are compared by number (`:08443` is `:8443`).
+- Web client: an avatar URL typed into the profile editor is saved again,
+  and a refused one shows why.
 - Web client: passkey changes are reported done only when the server
   confirms them; the profile editor saves only the fields edited in it; a
   moderator's mute silences the participant's screen-share sound too;

@@ -183,12 +183,19 @@ fn origin_of(url: &str) -> String {
 fn canonical_origin(origin: &str) -> String {
     let lower = origin.to_ascii_lowercase();
     if let Some((stripped, port)) = lower.rsplit_once(':')
+        && !port.is_empty()
         && port.bytes().all(|b| b.is_ascii_digit())
         && let Ok(port) = port.parse::<u16>()
-        && ((port == 443 && stripped.starts_with("https://"))
-            || (port == 80 && stripped.starts_with("http://")))
     {
-        return stripped.to_owned();
+        let default = (port == 443 && stripped.starts_with("https://"))
+            || (port == 80 && stripped.starts_with("http://"));
+        // Ports compare by number, as browsers write them (`:08443` is
+        // `:8443`).
+        return if default {
+            stripped.to_owned()
+        } else {
+            format!("{stripped}:{port}")
+        };
     }
     lower
 }
@@ -1204,6 +1211,7 @@ mod tests {
                 "HTTPS://Example.org:443/".into(),
                 "https://a.example.org:8443".into(),
                 "https://b.example.org:0443".into(),
+                "https://c.example.org:08443".into(),
             ],
             ..PasskeyConfig::default()
         };
@@ -1215,7 +1223,8 @@ mod tests {
             [
                 "https://example.org",
                 "https://a.example.org:8443",
-                "https://b.example.org"
+                "https://b.example.org",
+                "https://c.example.org:8443"
             ]
         );
         let with_path = PasskeyConfig {

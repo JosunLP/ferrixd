@@ -5104,7 +5104,11 @@ impl Session {
                     return;
                 }
                 let value = params.get(3).copied().filter(|v| !v.is_empty());
-                if value.is_some_and(|v| v.len() > MAX_METADATA_VALUE_LEN) {
+                // Profile keys have their own limits, in characters
+                // (`profile::validate`); other keys a byte limit.
+                if !profile::is_profile_key(key)
+                    && value.is_some_and(|v| v.len() > MAX_METADATA_VALUE_LEN)
+                {
                     self.fail(
                         "METADATA",
                         "VALUE_INVALID",
@@ -5119,6 +5123,12 @@ impl Session {
                     self.fail("METADATA", "VALUE_INVALID", &[target, key], why);
                     return;
                 }
+                let profile_write = self.is_self_target(target) && profile::is_profile_key(key);
+                let before = if profile_write {
+                    self.entry.data.lock().metadata.get(key).cloned()
+                } else {
+                    None
+                };
                 match self.metadata_set(target, key, value) {
                     Some(true) => {}
                     Some(false) => {
@@ -5140,11 +5150,20 @@ impl Session {
                         return;
                     }
                 }
+                // A profile key is saved on the account first: if that
+                // fails, nothing changes and the client is told.
+                if profile_write && !self.store_profile_key(key, value) {
+                    apply_metadata(&mut self.entry.data.lock().metadata, key, before.as_deref());
+                    self.fail(
+                        "METADATA",
+                        "TEMPORARILY_UNAVAILABLE",
+                        &[target, key],
+                        "The profile could not be saved; try again later",
+                    );
+                    return;
+                }
                 self.numeric(RPL_KEYVALUE, &[target, key, "*"], value);
                 self.announce_metadata(target, key, value);
-                if self.is_self_target(target) && profile::is_profile_key(key) {
-                    self.store_profile_key(key, value);
-                }
             }
             "CLEAR" => {
                 let keys: Vec<String> = self
@@ -5319,8 +5338,8 @@ impl Session {
 
     /// Save a profile key on the logged-in account (persisted and synced to
     /// linked servers), and mirror it to the account's other local sessions.
-    fn store_profile_key(&self, key: &str, value: Option<&str>) {
-        self.store_profile_keys(&[(key, value)]);
+    fn store_profile_key(&self, key: &str, value: Option<&str>) -> bool {
+        self.store_profile_keys(&[(key, value)])
     }
 
     /// `METADATA * CLEAR` for a logged-in user: remove every profile key
@@ -5343,12 +5362,14 @@ impl Session {
 
     /// [`Self::store_profile_key`] for several keys, with one account
     /// update and one S2S sync.
-    fn store_profile_keys(&self, changes: &[(&str, Option<&str>)]) {
+    fn store_profile_keys(&self, changes: &[(&str, Option<&str>)]) -> bool {
         let Some(account) = self.account() else {
-            return;
+            return true;
         };
+        let mut previous: Vec<(String, Option<String>)> = Vec::new();
         let synced = self.server.accounts.update_profile(&account, |p| {
             for &(key, value) in changes {
+                previous.push((key.to_owned(), p.get(key).cloned()));
                 match value {
                     Some(v) => {
                         if p.len() < profile::KEYS.len() || p.contains_key(key) {
@@ -5362,7 +5383,20 @@ impl Session {
             }
         });
         if synced {
-            self.server.sync_account(&account);
+            // A change that could not be saved is undone (only these keys,
+            // so a concurrent change to others survives) and not mirrored.
+            if !self.server.persist_account(&account) {
+                self.server.accounts.update_profile(&account, |p| {
+                    for (key, old) in previous {
+                        match old {
+                            Some(v) => p.insert(key, v),
+                            None => p.remove(&key),
+                        };
+                    }
+                });
+                return false;
+            }
+            self.server.announce_account(&account);
         }
         let folded = self.server.fold(&account);
         for other in self.server.clients_snapshot() {
@@ -5383,6 +5417,7 @@ impl Session {
                 }
             }
         }
+        true
     }
 
     /// After a login: the account's profile becomes this connection's

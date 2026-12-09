@@ -6393,6 +6393,25 @@ async fn profile_keys_do_not_count_against_the_metadata_limit() {
 }
 
 #[tokio::test]
+async fn profile_limits_count_characters_not_bytes() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 9013);
+    a.register_caps("emoji", "draft/metadata-2 standard-replies")
+        .await;
+    // 101 four-byte characters: within the 300-character bio limit.
+    let bio = "\u{1F600}".repeat(101);
+    a.send(&format!("METADATA * SET bio :{bio}")).await;
+    assert!(a.expect("761").await.contains(&bio));
+    let long = "a".repeat(301);
+    a.send(&format!("METADATA * SET bio :{long}")).await;
+    assert!(a.expect("FAIL").await.contains("VALUE_INVALID"));
+    // Other keys keep their byte limit.
+    let wide = "\u{1F600}".repeat(80);
+    a.send(&format!("METADATA * SET note :{wide}")).await;
+    assert!(a.expect("FAIL").await.contains("VALUE_INVALID"));
+}
+
+#[tokio::test]
 async fn channel_metadata_counts_profile_keys_against_the_limit() {
     let ctx = test_context();
     let mut a = Conn::spawn(ctx.clone(), 9011);
