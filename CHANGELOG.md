@@ -141,10 +141,15 @@ exchange, which is preferred by default and falls back to classical ECDHE.
 - A passkey rename that would make the account record too large for one
   `SACCT` link line fails with `PASSKEY_TOO_LONG` and keeps the old name,
   instead of being saved but never reaching linked servers.
-- A profile save that fails only takes back its own value, never one a
-  concurrent save stored in the meantime.
-- The web client keeps a refused profile edit (and its old value) so Save
-  can retry it, and reports the failure instead of "Profile saved".
+- A profile save that fails only takes back its own write, never one a
+  concurrent save stored in the meantime (even of the same value).
+- Profile changes apply only to the account registration the connection
+  logged in to: after a linked server replaced the account with a new
+  registration of the same name, they fail instead of editing it.
+- The web client keeps a refused or unanswered profile edit (and puts a
+  refused one's old value back) so Save can retry it, and reports the
+  failure instead of "Profile saved"; an edit made while a save is pending
+  is not lost when that save is confirmed.
 - `[passkeys] origins` ports are compared by number (`:08443` is `:8443`).
 - Web client: an avatar URL typed into the profile editor is saved again,
   and a refused one shows why.

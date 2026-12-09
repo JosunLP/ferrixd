@@ -122,13 +122,26 @@ describe('profiles', () => {
   });
 
   it('sets and clears my keys', async () => {
-    const { chat, sent } = fakeChat();
-    expect(await chat.profiles.set('status', '  on a walk ')).toBe(true);
-    expect(sent.at(-1)?.trim()).toBe('METADATA * SET status :on a walk');
+    const { chat, feed, sent } = fakeChat();
+    (chat.client as unknown as { caps: Set<string> }).caps.add('labeled-response');
+    const label = () => /label=([^; ]+)/.exec(sent.at(-1) ?? '')?.[1];
+    const setting = chat.profiles.set('status', '  on a walk ');
+    expect(sent.at(-1)?.split(' ').slice(1).join(' ').trim()).toBe('METADATA * SET status :on a walk');
     expect(chat.profiles.peek('me').status).toBe('on a walk');
-    expect(await chat.profiles.set('status', '')).toBe(true);
-    expect(sent.at(-1)?.trim()).toBe('METADATA * SET status');
+    feed(`@label=${label()} :srv 761 me * status * :on a walk`);
+    expect(await setting).toBe(true);
+    const clearing = chat.profiles.set('status', '');
+    expect(sent.at(-1)?.split(' ').slice(1).join(' ').trim()).toBe('METADATA * SET status');
+    feed(`@label=${label()} :srv 766 me * status :Key not set`);
+    expect(await clearing).toBe(true);
     expect(chat.profiles.peek('me').status).toBeUndefined();
+  });
+
+  it('does not count an unanswered save as saved', async () => {
+    // Without labeled-response there is no answer to wait for.
+    const { chat } = fakeChat();
+    expect(await chat.profiles.set('status', 'away')).toBe(false);
+    expect(chat.profiles.peek('me').status).toBe('away');
   });
 
   it('puts the old value back when the server refuses a save', async () => {

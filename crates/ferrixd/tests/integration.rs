@@ -6487,6 +6487,42 @@ async fn profile_limits_count_characters_not_bytes() {
 }
 
 #[tokio::test]
+async fn profile_saves_stay_on_the_registration_the_session_logged_in_to() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 9014);
+    a.register_caps("alice", "draft/metadata-2 standard-replies")
+        .await;
+    a.send("REGISTER * * s3cret").await;
+    a.expect("REGISTER").await;
+    a.send("METADATA * SET status :mine").await;
+    assert!(a.expect("761").await.contains("mine"));
+
+    // A linked server dropped alice and registered her again: a newer
+    // record of another registration replaces ours while we stay logged in.
+    let mut other = ctx.server.accounts.record("alice").unwrap();
+    other.created_ms += 1_000;
+    other.updated_ms += 1_000;
+    other.profile = [("status".to_owned(), "theirs".to_owned())].into();
+    assert!(ctx.server.accounts.apply_record(other, true));
+
+    a.send("METADATA * SET status :changed").await;
+    let refused = a.expect("FAIL").await;
+    assert!(
+        refused.contains("FAIL METADATA"),
+        "a save to another registration must fail: {refused}"
+    );
+    assert_eq!(
+        ctx.server
+            .accounts
+            .profile("alice")
+            .get("status")
+            .map(String::as_str),
+        Some("theirs"),
+        "the new registration's profile is untouched"
+    );
+}
+
+#[tokio::test]
 async fn channel_metadata_counts_profile_keys_against_the_limit() {
     let ctx = test_context();
     let mut a = Conn::spawn(ctx.clone(), 9011);
