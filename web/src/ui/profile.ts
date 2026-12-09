@@ -138,6 +138,8 @@ export function profileEditor(scope: Scope, chat: Chat, uploadTarget: () => Uplo
   const avatarInput = h('input', { id: id('avatar'), type: 'url', value: current.avatar ?? '', placeholder: 'https://…', maxlength: PROFILE_LIMITS.avatar });
   inputs.set('avatar', avatarInput);
   avatarInput.addEventListener('input', () => (avatarInput.dataset.touched = 'yes'));
+  const avatarError = h('p', { class: 'field-error', role: 'alert', hidden: true });
+  errors.set('avatar', avatarError);
   const picker = h('input', { type: 'file', accept: 'image/png,image/jpeg,image/webp,image/gif,image/avif', hidden: true, tabindex: '-1', 'aria-label': t('profile.uploadAvatar') });
   const uploadButton = h('button', { type: 'button', onclick: () => picker.click() }, icon('upload'), t('profile.uploadAvatar'));
   uploadButton.hidden = !uploadTarget();
@@ -169,7 +171,7 @@ export function profileEditor(scope: Scope, chat: Chat, uploadTarget: () => Uplo
       'div',
       { class: 'avatar-editor' },
       avatar(scope, chat, () => client.nick.value, 'xl'),
-      h('div', { class: 'stack' }, h('div', { class: 'row' }, uploadButton, removeButton), h('label', { for: id('avatar'), class: 'sr-only' }, t('profile.keys.avatar')), avatarInput),
+      h('div', { class: 'stack' }, h('div', { class: 'row' }, uploadButton, removeButton), h('label', { for: id('avatar'), class: 'sr-only' }, t('profile.keys.avatar')), avatarInput, avatarError),
       picker,
     ),
   );
