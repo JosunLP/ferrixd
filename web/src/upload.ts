@@ -1,8 +1,14 @@
 /**
  * File uploads to the server's `soju.im/FILEHOST` endpoint, with a
  * password (HTTP Basic) or an `ACCOUNT TOKEN` bearer token.
+ *
+ * Every upload is end-to-end encrypted first (see `filecrypt.ts`): the
+ * server receives only ciphertext, and the key is only in the returned
+ * link's fragment.
  */
 
+import { ENCRYPTED_MIME, cryptoAvailable, encryptFile, encryptedLink, kindOf } from './filecrypt';
+import { t } from './i18n';
 import { toBase64 } from './irc/sasl';
 
 export class UploadError extends Error {
@@ -28,16 +34,19 @@ export function authorization(auth: UploadAuth): string {
   return 'token' in auth ? `Bearer ${auth.token}` : `Basic ${toBase64(`${auth.account}:${auth.password}`)}`;
 }
 
-/** Upload `file` and return its public URL. */
+/** Encrypt and upload `file` (named `name`); returns the link to share,
+ * which carries the decryption key in its fragment. */
 export async function upload(endpoint: string, auth: UploadAuth, file: Blob, name: string): Promise<string> {
+  if (!cryptoAvailable()) {
+    // Never fall back to a plain upload: no encryption, no upload.
+    throw new UploadError(0, t('media.noCrypto'));
+  }
+  const type = file.type || 'application/octet-stream';
+  const { body, key } = await encryptFile(file, name, type);
   const response = await fetch(endpoint, {
     method: 'POST',
-    headers: {
-      Authorization: authorization(auth),
-      'Content-Type': file.type || 'application/octet-stream',
-      'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(name)}`,
-    },
-    body: file,
+    headers: { Authorization: authorization(auth), 'Content-Type': ENCRYPTED_MIME },
+    body,
     credentials: 'omit',
   });
   if (response.status !== 201) {
@@ -45,5 +54,5 @@ export async function upload(endpoint: string, auth: UploadAuth, file: Blob, nam
     throw new UploadError(response.status, text || `Upload failed (${response.status})`);
   }
   const location = response.headers.get('Location') ?? (await response.text()).trim();
-  return new URL(location, endpoint).toString();
+  return encryptedLink(new URL(location, endpoint).toString(), kindOf(type), key);
 }

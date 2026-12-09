@@ -96,9 +96,13 @@ caveats:
 - **Files and voice messages**: attach, paste or drop files. The microphone
   button records a voice message (Ogg/Opus where the browser can, else
   WebM/Opus) with a timer and a live waveform; Escape discards it, Enter
-  sends it. It is uploaded to `[filehost]` (with the password or, after a
-  passkey login, an `ACCOUNT TOKEN`) and sent as a link, so every IRC client
-  can play it; ferrix clients add the client tag
+  sends it. Files, voice messages and avatars are **end-to-end encrypted in
+  the browser** before they are uploaded to `[filehost]` (with the password
+  or, after a passkey login, an `ACCOUNT TOKEN`); the server stores only
+  ciphertext and the key travels in the link's `#fragment` — see
+  [End-to-end encryption](/guide/uploads#end-to-end-encryption). The link
+  is sent as a message, and opening it in any browser decrypts it locally,
+  so people on every IRC client can play it; ferrix clients add the client tag
   `+ferrix.chat/voice=<milliseconds>.<waveform>` and show a player with a
   seekable waveform and 1×/1.5×/2× speed. Image and video links are
   previewed inline.

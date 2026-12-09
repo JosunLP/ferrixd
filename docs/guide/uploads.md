@@ -22,6 +22,7 @@ quota_bytes = 524288000              # 500 MiB per account (0 = unlimited)
 uploads_per_hour = 60
 retention_days = 30                  # 0 = keep forever
 voice_max_secs = 300                 # longest Ogg/Opus voice message
+encryption = "required"              # default: end-to-end encrypted only
 # allowed_types = ["image/*", "audio/ogg", "application/pdf"]
 
 [filehost.storage]
@@ -44,10 +45,12 @@ Connected clients see the upload endpoint in `ISUPPORT`:
 
 | Request | Result |
 | --- | --- |
-| `POST /upload` with `Authorization: Basic <account:password>` (or `Bearer <token>`, see below), `Content-Type` and optionally `Content-Disposition: attachment; filename="…"` | `201 Created`, `Location: <file URL>` (also the body) |
+| `POST /upload` with `Authorization: Basic <account:password>` (or `Bearer <token>`, see below), `Content-Type` (`application/vnd.ferrix.encrypted` unless `encryption = "optional"`, see [below](#end-to-end-encryption)) and optionally `Content-Disposition: attachment; filename="…"` | `201 Created`, `Location: <file URL>` (also the body) |
 | `HEAD` / `OPTIONS /upload` | `Accept-Post` lists the accepted types; CORS preflight for browser clients |
 | `GET /files/<id>/<name>` | the file — no authentication, the random id is the capability |
 | `DELETE /files/<id>` (Basic or Bearer auth) | `204` — owners can delete their uploads |
+
+With `encryption = "optional"`, a plain upload:
 
 ```sh
 curl -u alice:secret -H 'Content-Type: image/png' \
@@ -64,16 +67,83 @@ the server that issued it (tokens live in memory: a restart revokes them),
 and dropping the account revokes it at once. Failed bearer attempts count
 towards the same per-IP lockout as failed passwords.
 
-Errors: `401` (credentials; ten failures per IP within ten minutes lock the
+Errors: `400` (declared as encrypted but not the container format), `401` (credentials; ten failures per IP within ten minutes lock the
 IP out for the rest of the window), `411` (chunked uploads — send a
 `Content-Length`), `413` (too large, over quota, or a voice message that is
-too long / not Ogg), `415` (type not allowed), `429` (upload rate), `503`
+too long / not Ogg), `415` (a plain file while encryption is required, or
+type not allowed), `429` (upload rate), `503`
 (storage failure).
+
+## End-to-end encryption
+
+Uploads are **end-to-end encrypted by default**, and the server works on
+the zero-knowledge principle: it never sees what it stores.
+
+```toml
+[filehost]
+encryption = "required"    # default; "optional" also accepts plain files
+```
+
+How it works (the first-party web client does all of this automatically,
+for attachments, voice messages and avatars):
+
+1. The browser draws a fresh random 256-bit key for every file and
+   encrypts it with **AES-256-GCM**. The real file name, type and size are
+   encrypted together with the content, and the plaintext is padded
+   ([Padmé](https://petsymposium.org/popets/2019/popets-2019-0056.pdf), at
+   most ~12 %) so the stored size only reveals its order of magnitude.
+2. It uploads the result as `Content-Type: application/vnd.ferrix.encrypted`
+   — the container `"FXE1" ‖ IV (12 bytes) ‖ ciphertext ‖ GCM tag`, with
+   the magic authenticated as additional data.
+3. The server checks only the framing, applies size, quota, rate and
+   retention limits, and stores the bytes under the neutral name
+   `encrypted` (any name the client sent is discarded).
+4. The client shares the link with the key in its **fragment**:
+
+   ```
+   https://chat.example.org/files/<id>/encrypted#fxe1.i.<key>
+   ```
+
+   Browsers never send the part after `#` to a server. `i`/`a`/`v`/`f`
+   tells clients whether to lay out an image, audio, video or file preview
+   before decrypting.
+
+What the server, its storage (local disk or S3 bucket), the upload index
+and backups hold is therefore only ciphertext plus the owner, the padded
+size and the upload time — never a key, a file name, a type or content. A
+leaked bucket, disk or backup reveals nothing about the files.
+
+**Opening links elsewhere.** A browser tab that navigates to an encrypted
+link (`Sec-Fetch-Dest: document`) is served the web client's `view.html`,
+which reads the key from the fragment, fetches the ciphertext and decrypts
+it locally — so people on other IRC clients can open the files too. Every
+other request (`fetch`, `curl`, bots) gets the opaque container.
+
+**What it does not hide.** The link — key included — is part of the chat
+message that carries it, so anyone who can read that message can open the
+file. Messages pass through the IRC server like any other; for content
+that must stay hidden from the server operator too, send the link in an
+end-to-end encrypted message (`ferrix.chat/e2ee`). The server also knows
+who uploaded how much, and when.
+
+**Trade-offs.** The server cannot check what it cannot read:
+`allowed_types` and `voice_max_secs` apply only to plain uploads (the web
+client caps voice recordings itself); `max_bytes` counts the padded
+ciphertext. Clients that do not implement the format — most IRC clients
+today — cannot upload while `encryption = "required"` (they get `415`);
+`encryption = "optional"` accepts their plain files as before. Clients can
+tell from `ISUPPORT ferrix.chat/FILEHOST-E2EE=required|optional` and from
+`Accept-Post`, which lists only `application/vnd.ferrix.encrypted` when
+encryption is required.
 
 ## Safety
 
-- Only types on `allowed_types` are accepted; HTML and SVG are not in the
-  default list.
+- Uploads are end-to-end encrypted by default (above). A decrypted file is
+  only ever shown inline as a raster image, audio or video; everything
+  else — HTML and SVG included — is offered as a download, so decrypted
+  content can never run script in your server's origin either.
+- Plain uploads (`encryption = "optional"`) must have a type on
+  `allowed_types`; HTML and SVG are not in the default list.
 - Downloads carry `X-Content-Type-Options: nosniff` and a sandboxing
   `Content-Security-Policy`, and are shown inline only for images, audio,
   video, PDF and plain text — everything else downloads as an attachment.
@@ -106,5 +176,8 @@ secret_key_env = "FERRIXD_S3_SECRET_KEY"
 
 Credentials are read from the named environment variables. ferrixd signs
 requests with AWS Signature V4 and proxies downloads, so the bucket can stay
-private. The SQLite `index` records owner, name, type, size and upload time
-for quotas and retention.
+private. With encryption (the default) the bucket only ever holds
+ciphertext. The SQLite `index` records owner, name, type, size and upload
+time for quotas and retention — for encrypted uploads the neutral name
+`encrypted`, the type `application/vnd.ferrix.encrypted` and the padded
+size.

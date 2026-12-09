@@ -457,8 +457,15 @@ pub struct FilehostConfig {
     #[serde(default = "default_retention_days")]
     pub retention_days: u64,
     /// Longest accepted Ogg/Opus voice message, in seconds (0 = no limit).
+    /// Only enforceable on unencrypted uploads.
     #[serde(default = "default_voice_max")]
     pub voice_max_secs: u64,
+    /// Whether uploads must be end-to-end encrypted by the client
+    /// (`required`, the default: the server only ever stores ciphertext and
+    /// never sees a key, a file name or a file type) or may also be plain
+    /// files (`optional`, for clients without encryption support).
+    #[serde(default)]
+    pub encryption: UploadEncryption,
     /// SQLite file indexing the uploads (owner, name, type, size, time).
     /// Defaults to `index.db` inside a local storage directory; required
     /// for S3 storage.
@@ -479,8 +486,31 @@ impl Default for FilehostConfig {
             uploads_per_hour: default_uploads_per_hour(),
             retention_days: default_retention_days(),
             voice_max_secs: default_voice_max(),
+            encryption: UploadEncryption::default(),
             index: None,
             storage: StorageConfig::default(),
+        }
+    }
+}
+
+/// Whether uploads must be end-to-end encrypted (`[filehost] encryption`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UploadEncryption {
+    /// Only client-side encrypted uploads are accepted (zero knowledge).
+    #[default]
+    Required,
+    /// Encrypted and plain uploads are both accepted.
+    Optional,
+}
+
+impl UploadEncryption {
+    /// The config / ISUPPORT spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Required => "required",
+            Self::Optional => "optional",
         }
     }
 }

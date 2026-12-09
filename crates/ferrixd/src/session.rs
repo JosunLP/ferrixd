@@ -777,6 +777,11 @@ impl Session {
         // soju.im/filehost: where to upload files.
         if let Some(host) = self.server.filehost.get() {
             tokens.push(format!("soju.im/FILEHOST={}", host.upload_url()));
+            // Whether uploads must be end-to-end encrypted (zero knowledge).
+            tokens.push(format!(
+                "ferrix.chat/FILEHOST-E2EE={}",
+                host.config().encryption.as_str()
+            ));
         }
         for chunk in tokens.chunks(13) {
             let refs: Vec<&str> = chunk.iter().map(String::as_str).collect();

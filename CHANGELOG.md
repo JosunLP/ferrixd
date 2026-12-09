@@ -6,6 +6,32 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Upgrading from 1.6
+
+- **Uploads are now end-to-end encrypted by default** (`[filehost]
+  encryption = "required"`): the server accepts only files the client
+  encrypted, so IRC clients that upload plain files (gamja, Goguma,
+  senpai …) get `415`. Set `encryption = "optional"` to accept those as
+  well. Existing uploads stay readable. Reload open web-client tabs, and
+  deploy the new web client (it adds `view.html`).
+
+### Added
+
+- **Zero-knowledge file uploads.** The web client encrypts every
+  attachment, voice message and avatar in the browser — AES-256-GCM under
+  a fresh random key per file, with the real file name and type inside the
+  ciphertext and Padmé padding hiding the exact size — and uploads only
+  the `application/vnd.ferrix.encrypted` container. The key travels solely
+  in the link's `#fragment`, which browsers never send to a server; the
+  server stores and serves opaque bytes under the neutral name
+  `encrypted`, so neither it, its storage backend (local or S3), the
+  upload index nor backups ever hold a key, a file name, a type or
+  content. Images, voice messages and avatars are decrypted inline; other
+  files are decrypted on download. A browser tab opening such a link (for
+  people on other IRC clients) gets a viewer page that decrypts locally.
+  New `[filehost] encryption = "required" | "optional"`, advertised as
+  `ISUPPORT ferrix.chat/FILEHOST-E2EE` and in `/config.json`.
+
 ## [1.6.0] — 2026-12-08
 
 Post-quantum transport security, passwordless login, profiles and voice

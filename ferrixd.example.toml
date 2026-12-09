@@ -245,7 +245,9 @@ recv_rate = 10
 # quota_bytes = 524288000         # per account; 0 = unlimited
 # uploads_per_hour = 60
 # retention_days = 30             # 0 = keep forever
-# voice_max_secs = 300            # Ogg/Opus voice messages
+# voice_max_secs = 300            # Ogg/Opus voice messages (plain uploads only)
+# encryption = "required"         # zero knowledge: only client-side encrypted
+#                                 # uploads; "optional" also takes plain files
 # [filehost.storage]
 # kind = "local"
 # path = "/var/lib/ferrixd/uploads"

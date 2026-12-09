@@ -634,3 +634,9 @@ dialog.profile-card {
   .profile-grid { grid-template-columns: 1fr; }
   .login { padding: var(--sp-5) var(--sp-4); }
 }
+
+/* End-to-end encrypted uploads */
+.line .preview.encrypted.loading { min-width: 160px; min-height: 100px; background: var(--accent-soft); }
+.line .encrypted-file { display: inline-flex; align-items: center; gap: 0.4em; margin-top: 0.25rem; }
+.line .encrypted-failed { display: inline-flex; align-items: center; gap: 0.3em; }
+.voice-player.failed { opacity: 0.6; }

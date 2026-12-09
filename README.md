@@ -183,7 +183,10 @@ One HTTPS port (`[web]`) serves a mobile-first, installable **web client**
 voice messages with waveform player, profiles with avatars, passkey login,
 light/dark, EN/DE), **IRC over WebSocket** at `/irc`, and
 **file uploads** (`soju.im/FILEHOST`) to a local directory or any S3-compatible
-store with quotas and retention. **Voice and video calls** — 1:1 across
+store with quotas and retention — **end-to-end encrypted by default**:
+files, voice messages and avatars are encrypted in the browser
+(AES-256-GCM, key only in the link's `#fragment`), so the server works on
+the zero-knowledge principle and only ever stores ciphertext. **Voice and video calls** — 1:1 across
 several devices and in channels, through a peer-to-peer mesh or a
 LiveKit-compatible SFU, with screen sharing (including the shared app's
 or window's sound), moderation and end-to-end

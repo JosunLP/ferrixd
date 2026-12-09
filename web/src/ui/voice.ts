@@ -12,9 +12,28 @@ const SPEEDS = [1, 1.5, 2];
 /** The player that is playing now: starting another pauses it. */
 let playing: HTMLAudioElement | null = null;
 
-/** An inline voice message player. */
-export function voicePlayer(url: string, meta: VoiceMeta | null): HTMLElement {
-  const audio = h('audio', { src: url, preload: 'none' });
+/** An inline voice message player. `source`, for an end-to-end encrypted
+ * file, fetches and decrypts it on first play and gives its object URL. */
+export function voicePlayer(url: string, meta: VoiceMeta | null, source?: () => Promise<string>): HTMLElement {
+  const audio = h('audio', source ? { preload: 'none' } : { src: url, preload: 'none' });
+  let loading: Promise<boolean> | null = null;
+  /** Make sure the audio has its (decrypted) source; false if it failed. */
+  const ready = (): Promise<boolean> => {
+    if (!source) return Promise.resolve(true);
+    loading ??= source().then(
+      (objectUrl) => {
+        audio.src = objectUrl;
+        return true;
+      },
+      () => {
+        root.classList.add('failed');
+        playButton.disabled = true;
+        playButton.title = t('media.decryptFailed');
+        return false;
+      },
+    );
+    return loading;
+  };
   const peaks = meta?.peaks.length ? meta.peaks : placeholderPeaks(url);
   let duration = meta?.duration ? meta.duration / 1000 : 0;
 
@@ -46,8 +65,9 @@ export function voicePlayer(url: string, meta: VoiceMeta | null): HTMLElement {
     root.classList.toggle('is-playing', on);
   };
 
-  playButton.addEventListener('click', () => {
+  playButton.addEventListener('click', async () => {
     if (audio.paused) {
+      if (!(await ready())) return;
       if (playing && playing !== audio) playing.pause();
       playing = audio;
       void audio.play().catch(() => setPlaying(false));
@@ -70,6 +90,10 @@ export function voicePlayer(url: string, meta: VoiceMeta | null): HTMLElement {
   });
 
   const seek = (ratio: number) => {
+    if (source && !audio.src) {
+      void ready().then((ok) => ok && seek(ratio));
+      return;
+    }
     const total = duration || audio.duration;
     if (!total || !Number.isFinite(total)) return;
     if (audio.preload === 'none') audio.preload = 'auto';

@@ -1,11 +1,14 @@
 /**
  * Render message text as DOM nodes (never HTML): mIRC formatting codes
  * (bold, italic, underline, strikethrough, monospace, the 16 base colours),
- * clickable links, and inline previews for image/audio/video links.
+ * clickable links, and inline previews for image/audio/video links —
+ * end-to-end encrypted uploads are fetched and decrypted in the browser.
  */
 
+import { type EncryptedLink, openEncrypted, parseEncryptedLink, saveFile } from '../filecrypt';
+import { t } from '../i18n';
 import type { VoiceMeta } from '../voice';
-import { h } from './dom';
+import { h, icon } from './dom';
 import { voicePlayer } from './voice';
 
 const URL_RE = /\bhttps?:\/\/[^\s<>"']+[^\s<>"'.,;:!?)\]}]/g;
@@ -117,8 +120,11 @@ export function renderText(text: string): Node[] {
 
 export type MediaKind = 'image' | 'audio' | 'video';
 
-/** The kind of media a URL points at, judged by its file extension. */
+/** The kind of media a URL points at: for an encrypted upload, the kind
+ * its link names; otherwise judged by the file extension. */
 export function mediaKind(url: string): MediaKind | null {
+  const encrypted = parseEncryptedLink(url);
+  if (encrypted) return encrypted.kind === 'file' ? null : encrypted.kind;
   let path: string;
   try {
     path = new URL(url).pathname.toLowerCase();
@@ -131,6 +137,74 @@ export function mediaKind(url: string): MediaKind | null {
   return null;
 }
 
+/** Run `load` once `el` scrolls into view (at once without an observer). */
+function whenVisible(el: HTMLElement, load: () => void): void {
+  if (typeof IntersectionObserver === 'undefined') {
+    load();
+    return;
+  }
+  const observer = new IntersectionObserver((entries) => {
+    if (entries.some((e) => e.isIntersecting)) {
+      observer.disconnect();
+      load();
+    }
+  }, { rootMargin: '200px' });
+  observer.observe(el);
+}
+
+/** Decrypt an encrypted image into `img` when it becomes visible. */
+function encryptedImage(url: string, link: EncryptedLink): HTMLElement {
+  const img = h('img', { alt: t('media.encryptedImage'), decoding: 'async' });
+  const anchor = h('a', { href: url, target: '_blank', rel: 'noopener noreferrer', class: 'preview encrypted loading', title: t('media.encrypted') }, img);
+  whenVisible(anchor, () => {
+    openEncrypted(link)
+      .then((file) => {
+        // Only a raster image type survives decryption as one (see safeType).
+        if (!file.blob.type.startsWith('image/')) throw new Error('not an image');
+        img.src = file.objectUrl;
+        anchor.classList.remove('loading');
+      })
+      .catch(() => anchor.replaceWith(failed()));
+  });
+  return anchor;
+}
+
+/** A video that is decrypted when asked for. */
+function encryptedVideo(link: EncryptedLink): HTMLElement {
+  const button = h('button', { type: 'button', class: 'encrypted-file' }, icon('play'), t('media.loadVideo'));
+  const box = h('div', { class: 'preview encrypted' }, button);
+  button.addEventListener('click', () => {
+    button.disabled = true;
+    openEncrypted(link)
+      .then((file) => {
+        if (!file.blob.type.startsWith('video/')) throw new Error('not a video');
+        box.replaceChildren(h('video', { src: file.objectUrl, controls: true, autoplay: true, class: 'preview' }));
+      })
+      .catch(() => box.replaceWith(failed()));
+  });
+  return box;
+}
+
+/** Any other encrypted file: decrypted and saved under its real name. */
+function encryptedFile(link: EncryptedLink): HTMLElement {
+  const button = h('button', { type: 'button', class: 'encrypted-file', title: t('media.encrypted') }, icon('lock'), t('media.download'));
+  button.addEventListener('click', () => {
+    button.disabled = true;
+    openEncrypted(link)
+      .then((file) => {
+        saveFile(file);
+        button.replaceChildren(icon('download'), file.name);
+        button.disabled = false;
+      })
+      .catch(() => button.replaceWith(failed()));
+  });
+  return button;
+}
+
+function failed(): HTMLElement {
+  return h('span', { class: 'muted small encrypted-failed' }, icon('lock'), t('media.decryptFailed'));
+}
+
 /** Inline previews for the media links in `text` (https only). Audio
  * gets the voice player; `voice` is the sender's duration and waveform. */
 export function previews(text: string, voice: VoiceMeta | null = null): HTMLElement[] {
@@ -138,15 +212,23 @@ export function previews(text: string, voice: VoiceMeta | null = null): HTMLElem
   for (const match of text.matchAll(URL_RE)) {
     const url = match[0];
     if (!url.startsWith('https://') && !url.startsWith(location.origin)) continue;
-    const kind = mediaKind(url);
-    if (kind === 'image') {
-      out.push(
-        h('a', { href: url, target: '_blank', rel: 'noopener noreferrer', class: 'preview' }, h('img', { src: url, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer' })),
-      );
-    } else if (kind === 'audio') {
-      out.push(voicePlayer(url, voice));
-    } else if (kind === 'video') {
-      out.push(h('video', { src: url, controls: true, preload: 'metadata', class: 'preview' }));
+    const encrypted = parseEncryptedLink(url);
+    if (encrypted) {
+      if (encrypted.kind === 'image') out.push(encryptedImage(url, encrypted));
+      else if (encrypted.kind === 'audio') out.push(voicePlayer(url, voice, () => openEncrypted(encrypted).then((f) => f.objectUrl)));
+      else if (encrypted.kind === 'video') out.push(encryptedVideo(encrypted));
+      else out.push(encryptedFile(encrypted));
+    } else {
+      const kind = mediaKind(url);
+      if (kind === 'image') {
+        out.push(
+          h('a', { href: url, target: '_blank', rel: 'noopener noreferrer', class: 'preview' }, h('img', { src: url, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer' })),
+        );
+      } else if (kind === 'audio') {
+        out.push(voicePlayer(url, voice));
+      } else if (kind === 'video') {
+        out.push(h('video', { src: url, controls: true, preload: 'metadata', class: 'preview' }));
+      }
     }
     if (out.length >= 3) break;
   }

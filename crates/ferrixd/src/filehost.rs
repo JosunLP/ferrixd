@@ -10,6 +10,18 @@
 //! hourly), and a duration cap for Ogg/Opus voice messages (read from the
 //! last Ogg page's granule position — no decoding).
 //!
+//! Zero knowledge: by default (`encryption = "required"`) only uploads that
+//! the client encrypted end to end are accepted — the [`ENCRYPTED_MIME`]
+//! container (see [`is_encrypted_container`]). The client encrypts the file
+//! together with its real name and type under a fresh random key that
+//! travels only in the link's `#fragment`, which browsers never send to the
+//! server; it pads the plaintext so the stored size reveals little. The
+//! server therefore stores and serves opaque ciphertext under the neutral
+//! name [`ENCRYPTED_NAME`]: it never holds a key, a file name, a file type or
+//! content, and neither do the storage backend, the index or backups. The
+//! type allow-list and the voice-length check cannot apply to ciphertext;
+//! size, quota, rate and retention still do.
+//!
 //! Storage is a local directory or any S3-compatible object store, spoken to
 //! with AWS Signature V4 over the built-in HTTP client. An SQLite index keeps
 //! owner, name, type, size and time per file.
@@ -26,8 +38,31 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
-use crate::config::{FilehostConfig, StorageConfig};
+use crate::config::{FilehostConfig, StorageConfig, UploadEncryption};
 use crate::netclient;
+
+/// Content type of a client-side encrypted upload.
+pub const ENCRYPTED_MIME: &str = "application/vnd.ferrix.encrypted";
+
+/// The stored (and URL) name of every encrypted upload: the real name is
+/// inside the ciphertext.
+pub const ENCRYPTED_NAME: &str = "encrypted";
+
+/// Magic bytes opening the encrypted container (format version 1):
+/// `"FXE1" ‖ IV (12) ‖ AES-256-GCM ciphertext ‖ tag (16)`, the magic being
+/// the additional authenticated data.
+pub const ENCRYPTED_MAGIC: &[u8; 4] = b"FXE1";
+
+/// Smallest well-formed container: magic, IV, a 4-byte header length and
+/// the GCM tag.
+const ENCRYPTED_MIN_LEN: usize = 4 + 12 + 4 + 16;
+
+/// Whether `body` is shaped like an encrypted container. The server cannot
+/// (and must not be able to) check more than the framing.
+#[must_use]
+pub fn is_encrypted_container(body: &[u8]) -> bool {
+    body.len() >= ENCRYPTED_MIN_LEN && body.starts_with(ENCRYPTED_MAGIC)
+}
 
 /// One stored upload.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +94,10 @@ pub enum UploadError {
     RateLimited,
     /// A voice message longer than `voice_max_secs`, or not valid Ogg.
     VoiceRejected,
+    /// A plain upload while `encryption = "required"`.
+    EncryptionRequired,
+    /// Declared as encrypted but not an encrypted container.
+    MalformedCiphertext,
     /// The storage backend failed.
     Storage(String),
 }
@@ -76,6 +115,11 @@ impl UploadError {
                 413,
                 "voice message too long or not valid Ogg/Opus".to_owned(),
             ),
+            Self::EncryptionRequired => (
+                415,
+                format!("uploads must be end-to-end encrypted ({ENCRYPTED_MIME})"),
+            ),
+            Self::MalformedCiphertext => (400, "malformed encrypted upload".to_owned()),
             Self::Storage(_) => (503, "storage unavailable".to_owned()),
         }
     }
@@ -202,6 +246,18 @@ impl FileHost {
         )
     }
 
+    /// The types `Accept-Post` advertises: only the encrypted container
+    /// when encryption is required, else it and the allow-list.
+    #[must_use]
+    pub fn accepted_types(&self) -> Vec<String> {
+        let config = self.config.read();
+        let mut types = vec![ENCRYPTED_MIME.to_owned()];
+        if config.encryption == UploadEncryption::Optional {
+            types.extend(config.allowed_types.iter().cloned());
+        }
+        types
+    }
+
     /// Whether `mime` is on the allow-list.
     #[must_use]
     pub fn type_allowed(&self, mime: &str) -> bool {
@@ -243,18 +299,31 @@ impl FileHost {
     ) -> Result<Upload, UploadError> {
         let config = self.config();
         let mime = base_mime(mime);
-        if !self.type_allowed(&mime) {
-            return Err(UploadError::TypeNotAllowed);
-        }
         if body.len() > config.max_bytes {
             return Err(UploadError::TooLarge);
         }
-        if config.voice_max_secs > 0
-            && matches!(mime.as_str(), "audio/ogg" | "audio/opus")
-            && ogg_opus_duration_secs(&body).is_none_or(|secs| secs > config.voice_max_secs)
-        {
-            return Err(UploadError::VoiceRejected);
-        }
+        let filename = if mime == ENCRYPTED_MIME {
+            if !is_encrypted_container(&body) {
+                return Err(UploadError::MalformedCiphertext);
+            }
+            // Never keep a client-supplied name next to ciphertext: it
+            // could leak what the encryption hides.
+            ENCRYPTED_NAME
+        } else {
+            if config.encryption == UploadEncryption::Required {
+                return Err(UploadError::EncryptionRequired);
+            }
+            if !self.type_allowed(&mime) {
+                return Err(UploadError::TypeNotAllowed);
+            }
+            if config.voice_max_secs > 0
+                && matches!(mime.as_str(), "audio/ogg" | "audio/opus")
+                && ogg_opus_duration_secs(&body).is_none_or(|secs| secs > config.voice_max_secs)
+            {
+                return Err(UploadError::VoiceRejected);
+            }
+            filename
+        };
         let size = body.len() as u64;
         if !self.reserve(account, size, config.quota_bytes) {
             return Err(UploadError::QuotaExceeded);
@@ -925,6 +994,7 @@ mod tests {
             quota_bytes: 150,
             uploads_per_hour: 3,
             voice_max_secs: 60,
+            encryption: UploadEncryption::Optional,
             storage: StorageConfig::Local {
                 path: dir.display().to_string(),
             },
@@ -990,6 +1060,86 @@ mod tests {
         assert!(host.get(&up.id).await.is_none());
         assert_eq!(host.purge_account("alice").await, 1);
         assert_eq!(host.usage("alice"), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A well-framed encrypted container of `len` bytes.
+    fn sealed(len: usize) -> Vec<u8> {
+        let mut body = ENCRYPTED_MAGIC.to_vec();
+        body.resize(len, 0xa5);
+        body
+    }
+
+    #[tokio::test]
+    async fn encryption_is_required_by_default() {
+        let dir =
+            std::env::temp_dir().join(format!("ferrixd-filehost-e2ee-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = FilehostConfig {
+            enabled: true,
+            max_bytes: 1000,
+            storage: StorageConfig::Local {
+                path: dir.display().to_string(),
+            },
+            ..FilehostConfig::default()
+        };
+        assert_eq!(config.encryption, UploadEncryption::Required);
+        let host = FileHost::open(&config, "https://chat.test").unwrap();
+        assert_eq!(host.accepted_types(), vec![ENCRYPTED_MIME.to_owned()]);
+
+        // Plain files are refused, whatever their type.
+        assert_eq!(
+            host.upload("alice", "a.png", "image/png", vec![1; 50])
+                .await,
+            Err(UploadError::EncryptionRequired)
+        );
+        // Declared ciphertext must be framed as such.
+        assert_eq!(
+            host.upload("alice", "x", ENCRYPTED_MIME, b"FXE1short".to_vec())
+                .await,
+            Err(UploadError::MalformedCiphertext)
+        );
+        assert_eq!(
+            host.upload("alice", "x", ENCRYPTED_MIME, vec![0; 100])
+                .await,
+            Err(UploadError::MalformedCiphertext)
+        );
+        assert_eq!(
+            host.upload("alice", "x", ENCRYPTED_MIME, sealed(1001))
+                .await,
+            Err(UploadError::TooLarge)
+        );
+
+        // Ciphertext is stored under a neutral name, whatever the client
+        // called it, and served back byte for byte.
+        let up = host
+            .upload("alice", "secret-plans.pdf", ENCRYPTED_MIME, sealed(200))
+            .await
+            .unwrap();
+        assert_eq!(up.name, ENCRYPTED_NAME);
+        assert_eq!(up.mime, ENCRYPTED_MIME);
+        assert_eq!(
+            host.file_url(&up),
+            format!("https://chat.test/files/{}/encrypted", up.id)
+        );
+        let (_, body) = host.get(&up.id).await.unwrap();
+        assert_eq!(body, sealed(200));
+        let stored = std::fs::read(dir.join(&up.id)).unwrap();
+        assert!(is_encrypted_container(&stored));
+
+        // Optional mode still takes ciphertext, bypassing the type list
+        // (the server cannot know the type), and plain files again.
+        host.set_config(FilehostConfig {
+            encryption: UploadEncryption::Optional,
+            ..host.config()
+        });
+        assert!(host.accepted_types().len() > 1);
+        host.upload("alice", "a.png", "image/png", vec![1; 50])
+            .await
+            .unwrap();
+        host.upload("alice", "x", ENCRYPTED_MIME, sealed(100))
+            .await
+            .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

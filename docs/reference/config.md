@@ -271,11 +271,12 @@ File uploads (`soju.im/FILEHOST`); needs `[web]`. Limits are
 | --- | --- | --- | --- |
 | `enabled` | bool | `false` | accept uploads and advertise the endpoint |
 | `max_bytes` | int | `26214400` | largest upload (25 MiB) |
-| `allowed_types` | string list | images, audio, video, PDF, text/plain | accepted MIME types; `type/*` wildcards |
+| `allowed_types` | string list | images, audio, video, PDF, text/plain | accepted MIME types of plain uploads (`encryption = "optional"`); `type/*` wildcards |
 | `quota_bytes` | int | `524288000` | stored bytes per account (0 = unlimited) |
 | `uploads_per_hour` | int | `60` | uploads per account per hour |
 | `retention_days` | int | `30` | purge uploads older than this (0 = never) |
-| `voice_max_secs` | int | `300` | longest Ogg/Opus voice message (0 = no limit) |
+| `voice_max_secs` | int | `300` | longest Ogg/Opus voice message (0 = no limit); plain uploads only |
+| `encryption` | `"required"` \| `"optional"` | `"required"` | `required`: only end-to-end encrypted uploads (zero knowledge — the server never holds a key, name, type or content); `optional`: plain files from other clients too, under `allowed_types` — [guide](/guide/uploads#end-to-end-encryption) |
 | `index` | path | `<local dir>/index.db` | SQLite upload index; required for S3 |
 | `storage.kind` | `"local"` \| `"s3"` | `"local"` | backend |
 | `storage.path` | path | `/var/lib/ferrixd/uploads` | local: directory |

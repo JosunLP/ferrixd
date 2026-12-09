@@ -4173,6 +4173,8 @@ async fn filehost_uploads_over_http() {
         &ferrixd::config::FilehostConfig {
             enabled: true,
             max_bytes: 1024,
+            // The plain-upload path (third-party clients).
+            encryption: ferrixd::config::UploadEncryption::Optional,
             storage: ferrixd::config::StorageConfig::Local {
                 path: dir.display().to_string(),
             },
@@ -4348,6 +4350,161 @@ async fn filehost_uploads_over_http() {
         .unwrap();
     assert_eq!(gone.status, 404);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn filehost_is_zero_knowledge_by_default() {
+    use base64::Engine as _;
+    use ferrixd::netclient::{Limits, request};
+    let ctx = test_context_with_account("alice", "pw");
+    let tag = std::process::id();
+    let dir = std::env::temp_dir().join(format!("ferrixd-it-e2ee-uploads-{tag}"));
+    let root = std::env::temp_dir().join(format!("ferrixd-it-e2ee-root-{tag}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("index.html"), "<!doctype html><title>app</title>").unwrap();
+    std::fs::write(
+        root.join("view.html"),
+        "<!doctype html><title>viewer</title>",
+    )
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let host = ferrixd::filehost::FileHost::open(
+        &ferrixd::config::FilehostConfig {
+            enabled: true,
+            max_bytes: 4096,
+            storage: ferrixd::config::StorageConfig::Local {
+                path: dir.display().to_string(),
+            },
+            ..Default::default()
+        },
+        &base,
+    )
+    .unwrap();
+    ctx.server.filehost.set(host).unwrap();
+    tokio::spawn(ferrixd::httpd::serve(
+        listener,
+        None,
+        ferrixd::web::WebService::new(
+            ctx.clone(),
+            ferrixd::config::WebConfig {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                tls: false,
+                public_url: None,
+                irc: false,
+                client: true,
+                root: root.display().to_string(),
+            },
+        ),
+    ));
+
+    let mut c = Conn::spawn(ctx.clone(), 9997);
+    let welcome = c.register("carol").await;
+    let isupport = c.expect(" 422 ").await;
+    assert!(
+        format!("{welcome}{isupport}").contains("ferrix.chat/FILEHOST-E2EE=required"),
+        "{isupport}"
+    );
+
+    let auth = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode("alice:pw")
+    );
+    let upload = format!("{base}/upload");
+    let options = request("OPTIONS", &upload, &[], None, Limits::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        options.header("accept-post"),
+        Some(ferrixd::filehost::ENCRYPTED_MIME)
+    );
+
+    // A plain file is refused.
+    let plain = request(
+        "POST",
+        &upload,
+        &[("Authorization", &auth), ("Content-Type", "image/png")],
+        Some(b"\x89PNG fake"),
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(plain.status, 415);
+
+    // Ciphertext is accepted; the client's name never reaches the URL.
+    let mut sealed = ferrixd::filehost::ENCRYPTED_MAGIC.to_vec();
+    sealed.extend_from_slice(&[0x42; 300]);
+    let created = request(
+        "POST",
+        &upload,
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", ferrixd::filehost::ENCRYPTED_MIME),
+            (
+                "Content-Disposition",
+                "attachment; filename=\"holiday.jpg\"",
+            ),
+        ],
+        Some(&sealed),
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        created.status,
+        201,
+        "{}",
+        String::from_utf8_lossy(&created.body)
+    );
+    let location = created.header("location").unwrap().to_owned();
+    assert!(location.ends_with("/encrypted"), "{location}");
+    assert!(!location.contains("holiday"), "{location}");
+
+    // fetch() gets the opaque bytes, never inline.
+    let got = request(
+        "GET",
+        &location,
+        &[("Sec-Fetch-Dest", "empty")],
+        None,
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(got.status, 200);
+    assert_eq!(got.body, sealed);
+    assert_eq!(
+        got.header("content-type"),
+        Some(ferrixd::filehost::ENCRYPTED_MIME)
+    );
+    assert!(
+        got.header("content-disposition")
+            .unwrap()
+            .starts_with("attachment")
+    );
+    assert_eq!(got.header("x-content-type-options"), Some("nosniff"));
+
+    // A browser tab opening the link gets the decrypting viewer.
+    let page = request(
+        "GET",
+        &location,
+        &[("Sec-Fetch-Dest", "document")],
+        None,
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(page.status, 200);
+    assert!(String::from_utf8_lossy(&page.body).contains("viewer"));
+    assert!(
+        page.header("content-security-policy")
+            .unwrap()
+            .contains("default-src 'self'")
+    );
+    assert_eq!(page.header("vary"), Some("Sec-Fetch-Dest"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[tokio::test]

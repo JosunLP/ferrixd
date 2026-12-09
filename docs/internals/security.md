@@ -47,6 +47,23 @@ defenses layer by layer.
 Passwords never appear in logs. `ferrixd hash-password` exists so
 plaintext never needs to touch a production config.
 
+## Uploads (zero knowledge)
+
+- By default (`[filehost] encryption = "required"`) the server accepts only
+  uploads that the client encrypted with AES-256-GCM under a fresh random
+  key per file; name, type and exact size are inside the ciphertext
+  (Padmé-padded). The key lives only in the link fragment, which browsers
+  never transmit, so the server, its storage, the upload index and backups
+  never hold a key, a file name, a type or content.
+- The server checks only the container framing and discards any client
+  file name; encrypted files are always served as opaque `attachment`
+  downloads with `nosniff` and a sandboxing CSP.
+- Decrypted content reaches the page only as `blob:` URLs of raster image,
+  audio or video types; every other type (HTML, SVG, …) is a download, so
+  a malicious encrypted file cannot run script in the server's origin.
+- The link (with its key) is part of a chat message: message
+  confidentiality against the server needs end-to-end encrypted messages.
+
 ## Passkeys
 
 - Passkey logins (SASL `WEBAUTHN`) verify an ES256/ES384/EdDSA/RS256
