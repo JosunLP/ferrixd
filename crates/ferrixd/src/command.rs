@@ -5191,15 +5191,20 @@ impl Session {
                 self.announce_metadata(target, key, value);
             }
             "CLEAR" => {
-                let keys: Vec<String> = self
-                    .metadata_snapshot(target)
-                    .map(|m| m.keys().cloned().collect())
-                    .unwrap_or_default();
                 // Profile keys live on the account: clearing them only on
                 // this connection would bring them back at the next login,
                 // and leave them on the account's other sessions. So they
                 // leave the account first; if that fails, nothing changes.
-                if self.is_self_target(target) && !self.clear_profile() {
+                // The whole clear holds the profile save lock, so a save
+                // from another session cannot land (and be mirrored here)
+                // between the account update and the local clear.
+                let own = self.is_self_target(target);
+                let _saving = own.then(|| self.server.accounts.profile_save_lock());
+                let keys: Vec<String> = self
+                    .metadata_snapshot(target)
+                    .map(|m| m.keys().cloned().collect())
+                    .unwrap_or_default();
+                if own && !self.clear_profile_locked() {
                     self.fail(
                         "METADATA",
                         "TEMPORARILY_UNAVAILABLE",
@@ -5377,7 +5382,8 @@ impl Session {
     /// `METADATA * CLEAR` for a logged-in user: remove every profile key
     /// from the account (persisted and synced once), and from the account's
     /// other local sessions.
-    fn clear_profile(&self) -> bool {
+    /// The caller holds the profile save lock.
+    fn clear_profile_locked(&self) -> bool {
         let Some(account) = self.account() else {
             return true;
         };
@@ -5387,12 +5393,22 @@ impl Session {
             .filter(|k| stored.contains_key(**k))
             .map(|k| (*k, None))
             .collect();
-        removals.is_empty() || self.store_profile_keys(&removals)
+        removals.is_empty() || self.store_profile_keys_locked(&removals)
     }
 
     /// [`Self::store_profile_key`] for several keys, with one account
     /// update and one S2S sync.
     fn store_profile_keys(&self, changes: &[(&str, Option<&str>)]) -> bool {
+        // Write, save, (on failure) undo and mirror as one step, so one
+        // failed save never takes another's unsaved value as its baseline,
+        // and a failed save's recovery (which reads the account under the
+        // same lock) never puts an older value over a mirrored one.
+        let _saving = self.server.accounts.profile_save_lock();
+        self.store_profile_keys_locked(changes)
+    }
+
+    /// [`Self::store_profile_keys`]; the caller holds the profile save lock.
+    fn store_profile_keys_locked(&self, changes: &[(&str, Option<&str>)]) -> bool {
         let Some(account) = self.account() else {
             return true;
         };
@@ -5405,9 +5421,6 @@ impl Session {
             return false;
         };
         {
-            // Write, save and (on failure) undo as one step, so one failed
-            // save never takes another's unsaved value as its baseline.
-            let _saving = self.server.accounts.profile_save_lock();
             let Some((synced, writes)) = self.server.accounts.update_profile(
                 &account,
                 Some(login),
@@ -5428,9 +5441,6 @@ impl Session {
                 }
                 self.server.announce_account(&account);
             }
-            // Mirrored while still saving, so a failed save's recovery
-            // (which reads the account under the same lock) never puts an
-            // older value over this one.
             self.mirror_profile(&account, login, changes);
         }
         true
@@ -5445,20 +5455,27 @@ impl Session {
             }
             // Only the same registration's sessions: a session still logged
             // in to an earlier account of this name keeps its own profile.
-            let same = {
-                let data = other.data.lock();
-                data.account_created_ms == Some(login)
+            // Checked and written under one lock, so a session that logs in
+            // to another account meanwhile is never handed this profile.
+            let changed: Vec<(&str, Option<&str>)> = {
+                let mut data = other.data.lock();
+                let same = data.account_created_ms == Some(login)
                     && data
                         .account
                         .as_deref()
-                        .is_some_and(|a| self.server.fold(a) == folded)
-            };
-            if same {
-                for &(key, value) in changes {
-                    if apply_metadata(&mut other.data.lock().metadata, key, value) {
-                        announce_user_metadata(&self.server, &other, key, value);
-                    }
+                        .is_some_and(|a| self.server.fold(a) == folded);
+                if same {
+                    changes
+                        .iter()
+                        .copied()
+                        .filter(|&(key, value)| apply_metadata(&mut data.metadata, key, value))
+                        .collect()
+                } else {
+                    Vec::new()
                 }
+            };
+            for (key, value) in changed {
+                announce_user_metadata(&self.server, &other, key, value);
             }
         }
     }

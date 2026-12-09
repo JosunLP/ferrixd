@@ -151,7 +151,9 @@ exchange, which is preferred by default and falls back to classical ECDHE.
   profile from the account before clearing the connection, and changes
   nothing when that fails.
 - Local profile saves are serialized (including their copies to the
-  account's other sessions and a failed save's recovery), and a linked
+  account's other sessions, a failed save's recovery and the whole of
+  `METADATA * CLEAR`), a session that switches accounts is never handed the
+  previous account's profile, and a linked
   server's newer profile
   is never undone by a failed local save; deleted accounts leave no
   bookkeeping behind.
@@ -161,7 +163,9 @@ exchange, which is preferred by default and falls back to classical ECDHE.
   such, not as a refusal); an edit made while a save is pending is not lost
   when that save is confirmed, and an uploaded avatar whose save was not
   confirmed stays in the editor to save again. A refused save goes back to
-  the value the server last confirmed, never to another unconfirmed edit.
+  the value the server last confirmed, never to another unconfirmed edit,
+  and an avatar upload that finishes after the avatar was removed or edited
+  no longer brings the old picture back.
 - `[passkeys] origins` ports are compared by number (`:08443` is `:8443`).
 - Web client: an avatar URL typed into the profile editor is saved again,
   and a refused one shows why.

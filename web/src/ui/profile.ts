@@ -175,9 +175,12 @@ export function profileEditor(scope: Scope, chat: Chat, uploadTarget: () => Uplo
       return;
     }
     uploadButton.disabled = true;
+    // An edit or removal made while the picture uploads supersedes it.
+    const startRev = avatarInput.dataset.rev;
     try {
       const blob = await squareAvatar(file).catch(() => file);
       const url = await upload(target.endpoint, target.auth, blob, blob === file ? file.name : 'avatar.webp');
+      if (avatarInput.dataset.rev !== startRev) return;
       avatarInput.value = url;
       // Marked as an edit until confirmed, so Save can retry it without
       // uploading the picture again.

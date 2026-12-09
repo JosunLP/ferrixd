@@ -596,14 +596,15 @@ impl AccountStore {
                     record.user_handle = current.user_handle.clone();
                     record.profile = current.profile.clone();
                 }
-                let folded = o.key().clone();
-                o.insert(Account::from_record(record));
-                drop(o);
                 // A linked server's profile supersedes local writes that are
                 // still waiting to be saved: their undo must not touch it.
+                // Forgotten while the entry is still held, so a local write
+                // that follows this record keeps its own revision.
                 if !keeps_profile {
+                    let folded = o.key().clone();
                     self.forget_profile_revs(&folded);
                 }
+                o.insert(Account::from_record(record));
                 true
             }
             dashmap::mapref::entry::Entry::Vacant(v) => {
@@ -618,16 +619,18 @@ impl AccountStore {
     /// re-registration). Returns whether one was removed.
     pub fn remove_managed(&self, name: &str, older_than: Option<u64>) -> bool {
         let folded = self.casemapping.fold(name);
-        let removed = self
-            .accounts
-            .remove_if(&folded, |_, a| {
-                a.managed && older_than.is_none_or(|t| a.updated_ms <= t)
-            })
-            .is_some();
-        if removed {
-            self.forget_profile_revs(&folded);
+        match self.accounts.entry(folded) {
+            dashmap::mapref::entry::Entry::Occupied(o)
+                if o.get().managed && older_than.is_none_or(|t| o.get().updated_ms <= t) =>
+            {
+                // Under the entry lock: a registration of the same name made
+                // right after keeps its own revisions.
+                self.forget_profile_revs(o.key());
+                o.remove();
+                true
+            }
+            _ => false,
         }
-        removed
     }
 
     /// Every account's display name, sorted.
