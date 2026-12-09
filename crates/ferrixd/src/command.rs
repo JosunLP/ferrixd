@@ -5160,7 +5160,10 @@ impl Session {
                         apply_metadata(&mut data.metadata, key, before.as_deref());
                     }
                     drop(data);
-                    // Then follow the account (what a newer save left there).
+                    // Then follow the account (what a newer save left there),
+                    // in step with saves: one finishing meanwhile has already
+                    // mirrored its value here, and this reads it back.
+                    let _saving = self.server.accounts.profile_save_lock();
                     if let Some(account) = self.account()
                         && self
                             .server
@@ -5175,6 +5178,7 @@ impl Session {
                             stored.get(key).map(String::as_str),
                         );
                     }
+                    drop(_saving);
                     self.fail(
                         "METADATA",
                         "TEMPORARILY_UNAVAILABLE",
@@ -5424,8 +5428,17 @@ impl Session {
                 }
                 self.server.announce_account(&account);
             }
+            // Mirrored while still saving, so a failed save's recovery
+            // (which reads the account under the same lock) never puts an
+            // older value over this one.
+            self.mirror_profile(&account, login, changes);
         }
-        let folded = self.server.fold(&account);
+        true
+    }
+
+    /// Copy saved profile changes to this registration's other sessions.
+    fn mirror_profile(&self, account: &str, login: u64, changes: &[(&str, Option<&str>)]) {
+        let folded = self.server.fold(account);
         for other in self.server.clients_snapshot() {
             if other.id == self.entry.id {
                 continue;
@@ -5448,7 +5461,6 @@ impl Session {
                 }
             }
         }
-        true
     }
 
     /// After a login: the account's profile becomes this connection's

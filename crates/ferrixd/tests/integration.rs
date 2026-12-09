@@ -6503,12 +6503,17 @@ async fn profile_saves_stay_on_the_registration_the_session_logged_in_to() {
     other.created_ms += 1_000;
     other.updated_ms += 1_000;
     other.profile = [("status".to_owned(), "theirs".to_owned())].into();
-    assert!(ctx.server.accounts.apply_record(other, true));
+    other.verified = true;
+    // Through the SACCT receiver, as a linked server would deliver it.
+    assert!(
+        ctx.server
+            .apply_remote_account("alice", other.updated_ms, &other.encode_fields())
+    );
 
     a.send("METADATA * SET status :changed").await;
     let refused = a.expect("FAIL").await;
     assert!(
-        refused.contains("FAIL METADATA"),
+        refused.contains("FAIL METADATA TEMPORARILY_UNAVAILABLE * status :"),
         "a save to another registration must fail: {refused}"
     );
     assert_eq!(
