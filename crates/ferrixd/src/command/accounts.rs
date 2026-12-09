@@ -872,11 +872,12 @@ impl Session {
                 };
                 let label: String = args[2..].join(" ").chars().take(MAX_NAME_LEN).collect();
                 let rename = verb == "RENAME";
+                let new_name = label.clone();
                 // Only for the account this connection logged in to (not a
                 // later account of the same name). What changed is kept, so
                 // a failed save undoes exactly this change.
                 let login = self.account_created_ms;
-                let (mut found, mut other_account) = (false, false);
+                let (mut found, mut other_account, mut too_big) = (false, false, false);
                 let mut old_name: Option<String> = None;
                 let mut removed: Option<passkey::Credential> = None;
                 self.server.accounts.update_managed(account, |r| {
@@ -885,9 +886,17 @@ impl Session {
                         return;
                     }
                     if rename {
-                        if let Some(c) = r.passkeys.iter_mut().find(|c| c.id == id) {
-                            old_name = Some(std::mem::replace(&mut c.name, label));
+                        if let Some(at) = r.passkeys.iter().position(|c| c.id == id) {
                             found = true;
+                            let old = std::mem::replace(&mut r.passkeys[at].name, label);
+                            // A longer name must still let the record
+                            // reach linked servers in one SACCT line.
+                            if crate::account::fits_sync_line(r) {
+                                old_name = Some(old);
+                            } else {
+                                r.passkeys[at].name = old;
+                                too_big = true;
+                            }
                         }
                     } else if let Some(at) = r.passkeys.iter().position(|c| c.id == id) {
                         removed = Some(r.passkeys.remove(at));
@@ -903,12 +912,24 @@ impl Session {
                     self.fail("ACCOUNT", "NO_SUCH_PASSKEY", &[shown], "No such passkey on this account");
                     return;
                 }
+                if too_big {
+                    self.fail(
+                        "ACCOUNT",
+                        "PASSKEY_TOO_LONG",
+                        &[account],
+                        "No room for a name this long on this account",
+                    );
+                    return;
+                }
                 // Acknowledge only a change that is stored: if the database
                 // write fails, restore the passkeys so a retry works.
                 if !self.server.persist_account(account) {
                     self.server.accounts.update_managed(account, |r| {
                         if let Some(name) = old_name {
-                            if let Some(c) = r.passkeys.iter_mut().find(|c| c.id == id) {
+                            // Not over a later rename of the same passkey.
+                            if let Some(c) = r.passkeys.iter_mut().find(|c| c.id == id)
+                                && c.name == new_name
+                            {
                                 c.name = name;
                             }
                         } else if let Some(c) = removed

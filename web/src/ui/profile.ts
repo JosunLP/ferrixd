@@ -157,7 +157,7 @@ export function profileEditor(scope: Scope, chat: Chat, uploadTarget: () => Uplo
       const blob = await squareAvatar(file).catch(() => file);
       const url = await upload(target.endpoint, target.auth, blob, blob === file ? file.name : 'avatar.webp');
       avatarInput.value = url;
-      profiles.set('avatar', url);
+      void profiles.set('avatar', url);
       chat.toast(t('profile.saved'));
     } catch (err) {
       chat.toast(err instanceof UploadError ? err.message : String(err), 'error');
@@ -165,7 +165,7 @@ export function profileEditor(scope: Scope, chat: Chat, uploadTarget: () => Uplo
       uploadButton.disabled = false;
     }
   });
-  const removeButton = h('button', { type: 'button', class: 'ghost', onclick: () => { avatarInput.value = ''; profiles.set('avatar', ''); } }, t('profile.removeAvatar'));
+  const removeButton = h('button', { type: 'button', class: 'ghost', onclick: () => { avatarInput.value = ''; void profiles.set('avatar', ''); } }, t('profile.removeAvatar'));
   section.append(
     h(
       'div',
@@ -226,9 +226,11 @@ export function profileEditor(scope: Scope, chat: Chat, uploadTarget: () => Uplo
   const save = h('button', {
     type: 'button',
     class: 'primary',
-    onclick: () => {
+    onclick: async () => {
       let failed = false;
+      let refused = false;
       const mine = profiles.peek(client.nick.peek());
+      const pending: Promise<void>[] = [];
       for (const [key, input] of inputs) {
         // Only fields edited here are saved: an untouched field may hold a
         // value another session has changed since this dialog opened.
@@ -244,13 +246,25 @@ export function profileEditor(scope: Scope, chat: Chat, uploadTarget: () => Uplo
           failed = true;
           continue;
         }
-        if ((mine[key] ?? '') !== value) profiles.set(key, value);
-        delete input.dataset.touched;
+        if ((mine[key] ?? '') === value) {
+          delete input.dataset.touched;
+          continue;
+        }
+        // The field counts as saved only once the server has taken it: a
+        // refused save stays touched, so Save retries it.
+        pending.push(
+          profiles.set(key, value).then((ok) => {
+            if (ok) delete input.dataset.touched;
+            else refused = true;
+          }),
+        );
       }
-      if (!failed) chat.toast(t('profile.saved'));
+      await Promise.all(pending);
+      if (refused) chat.toast(t('profile.saveFailed'), 'error');
+      else if (!failed) chat.toast(t('profile.saved'));
     },
   }, icon('check'), t('profile.save'));
-  const clearColour = h('button', { type: 'button', class: 'ghost', onclick: () => { profiles.set('color', ''); const c = inputs.get('color'); if (c) c.value = '#6d5dfc'; } }, t('profile.resetColour'));
+  const clearColour = h('button', { type: 'button', class: 'ghost', onclick: () => { void profiles.set('color', ''); const c = inputs.get('color'); if (c) c.value = '#6d5dfc'; } }, t('profile.resetColour'));
   section.append(h('div', { class: 'row end' }, clearColour, save));
   return section;
 }
