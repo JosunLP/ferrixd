@@ -13,6 +13,10 @@ notes:
 
 - `CAP REQ` is **all-or-nothing**: if any requested token is unknown, the
   entire request is NAK'd.
+- Replies stay within the 512-byte line limit: `CAP LS 302` continues
+  over several lines (`CAP * LS * :…`, the last without `*`); a client
+  without 302 gets one line, without vendor aliases if it must. ISUPPORT
+  (`005`) lines are split by size as well.
 - `cap-notify` clients are informed via `CAP NEW`/`CAP DEL` if the
   advertised set ever changes.
 - `sasl` carries a value (`sasl=PLAIN,EXTERNAL,SCRAM-SHA-256`), and so does

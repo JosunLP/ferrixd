@@ -91,7 +91,7 @@ series count is bounded.
 | `ferrixd_dnsbl_hits_total` | `zone` | addresses found listed |
 | `ferrixd_dnsbl_timeouts_total` | `zone` | lookups that exceeded `timeout_ms` (counted as not listed) |
 | `ferrixd_dnsbl_skipped_total` | `reason` | checks skipped (`inflight`: the `max_inflight` cap was reached) |
-| `ferrixd_webpush_total` | `outcome` | Web Push requests: `delivered` (2xx), `gone` (404/410, the subscription is dropped), `failed` (anything else, incl. refused or unreachable endpoints) |
+| `ferrixd_webpush_total` | `outcome` | Web Push requests: `delivered` (2xx), `gone` (404/410, the subscription is dropped), `failed` (anything else, incl. refused or unreachable endpoints), `dropped` (more than 256 pushes pending) |
 
 A rising timeout rate means a list is slow or unreachable — connections are
 then admitted unchecked for that list.

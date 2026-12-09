@@ -126,6 +126,7 @@ All of these are off by default; values are the defaults when enabled.
 | Push payload | one 4096-byte record | fixed | tags other than `msgid`, then the text's tail, are dropped |
 | Idle push subscription | 30 days | fixed | expires unless the client renews it |
 | Concurrent push requests | 32 | fixed | further pushes wait |
+| Pending pushes | 256 (in flight or waiting) | fixed | further pushes are dropped (`ferrixd_webpush_total{outcome="dropped"}`) |
 | Devices per account | 4 | `[multiclient] max_connections` | multiclient only |
 | Self-registrations | 5 per IP per hour | `[account_registration] max_per_ip_per_hour` | `0` = unlimited |
 | Admin login failures | 5 per IP per 15 min | fixed | the IP is locked out for the rest of the window |

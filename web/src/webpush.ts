@@ -65,6 +65,31 @@ async function registration(): Promise<ServiceWorkerRegistration | null> {
   return existing ? navigator.serviceWorker.ready : null;
 }
 
+/** Wait for the server to confirm `WEBPUSH REGISTER <endpoint>`; false on
+ * a matching FAIL, a closed connection or no answer within 15 s. */
+function register(client: IrcClient, endpoint: string, keys: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (ok: boolean) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      off();
+      resolve(ok);
+    };
+    const off = client.onMessage((m) => {
+      if (m.command === 'WEBPUSH' && m.params[0] === 'REGISTER' && m.params[1] === endpoint) finish(true);
+      else if (m.command === 'FAIL' && m.params[0] === 'WEBPUSH' && m.params[2] === 'REGISTER' && m.params[3] === endpoint) finish(false);
+    });
+    const timer = setTimeout(() => finish(false), 15_000);
+    try {
+      client.send('WEBPUSH', ['REGISTER', endpoint, keys]);
+    } catch {
+      finish(false);
+    }
+  });
+}
+
 /** Subscribe (or reuse the subscription) and register it with the server. */
 async function subscribe(client: IrcClient, vapid: string): Promise<boolean> {
   const reg = await registration();
@@ -79,9 +104,17 @@ async function subscribe(client: IrcClient, vapid: string): Promise<boolean> {
   const p256dh = sub.getKey('p256dh');
   const auth = sub.getKey('auth');
   if (!p256dh || !auth) return false;
-  const reply = await client.request('WEBPUSH', ['REGISTER', sub.endpoint, subscriptionKeys(p256dh, auth)]);
-  // Without labeled-response there is no reply to wait for.
-  return !reply.some((m) => m.command === 'FAIL');
+  return register(client, sub.endpoint, subscriptionKeys(p256dh, auth));
+}
+
+// Subscription changes run one at a time, in order: a sync still under way
+// when the user turns push off finishes first, and the turn-off then
+// removes whatever it created.
+let queue: Promise<unknown> = Promise.resolve();
+function serial<T>(task: () => Promise<T>): Promise<T> {
+  const run = queue.then(task, task);
+  queue = run.catch(() => undefined);
+  return run;
 }
 
 /**
@@ -89,15 +122,17 @@ async function subscribe(client: IrcClient, vapid: string): Promise<boolean> {
  * server forgets subscriptions it has not heard of for 30 days, and push
  * services rotate endpoints. Does nothing unless the user opted in.
  */
-export async function syncPush(client: IrcClient): Promise<void> {
-  const vapid = serverVapidKey(client);
-  if (!vapid || !client.account.peek() || !pushWanted() || Notification.permission !== 'granted') return;
-  try {
-    await subscribe(client, vapid);
-  } catch {
-    // The push service may be unreachable or blocked; local notifications
-    // still work while the tab is open.
-  }
+export function syncPush(client: IrcClient): Promise<void> {
+  return serial(async () => {
+    const vapid = serverVapidKey(client);
+    if (!vapid || !client.account.peek() || !pushWanted() || Notification.permission !== 'granted') return;
+    try {
+      await subscribe(client, vapid);
+    } catch {
+      // The push service may be unreachable or blocked; local notifications
+      // still work while the tab is open.
+    }
+  });
 }
 
 /** Turn push on for this browser (asks for notification permission). */
@@ -107,22 +142,23 @@ export async function enablePush(client: IrcClient): Promise<boolean> {
   if (Notification.permission === 'default') await Notification.requestPermission();
   if (Notification.permission !== 'granted') return false;
   setWanted(true);
-  try {
-    return await subscribe(client, vapid);
-  } catch {
-    setWanted(false);
-    return false;
-  }
+  const ok = await serial(() => subscribe(client, vapid).catch(() => false));
+  // Refused (limit reached, no answer) or failed: stay opted out, so a
+  // reconnect does not register behind the user's back.
+  if (!ok) setWanted(false);
+  return ok;
 }
 
 /** Turn push off: unregister at the server, then unsubscribe the browser. */
-export async function disablePush(client: IrcClient): Promise<void> {
+export function disablePush(client: IrcClient): Promise<void> {
   setWanted(false);
-  const reg = await registration();
-  const sub = await reg?.pushManager.getSubscription();
-  if (!sub) return;
-  if (serverVapidKey(client)) client.send('WEBPUSH', ['UNREGISTER', sub.endpoint]);
-  await sub.unsubscribe();
+  return serial(async () => {
+    const reg = await registration();
+    const sub = await reg?.pushManager.getSubscription();
+    if (!sub) return;
+    if (serverVapidKey(client)) client.send('WEBPUSH', ['UNREGISTER', sub.endpoint]);
+    await sub.unsubscribe();
+  });
 }
 
 /** Whether this browser currently holds a push subscription. */

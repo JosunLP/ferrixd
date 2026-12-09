@@ -100,6 +100,13 @@ function pushNotification(line) {
   };
 }
 
+/** Whether a window client shows the chat (not an uploaded file's viewer
+ * or the admin dashboard). */
+function isChat(client) {
+  const url = new URL(client.url);
+  return url.origin === self.location.origin && (url.pathname === '/' || url.pathname === '/index.html');
+}
+
 self.addEventListener('push', (event) => {
   const line = event.data ? event.data.text() : '';
   const note = pushNotification(line);
@@ -107,7 +114,7 @@ self.addEventListener('push', (event) => {
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((windows) => {
       // The open app shows its own notification; don't double up.
-      if (windows.some((w) => w.visibilityState === 'visible' && w.focused)) return undefined;
+      if (windows.some((w) => isChat(w) && w.visibilityState === 'visible' && w.focused)) return undefined;
       return self.registration.showNotification(note.title, {
         body: note.body,
         tag: note.tag,
@@ -124,12 +131,13 @@ self.addEventListener('notificationclick', (event) => {
   const target = (event.notification.data && event.notification.data.target) || '';
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((windows) => {
-      const app = windows.find((w) => new URL(w.url).origin === self.location.origin && !new URL(w.url).pathname.startsWith('/files/'));
+      const app = windows.find(isChat);
       if (app) {
         app.postMessage({ type: 'ferrix-open', target });
         return app.focus();
       }
-      return self.clients.openWindow('/');
+      // A new tab learns the conversation from its address.
+      return self.clients.openWindow(target ? `/#open=${encodeURIComponent(target)}` : '/');
     }),
   );
 });

@@ -305,22 +305,41 @@ pub fn is_public(ip: IpAddr) -> bool {
 }
 
 fn is_public_v4(ip: Ipv4Addr) -> bool {
-    let [a, b, ..] = ip.octets();
+    let [a, b, c, _] = ip.octets();
     !(ip.is_loopback()
         || ip.is_private()
         || ip.is_link_local()
         || ip.is_unspecified()
         || ip.is_broadcast()
         || ip.is_documentation()
-        || (a == 100 && (64..128).contains(&b)))
+        || ip.is_multicast()
+        || a == 0 // "this network" (0.0.0.0/8)
+        || a >= 240 // reserved (240.0.0.0/4)
+        || (a == 100 && (64..128).contains(&b)) // shared address space (CGNAT)
+        || (a == 192 && b == 0 && c == 0) // IETF protocol assignments
+        || (a == 198 && (18..20).contains(&b))) // benchmarking (198.18.0.0/15)
 }
 
 fn is_public_v6(ip: Ipv6Addr) -> bool {
-    let first = ip.segments()[0];
+    let seg = ip.segments();
+    let embedded =
+        |hi: u16, lo: u16| Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8);
+    // Translation prefixes carry an IPv4 address: judge that one.
+    if seg[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+        return is_public_v4(embedded(seg[6], seg[7])); // NAT64 (64:ff9b::/96)
+    }
+    if seg[0] == 0x2002 {
+        return is_public_v4(embedded(seg[1], seg[2])); // 6to4 (2002::/16)
+    }
     !(ip.is_loopback()
         || ip.is_unspecified()
-        || (first & 0xfe00) == 0xfc00 // unique local
-        || (first & 0xffc0) == 0xfe80) // link local
+        || ip.is_multicast()
+        || (seg[0] & 0xfe00) == 0xfc00 // unique local
+        || (seg[0] & 0xffc0) == 0xfe80 // link local
+        || (seg[0] == 0x2001 && seg[1] == 0x0db8) // documentation
+        || (seg[0] == 0x2001 && seg[1] == 0) // Teredo
+        || seg[..4] == [0x100, 0, 0, 0] // discard-only (100::/64)
+        || seg[..6] == [0, 0, 0, 0, 0, 0]) // IPv4-compatible / reserved
 }
 
 #[cfg(test)]
@@ -461,5 +480,43 @@ mod tests {
             Verdict::Clean
         );
         assert_eq!(metrics.labelled.get("dnsbl_timeouts_total", "slow.test"), 1);
+    }
+
+    #[test]
+    fn reserved_ranges_are_not_public() {
+        for ip in [
+            "198.18.0.1",
+            "198.19.255.1",
+            "0.1.2.3",
+            "240.0.0.1",
+            "224.0.0.1",
+            "192.0.0.8",
+            "100.64.0.1",
+            "10.0.0.1",
+            "127.0.0.1",
+            "169.254.1.1",
+            "::1",
+            "fe80::1",
+            "fd00::1",
+            "ff02::1",
+            "2001:db8::1",
+            "2001:0:1::1",
+            "100::1",
+            "64:ff9b::a00:1",
+            "2002:a00:1::1",
+            "::ffff:127.0.0.1",
+            "::7f00:1",
+        ] {
+            assert!(!is_public(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in [
+            "1.1.1.1",
+            "198.20.0.1",
+            "2606:4700::1111",
+            "64:ff9b::101:101",
+            "2002:101:101::1",
+        ] {
+            assert!(is_public(ip.parse().unwrap()), "{ip}");
+        }
     }
 }

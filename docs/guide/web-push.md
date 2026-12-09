@@ -49,7 +49,11 @@ The feature is off by default. `REHASH` turns it on or off; clients with
 | Messages from federated users | yes — like local ones |
 
 At most `pushes_per_minute` pushes per account are sent per minute; the
-rest are skipped (they are still in the history). Each push is sent with
+rest are skipped (they are still in the history). At most 256 pushes wait
+for or use one of 32 delivery slots at a time; beyond that new pushes are
+dropped (counted as `dropped`), so a slow push service never delays chat
+traffic. A push that waited is skipped if Web Push was switched off or
+its subscription removed meanwhile. Each push is sent with
 `TTL: 86400` and `Urgency: high`.
 
 The payload is the IRC line as the account would receive it (tags
@@ -79,9 +83,19 @@ client renews its subscription on every connect.
   services in the signed token.
 - **Endpoint checks.** Endpoints must be `https://` URLs of at most 1024
   bytes. When pushing, ferrixd resolves the host and refuses to connect
-  unless **every** address is public (no loopback, private, link-local or
-  otherwise reserved ranges) and then connects to exactly the address it
+  unless **every** address is public — not loopback, private, shared
+  (CGNAT), link-local, multicast, documentation, benchmarking
+  (`198.18.0.0/15`) or otherwise reserved, including IPv4 addresses
+  embedded in NAT64/6to4 — and then connects to exactly the address it
   checked, so a registered endpoint cannot reach internal services.
+- **Consistency.** Every subscription change is stored before it takes
+  effect, in one order for memory and database; a failed write is
+  reported (`INTERNAL_ERROR`) and changes nothing. Clean-ups of expired or
+  gone subscriptions never remove a renewal made meanwhile, and deleting
+  an account removes its subscriptions even against a concurrent
+  `REGISTER`. With `[persistence]`, Web Push stays off unless the VAPID
+  key is stored, since a key a restart would replace invalidates every
+  subscription.
 - **Clean-up.** A subscription the push service reports gone (`404`/`410`)
   is dropped; one not renewed for 30 days expires. Dropping an account
   removes its subscriptions.
@@ -104,11 +118,18 @@ value; the server's VAPID public key is in `ISUPPORT VAPID=<base64url>`.
 base64url); `UNREGISTER` removes it and succeeds for unknown endpoints.
 Errors are standard replies with the subcommand and endpoint as context:
 `FAIL WEBPUSH INVALID_PARAMS` (unknown subcommand, wrong arity, a
-non-`https://` or over-long endpoint, malformed keys), `ACCOUNT_REQUIRED`
-and `MAX_REGISTRATIONS` (more than `max_subscriptions`).
+non-`https://` or over-long endpoint, malformed keys — `p256dh` must be a
+valid P-256 point), `ACCOUNT_REQUIRED`, `MAX_REGISTRATIONS` (more than
+`max_subscriptions`) and `INTERNAL_ERROR` (the change could not be stored;
+nothing changed, try again). A success reply means the change is stored:
+with `[persistence]` it survives a restart.
+
+When Web Push is switched on or off while clients are connected, they get
+`CAP NEW`/`CAP DEL` and an `RPL_ISUPPORT` with `VAPID=<key>` or `-VAPID`.
 
 ## Monitoring
 
-`ferrixd_webpush_total{outcome="delivered|gone|failed"}` counts push
-requests; a rising `failed` count usually means blocked egress. See
+`ferrixd_webpush_total{outcome="delivered|gone|failed|dropped"}` counts
+pushes; a rising `failed` count usually means blocked egress, `dropped`
+an overloaded or slow push service. See
 [Metrics](/reference/metrics#labelled-counters).

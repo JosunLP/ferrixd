@@ -381,6 +381,70 @@ pub fn parse_req(arg: &str) -> ReqParse {
     ReqParse::Ok(changes)
 }
 
+/// The IRC line limit, CRLF included.
+pub const MAX_LINE: usize = 512;
+
+/// Split a `CAP LS` token list into lines of at most `budget` bytes
+/// (CAP 302 continuation replies). A token longer than the budget gets a
+/// line of its own.
+#[must_use]
+pub fn split_ls(list: &str, budget: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for token in list.split(' ').filter(|t| !t.is_empty()) {
+        if !current.is_empty() && current.len() + 1 + token.len() > budget {
+            lines.push(std::mem::take(&mut current));
+        }
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(token);
+    }
+    lines.push(current);
+    lines
+}
+
+/// Group tokens into lines of at most `max_count` tokens and `budget`
+/// bytes (each token is preceded by a space).
+#[must_use]
+pub fn group_tokens(tokens: &[String], max_count: usize, budget: usize) -> Vec<Vec<String>> {
+    let mut groups: Vec<Vec<String>> = Vec::new();
+    let mut current: Vec<String> = Vec::new();
+    let mut used = 0;
+    for token in tokens {
+        if !current.is_empty() && (current.len() >= max_count || used + 1 + token.len() > budget) {
+            groups.push(std::mem::take(&mut current));
+            used = 0;
+        }
+        used += 1 + token.len();
+        current.push(token.clone());
+    }
+    if !current.is_empty() {
+        groups.push(current);
+    }
+    groups
+}
+
+/// Fit a `CAP LS` token list into one line of at most `budget` bytes for a
+/// client without CAP 302: vendor aliases go first, then trailing tokens.
+#[must_use]
+pub fn fit_ls(list: &str, budget: usize) -> String {
+    let aliases: Vec<&str> = VENDOR_ALIASES.iter().map(|(_, name)| *name).collect();
+    let mut tokens: Vec<&str> = list.split(' ').filter(|t| !t.is_empty()).collect();
+    let len = |tokens: &[&str]| {
+        tokens
+            .iter()
+            .map(|t| t.len() + 1)
+            .sum::<usize>()
+            .saturating_sub(1)
+    };
+    if len(&tokens) > budget {
+        tokens.retain(|t| !aliases.contains(&t.split('=').next().unwrap_or(t)));
+    }
+    while len(&tokens) > budget && tokens.pop().is_some() {}
+    tokens.join(" ")
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -487,5 +551,36 @@ mod tests {
             ReqParse::Ok(vec![(Cap::ServerTime, true), (Cap::EchoMessage, false)])
         );
         assert_eq!(parse_req("server-time bogus"), ReqParse::Unknown);
+    }
+
+    #[test]
+    fn long_ls_lists_are_split_or_fitted() {
+        let list = (0..60)
+            .map(|i| format!("vendor.example/cap-{i:02}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let lines = split_ls(&list, 100);
+        assert!(lines.len() > 1);
+        assert!(lines.iter().all(|l| l.len() <= 100));
+        assert_eq!(lines.join(" "), list);
+        let fitted = fit_ls(&format!("sasl soju.im/webpush {list}"), 100);
+        assert!(fitted.len() <= 100);
+        assert!(fitted.starts_with("sasl vendor.example/cap-00"), "{fitted}");
+        assert_eq!(fit_ls("a b", 100), "a b");
+    }
+
+    #[test]
+    fn isupport_tokens_respect_count_and_bytes() {
+        let tokens: Vec<String> = (0..30)
+            .map(|i| format!("TOKEN{i}={}", "x".repeat(40)))
+            .collect();
+        let groups = group_tokens(&tokens, 13, 300);
+        assert!(groups.iter().all(|g| g.len() <= 13));
+        assert!(
+            groups
+                .iter()
+                .all(|g| g.iter().map(|t| t.len() + 1).sum::<usize>() <= 300)
+        );
+        assert_eq!(groups.concat(), tokens);
     }
 }

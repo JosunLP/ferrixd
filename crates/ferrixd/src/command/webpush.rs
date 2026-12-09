@@ -7,7 +7,8 @@
 //!   unknown endpoint); echoed back.
 //!
 //! Errors are standard replies: `FAIL WEBPUSH INVALID_PARAMS`,
-//! `MAX_REGISTRATIONS` and `ACCOUNT_REQUIRED`, each with the subcommand and
+//! `MAX_REGISTRATIONS`, `ACCOUNT_REQUIRED` and `INTERNAL_ERROR` (the change
+//! could not be stored; nothing changed), each with the subcommand and
 //! endpoint as context. See [`crate::webpush`].
 
 use super::*;
@@ -64,13 +65,8 @@ impl Session {
         match sub.as_str() {
             "REGISTER" => {
                 let keys = params.get(2).copied().unwrap_or_default();
-                match self
-                    .server
-                    .webpush
-                    .register(&account, endpoint, keys, state::now_millis())
-                {
-                    Ok(subscription) => {
-                        self.server.save_push(&account, &subscription);
+                match self.server.register_push(&self.entry, endpoint, keys) {
+                    Ok(account) => {
                         tracing::info!(event = "webpush.register", %account, "push subscription registered");
                         self.webpush_reply("REGISTER", endpoint);
                     }
@@ -78,7 +74,7 @@ impl Session {
                         "WEBPUSH",
                         "INVALID_PARAMS",
                         &["REGISTER", endpoint],
-                        "The endpoint must be an https:// URL and the keys p256dh and auth (base64url)",
+                        "The endpoint must be an https:// URL and the keys p256dh (a P-256 point) and auth (base64url)",
                     ),
                     Err(RegisterError::TooMany) => self.fail(
                         "WEBPUSH",
@@ -86,12 +82,32 @@ impl Session {
                         &["REGISTER", endpoint],
                         "Too many push subscriptions for this account",
                     ),
+                    Err(RegisterError::NoAccount) => self.fail(
+                        "WEBPUSH",
+                        "ACCOUNT_REQUIRED",
+                        &["REGISTER", endpoint],
+                        "You must be logged in to receive push notifications",
+                    ),
+                    Err(RegisterError::Storage) => self.fail(
+                        "WEBPUSH",
+                        "INTERNAL_ERROR",
+                        &["REGISTER", endpoint],
+                        "The subscription could not be stored; try again later",
+                    ),
                 }
             }
-            _ => {
-                self.server.drop_push(&account, endpoint);
-                self.webpush_reply("UNREGISTER", endpoint);
-            }
+            _ => match self.server.unregister_push(&account, endpoint) {
+                Ok(()) => self.webpush_reply("UNREGISTER", endpoint),
+                Err(err) => {
+                    tracing::warn!(%err, %account, "webpush: deleting a push subscription failed");
+                    self.fail(
+                        "WEBPUSH",
+                        "INTERNAL_ERROR",
+                        &["UNREGISTER", endpoint],
+                        "The subscription could not be removed; try again later",
+                    );
+                }
+            },
         }
     }
 

@@ -344,7 +344,7 @@ async fn tls_registration_end_to_end() {
 async fn cap_negotiation_gates_registration() {
     let mut c = Conn::spawn(test_context(), 7001);
     c.send("CAP LS 302").await;
-    let ls = c.expect("LS").await;
+    let ls = c.expect(" LS :").await;
     assert!(ls.contains("sasl=PLAIN,EXTERNAL"), "no sasl in LS: {ls}");
     assert!(ls.contains("server-time"), "no server-time in LS: {ls}");
 
@@ -1568,13 +1568,13 @@ async fn sts_is_advertised_per_connection_security() {
     // A plaintext connection is told the TLS port to upgrade to.
     let mut plain = Conn::spawn(ctx.clone(), 9911);
     plain.send("CAP LS 302").await;
-    let ls = plain.expect("CAP").await;
+    let ls = plain.expect(" LS :").await;
     assert!(ls.contains("sts=port=6697"), "no sts upgrade token: {ls}");
 
     // A TLS connection is told to persist the policy.
     let mut secure = Conn::spawn_with(ctx.clone(), 9912, true);
     secure.send("CAP LS 302").await;
-    let ls = secure.expect("CAP").await;
+    let ls = secure.expect(" LS :").await;
     assert!(
         ls.contains("sts=duration=300,preload"),
         "no sts duration token: {ls}"
@@ -3002,7 +3002,7 @@ async fn registration_requires_email_verification_when_configured() {
 
     let mut c = Conn::spawn(ctx.clone(), 9944);
     c.send("CAP LS 302").await;
-    let ls = c.expect("CAP * LS").await;
+    let ls = c.expect(" LS :").await;
     assert!(ls.contains("email-required"), "{ls}");
     c.send("CAP REQ :standard-replies sasl").await;
     c.expect("ACK").await;
@@ -3054,7 +3054,7 @@ async fn search_finds_visible_messages_only() {
     // Without an index the cap is neither offered nor grantable.
     let mut plain = Conn::spawn(ctx.clone(), 9950);
     plain.send("CAP LS 302").await;
-    let ls = plain.expect("CAP * LS").await;
+    let ls = plain.expect(" LS :").await;
     assert!(!ls.contains("soju.im/search"), "{ls}");
     plain.send("CAP REQ :soju.im/search").await;
     plain.expect("NAK").await;
@@ -3496,7 +3496,7 @@ async fn call_signalling_is_policed() {
 
     // The cap is advertised.
     a.send("CAP LS 302").await;
-    let ls = a.expect("CAP alice LS").await;
+    let ls = a.expect(" LS :").await;
     assert!(
         ls.contains("ferrix.chat/calls") && ls.contains("ferrix.chat/e2ee"),
         "{ls}"
@@ -4723,7 +4723,7 @@ async fn runtime_switches_announce_cap_new_and_del() {
     let ctx = test_context();
     let mut c = Conn::spawn(ctx.clone(), 10_001);
     c.send("CAP LS 302").await;
-    c.expect("CAP * LS").await;
+    c.expect(" LS :").await;
     c.send("NICK notified").await;
     c.send("USER n 0 * :n").await;
     c.send("CAP END").await;
@@ -6190,7 +6190,7 @@ async fn passkey_login(
 ) -> String {
     let mut b = Conn::spawn(ctx, port);
     b.send("CAP LS 302").await;
-    let ls = b.expect("CAP").await;
+    let ls = b.expect(" LS :").await;
     assert!(ls.contains("WEBAUTHN"), "mechanism not advertised: {ls}");
     b.send("CAP REQ :sasl").await;
     b.expect("ACK").await;
@@ -6393,7 +6393,7 @@ async fn passkey_registration_rejects_a_wrong_challenge() {
 async fn webauthn_is_not_offered_without_passkeys() {
     let mut b = Conn::spawn(test_context(), 9721);
     b.send("CAP LS 302").await;
-    let ls = b.expect("CAP").await;
+    let ls = b.expect(" LS :").await;
     assert!(!ls.contains("WEBAUTHN"), "{ls}");
 }
 
@@ -6809,11 +6809,13 @@ async fn webpush_registers_and_pushes_dms_and_mentions_only() {
 
     let mut a = Conn::spawn(ctx.clone(), 9930);
     a.send("CAP LS 302").await;
-    let ls = a.expect("CAP * LS").await;
+    let ls = a.expect(" LS :").await;
     assert!(
         ls.contains("draft/webpush") && ls.contains("soju.im/webpush"),
         "{ls}"
     );
+    // Both names fit: the list continues over lines within the limit.
+    assert!(ls.lines().all(|l| l.len() + 2 <= 512), "{ls}");
     a.send("CAP REQ :sasl standard-replies soju.im/webpush")
         .await;
     a.expect("ACK").await;
@@ -6900,4 +6902,21 @@ async fn webpush_registers_and_pushes_dms_and_mentions_only() {
     bob.send("PRIVMSG alice :again").await;
     settle().await;
     assert_eq!(pushes(&ctx), 2);
+
+    // Switched off and on live: connected clients learn the key's fate.
+    let before = ctx.server.offered_caps();
+    ctx.server
+        .webpush
+        .set_config(ferrixd::config::WebPushConfig::default());
+    ctx.server.announce_cap_changes(&before);
+    bob.expect(" 005 bob -VAPID ").await;
+    let before = ctx.server.offered_caps();
+    ctx.server
+        .webpush
+        .set_config(ferrixd::config::WebPushConfig {
+            enabled: true,
+            ..Default::default()
+        });
+    ctx.server.announce_cap_changes(&before);
+    bob.expect(&format!(" 005 bob VAPID={vapid} ")).await;
 }

@@ -10,7 +10,7 @@
 
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use tracing::warn;
 
 use crate::scram::ScramCreds;
@@ -337,55 +337,89 @@ impl ChanRegStore {
         }
     }
 
-    /// The stored VAPID key (PKCS#8), if any.
-    #[must_use]
-    pub fn load_vapid(&self) -> Option<Vec<u8>> {
+    /// The stored VAPID key (PKCS#8): `Ok(None)` when there is none.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error when the key could not be read.
+    pub fn load_vapid(&self) -> rusqlite::Result<Option<Vec<u8>>> {
         self.connection
             .lock()
             .query_row("SELECT pkcs8 FROM webpush_vapid WHERE id = 1", [], |row| {
                 row.get(0)
             })
-            .ok()
+            .optional()
     }
 
     /// Store the VAPID key (PKCS#8).
-    pub fn save_vapid(&self, pkcs8: &[u8]) {
-        let result = self.connection.lock().execute(
-            "INSERT OR REPLACE INTO webpush_vapid (id, pkcs8) VALUES (1, ?1)",
-            params![pkcs8],
-        );
-        if let Err(err) = result {
-            warn!(%err, "saving the VAPID key failed");
-        }
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error when the key could not be stored.
+    pub fn save_vapid(&self, pkcs8: &[u8]) -> rusqlite::Result<()> {
+        self.connection
+            .lock()
+            .execute(
+                "INSERT OR REPLACE INTO webpush_vapid (id, pkcs8) VALUES (1, ?1)",
+                params![pkcs8],
+            )
+            .map(|_| ())
     }
 
-    /// Store (or renew) a push subscription.
-    pub fn save_push(&self, account: &str, sub: &crate::webpush::Subscription) {
-        let result = self.connection.lock().execute(
+    /// Store (or renew) a push subscription and drop the account's
+    /// subscriptions last renewed before `expired_before`, in one
+    /// transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error; nothing is changed then.
+    pub fn save_push(
+        &self,
+        account: &str,
+        sub: &crate::webpush::Subscription,
+        expired_before: u64,
+    ) -> rusqlite::Result<()> {
+        let mut connection = self.connection.lock();
+        let tx = connection.transaction()?;
+        tx.execute(
+            "DELETE FROM webpush_subscriptions WHERE account = ?1 AND updated_ms < ?2",
+            params![account, expired_before as i64],
+        )?;
+        tx.execute(
             "INSERT OR REPLACE INTO webpush_subscriptions (account, endpoint, p256dh, auth, updated_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![account, sub.endpoint, sub.p256dh, sub.auth, sub.updated_ms as i64],
-        );
-        if let Err(err) = result {
-            warn!(%err, %account, "saving a push subscription failed");
-        }
+        )?;
+        tx.commit()
     }
 
-    /// Delete push subscriptions of `account`: one `endpoint`, or all.
-    pub fn delete_push(&self, account: &str, endpoint: Option<&str>) {
+    /// Delete push subscriptions of `account`: one `endpoint` (only the
+    /// registration made at `generation`, when given), or all.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error; nothing is deleted then.
+    pub fn delete_push(
+        &self,
+        account: &str,
+        endpoint: Option<&str>,
+        generation: Option<u64>,
+    ) -> rusqlite::Result<()> {
         let connection = self.connection.lock();
-        let result = match endpoint {
-            Some(endpoint) => connection.execute(
+        match (endpoint, generation) {
+            (Some(endpoint), Some(generation)) => connection.execute(
+                "DELETE FROM webpush_subscriptions WHERE account = ?1 AND endpoint = ?2 AND updated_ms = ?3",
+                params![account, endpoint, generation as i64],
+            ),
+            (Some(endpoint), None) => connection.execute(
                 "DELETE FROM webpush_subscriptions WHERE account = ?1 AND endpoint = ?2",
                 params![account, endpoint],
             ),
-            None => connection.execute(
+            (None, _) => connection.execute(
                 "DELETE FROM webpush_subscriptions WHERE account = ?1",
                 params![account],
             ),
-        };
-        if let Err(err) = result {
-            warn!(%err, %account, "deleting a push subscription failed");
         }
+        .map(|_| ())
     }
 
     /// Every stored push subscription: (account, subscription).

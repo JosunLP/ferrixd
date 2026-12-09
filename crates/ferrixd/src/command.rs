@@ -1210,13 +1210,27 @@ impl Session {
                         .collect::<Vec<_>>()
                         .join(" ");
                 }
-                self.send(
-                    Line::server(self.server_name())
+                // Keep every reply within the 512-byte line limit: CAP 302
+                // clients get continuation lines (`CAP * LS * :…`); older
+                // clients get one line, shortened if it must be.
+                let overhead = format!(":{} CAP {target} LS * :\r\n", self.server_name()).len();
+                let budget = crate::cap::MAX_LINE.saturating_sub(overhead);
+                let lines = if self.cap_version >= 302 {
+                    cap::split_ls(&line, budget)
+                } else {
+                    vec![cap::fit_ls(&line, budget)]
+                };
+                let last = lines.len().saturating_sub(1);
+                for (i, chunk) in lines.iter().enumerate() {
+                    let mut reply = Line::server(self.server_name())
                         .command("CAP")
                         .param(&target)
-                        .param("LS")
-                        .trailing(&line),
-                );
+                        .param("LS");
+                    if i < last {
+                        reply = reply.param("*");
+                    }
+                    self.send(reply.trailing(chunk));
+                }
             }
             "LIST" => {
                 self.send(

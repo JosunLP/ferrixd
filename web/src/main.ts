@@ -56,6 +56,26 @@ function trackViewport(): void {
 
 /** Opens a buffer for a clicked push notification, once the app runs. */
 let openFromPush: ((target: string) => void) | null = null;
+/** A clicked notification's conversation, kept until the chat is ready
+ * (the login screen was showing, or the tab was opened for it). */
+let pendingOpen: string | null = takeOpenTarget();
+
+/** The `#open=<target>` a notification opened this tab with, if any. */
+function takeOpenTarget(): string | null {
+  const match = /^#open=(.+)$/.exec(location.hash);
+  if (!match?.[1]) return null;
+  history.replaceState(history.state, '', location.pathname + location.search);
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return null;
+  }
+}
+
+function openTarget(target: string): void {
+  if (openFromPush) openFromPush(target);
+  else pendingOpen = target;
+}
 
 async function main(): Promise<void> {
   applyTheme(theme.peek());
@@ -113,6 +133,17 @@ async function main(): Promise<void> {
       if (client.isChannel(target)) chat.select(chat.key(target));
       else chat.openQuery(target);
     };
+    if (pendingOpen) {
+      const target = pendingOpen;
+      pendingOpen = null;
+      // After the welcome burst, so channels and history are there.
+      const off = client.onMessage((msg) => {
+        if (msg.command === '376' || msg.command === '422') {
+          off();
+          openFromPush?.(target);
+        }
+      });
+    }
 
     client.onMessage((msg) => {
       // The burst (ISUPPORT, account) is complete: renew the push subscription.
@@ -202,7 +233,7 @@ if ('serviceWorker' in navigator && import.meta.env.PROD) {
   });
   navigator.serviceWorker.addEventListener('message', (event: MessageEvent<unknown>) => {
     const data = event.data as { type?: unknown; target?: unknown } | null;
-    if (data?.type === 'ferrix-open' && typeof data.target === 'string' && data.target) openFromPush?.(data.target);
+    if (data?.type === 'ferrix-open' && typeof data.target === 'string' && data.target) openTarget(data.target);
   });
 }
 

@@ -32,6 +32,7 @@ use std::sync::Arc;
 use base64::Engine;
 use dashmap::DashMap;
 use parking_lot::RwLock;
+use ring::agreement;
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
 
@@ -91,6 +92,16 @@ impl Subscription {
     }
 }
 
+/// Concurrent push requests.
+const MAX_INFLIGHT: usize = 32;
+/// Pushes admitted at once (in flight or waiting); more are dropped.
+pub const MAX_ADMITTED: usize = 256;
+
+/// Whether `sub` was last renewed more than [`SUBSCRIPTION_TTL_MS`] ago.
+fn expired(sub: &Subscription, now_ms: u64) -> bool {
+    now_ms.saturating_sub(sub.updated_ms) >= SUBSCRIPTION_TTL_MS
+}
+
 /// Why a registration was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegisterError {
@@ -98,6 +109,10 @@ pub enum RegisterError {
     Invalid,
     /// The account already has `max_subscriptions` subscriptions.
     TooMany,
+    /// The account is gone (deleted or logged out meanwhile).
+    NoAccount,
+    /// The subscription could not be stored; nothing changed.
+    Storage,
 }
 
 /// Parse `<keys>` (message-tag format) into `(p256dh, auth)`.
@@ -115,7 +130,22 @@ pub fn parse_keys(keys: &str) -> Option<(Vec<u8>, Vec<u8>)> {
     }
     let (p256dh, auth) = (p256dh?, auth?);
     // An uncompressed P-256 point and a 16-byte secret (RFC 8291 §3).
-    (p256dh.len() == 65 && p256dh[0] == 4 && auth.len() == 16).then_some((p256dh, auth))
+    (p256dh.len() == 65 && p256dh[0] == 4 && auth.len() == 16 && valid_point(&p256dh))
+        .then_some((p256dh, auth))
+}
+
+/// Whether `point` is a valid P-256 public key: one an ECDH agreement
+/// accepts (ring validates the point on the curve).
+fn valid_point(point: &[u8]) -> bool {
+    let rng = ring::rand::SystemRandom::new();
+    agreement::EphemeralPrivateKey::generate(&agreement::ECDH_P256, &rng).is_ok_and(|key| {
+        agreement::agree_ephemeral(
+            key,
+            &agreement::UnparsedPublicKey::new(&agreement::ECDH_P256, point),
+            |_| (),
+        )
+        .is_ok()
+    })
 }
 
 /// Whether `endpoint` is an acceptable push endpoint: an `https://` URL
@@ -353,6 +383,10 @@ pub fn mentions(text: &str, nick: &str) -> bool {
                 '[' | ']' | '\\' | '`' | '_' | '^' | '{' | '|' | '}' | '-'
             )
     };
+    // Match against what was said, not the CTCP framing of a `/me`.
+    let text = text
+        .strip_prefix("\u{1}ACTION ")
+        .map_or(text, |t| t.strip_suffix('\u{1}').unwrap_or(t));
     let hay = text.to_lowercase();
     let needle = nick.to_lowercase();
     let mut start = 0;
@@ -397,6 +431,12 @@ pub struct WebPush {
     windows: DashMap<String, VecDeque<u64>>,
     /// Concurrent deliveries in flight.
     inflight: Arc<tokio::sync::Semaphore>,
+    /// Deliveries admitted (in flight or waiting for a slot); further ones
+    /// are dropped instead of queueing without bound.
+    admitted: Arc<tokio::sync::Semaphore>,
+    /// Serialises every subscription change together with its persistence,
+    /// so memory and the database apply them in the same order.
+    mutation: parking_lot::Mutex<()>,
 }
 
 impl Default for WebPush {
@@ -406,7 +446,9 @@ impl Default for WebPush {
             vapid: RwLock::new(None),
             subs: DashMap::new(),
             windows: DashMap::new(),
-            inflight: Arc::new(tokio::sync::Semaphore::new(32)),
+            inflight: Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT)),
+            admitted: Arc::new(tokio::sync::Semaphore::new(MAX_ADMITTED)),
+            mutation: parking_lot::Mutex::new(()),
         }
     }
 }
@@ -440,12 +482,18 @@ impl WebPush {
         self.config.read().enabled && self.vapid.read().is_some()
     }
 
-    /// Register (or renew) `account`'s subscription.
+    /// Hold while changing subscriptions and persisting the change.
+    pub fn lock(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.mutation.lock()
+    }
+
+    /// Validate a registration (or renewal) of `account`'s subscription
+    /// without applying it: the subscription to store.
     ///
     /// # Errors
     ///
     /// Returns why the subscription was refused.
-    pub fn register(
+    pub fn prepare(
         &self,
         account: &str,
         endpoint: &str,
@@ -457,22 +505,29 @@ impl WebPush {
         }
         let (p256dh, auth) = parse_keys(keys).ok_or(RegisterError::Invalid)?;
         let max = self.config.read().max_subscriptions;
-        let sub = Subscription {
+        let live = self.subs.get(account).map_or(0, |list| {
+            list.iter()
+                .filter(|s| s.endpoint != endpoint && !expired(s, now_ms))
+                .count()
+        });
+        if live >= max {
+            return Err(RegisterError::TooMany);
+        }
+        Ok(Subscription {
             endpoint: endpoint.to_owned(),
             p256dh,
             auth,
             updated_ms: now_ms,
-        };
+        })
+    }
+
+    /// Apply a prepared registration (after it was persisted); expired
+    /// subscriptions of the account go with it.
+    pub fn commit(&self, account: &str, sub: Subscription) {
+        let now_ms = sub.updated_ms;
         let mut list = self.subs.entry(account.to_owned()).or_default();
-        list.retain(|s| now_ms.saturating_sub(s.updated_ms) < SUBSCRIPTION_TTL_MS);
-        if let Some(existing) = list.iter_mut().find(|s| s.endpoint == endpoint) {
-            *existing = sub.clone();
-        } else if list.len() >= max {
-            return Err(RegisterError::TooMany);
-        } else {
-            list.push(sub.clone());
-        }
-        Ok(sub)
+        list.retain(|s| s.endpoint != sub.endpoint && !expired(s, now_ms));
+        list.push(sub);
     }
 
     /// Restore a persisted subscription (no limits applied).
@@ -482,20 +537,30 @@ impl WebPush {
         list.push(sub);
     }
 
-    /// Remove one subscription; whether it existed.
-    pub fn unregister(&self, account: &str, endpoint: &str) -> bool {
-        let Some(mut list) = self.subs.get_mut(account) else {
-            return false;
-        };
-        let before = list.len();
-        list.retain(|s| s.endpoint != endpoint);
-        let removed = list.len() != before;
-        let empty = list.is_empty();
-        drop(list);
-        if empty {
-            self.subs.remove(account);
-        }
+    /// Remove one subscription — only the registration made at
+    /// `generation` (its `updated_ms`) when given, so a stale clean-up
+    /// cannot remove a renewal. Whether it was removed.
+    pub fn remove(&self, account: &str, endpoint: &str, generation: Option<u64>) -> bool {
+        let removed = self.subs.get_mut(account).is_some_and(|mut list| {
+            let before = list.len();
+            list.retain(|s| {
+                s.endpoint != endpoint || generation.is_some_and(|g| s.updated_ms != g)
+            });
+            list.len() != before
+        });
+        // Only if still empty: a registration may have arrived meanwhile.
+        self.subs.remove_if(account, |_, list| list.is_empty());
         removed
+    }
+
+    /// Whether `account` still holds the registration of `endpoint` made
+    /// at `generation`.
+    #[must_use]
+    pub fn is_current(&self, account: &str, endpoint: &str, generation: u64) -> bool {
+        self.subs.get(account).is_some_and(|list| {
+            list.iter()
+                .any(|s| s.endpoint == endpoint && s.updated_ms == generation)
+        })
     }
 
     /// Remove every subscription of `account`; returns their endpoints.
@@ -532,14 +597,15 @@ impl WebPush {
     /// The subscriptions to push one message to for `account`, counted
     /// against its rate limit (empty when over it); expired ones are
     /// returned separately for removal.
-    pub fn take_targets(&self, account: &str, now_ms: u64) -> (Vec<Subscription>, Vec<String>) {
+    pub fn take_targets(
+        &self,
+        account: &str,
+        now_ms: u64,
+    ) -> (Vec<Subscription>, Vec<Subscription>) {
         let Some(list) = self.subs.get(account).map(|l| l.clone()) else {
             return (Vec::new(), Vec::new());
         };
-        let (live, expired): (Vec<_>, Vec<_>) = list
-            .into_iter()
-            .partition(|s| now_ms.saturating_sub(s.updated_ms) < SUBSCRIPTION_TTL_MS);
-        let expired: Vec<String> = expired.into_iter().map(|s| s.endpoint).collect();
+        let (expired, live): (Vec<_>, Vec<_>) = list.into_iter().partition(|s| expired(s, now_ms));
         if live.is_empty() {
             return (live, expired);
         }
@@ -562,6 +628,13 @@ impl WebPush {
     #[must_use]
     pub fn inflight(&self) -> Arc<tokio::sync::Semaphore> {
         self.inflight.clone()
+    }
+
+    /// Admit one delivery, or `None` when [`MAX_ADMITTED`] are already
+    /// waiting or in flight (the push is dropped).
+    #[must_use]
+    pub fn admit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.admitted.clone().try_acquire_owned().ok()
     }
 }
 
@@ -716,14 +789,32 @@ mod tests {
         assert_eq!(claims["sub"], "mailto:ops@example.org");
     }
 
+    /// A real P-256 public key (uncompressed point).
+    fn ua_point() -> Vec<u8> {
+        let rng = SystemRandom::new();
+        EphemeralPrivateKey::generate(&ECDH_P256, &rng)
+            .unwrap()
+            .compute_public_key()
+            .unwrap()
+            .as_ref()
+            .to_vec()
+    }
+
     #[test]
     fn keys_and_endpoints_are_validated() {
-        let p = b64url(&[4u8; 65]);
+        let p = b64url(&ua_point());
         let a = b64url(&[9u8; 16]);
         assert!(parse_keys(&format!("p256dh={p};auth={a}")).is_some());
         assert!(parse_keys(&format!("auth={a};p256dh={p};extra=1")).is_some());
         assert!(parse_keys(&format!("p256dh={p}")).is_none());
         assert!(parse_keys(&format!("p256dh={a};auth={a}")).is_none());
+        // The right length and prefix, but not a point on the curve.
+        let zero = b64url(&{
+            let mut z = [0u8; 65];
+            z[0] = 4;
+            z
+        });
+        assert!(parse_keys(&format!("p256dh={zero};auth={a}")).is_none());
         assert!(valid_endpoint("https://fcm.googleapis.com/fcm/send/xyz"));
         assert!(!valid_endpoint("http://push.example/x"));
         assert!(!valid_endpoint("https:// x"));
@@ -738,32 +829,41 @@ mod tests {
             pushes_per_minute: 2,
             ..WebPushConfig::default()
         });
-        let keys = format!("p256dh={};auth={}", b64url(&[4u8; 65]), b64url(&[9u8; 16]));
-        push.register("alice", "https://a.example/1", &keys, 1)
-            .unwrap();
-        push.register("alice", "https://a.example/2", &keys, 1)
-            .unwrap();
+        let keys = format!("p256dh={};auth={}", b64url(&ua_point()), b64url(&[9u8; 16]));
+        let register = |endpoint: &str, now: u64| {
+            push.prepare("alice", endpoint, &keys, now)
+                .map(|sub| push.commit("alice", sub))
+        };
+        register("https://a.example/1", 1).unwrap();
+        register("https://a.example/2", 1).unwrap();
         assert_eq!(
-            push.register("alice", "https://a.example/3", &keys, 1),
+            register("https://a.example/3", 1),
             Err(RegisterError::TooMany)
         );
         // Re-registering an endpoint replaces it.
-        push.register("alice", "https://a.example/1", &keys, 5)
-            .unwrap();
+        register("https://a.example/1", 5).unwrap();
         assert_eq!(push.subscriptions("alice").len(), 2);
         assert_eq!(push.take_targets("alice", 10).0.len(), 2);
         assert_eq!(push.take_targets("alice", 11).0.len(), 2);
         assert!(push.take_targets("alice", 12).0.is_empty(), "rate limited");
         assert_eq!(push.take_targets("alice", 60_011).0.len(), 2);
-        // Stale subscriptions are handed back for removal.
+        // Stale subscriptions are handed back for removal, with the
+        // registration they were observed at.
         let (live, expired) = push.take_targets("alice", 2 + SUBSCRIPTION_TTL_MS);
         assert_eq!(live.len(), 1);
-        assert_eq!(expired, vec!["https://a.example/2".to_owned()]);
-        assert!(push.unregister("alice", "https://a.example/1"));
-        assert!(!push.unregister("alice", "https://a.example/1"));
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].endpoint, "https://a.example/2");
+        // An expired slot does not count against the limit.
+        register("https://a.example/3", 2 + SUBSCRIPTION_TTL_MS).unwrap();
+        assert_eq!(push.subscriptions("alice").len(), 2, "the expired one went");
+        // A clean-up of an older registration leaves a renewal alone.
+        assert!(!push.remove("alice", "https://a.example/1", Some(1)));
+        assert!(push.is_current("alice", "https://a.example/1", 5));
+        assert!(push.remove("alice", "https://a.example/1", None));
+        assert!(!push.remove("alice", "https://a.example/1", None));
         assert_eq!(
             push.forget_account("alice"),
-            vec!["https://a.example/2".to_owned()]
+            vec!["https://a.example/3".to_owned()]
         );
         assert!(!push.any());
     }
@@ -777,6 +877,9 @@ mod tests {
         assert!(!mentions("alice_ is someone else", "alice"));
         assert!(mentions("ok [m]", "[m]"));
         assert!(!mentions("anything", ""));
+        // A `/me` is matched on its text, not on the CTCP verb.
+        assert!(!mentions("\u{1}ACTION waves\u{1}", "action"));
+        assert!(mentions("\u{1}ACTION waves at alice\u{1}", "alice"));
     }
 
     #[test]

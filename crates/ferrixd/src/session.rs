@@ -789,7 +789,14 @@ impl Session {
         {
             tokens.push(format!("VAPID={}", vapid.public_key()));
         }
-        for chunk in tokens.chunks(13) {
+        // At most 13 tokens and 512 bytes per line.
+        let overhead = format!(
+            ":{} 005 {} :are supported by this server\r\n",
+            self.server_name(),
+            self.nick_or_star()
+        )
+        .len();
+        for chunk in crate::cap::group_tokens(&tokens, 13, crate::cap::MAX_LINE - overhead) {
             let refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
             self.numeric(RPL_ISUPPORT, &refs, Some("are supported by this server"));
         }

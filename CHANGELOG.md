@@ -70,7 +70,8 @@ Push, so mentions and direct messages reach a closed tab.
   VAPID key (RFC 8292) the server generates and persists. Endpoints must be
   `https://` and resolve to public addresses only (SSRF protection);
   gone subscriptions are dropped, idle ones expire after 30 days; limits
-  `max_subscriptions` and `pushes_per_minute`; metric
+  `max_subscriptions` and `pushes_per_minute`; at most 256 pending pushes
+  (more are dropped, never delaying chat traffic); metric
   `ferrixd_webpush_total{outcome}`
   ([guide](https://josunlp.github.io/ferrixd/guide/web-push)).
 - The web client offers opt-in push notifications (Settings →
@@ -78,6 +79,14 @@ Push, so mentions and direct messages reach a closed tab.
   focused and opens the conversation on click.
 
 ### Changed
+
+- `CAP LS 302` replies longer than one IRC line continue over several
+  lines (`CAP * LS * :…`), and ISUPPORT lines are split by size, so every
+  line stays within 512 bytes. Clients without CAP 302 still get one line.
+- The address check used for DNSBL lookups and outbound requests also
+  treats multicast, `0.0.0.0/8`, `192.0.0.0/24`, benchmarking
+  (`198.18.0.0/15`), `240.0.0.0/4` and reserved IPv6 ranges (Teredo,
+  documentation, discard, IPv4 embedded in NAT64/6to4) as non-public.
 
 - `Accept-Post` on `/upload` lists only `application/vnd.ferrix.encrypted`
   while encryption is required.
