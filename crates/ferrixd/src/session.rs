@@ -17,6 +17,21 @@ use crate::sasl::SaslSession;
 use crate::state::{self, ClientEntry, Server};
 use crate::wire::Line;
 
+/// A passkey registration in progress on a connection.
+#[derive(Debug)]
+pub struct PasskeyEnrolment {
+    /// The single-use challenge.
+    pub challenge: crate::passkey::Challenge,
+    /// The registration payload received so far (`DATA`).
+    pub data: String,
+    /// The folded account that asked for the challenge.
+    pub account: String,
+    /// That account's creation time (its incarnation).
+    pub created_ms: u64,
+    /// The WebAuthn user handle sent with the challenge.
+    pub user_handle: String,
+}
+
 /// State for one client connection through registration and normal operation.
 #[derive(Debug)]
 pub struct Session {
@@ -54,10 +69,13 @@ pub struct Session {
     /// connection (brute-force guard for a session logged in another way).
     pub password_failures: u8,
     /// A passkey registration in progress (`ACCOUNT PASSKEY CHALLENGE` →
-    /// `DATA` → `ADD`): the challenge, the payload received so far, and the
-    /// (folded) account that asked for the challenge — a registration never
+    /// `DATA` → `ADD`). Cleared on every login and logout, so it never
     /// completes for another account.
-    pub passkey_reg: Option<(crate::passkey::Challenge, String, String)>,
+    pub passkey_reg: Option<PasskeyEnrolment>,
+    /// The creation time of the account this connection logged in to (its
+    /// incarnation): a later account registered under the same name is
+    /// another account, which this login does not speak for.
+    pub account_created_ms: Option<u64>,
     /// Registered as an RFC 2812 service (`SERVICE`), not a user — dispatch
     /// restricts the commands it may use.
     pub is_service: bool,
@@ -148,6 +166,7 @@ impl Session {
             attempted_nick: None,
             password_failures: 0,
             passkey_reg: None,
+            account_created_ms: None,
             isupport_sent: false,
             quit: None,
             first_command_received: false,

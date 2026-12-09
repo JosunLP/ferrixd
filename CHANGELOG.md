@@ -107,8 +107,30 @@ exchange, which is preferred by default and falls back to classical ECDHE.
   at the limit still gets its profile at login. A key refused at the limit
   now fails with `FAIL METADATA LIMIT_REACHED` instead of being reported as
   set.
-- A certificate reload (file watch, ACME) running alongside `REHASH` can no
-  longer reinstall the TLS policy from before the `REHASH`.
+- Passkey removal and renaming are acknowledged only once stored (a failed
+  database write restores the passkey, so the command can be retried), and
+  a passkey added while a `REHASH` replaced the account store is no longer
+  reported as saved.
+- A passkey challenge is bound to the login and to the account's
+  incarnation and WebAuthn user handle: it is cleared on every login and
+  logout, and a challenge whose handle a linked server replaced must be
+  requested again instead of enrolling a passkey that could never log in.
+- An `ACCOUNT TOKEN` is issued only for the account the connection logged
+  in to (not a later account of the same name), and clients without
+  `standard-replies` now receive the token in the notice text.
+- A legacy (1.5) account record keeps the receiver's passkeys and profile
+  only for the same account, not for one registered again under its name.
+- `[passkeys] origins` with a zero-padded default port (`:0443`) are
+  canonicalized too.
+- The account record keeps enough room for a profile at every limit even
+  when every character needs escaping, so it always fits one link line.
+- Logging in to the same account again refreshes the connection's profile
+  keys from the account; channel metadata still counts profile-named keys
+  against its 20-key limit.
+- A certificate reload (file watch, ACME) running alongside `REHASH`, or two
+  `REHASH`es, can no longer reinstall a TLS policy from an older read of the
+  configuration.
+- Web client: an avatar URL typed into the profile editor is saved again.
 - Web client: passkey changes are reported done only when the server
   confirms them; the profile editor saves only the fields edited in it; a
   moderator's mute silences the participant's screen-share sound too;

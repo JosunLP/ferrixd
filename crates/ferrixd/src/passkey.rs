@@ -182,13 +182,11 @@ fn origin_of(url: &str) -> String {
 /// the scheme's default port (`:443`, `:80`) left out.
 fn canonical_origin(origin: &str) -> String {
     let lower = origin.to_ascii_lowercase();
-    if let Some(stripped) = lower.strip_suffix(":443")
-        && stripped.starts_with("https://")
-    {
-        return stripped.to_owned();
-    }
-    if let Some(stripped) = lower.strip_suffix(":80")
-        && stripped.starts_with("http://")
+    if let Some((stripped, port)) = lower.rsplit_once(':')
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(port) = port.parse::<u16>()
+        && ((port == 443 && stripped.starts_with("https://"))
+            || (port == 80 && stripped.starts_with("http://")))
     {
         return stripped.to_owned();
     }
@@ -1205,6 +1203,7 @@ mod tests {
             origins: vec![
                 "HTTPS://Example.org:443/".into(),
                 "https://a.example.org:8443".into(),
+                "https://b.example.org:0443".into(),
             ],
             ..PasskeyConfig::default()
         };
@@ -1213,7 +1212,11 @@ mod tests {
             .unwrap();
         assert_eq!(
             rp.origins,
-            ["https://example.org", "https://a.example.org:8443"]
+            [
+                "https://example.org",
+                "https://a.example.org:8443",
+                "https://b.example.org"
+            ]
         );
         let with_path = PasskeyConfig {
             enabled: true,

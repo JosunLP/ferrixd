@@ -1074,14 +1074,34 @@ fn valid_metadata_key(key: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':' | b'/'))
 }
 
-/// Set or unset a metadata key, respecting the key-count limit. Profile
-/// keys live on the account and do not count against it (the account's
-/// profile is always mirrored whole). Returns whether the change was made.
+/// Set or unset a user's metadata key, respecting the key-count limit.
+/// Profile keys live on the account and do not count against it (the
+/// account's profile is always mirrored whole). Returns whether the change
+/// was made.
 fn apply_metadata(map: &mut HashMap<String, String>, key: &str, value: Option<&str>) -> bool {
+    apply_metadata_with(map, key, value, true)
+}
+
+/// [`apply_metadata`] for a channel: every key counts against the limit.
+fn apply_channel_metadata(
+    map: &mut HashMap<String, String>,
+    key: &str,
+    value: Option<&str>,
+) -> bool {
+    apply_metadata_with(map, key, value, false)
+}
+
+fn apply_metadata_with(
+    map: &mut HashMap<String, String>,
+    key: &str,
+    value: Option<&str>,
+    profile_exempt: bool,
+) -> bool {
+    let exempt = |k: &str| profile_exempt && profile::is_profile_key(k);
     match value {
         Some(v) => {
-            let others = map.keys().filter(|k| !profile::is_profile_key(k)).count();
-            if profile::is_profile_key(key) || others < MAX_METADATA_KEYS || map.contains_key(key) {
+            let others = map.keys().filter(|k| !exempt(k)).count();
+            if exempt(key) || others < MAX_METADATA_KEYS || map.contains_key(key) {
                 map.insert(key.to_owned(), v.to_owned());
                 true
             } else {
@@ -1499,8 +1519,6 @@ impl Session {
     /// Common success path for any SASL mechanism.
     fn sasl_success(&mut self, account: &str) {
         self.entry.data.lock().account = Some(account.to_owned());
-        // A passkey challenge belongs to the account that asked for it.
-        self.passkey_reg = None;
         self.announce_account(Some(account));
         let (nick, user, host) = self.identity();
         let nick = if nick == "*" { "*".to_owned() } else { nick };
@@ -5380,9 +5398,8 @@ impl Session {
             .lock()
             .profile_account
             .replace(folded.clone());
-        if previous.as_deref() == Some(folded.as_str()) {
-            return;
-        }
+        // Logging in to the same account again still reconciles: the record
+        // may have changed meanwhile (a linked server's update).
         let from_guest = previous.is_none();
         let stored = self.server.accounts.profile(account);
         let mut imported: Vec<(&str, Option<&str>)> = Vec::new();
@@ -5500,7 +5517,7 @@ impl Session {
             if !data.member(self.entry.id).is_some_and(|m| m.prefix.op) {
                 return None;
             }
-            return Some(apply_metadata(&mut data.metadata, key, value));
+            return Some(apply_channel_metadata(&mut data.metadata, key, value));
         }
         None // cannot set another user's metadata
     }
@@ -6527,7 +6544,11 @@ impl Session {
 
     /// Tell co-members with `account-notify` that this client's login state
     /// changed: `:nick!user@host ACCOUNT <account|*>`.
-    fn announce_account(&self, account: Option<&str>) {
+    fn announce_account(&mut self, account: Option<&str>) {
+        // A passkey challenge belongs to the login that asked for it.
+        self.passkey_reg = None;
+        self.account_created_ms =
+            account.and_then(|a| self.server.accounts.info(a).map(|i| i.created_ms));
         match account {
             Some(account) => self.load_profile(account),
             None => self.unload_profile(),
