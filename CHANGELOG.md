@@ -6,7 +6,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-## [1.7.0] — 2026-12-09
+## [1.7.0] — 2026-12-10
 
 Zero-knowledge file uploads: everything the web client uploads is end-to-end
 encrypted in the browser, and the server stores only ciphertext. Plus Web
