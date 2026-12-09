@@ -1422,8 +1422,19 @@ impl Server {
         if sender_account.is_some_and(|s| self.fold(s) == folded) || !self.webpush.has(&folded) {
             return;
         }
-        let (targets, expired) = self.webpush.take_targets(&folded, now_millis());
-        for sub in expired {
+        let (mut targets, mut stale) = self.webpush.take_targets(&folded, now_millis());
+        // A subscription older than the account belongs to an earlier
+        // account of the same name (one whose clean-up failed to reach the
+        // database): it is never used, and removed.
+        let created_ms = self.accounts.record(&account).map_or(0, |r| r.created_ms);
+        targets.retain(|sub| {
+            let current = sub.updated_ms >= created_ms;
+            if !current {
+                stale.push(sub.clone());
+            }
+            current
+        });
+        for sub in stale {
             self.expire_push(&folded, &sub.endpoint, sub.updated_ms);
         }
         let (Some(vapid), false) = (self.webpush.vapid(), targets.is_empty()) else {

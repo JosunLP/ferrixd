@@ -1165,6 +1165,29 @@ pub fn normalize_ban_mask(mask: &str) -> String {
 impl Session {
     // ----------------------------------------------------------------- CAP ---
 
+    /// Bytes left for the capability list of a `CAP <target> <sub> * :…`
+    /// line within the 512-byte limit.
+    fn cap_line_budget(&self, target: &str, sub: &str) -> usize {
+        let overhead = format!(":{} CAP {target} {sub} * :\r\n", self.server_name()).len();
+        crate::cap::MAX_LINE.saturating_sub(overhead)
+    }
+
+    /// Send `CAP <target> <sub>` lines, marking all but the last with `*`
+    /// (CAP 302 continuation).
+    fn send_cap_lines(&self, target: &str, sub: &str, lines: &[String]) {
+        let last = lines.len().saturating_sub(1);
+        for (i, chunk) in lines.iter().enumerate() {
+            let mut reply = Line::server(self.server_name())
+                .command("CAP")
+                .param(target)
+                .param(sub);
+            if i < last {
+                reply = reply.param("*");
+            }
+            self.send(reply.trailing(chunk));
+        }
+    }
+
     fn cmd_cap(&mut self, params: &[&str]) {
         let Some(&sub) = params.first() else {
             return;
@@ -1213,33 +1236,24 @@ impl Session {
                 // Keep every reply within the 512-byte line limit: CAP 302
                 // clients get continuation lines (`CAP * LS * :…`); older
                 // clients get one line, shortened if it must be.
-                let overhead = format!(":{} CAP {target} LS * :\r\n", self.server_name()).len();
-                let budget = crate::cap::MAX_LINE.saturating_sub(overhead);
+                let budget = self.cap_line_budget(&target, "LS");
                 let lines = if self.cap_version >= 302 {
                     cap::split_ls(&line, budget)
                 } else {
                     vec![cap::fit_ls(&line, budget)]
                 };
-                let last = lines.len().saturating_sub(1);
-                for (i, chunk) in lines.iter().enumerate() {
-                    let mut reply = Line::server(self.server_name())
-                        .command("CAP")
-                        .param(&target)
-                        .param("LS");
-                    if i < last {
-                        reply = reply.param("*");
-                    }
-                    self.send(reply.trailing(chunk));
-                }
+                self.send_cap_lines(&target, "LS", &lines);
             }
             "LIST" => {
-                self.send(
-                    Line::server(self.server_name())
-                        .command("CAP")
-                        .param(&target)
-                        .param("LIST")
-                        .trailing(&cap::list_line(self.caps())),
-                );
+                // The enabled set is never trimmed: 302 clients get
+                // continuation lines when it outgrows one line.
+                let line = cap::list_line(self.caps());
+                let lines = if self.cap_version >= 302 {
+                    cap::split_ls(&line, self.cap_line_budget(&target, "LIST"))
+                } else {
+                    vec![line]
+                };
+                self.send_cap_lines(&target, "LIST", &lines);
             }
             "REQ" => {
                 self.cap_negotiating = true;
@@ -2682,8 +2696,9 @@ impl Session {
             // RFC 2811 `+a`: everyone — the sender's own echo and the history
             // included — sees the message as from the anonymous identity, with
             // no account or bot tag that would unmask the author.
-            // An anonymous message has no account to compare with.
-            let push_account = if anonymous { None } else { account.clone() };
+            // Web Push still compares the real account (internally only), so
+            // an anonymous message never pushes to its own author's devices.
+            let push_account = account.clone();
             let (nick, user, host, source_mask, account, is_bot) = if anonymous {
                 let (n, u, h) = state::ANONYMOUS;
                 (

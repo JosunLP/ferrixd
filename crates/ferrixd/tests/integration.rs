@@ -6903,6 +6903,28 @@ async fn webpush_registers_and_pushes_dms_and_mentions_only() {
     settle().await;
     assert_eq!(pushes(&ctx), 2);
 
+    // A subscription older than the account (left by a deleted account of
+    // the same name) is never used, and is removed.
+    ctx.server.webpush.restore(
+        "alice",
+        ferrixd::webpush::Subscription {
+            endpoint: "https://push.example/stale".to_owned(),
+            p256dh: ua.as_ref().to_vec(),
+            auth: vec![5; 16],
+            updated_ms: 1,
+        },
+    );
+    bob.send("PRIVMSG alice :stale?").await;
+    settle().await;
+    assert_eq!(pushes(&ctx), 2);
+    assert!(ctx.server.webpush.subscriptions("alice").is_empty());
+
+    // FAIL is structured even without standard-replies.
+    let mut carol = Conn::spawn(ctx.clone(), 9933);
+    carol.register("carol").await;
+    carol.send("WEBPUSH REGISTER https://push.example/c").await;
+    carol.expect("FAIL WEBPUSH INVALID_PARAMS REGISTER").await;
+
     // Switched off and on live: connected clients learn the key's fate.
     let before = ctx.server.offered_caps();
     ctx.server

@@ -465,6 +465,7 @@ impl Session {
                 | "RENAME"
                 | "METADATA"
                 | "SEARCH"
+                | "WEBPUSH"
         );
         if caps.has(Cap::StandardReplies) || spec_mandated {
             let mut line = Line::server(self.server_name())
@@ -796,7 +797,20 @@ impl Session {
             self.nick_or_star()
         )
         .len();
-        for chunk in crate::cap::group_tokens(&tokens, 13, crate::cap::MAX_LINE - overhead) {
+        let budget = crate::cap::MAX_LINE.saturating_sub(overhead);
+        // A token that cannot fit any line (say, a huge `draft/ICON` URL)
+        // is left out rather than sent over the limit.
+        tokens.retain(|token| {
+            let fits = token.len() < budget;
+            if !fits {
+                tracing::warn!(
+                    len = token.len(),
+                    "ISUPPORT token too long for a line; omitted"
+                );
+            }
+            fits
+        });
+        for chunk in crate::cap::group_tokens(&tokens, 13, budget) {
             let refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
             self.numeric(RPL_ISUPPORT, &refs, Some("are supported by this server"));
         }

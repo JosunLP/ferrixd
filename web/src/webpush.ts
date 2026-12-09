@@ -142,23 +142,32 @@ export async function enablePush(client: IrcClient): Promise<boolean> {
   if (Notification.permission === 'default') await Notification.requestPermission();
   if (Notification.permission !== 'granted') return false;
   setWanted(true);
-  const ok = await serial(() => subscribe(client, vapid).catch(() => false));
-  // Refused (limit reached, no answer) or failed: stay opted out, so a
-  // reconnect does not register behind the user's back.
-  if (!ok) setWanted(false);
-  return ok;
+  return serial(async () => {
+    const ok = await subscribe(client, vapid).catch(() => false);
+    if (ok) return true;
+    // Refused (limit reached), failed, or the answer was lost (the server
+    // may still have stored it): stay opted out and undo both sides, so
+    // nothing keeps pushing while the switch reads "off".
+    setWanted(false);
+    await revoke(client).catch(() => undefined);
+    return false;
+  });
+}
+
+/** Unregister this browser's subscription at the server (when connected
+ * and offered) and unsubscribe it in the browser. */
+async function revoke(client: IrcClient): Promise<void> {
+  const reg = await registration();
+  const sub = await reg?.pushManager.getSubscription();
+  if (!sub) return;
+  if (serverVapidKey(client)) client.send('WEBPUSH', ['UNREGISTER', sub.endpoint]);
+  await sub.unsubscribe();
 }
 
 /** Turn push off: unregister at the server, then unsubscribe the browser. */
 export function disablePush(client: IrcClient): Promise<void> {
   setWanted(false);
-  return serial(async () => {
-    const reg = await registration();
-    const sub = await reg?.pushManager.getSubscription();
-    if (!sub) return;
-    if (serverVapidKey(client)) client.send('WEBPUSH', ['UNREGISTER', sub.endpoint]);
-    await sub.unsubscribe();
-  });
+  return serial(() => revoke(client));
 }
 
 /** Whether this browser currently holds a push subscription. */

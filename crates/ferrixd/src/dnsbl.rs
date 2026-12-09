@@ -331,15 +331,13 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
     if seg[0] == 0x2002 {
         return is_public_v4(embedded(seg[1], seg[2])); // 6to4 (2002::/16)
     }
-    !(ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || (seg[0] & 0xfe00) == 0xfc00 // unique local
-        || (seg[0] & 0xffc0) == 0xfe80 // link local
-        || (seg[0] == 0x2001 && seg[1] == 0x0db8) // documentation
-        || (seg[0] == 0x2001 && seg[1] == 0) // Teredo
-        || seg[..4] == [0x100, 0, 0, 0] // discard-only (100::/64)
-        || seg[..6] == [0, 0, 0, 0, 0, 0]) // IPv4-compatible / reserved
+    // Only global unicast (2000::/3) is public; everything else (loopback,
+    // unspecified, IPv4-compatible, discard-only, unique and site local,
+    // link local, multicast) lies outside it.
+    (seg[0] & 0xe000) == 0x2000
+        && !((seg[0] == 0x2001 && seg[1] < 0x0200) // IETF protocol assignments (2001::/23)
+            || (seg[0] == 0x2001 && seg[1] == 0x0db8) // documentation (2001:db8::/32)
+            || (seg[0] & 0xfff0) == 0x3ff0) // documentation (3fff::/20)
 }
 
 #[cfg(test)]
@@ -506,6 +504,11 @@ mod tests {
             "2002:a00:1::1",
             "::ffff:127.0.0.1",
             "::7f00:1",
+            "fec0::1",
+            "2001:2::1",
+            "2001:10::1",
+            "3fff::1",
+            "::",
         ] {
             assert!(!is_public(ip.parse().unwrap()), "{ip}");
         }
@@ -515,6 +518,8 @@ mod tests {
             "2606:4700::1111",
             "64:ff9b::101:101",
             "2002:101:101::1",
+            "2a00:1450::1",
+            "2001:4860:4860::8888",
         ] {
             assert!(is_public(ip.parse().unwrap()), "{ip}");
         }

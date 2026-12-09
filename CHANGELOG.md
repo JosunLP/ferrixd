@@ -80,13 +80,18 @@ Push, so mentions and direct messages reach a closed tab.
 
 ### Changed
 
-- `CAP LS 302` replies longer than one IRC line continue over several
-  lines (`CAP * LS * :…`), and ISUPPORT lines are split by size, so every
-  line stays within 512 bytes. Clients without CAP 302 still get one line.
+- `CAP LS 302` and `CAP LIST` replies longer than one IRC line continue
+  over several lines (`CAP * LS * :…`), and ISUPPORT lines are split by
+  size, so every line stays within 512 bytes; an ISUPPORT token too long
+  for any line (an oversized `draft/ICON` URL) is left out and logged.
+  Clients without CAP 302 still get one line.
 - The address check used for DNSBL lookups and outbound requests also
   treats multicast, `0.0.0.0/8`, `192.0.0.0/24`, benchmarking
-  (`198.18.0.0/15`), `240.0.0.0/4` and reserved IPv6 ranges (Teredo,
-  documentation, discard, IPv4 embedded in NAT64/6to4) as non-public.
+  (`198.18.0.0/15`) and `240.0.0.0/4` as non-public. For IPv6 only global
+  unicast (`2000::/3`) counts as public, minus the IETF protocol
+  assignments (`2001::/23`: Teredo, benchmarking, ORCHID, …) and the
+  documentation ranges; NAT64 and 6to4 addresses are judged by their
+  embedded IPv4 address.
 
 - `Accept-Post` on `/upload` lists only `application/vnd.ferrix.encrypted`
   while encryption is required.

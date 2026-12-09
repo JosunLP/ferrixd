@@ -83,17 +83,23 @@ client renews its subscription on every connect.
   services in the signed token.
 - **Endpoint checks.** Endpoints must be `https://` URLs of at most 1024
   bytes. When pushing, ferrixd resolves the host and refuses to connect
-  unless **every** address is public — not loopback, private, shared
-  (CGNAT), link-local, multicast, documentation, benchmarking
-  (`198.18.0.0/15`) or otherwise reserved, including IPv4 addresses
-  embedded in NAT64/6to4 — and then connects to exactly the address it
-  checked, so a registered endpoint cannot reach internal services.
+  unless **every** address is public, and then connects to exactly the
+  address it checked, so a registered endpoint cannot reach internal
+  services. IPv4 excludes loopback, private, shared (CGNAT), link-local,
+  multicast, broadcast, documentation, benchmarking (`198.18.0.0/15`),
+  `0.0.0.0/8`, `192.0.0.0/24` and `240.0.0.0/4`. IPv6 accepts only global
+  unicast (`2000::/3`) outside the IETF protocol assignments
+  (`2001::/23`, which holds Teredo and benchmarking) and the documentation
+  ranges (`2001:db8::/32`, `3fff::/20`); NAT64 (`64:ff9b::/96`), 6to4
+  (`2002::/16`) and IPv4-mapped addresses are judged by their IPv4
+  address.
 - **Consistency.** Every subscription change is stored before it takes
   effect, in one order for memory and database; a failed write is
   reported (`INTERNAL_ERROR`) and changes nothing. Clean-ups of expired or
   gone subscriptions never remove a renewal made meanwhile, and deleting
   an account removes its subscriptions even against a concurrent
-  `REGISTER`. With `[persistence]`, Web Push stays off unless the VAPID
+  `REGISTER`. A subscription older than its account (left over from a
+  deleted account of the same name) is never used and is removed. With `[persistence]`, Web Push stays off unless the VAPID
   key is stored, since a key a restart would replace invalidates every
   subscription.
 - **Clean-up.** A subscription the push service reports gone (`404`/`410`)

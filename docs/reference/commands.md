@@ -132,7 +132,7 @@ arrive as `FAIL <command> <code> [context] :<description>`; without the
 cap, the same content falls back to a server `NOTICE`. Commands whose
 specification requires standard replies (`BATCH`, `CHATHISTORY`,
 `MARKREAD`, `METADATA`, `REDACT`, `REGISTER`, `RENAME`, `SEARCH`,
-`VERIFY`) always answer with `FAIL`, cap or not. Codes ferrixd emits:
+`VERIFY`, `WEBPUSH`) always answer with `FAIL`, cap or not. Codes ferrixd emits:
 
 | Command | Codes |
 | --- | --- |

@@ -1,10 +1,12 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { fromBase64Url } from '../src/filecrypt';
 import { WANTED_CAPS } from '../src/irc/client';
-import { PUSH_CAPS, pushWanted, sameServerKey, serverVapidKey, subscriptionKeys } from '../src/webpush';
+import type { IrcClient } from '../src/irc/client';
+import { PushOpener } from '../src/pushopen';
+import { PUSH_CAPS, enablePush, pushWanted, sameServerKey, serverVapidKey, subscriptionKeys } from '../src/webpush';
 
 interface Note {
   title: string;
@@ -94,3 +96,83 @@ describe('service worker push payloads', () => {
     expect(parse('')).toBeNull();
   });
 });
+
+describe('push opt-in failure', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    localStorage.removeItem('ferrix.push');
+  });
+
+  it('revokes a registration whose answer was lost', async () => {
+    const vapid = toB64(new Uint8Array(65).fill(4));
+    const sent: string[][] = [];
+    let unsubscribed = false;
+    let current: PushSubscription | null = null;
+    const sub = {
+      endpoint: 'https://push.example/abc',
+      options: { applicationServerKey: null },
+      getKey: (name: string) => new Uint8Array(name === 'auth' ? 16 : 65).buffer,
+      unsubscribe: async () => {
+        unsubscribed = true;
+        current = null;
+        return true;
+      },
+    } as unknown as PushSubscription;
+    const pushManager = {
+      getSubscription: async () => current,
+      subscribe: async () => (current = sub),
+    };
+    const reg = { pushManager } as unknown as ServiceWorkerRegistration;
+    vi.stubGlobal('Notification', { permission: 'granted', requestPermission: async () => 'granted' });
+    vi.stubGlobal('PushManager', function PushManager() {});
+    Object.defineProperty(navigator, 'serviceWorker', {
+      configurable: true,
+      value: { getRegistration: async () => reg, ready: Promise.resolve(reg) },
+    });
+    vi.useFakeTimers();
+    // The server stores REGISTER, but the reply never arrives.
+    const client = {
+      available: new Map([['draft/webpush', '']]),
+      isupport: new Map([['VAPID', vapid]]),
+      onMessage: () => () => undefined,
+      send: (command: string, params: string[]) => sent.push([command, ...params]),
+    } as unknown as IrcClient;
+    const result = enablePush(client);
+    await vi.advanceTimersByTimeAsync(16_000);
+    expect(await result).toBe(false);
+    expect(pushWanted()).toBe(false);
+    expect(sent).toContainEqual(['WEBPUSH', 'REGISTER', sub.endpoint, expect.any(String)]);
+    expect(sent).toContainEqual(['WEBPUSH', 'UNREGISTER', sub.endpoint]);
+    expect(unsubscribed).toBe(true);
+    Reflect.deleteProperty(navigator, 'serviceWorker');
+  });
+});
+
+describe('opening a clicked notification', () => {
+  it('keeps the target across a failed login until a client is welcomed', () => {
+    const opener = new PushOpener('#room');
+    // The remembered login fails: no client is ever ready, nothing opens.
+    expect(opener.waiting).toBe('#room');
+    // The retry succeeds and its welcome burst completes.
+    const opened: string[] = [];
+    opener.ready((t) => opened.push(t));
+    expect(opened).toEqual(['#room']);
+    expect(opener.waiting).toBeNull();
+    // Later clicks open straight away.
+    opener.request('bob');
+    expect(opened).toEqual(['#room', 'bob']);
+  });
+
+  it('holds a click that arrives before the welcome', () => {
+    const opener = new PushOpener();
+    opener.request('alice');
+    const opened: string[] = [];
+    opener.ready((t) => opened.push(t));
+    expect(opened).toEqual(['alice']);
+  });
+});
+
+function toB64(bytes: Uint8Array): string {
+  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}

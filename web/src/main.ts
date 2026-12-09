@@ -17,6 +17,7 @@ import { Chat } from './state';
 import { appView, applyTheme, theme } from './ui/app';
 import { Scope, h } from './ui/dom';
 import { type LoginResult, type SavedLogin, loginView, verifyView } from './ui/login';
+import { PushOpener } from './pushopen';
 
 const root = document.getElementById('app') ?? document.body;
 let screen = new Scope();
@@ -54,11 +55,9 @@ function trackViewport(): void {
   update();
 }
 
-/** Opens a buffer for a clicked push notification, once the app runs. */
-let openFromPush: ((target: string) => void) | null = null;
-/** A clicked notification's conversation, kept until the chat is ready
- * (the login screen was showing, or the tab was opened for it). */
-let pendingOpen: string | null = takeOpenTarget();
+/** Clicked notifications' conversations, opened once a client is
+ * welcomed (the login screen was showing, or the tab was opened for it). */
+const pushOpener = new PushOpener(takeOpenTarget());
 
 /** The `#open=<target>` a notification opened this tab with, if any. */
 function takeOpenTarget(): string | null {
@@ -72,10 +71,6 @@ function takeOpenTarget(): string | null {
   }
 }
 
-function openTarget(target: string): void {
-  if (openFromPush) openFromPush(target);
-  else pendingOpen = target;
-}
 
 async function main(): Promise<void> {
   applyTheme(theme.peek());
@@ -128,22 +123,18 @@ async function main(): Promise<void> {
         }),
       );
 
-    // A notification from the service worker was clicked: show its buffer.
-    openFromPush = (target) => {
-      if (client.isChannel(target)) chat.select(chat.key(target));
-      else chat.openQuery(target);
-    };
-    if (pendingOpen) {
-      const target = pendingOpen;
-      pendingOpen = null;
-      // After the welcome burst, so channels and history are there.
-      const off = client.onMessage((msg) => {
-        if (msg.command === '376' || msg.command === '422') {
-          off();
-          openFromPush?.(target);
-        }
-      });
-    }
+    // A notification from the service worker was clicked: show its buffer,
+    // after the welcome burst so channels and history are there. A login
+    // that fails first never gets here, so the target waits for the retry.
+    const offOpen = client.onMessage((msg) => {
+      if (msg.command === '376' || msg.command === '422') {
+        offOpen();
+        pushOpener.ready((target) => {
+          if (client.isChannel(target)) chat.select(chat.key(target));
+          else chat.openQuery(target);
+        });
+      }
+    });
 
     client.onMessage((msg) => {
       // The burst (ISUPPORT, account) is complete: renew the push subscription.
@@ -233,7 +224,7 @@ if ('serviceWorker' in navigator && import.meta.env.PROD) {
   });
   navigator.serviceWorker.addEventListener('message', (event: MessageEvent<unknown>) => {
     const data = event.data as { type?: unknown; target?: unknown } | null;
-    if (data?.type === 'ferrix-open' && typeof data.target === 'string' && data.target) openTarget(data.target);
+    if (data?.type === 'ferrix-open' && typeof data.target === 'string' && data.target) pushOpener.request(data.target);
   });
 }
 
