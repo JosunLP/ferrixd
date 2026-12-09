@@ -5517,8 +5517,21 @@ impl Session {
                 }
             }
         }
-        if !imported.is_empty() {
-            self.store_profile_keys_locked(&imported);
+        if !imported.is_empty() && !self.store_profile_keys_locked(&imported) {
+            // The account could not take them: this connection follows the
+            // account (which lacks them) rather than show keys that a later
+            // login would silently drop, and the client is told.
+            for &(key, _) in &imported {
+                if apply_metadata(&mut self.entry.data.lock().metadata, key, None) {
+                    announce_user_metadata(&self.server, &self.entry, key, None);
+                }
+            }
+            self.fail(
+                "METADATA",
+                "TEMPORARILY_UNAVAILABLE",
+                &["*"],
+                "Your profile could not be saved to the account; set it again later",
+            );
         }
     }
 
