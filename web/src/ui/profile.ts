@@ -128,7 +128,10 @@ function markEdited(input: HTMLInputElement | HTMLTextAreaElement): void {
 async function saveField(profiles: Chat['profiles'], key: ProfileKey, input: HTMLInputElement | HTMLTextAreaElement, value: string): Promise<SaveResult> {
   const rev = input.dataset.rev;
   const result = await profiles.set(key, value);
-  if (result === 'saved' && input.dataset.rev === rev) delete input.dataset.touched;
+  if (result === 'saved' && input.dataset.rev === rev) {
+    delete input.dataset.touched;
+    delete input.dataset.cleared;
+  }
   return result;
 }
 
@@ -222,7 +225,11 @@ export function profileEditor(scope: Scope, chat: Chat, uploadTarget: () => Uplo
     if (key === 'homepage') input.setAttribute('placeholder', 'https://');
     if (key === 'pronouns') input.setAttribute('placeholder', t('profile.pronounsHint'));
     inputs.set(key, input);
-    input.addEventListener('input', () => markEdited(input));
+    input.addEventListener('input', () => {
+      // Picking a colour replaces a pending reset.
+      delete input.dataset.cleared;
+      markEdited(input);
+    });
     const error = h('p', { class: 'field-error', role: 'alert', hidden: true });
     errors.set(key, error);
     const counter = h('span', { class: 'counter' });
@@ -260,7 +267,8 @@ export function profileEditor(scope: Scope, chat: Chat, uploadTarget: () => Uplo
         // Only fields edited here are saved: an untouched field may hold a
         // value another session has changed since this dialog opened.
         if (input.dataset.touched !== 'yes') continue;
-        const value = input.value.trim();
+        // A reset colour is saved as unset, not as the picker's default.
+        const value = input.dataset.cleared === 'yes' ? '' : input.value.trim();
         const problem = validateProfile(key, value);
         const error = errors.get(key);
         if (error) {
@@ -280,7 +288,20 @@ export function profileEditor(scope: Scope, chat: Chat, uploadTarget: () => Uplo
       if (!failed || results.some((r) => r !== 'saved')) saveToast(chat, results);
     },
   }, icon('check'), t('profile.save'));
-  const clearColour = h('button', { type: 'button', class: 'ghost', onclick: () => { void profiles.set('color', ''); const c = inputs.get('color'); if (c) c.value = '#6d5dfc'; } }, t('profile.resetColour'));
+  const clearColour = h('button', {
+    type: 'button',
+    class: 'ghost',
+    onclick: async () => {
+      const c = inputs.get('color');
+      if (!c) return;
+      // The reset is an edit (to "unset") until the server confirms it, so
+      // Save retries it after a failure instead of storing the default.
+      c.value = '#6d5dfc';
+      c.dataset.cleared = 'yes';
+      markEdited(c);
+      saveToast(chat, [await saveField(profiles, 'color', c, '')]);
+    },
+  }, t('profile.resetColour'));
   section.append(h('div', { class: 'row end' }, clearColour, save));
   return section;
 }
