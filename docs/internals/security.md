@@ -49,15 +49,21 @@ plaintext never needs to touch a production config.
 
 ## Uploads (zero knowledge)
 
-- By default (`[filehost] encryption = "required"`) the server accepts only
-  uploads that the client encrypted with AES-256-GCM under a fresh random
-  key per file; name, type and exact size are inside the ciphertext
-  (Padmé-padded). The key lives only in the link fragment, which browsers
-  never transmit, so the server, its storage, the upload index and backups
-  never hold a key, a file name, a type or content.
-- The server checks only the container framing and discards any client
-  file name; encrypted files are always served as opaque `attachment`
-  downloads with `nosniff` and a sandboxing CSP.
+- By default (`[filehost] encryption = "required"`) the server accepts
+  only uploads framed as encrypted containers (the `FXE1` prefix and a
+  minimum length). It cannot verify that the body really is encrypted:
+  the web client encrypts with AES-256-GCM under a fresh random key per
+  file, with name, type and exact size inside the ciphertext
+  (Padmé-padded), and a third-party client using the format is trusted
+  to do the same.
+- The key lives in the link fragment, which browsers never transmit to
+  the file host, so the upload store, its index and their backups never
+  hold a key, a file name, a type or content. The link itself, key
+  included, is part of the chat message (and of message history) and,
+  for avatars, of the persisted account profile (`METADATA`).
+- The server discards any client file name; encrypted files are served
+  as opaque `attachment` downloads with `nosniff` and a sandboxing CSP (a
+  browser tab navigating to one gets the static viewer page instead).
 - Decrypted content reaches the page only as `blob:` URLs of raster image,
   audio or video types; every other type (HTML, SVG, …) is a download, so
   a malicious encrypted file cannot run script in the server's origin.

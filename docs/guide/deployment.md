@@ -286,9 +286,15 @@ The config directory (`/etc/ferrixd`) completes the picture, plus:
   directory, or take an online backup of the index
   (`sqlite3 /var/lib/ferrixd/uploads/index.db ".backup /backup/uploads-index.db"`)
   and then copy the upload files. End-to-end encrypted uploads are
-  ciphertext and their keys exist only in the links inside messages, so
-  an uploads backup is safe to store anywhere — and useful only together
-  with the message history (or the links people kept).
+  ciphertext whose keys are not in the upload store; they live in the
+  links inside messages (and, for avatars, in account profiles), so
+  restoring files is useful only together with the message history and
+  the persistence database. Still protect the uploads backup like any
+  other: with `encryption = "optional"`, or uploads from before 1.7,
+  plain files sit next to the encrypted ones, and the index records who
+  uploaded what and when. Encrypt it or restrict access unless you have
+  verified every file is encrypted. The persistence database backup holds
+  the links, keys included.
 
 Restore = stop, put everything back, start.
 

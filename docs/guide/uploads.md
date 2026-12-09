@@ -114,16 +114,28 @@ for attachments, voice messages and avatars):
    tells clients whether to lay out an image, audio, video or file preview
    before decrypting.
 
-What the server, its storage (local disk or S3 bucket), the upload index
-and backups hold is therefore only ciphertext plus the owner, the padded
-size and the upload time — never a key, a file name, a type or content. A
-leaked bucket, disk or backup reveals nothing about the files.
+What the upload store — its storage (local disk or S3 bucket), the upload
+index and their backups — holds is therefore only ciphertext plus the
+owner, the padded size and the upload time: never a key, a file name, a
+type or content. A leaked bucket, disk or uploads backup reveals nothing
+about the encrypted files. The keys are where the links are: in messages
+(and so in message history) and, for avatars, in the account profile
+(`METADATA`), which the server persists — see *What it does not hide*.
+
+The server checks only the container's framing (the `FXE1` prefix and a
+minimum length); it cannot verify that the bytes after it really are
+encrypted. The web client always encrypts; a third-party client sending
+this content type is trusted to do the same.
 
 **Opening links elsewhere.** A browser tab that navigates to an encrypted
 link (`Sec-Fetch-Dest: document`) is served the web client's `view.html`,
 which reads the key from the fragment, fetches the ciphertext and decrypts
 it locally — so people on other IRC clients can open the files too. Every
-other request (`fetch`, `curl`, bots) gets the opaque container.
+other request (`fetch`, `curl`, bots) gets the opaque container. The viewer
+needs the web client to be served (`[web] client = true`) from a bundle of
+the same release, which contains `view.html` — see
+[Web Client](/guide/web-client); otherwise a browser tab downloads the
+ciphertext as `encrypted.fxe`.
 
 **What it does not hide.** The link — key included — is part of the chat
 message that carries it, so anyone who can read that message can open the
@@ -131,8 +143,10 @@ file. Messages pass through the IRC server like any other; for content
 that must stay hidden from the server operator too, send the link in an
 end-to-end encrypted message (`ferrix.chat/e2ee`, with a client that
 supports it — the web client does not encrypt text messages yet). Links
-in channel history stay openable for as long as the file is retained. The
-server also knows who uploaded how much, and when.
+in channel history stay openable for as long as the file is retained. An
+avatar's link, key included, is stored in the account profile, so the
+server operator can open avatars (they are public anyway). The server
+also knows who uploaded how much, and when.
 
 **Browser requirements.** Encryption uses the browser's Web Crypto API,
 which needs a secure context: serve `[web]` over HTTPS (or reach it on

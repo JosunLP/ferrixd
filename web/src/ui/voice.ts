@@ -23,11 +23,14 @@ export function voicePlayer(url: string, meta: VoiceMeta | null, source?: () => 
     loading ??= source().then(
       (objectUrl) => {
         audio.src = objectUrl;
+        root.classList.remove('failed');
+        playButton.removeAttribute('title');
         return true;
       },
       () => {
+        // Possibly temporary (offline): the next play or seek tries again.
+        loading = null;
         root.classList.add('failed');
-        playButton.disabled = true;
         playButton.title = t('media.decryptFailed');
         return false;
       },

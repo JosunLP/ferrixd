@@ -35,6 +35,7 @@ export function avatar(scope: Scope, chat: Chat, nick: string | (() => string), 
         .then((file) => {
           if (shown !== key || !file.blob.type.startsWith('image/')) return;
           const img = h('img', { src: file.objectUrl, alt: '', decoding: 'async' });
+          img.addEventListener('error', () => img.replaceWith(letters));
           el.replaceChildren(img);
         })
         .catch(() => undefined);

@@ -168,7 +168,8 @@ holding the 1.x stability promise:
     `ISUPPORT ferrix.chat/FILEHOST-E2EE`; the server discards client file
     names and serves ciphertext as an opaque attachment;
   - a decrypting **viewer page** for encrypted links opened in any
-    browser, so people on other IRC clients can open them too;
+    browser, so people on other IRC clients can open them too (served
+    with the web client, `[web] client = true`);
   - **Web Push** (`draft/webpush`, alias `soju.im/webpush`): mentions and
     direct messages reach a closed tab, encrypted for the browser
     (RFC 8291, VAPID per RFC 8292); opt-in in the web client.

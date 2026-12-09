@@ -198,7 +198,10 @@ export function openEncrypted(link: EncryptedLink): Promise<OpenedFile> {
     return hit;
   }
   const promise = fetchDecrypted(link).then((file) => ({ ...file, objectUrl: URL.createObjectURL(file.blob) }));
-  promise.catch(() => opened.delete(cacheKey));
+  promise.catch(() => {
+    // Only if a newer attempt for the same link has not replaced it.
+    if (opened.get(cacheKey) === promise) opened.delete(cacheKey);
+  });
   opened.set(cacheKey, promise);
   while (opened.size > CACHE_SIZE) {
     const [oldest, entry] = opened.entries().next().value as [string, Promise<OpenedFile>];

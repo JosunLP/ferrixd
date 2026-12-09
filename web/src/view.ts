@@ -44,7 +44,19 @@ function present(file: OpenedFile): void {
 
 async function main(): Promise<void> {
   document.documentElement.lang = i18n.$locale.value;
-  const link = parseEncryptedLink(location.href);
+  // The key leaves the address bar (and history) below; this tab keeps it
+  // in session storage so a reload still works. Closing the tab drops it.
+  const storeKey = `ferrix.view:${location.pathname}`;
+  let link = parseEncryptedLink(location.href);
+  try {
+    if (link) sessionStorage.setItem(storeKey, location.hash);
+    else {
+      const hash = sessionStorage.getItem(storeKey);
+      if (hash) link = parseEncryptedLink(`${location.origin}${location.pathname}${hash}`);
+    }
+  } catch {
+    // Storage unavailable: a reload needs the original link.
+  }
   if (!link) {
     show(el('h1', {}, t('viewer.title')), el('p', {}, t('viewer.noKey')));
     return;

@@ -45,11 +45,13 @@ Push, so mentions and direct messages reach a closed tab.
   a fresh random key per file, with the real file name and type inside the
   ciphertext and Padmé padding hiding the exact size — and uploads only
   the `application/vnd.ferrix.encrypted` container. The key travels solely
-  in the link's `#fragment`, which browsers never send to a server; the
+  in the link's `#fragment`, which browsers never send to the file host; the
   server stores and serves opaque bytes under the neutral name
-  `encrypted`, so neither it, its storage backend (local or S3), the
-  upload index nor backups ever hold a key, a file name, a type or
-  content. Images, voice messages and avatars are decrypted inline; other
+  `encrypted`, so neither the upload store (local or S3), its index nor
+  their backups ever hold a key, a file name, a type or content. The
+  links themselves — keys included — are part of messages and, for
+  avatars, of the account profile, so message history and the
+  persistence database do contain them. Images, voice messages and avatars are decrypted inline; other
   files are decrypted on download. A browser tab opening such a link (for
   people on other IRC clients) gets a viewer page that decrypts locally.
   New `[filehost] encryption = "required" | "optional"`, advertised as

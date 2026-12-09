@@ -264,11 +264,20 @@ impl WebService {
         let Some(host) = self.server.filehost.get().cloned() else {
             return Response::text(404, "not found");
         };
+        // A browser tab opening an encrypted link gets the viewer, chosen
+        // from the index alone: the viewer fetches the ciphertext itself.
+        if host
+            .find(id)
+            .is_some_and(|u| u.mime == crate::filehost::ENCRYPTED_MIME)
+            && let Some(viewer) = self.encrypted_viewer(request).await
+        {
+            return viewer;
+        }
         let Some((upload, body)) = host.get(id).await else {
             return cors(Response::text(404, "not found"));
         };
         if upload.mime == crate::filehost::ENCRYPTED_MIME {
-            return self.encrypted_download(request, body).await;
+            return encrypted_download(body);
         }
         let inline = inline_type(&upload.mime);
         let content_type = if upload.mime.starts_with("text/") {
@@ -292,31 +301,23 @@ impl WebService {
             .with("Cross-Origin-Resource-Policy", "cross-origin")
     }
 
-    /// An encrypted upload: the decrypting viewer for a browser tab, the
-    /// opaque ciphertext for everything else (`fetch`, other clients).
-    async fn encrypted_download(&self, request: &Request, body: Vec<u8>) -> Response {
+    /// The decrypting viewer, for a browser tab navigating to an encrypted
+    /// upload (`Sec-Fetch-Dest: document`) while the web client is served.
+    /// `None` for everything else (`fetch`, other clients) and for a web
+    /// root without the viewer: those get the ciphertext.
+    async fn encrypted_viewer(&self, request: &Request) -> Option<Response> {
         let navigation = request
             .header("sec-fetch-dest")
             .is_some_and(|v| v.eq_ignore_ascii_case("document"));
-        if navigation && self.config.client {
-            // No fallback: a web root without the viewer serves ciphertext.
-            let viewer = self.client_file_or("/view.html", None).await;
-            if viewer.status == 200 {
-                return viewer
-                    .with("Cache-Control", "no-cache")
-                    .with("Vary", "Sec-Fetch-Dest");
-            }
+        if !navigation || !self.config.client {
+            return None;
         }
-        cors(Response::new(200, crate::filehost::ENCRYPTED_MIME, body))
-            .with(
-                "Content-Disposition",
-                "attachment; filename=\"encrypted.fxe\"",
-            )
-            .with("X-Content-Type-Options", "nosniff")
-            .with("Content-Security-Policy", "default-src 'none'; sandbox")
-            .with("Cache-Control", "public, max-age=31536000, immutable")
-            .with("Vary", "Sec-Fetch-Dest")
-            .with("Cross-Origin-Resource-Policy", "cross-origin")
+        let viewer = self.client_file_or("/view.html", None).await;
+        (viewer.status == 200).then(|| {
+            viewer
+                .with("Cache-Control", "no-cache")
+                .with("Vary", "Sec-Fetch-Dest")
+        })
     }
 
     async fn delete(&self, request: &Request, id: &str) -> Response {
@@ -420,4 +421,18 @@ fn preflight(methods: &str) -> Response {
             "Authorization, Content-Type, Content-Disposition",
         )
         .with("Access-Control-Max-Age", "86400")
+}
+
+/// An encrypted upload as opaque ciphertext.
+fn encrypted_download(body: Vec<u8>) -> Response {
+    cors(Response::new(200, crate::filehost::ENCRYPTED_MIME, body))
+        .with(
+            "Content-Disposition",
+            "attachment; filename=\"encrypted.fxe\"",
+        )
+        .with("X-Content-Type-Options", "nosniff")
+        .with("Content-Security-Policy", "default-src 'none'; sandbox")
+        .with("Cache-Control", "public, max-age=31536000, immutable")
+        .with("Vary", "Sec-Fetch-Dest")
+        .with("Cross-Origin-Resource-Policy", "cross-origin")
 }
