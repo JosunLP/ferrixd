@@ -1360,7 +1360,8 @@ impl Server {
             .map(|a| self.fold(&a))
             .ok_or(RegisterError::NoAccount)?;
         let now = now_millis();
-        let sub = self.webpush.prepare(&account, endpoint, keys, now)?;
+        let mut sub = self.webpush.prepare(&account, endpoint, keys, now)?;
+        sub.account_created = self.account_incarnation(&account);
         if let Some(store) = self.chanreg.get() {
             let expired_before = now.saturating_sub(crate::webpush::SUBSCRIPTION_TTL_MS);
             if let Err(err) = store.save_push(&account, &sub, expired_before) {
@@ -1403,6 +1404,12 @@ impl Server {
         self.webpush.remove(account, endpoint, Some(generation));
     }
 
+    /// Which account of this name exists now: its creation time, or 0 for
+    /// an account from the configuration (or none).
+    fn account_incarnation(&self, account: &str) -> u64 {
+        self.accounts.record(account).map_or(0, |r| r.created_ms)
+    }
+
     /// Push `event` to the subscriptions of `dest`'s account (Web Push):
     /// a direct message, or a channel message that mentions it. Nothing
     /// for a user without an account, or for the account's own messages.
@@ -1423,12 +1430,12 @@ impl Server {
             return;
         }
         let (mut targets, mut stale) = self.webpush.take_targets(&folded, now_millis());
-        // A subscription older than the account belongs to an earlier
-        // account of the same name (one whose clean-up failed to reach the
-        // database): it is never used, and removed.
-        let created_ms = self.accounts.record(&account).map_or(0, |r| r.created_ms);
+        // A subscription made for another account of the same name (one
+        // deleted since, whose clean-up failed to reach the database) is
+        // never used, and removed.
+        let incarnation = self.account_incarnation(&account);
         targets.retain(|sub| {
-            let current = sub.updated_ms >= created_ms;
+            let current = sub.account_created == incarnation;
             if !current {
                 stale.push(sub.clone());
             }

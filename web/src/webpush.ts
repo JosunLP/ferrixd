@@ -127,7 +127,7 @@ export function syncPush(client: IrcClient): Promise<void> {
     const vapid = serverVapidKey(client);
     if (!vapid || !client.account.peek() || !pushWanted() || Notification.permission !== 'granted') return;
     try {
-      await subscribe(client, vapid);
+      if (await subscribe(client, vapid)) markSuccess();
     } catch {
       // The push service may be unreachable or blocked; local notifications
       // still work while the tab is open.
@@ -141,10 +141,17 @@ export async function enablePush(client: IrcClient): Promise<boolean> {
   if (!vapid || !pushSupported()) return false;
   if (Notification.permission === 'default') await Notification.requestPermission();
   if (Notification.permission !== 'granted') return false;
+  const started = Date.now();
   setWanted(true);
   return serial(async () => {
     const ok = await subscribe(client, vapid).catch(() => false);
-    if (ok) return true;
+    if (ok) {
+      markSuccess();
+      return true;
+    }
+    // Another tab turned push on meanwhile: the browser subscription is
+    // shared, so leave it (and the opt-in) to that tab.
+    if (lastSuccess() >= started) return false;
     // Refused (limit reached), failed, or the answer was lost (the server
     // may still have stored it): stay opted out and undo both sides, so
     // nothing keeps pushing while the switch reads "off".
@@ -152,6 +159,25 @@ export async function enablePush(client: IrcClient): Promise<boolean> {
     await revoke(client).catch(() => undefined);
     return false;
   });
+}
+
+const SUCCESS_KEY = 'ferrix.push.ok';
+
+/** Record a successful opt-in (shared by every tab of this origin). */
+function markSuccess(): void {
+  try {
+    localStorage.setItem(SUCCESS_KEY, String(Date.now()));
+  } catch {
+    // Private mode: only this tab knows.
+  }
+}
+
+function lastSuccess(): number {
+  try {
+    return Number(localStorage.getItem(SUCCESS_KEY)) || 0;
+  } catch {
+    return 0;
+  }
 }
 
 /** Unregister this browser's subscription at the server (when connected

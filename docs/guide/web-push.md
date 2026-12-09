@@ -98,10 +98,16 @@ client renews its subscription on every connect.
   reported (`INTERNAL_ERROR`) and changes nothing. Clean-ups of expired or
   gone subscriptions never remove a renewal made meanwhile, and deleting
   an account removes its subscriptions even against a concurrent
-  `REGISTER`. A subscription older than its account (left over from a
-  deleted account of the same name) is never used and is removed. With `[persistence]`, Web Push stays off unless the VAPID
-  key is stored, since a key a restart would replace invalidates every
-  subscription.
+  `REGISTER`. Each subscription records which account it was made for
+  (the account's creation time, `0` for an account from the
+  configuration); one made for another account of the same name — a
+  deleted one whose clean-up never reached the database, or a
+  self-managed account later replaced by a configured one — is never
+  used and is removed on the next message for that name. Should the
+  database refuse a clean-up, the subscription stays (still unused) and
+  removal is tried again on the next message. With `[persistence]`, Web
+  Push stays off unless the VAPID key is stored, since a key a restart
+  would replace invalidates every subscription.
 - **Clean-up.** A subscription the push service reports gone (`404`/`410`)
   is dropped; one not renewed for 30 days expires. Dropping an account
   removes its subscriptions.

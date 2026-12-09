@@ -147,6 +147,49 @@ describe('push opt-in failure', () => {
     expect(unsubscribed).toBe(true);
     Reflect.deleteProperty(navigator, 'serviceWorker');
   });
+
+  it('leaves a subscription another tab turned on meanwhile', async () => {
+    const vapid = toB64(new Uint8Array(65).fill(4));
+    const sent: string[][] = [];
+    let unsubscribed = false;
+    let current: PushSubscription | null = null;
+    const sub = {
+      endpoint: 'https://push.example/shared',
+      options: { applicationServerKey: null },
+      getKey: (name: string) => new Uint8Array(name === 'auth' ? 16 : 65).buffer,
+      unsubscribe: async () => {
+        unsubscribed = true;
+        return true;
+      },
+    } as unknown as PushSubscription;
+    const reg = {
+      pushManager: { getSubscription: async () => current, subscribe: async () => (current = sub) },
+    } as unknown as ServiceWorkerRegistration;
+    vi.stubGlobal('Notification', { permission: 'granted', requestPermission: async () => 'granted' });
+    vi.stubGlobal('PushManager', function PushManager() {});
+    Object.defineProperty(navigator, 'serviceWorker', {
+      configurable: true,
+      value: { getRegistration: async () => reg, ready: Promise.resolve(reg) },
+    });
+    vi.useFakeTimers();
+    const client = {
+      available: new Map([['draft/webpush', '']]),
+      isupport: new Map([['VAPID', vapid]]),
+      onMessage: () => () => undefined,
+      send: (command: string, params: string[]) => sent.push([command, ...params]),
+    } as unknown as IrcClient;
+    const result = enablePush(client);
+    // Meanwhile, another tab's opt-in succeeds.
+    await vi.advanceTimersByTimeAsync(1_000);
+    localStorage.setItem('ferrix.push.ok', String(Date.now()));
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(await result).toBe(false);
+    expect(pushWanted()).toBe(true);
+    expect(unsubscribed).toBe(false);
+    expect(sent.some((m) => m[1] === 'UNREGISTER')).toBe(false);
+    Reflect.deleteProperty(navigator, 'serviceWorker');
+    localStorage.removeItem('ferrix.push.ok');
+  });
 });
 
 describe('opening a clicked notification', () => {

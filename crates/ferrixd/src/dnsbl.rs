@@ -337,7 +337,7 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
     (seg[0] & 0xe000) == 0x2000
         && !((seg[0] == 0x2001 && seg[1] < 0x0200) // IETF protocol assignments (2001::/23)
             || (seg[0] == 0x2001 && seg[1] == 0x0db8) // documentation (2001:db8::/32)
-            || (seg[0] & 0xfff0) == 0x3ff0) // documentation (3fff::/20)
+            || (seg[0] == 0x3fff && seg[1] < 0x1000)) // documentation (3fff::/20)
 }
 
 #[cfg(test)]
@@ -508,6 +508,7 @@ mod tests {
             "2001:2::1",
             "2001:10::1",
             "3fff::1",
+            "3fff:fff::1",
             "::",
         ] {
             assert!(!is_public(ip.parse().unwrap()), "{ip}");
@@ -520,6 +521,8 @@ mod tests {
             "2002:101:101::1",
             "2a00:1450::1",
             "2001:4860:4860::8888",
+            "3fff:1000::1",
+            "3ff0::1",
         ] {
             assert!(is_public(ip.parse().unwrap()), "{ip}");
         }

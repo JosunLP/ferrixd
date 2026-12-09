@@ -130,10 +130,17 @@ impl ChanRegStore {
                     p256dh     BLOB NOT NULL,
                     auth       BLOB NOT NULL,
                     updated_ms INTEGER NOT NULL,
+                    account_created INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY (account, endpoint)
                  );",
             )
             .context("initialising the Web Push tables")?;
+        // Tables made by a pre-release build lack the account incarnation;
+        // their rows read as 0 and no longer match a managed account.
+        let _ = connection.execute(
+            "ALTER TABLE webpush_subscriptions ADD COLUMN account_created INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         let loaded = Self::load(&connection).context("loading channel registrations")?;
         Ok((
             ChanRegStore {
@@ -386,8 +393,15 @@ impl ChanRegStore {
             params![account, expired_before as i64],
         )?;
         tx.execute(
-            "INSERT OR REPLACE INTO webpush_subscriptions (account, endpoint, p256dh, auth, updated_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![account, sub.endpoint, sub.p256dh, sub.auth, sub.updated_ms as i64],
+            "INSERT OR REPLACE INTO webpush_subscriptions (account, endpoint, p256dh, auth, updated_ms, account_created) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                account,
+                sub.endpoint,
+                sub.p256dh,
+                sub.auth,
+                sub.updated_ms as i64,
+                sub.account_created as i64
+            ],
         )?;
         tx.commit()
     }
@@ -427,7 +441,7 @@ impl ChanRegStore {
     pub fn load_pushes(&self) -> Vec<(String, crate::webpush::Subscription)> {
         let connection = self.connection.lock();
         let Ok(mut stmt) = connection.prepare(
-            "SELECT account, endpoint, p256dh, auth, updated_ms FROM webpush_subscriptions",
+            "SELECT account, endpoint, p256dh, auth, updated_ms, account_created FROM webpush_subscriptions",
         ) else {
             return Vec::new();
         };
@@ -439,6 +453,7 @@ impl ChanRegStore {
                     p256dh: row.get(2)?,
                     auth: row.get(3)?,
                     updated_ms: row.get::<_, i64>(4)? as u64,
+                    account_created: row.get::<_, i64>(5)? as u64,
                 },
             ))
         });

@@ -190,7 +190,9 @@ async function main(): Promise<void> {
       if (!('Notification' in window) || Notification.permission !== 'granted' || document.visibilityState === 'visible') return;
       const n = new Notification(buffer.kind === 'query' ? line.nick : `${line.nick} · ${buffer.name.peek()}`, {
         body: line.text.slice(0, 200),
-        tag: buffer.name.peek(),
+        // The same tag the service worker uses for a push, so a page
+        // notification and a push for one conversation replace each other.
+        tag: buffer.name.peek().toLowerCase(),
         icon: '/icon.svg',
       });
       n.onclick = () => {

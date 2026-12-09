@@ -6903,15 +6903,16 @@ async fn webpush_registers_and_pushes_dms_and_mentions_only() {
     settle().await;
     assert_eq!(pushes(&ctx), 2);
 
-    // A subscription older than the account (left by a deleted account of
-    // the same name) is never used, and is removed.
+    // A fresh subscription made for another account of the same name (one
+    // deleted since) is never used, and is removed.
     ctx.server.webpush.restore(
         "alice",
         ferrixd::webpush::Subscription {
             endpoint: "https://push.example/stale".to_owned(),
             p256dh: ua.as_ref().to_vec(),
             auth: vec![5; 16],
-            updated_ms: 1,
+            updated_ms: ferrixd::state::now_millis(),
+            account_created: 12_345,
         },
     );
     bob.send("PRIVMSG alice :stale?").await;
