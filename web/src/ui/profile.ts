@@ -192,7 +192,7 @@ export function profileEditor(scope: Scope, chat: Chat, uploadTarget: () => Uplo
     if (key === 'homepage') input.setAttribute('placeholder', 'https://');
     if (key === 'pronouns') input.setAttribute('placeholder', t('profile.pronounsHint'));
     inputs.set(key, input);
-    input.addEventListener('input', () => (input.dataset.touched = 'yes'), { once: true });
+    input.addEventListener('input', () => (input.dataset.touched = 'yes'));
     const error = h('p', { class: 'field-error', role: 'alert', hidden: true });
     errors.set(key, error);
     const counter = h('span', { class: 'counter' });
@@ -227,6 +227,9 @@ export function profileEditor(scope: Scope, chat: Chat, uploadTarget: () => Uplo
       let failed = false;
       const mine = profiles.peek(client.nick.peek());
       for (const [key, input] of inputs) {
+        // Only fields edited here are saved: an untouched field may hold a
+        // value another session has changed since this dialog opened.
+        if (input.dataset.touched !== 'yes') continue;
         const value = input.value.trim();
         const problem = validateProfile(key, value);
         const error = errors.get(key);
@@ -238,9 +241,8 @@ export function profileEditor(scope: Scope, chat: Chat, uploadTarget: () => Uplo
           failed = true;
           continue;
         }
-        // The colour picker always holds a value: only save one the user picked.
-        if (key === 'color' && !mine.color && input.dataset.touched !== 'yes') continue;
         if ((mine[key] ?? '') !== value) profiles.set(key, value);
+        delete input.dataset.touched;
       }
       if (!failed) chat.toast(t('profile.saved'));
     },

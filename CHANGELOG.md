@@ -84,6 +84,37 @@ exchange, which is preferred by default and falls back to classical ECDHE.
   the account, like `METADATA * SET <key>` without a value.
 - `WHOIS` for a user on a linked server now shows that user's profile
   fields (`320`), as it does for local users.
+- Passkeys and profiles on linked servers: an account record from a 1.5
+  peer no longer wipes the passkeys, WebAuthn user handle and profile its
+  receiver holds; a stale record is never written over a newer one in the
+  database; an account whose record with another passkey would exceed one
+  link line refuses that passkey (`TOO_MANY_PASSKEYS`) instead of no longer
+  syncing.
+- Passkey enrolment: a passkey that could not be saved is not reported as
+  added; a challenge can be completed only by the account that asked for it
+  (not after switching accounts); two concurrent challenges no longer race
+  for the account's WebAuthn user handle.
+- `[passkeys] origins` (and the default from `[web] public_url`) are
+  compared as browsers send them, so `https://host:443` matches; an origin
+  with a path is refused at load.
+- `ACCOUNT TOKEN` bearer tokens work only while their account exists and is
+  verified, and never for a later account registered under the same name.
+- Metadata in quiet (`+q`) and anonymous (`+a`) channels: members' metadata
+  is no longer revealed to each other at `JOIN` or on a change.
+- Profile keys: switching accounts no longer copies the old account's
+  profile into the new one, and a logout drops them from the connection;
+  they no longer count against the 20-key metadata limit, so a connection
+  at the limit still gets its profile at login. A key refused at the limit
+  now fails with `FAIL METADATA LIMIT_REACHED` instead of being reported as
+  set.
+- A certificate reload (file watch, ACME) running alongside `REHASH` can no
+  longer reinstall the TLS policy from before the `REHASH`.
+- Web client: passkey changes are reported done only when the server
+  confirms them; the profile editor saves only the fields edited in it; a
+  moderator's mute silences the participant's screen-share sound too;
+  screen-share sound is sent again after a moderator's unmute and stopped
+  when a call ends; a share that loses its sound keeps playing; Enter on
+  the voice message's discard button discards it.
 
 ## [1.5.0] — 2026-12-07
 

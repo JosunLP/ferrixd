@@ -201,6 +201,9 @@ export class SfuSession {
       if (!stream.getVideoTracks().length) {
         map.delete(sid);
         this.events.onScreen(sid, null);
+      } else {
+        // The share goes on without its sound: tell the player.
+        this.events.onScreen(sid, stream);
       }
       return;
     }

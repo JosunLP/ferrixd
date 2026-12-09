@@ -1673,16 +1673,23 @@ export class CallManager {
     if (!muted) void this.republishMicrophone();
   }
 
-  /** After a moderator's unmute, send the microphone to the SFU again (the
-   * server revoked the grant, and with it the publication). The new grant
-   * may reach the SFU a moment after the unmute: retry a few times. */
+  /** After a moderator's unmute, send the microphone (and a shared screen's
+   * sound) to the SFU again: the server revoked the audio grant, and with it
+   * those publications. The new grant may reach the SFU a moment after the
+   * unmute: retry a few times. */
   private async republishMicrophone(): Promise<void> {
     const sfu = this.sfu;
+    let microphoneDone = false;
     for (let attempt = 0; attempt < 5 && sfu && this.sfu === sfu; attempt++) {
-      const track = this.local.peek().stream?.getAudioTracks().find((t) => t.readyState === 'live');
-      if (!track || this.local.peek().muted) return;
+      if (this.local.peek().muted) return;
       try {
-        await sfu.setTrack('audio', track);
+        if (!microphoneDone) {
+          const track = this.local.peek().stream?.getAudioTracks().find((t) => t.readyState === 'live');
+          if (track) await sfu.setTrack('audio', track);
+          microphoneDone = true;
+        }
+        const screenAudio = this.screenAudio;
+        if (screenAudio?.readyState === 'live') await sfu.setScreenAudio(screenAudio);
         return;
       } catch {
         await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
@@ -1781,6 +1788,8 @@ export class CallManager {
     this.selfSid = '';
     this.screenTrack?.stop();
     this.screenTrack = null;
+    this.screenAudio?.stop();
+    this.screenAudio = null;
     this.screenStream = null;
     this.remoteStreams.clear();
     this.remoteScreenIds.clear();

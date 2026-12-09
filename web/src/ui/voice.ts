@@ -183,7 +183,8 @@ export async function startRecording(handlers: RecordingBarHandlers): Promise<{ 
   );
   el.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') cancel();
-    if (e.key === 'Enter') void send();
+    // On a button, Enter activates that button (Discard must discard).
+    if (e.key === 'Enter' && !(e.target instanceof HTMLButtonElement)) void send();
   });
   queueMicrotask(() => sendButton.focus());
   return { el, cancel };

@@ -325,8 +325,10 @@ a bearer token instead:
 ← NOTE ACCOUNT TOKEN alice <token> <expires-unix> :Upload token (HTTP Authorization: Bearer)
 ```
 
-The token is valid for 12 hours and is revoked with the account. The web
-client renews it automatically.
+The token is valid for 12 hours and is revoked with the account: it is
+accepted only while the account it was issued to exists and is verified, so
+a token of a dropped account never works for a later account of the same
+name. The web client renews it automatically.
 
 ## Profiles
 
@@ -365,8 +367,14 @@ How profile keys behave:
   deletes all of them) changes it on the account itself and on the
   account's other connections too, and subscribers see the change for each
   of them. At login the account's profile replaces the connection's profile
-  keys; a key set before logging in that the account does not have yet is
-  kept and saved to the account.
+  keys; a key set as a guest before logging in that the account does not
+  have yet is kept and saved to the account. Switching accounts (SASL
+  re-authentication) never carries the old account's profile into the new
+  one, and after a logout the profile keys leave the connection. Profile
+  keys do not count against the 20-key metadata limit.
+- **Hidden members.** In quiet (`+q`) and anonymous (`+a`) channels members
+  learn nothing about each other's metadata, neither at `JOIN` nor on a
+  change.
 - **Across linked servers.** The profile travels with the account record
   (`SACCT`), so `METADATA <nick> GET` and `WHOIS` for a user on another
   server answer from that user's account profile. Servers on 1.5 ignore

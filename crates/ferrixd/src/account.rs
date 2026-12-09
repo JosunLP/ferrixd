@@ -156,6 +156,28 @@ pub struct AccountRecord {
     pub profile: BTreeMap<String, String>,
 }
 
+/// Whether `record` still fits in one `SACCT` link line, so it can be
+/// synced: with room for the source prefix and the frame's other
+/// parameters, and for a profile filled to every limit (profile changes are
+/// not checked again, so the passkeys leave that room).
+#[must_use]
+pub fn fits_sync_line(record: &AccountRecord) -> bool {
+    const FRAME_OVERHEAD: usize = 128;
+    const PROFILE_RESERVE: usize = 4096;
+    let without_profile = AccountRecord {
+        profile: BTreeMap::new(),
+        ..record.clone()
+    };
+    without_profile.display.len()
+        + without_profile.encode_fields().len()
+        + FRAME_OVERHEAD
+        + PROFILE_RESERVE
+        <= crate::state::LINK_LINE_LIMIT
+}
+
+/// The `SACCT` field that marks a record carrying the 1.6 fields.
+const EXTENSIONS_MARKER: &str = "x";
+
 impl AccountRecord {
     /// Serialise everything but the name and clock as an IRCv3-tag-style
     /// `key=value;…` list (values escaped) — the `SACCT` payload. Unknown
@@ -199,11 +221,25 @@ impl AccountRecord {
         {
             push("pf", &json);
         }
+        // Marks a record that carries the 1.6 fields, so an empty `pk`/`pf`
+        // means "none" — not "sent by a 1.5 server that does not know them".
+        push(EXTENSIONS_MARKER, "1");
         parts.join(";")
+    }
+
+    /// Whether an encoded record comes from a server that knows the 1.6
+    /// fields (passkeys, user handle, profile). A record without the marker
+    /// (from a 1.5 server) says nothing about them.
+    #[must_use]
+    pub fn carries_extensions(fields: &str) -> bool {
+        fields
+            .split(';')
+            .any(|p| p.split_once('=').map_or(p, |(k, _)| k) == EXTENSIONS_MARKER)
     }
 
     /// The 1.6 additions alone (passkeys, user handle, profile), in the
     /// same `key=value;…` form — the `extra` column of the accounts table.
+    /// (The extensions marker is left out: the column holds only these.)
     #[must_use]
     pub fn encode_extra(&self) -> String {
         self.encode_fields()
@@ -514,15 +550,22 @@ impl AccountStore {
     }
 
     /// Apply a record from a linked server (last writer wins). A
-    /// config-seeded account is never overwritten. Returns whether the store
-    /// changed.
-    pub fn apply_record(&self, record: AccountRecord) -> bool {
+    /// config-seeded account is never overwritten. Without `extensions` (a
+    /// record from a 1.5 server) the stored passkeys, user handle and
+    /// profile are kept, since such a record cannot carry them. Returns
+    /// whether the store changed.
+    pub fn apply_record(&self, mut record: AccountRecord, extensions: bool) -> bool {
         let key = self.casemapping.fold(&record.display);
         match self.accounts.entry(key) {
             dashmap::mapref::entry::Entry::Occupied(mut o) => {
                 let current = o.get();
                 if !current.managed || current.updated_ms >= record.updated_ms {
                     return false;
+                }
+                if !extensions {
+                    record.passkeys = current.passkeys.clone();
+                    record.user_handle = current.user_handle.clone();
+                    record.profile = current.profile.clone();
                 }
                 o.insert(Account::from_record(record));
                 true

@@ -350,7 +350,7 @@ Passwordless login with passkeys (WebAuthn): enrolment with
 | `enabled` | bool | `false` | offer passkey enrolment and the `WEBAUTHN` mechanism |
 | `rp_id` | string | host of `[web] public_url` | the relying-party ID: the web client's host name or a parent domain of it. Passkeys are bound to it — changing it invalidates every enrolled passkey |
 | `rp_name` | string | `[server] network` | the name authenticators show |
-| `origins` | array of string | origin of `[web] public_url` | origins allowed to run the ceremony; each `https://` (or `http://localhost`) on the RP ID or a subdomain |
+| `origins` | array of string | origin of `[web] public_url` | origins allowed to run the ceremony; each `scheme://host[:port]` without a path, `https://` (or `http://localhost`), on the RP ID or a subdomain. Compared as browsers send them: case-insensitive, with a default port (`:443`) dropped |
 | `require_user_verification` | bool | `true` | require a PIN or biometric on every use; turn off only to accept bare security keys |
 
 **Validation:** with `enabled = true`, either `rp_id` or `[web] public_url`

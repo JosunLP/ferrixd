@@ -88,11 +88,24 @@ function failure(messages: Message[]): string | null {
   return fail ? (fail.params.at(-1) ?? 'Failed') : null;
 }
 
+/**
+ * Throw unless `reply` carries the server's acknowledgement `code` (a reply
+ * without a FAIL is not proof that the change was made: the request may have
+ * ended on an unrelated message).
+ */
+function expectAck(reply: Message[], code: string): Message {
+  const err = failure(reply);
+  if (err) throw new Error(err);
+  const ack = notes(reply, code)[0];
+  if (!ack) throw new Error('The server did not confirm the change');
+  return ack;
+}
+
 /** The account's passkeys and the server's RP ID. */
 export async function listPasskeys(client: IrcClient): Promise<{ passkeys: PasskeyInfo[]; rpId: string }> {
   const reply = await client.request('ACCOUNT', ['PASSKEY', 'LIST']);
-  const err = failure(reply);
-  if (err) throw new Error(err);
+  // Without the end marker the list may be cut short.
+  const end = expectAck(reply, 'PASSKEY_END');
   const passkeys = notes(reply, 'PASSKEY').map((m) => {
     const [, , , id = '', alg = '', created = '0', lastUsed = '0', synced = ''] = m.params;
     const text = m.params.at(-1) ?? '';
@@ -106,8 +119,7 @@ export async function listPasskeys(client: IrcClient): Promise<{ passkeys: Passk
       name: text.includes('): ') ? text.slice(text.indexOf('): ') + 3) : text,
     };
   });
-  const end = notes(reply, 'PASSKEY_END')[0];
-  return { passkeys: passkeys.map((p) => ({ ...p, name: p.name === '-' ? '' : p.name })), rpId: end?.params[3] ?? '' };
+  return { passkeys: passkeys.map((p) => ({ ...p, name: p.name === '-' ? '' : p.name })), rpId: end.params[3] ?? '' };
 }
 
 /** A label for a new passkey: the platform, e.g. "Mac" or "Android". */
@@ -156,20 +168,17 @@ export async function registerPasskey(client: IrcClient, label: string, existing
   const payload = `${b64urlEncode(response.clientDataJSON)}.${b64urlEncode(response.attestationObject)}`;
   for (let i = 0; i < payload.length; i += 400) client.send('ACCOUNT', ['PASSKEY', 'DATA', payload.slice(i, i + 400)]);
   const added = await client.request('ACCOUNT', ['PASSKEY', 'ADD', label || defaultPasskeyName()]);
-  const addErr = failure(added);
-  if (addErr) throw new Error(addErr);
+  expectAck(added, 'PASSKEY_ADDED');
 }
 
 export async function removePasskey(client: IrcClient, id: string): Promise<void> {
   const reply = await client.request('ACCOUNT', ['PASSKEY', 'DEL', id]);
-  const err = failure(reply);
-  if (err) throw new Error(err);
+  expectAck(reply, 'PASSKEY_REMOVED');
 }
 
 export async function renamePasskey(client: IrcClient, id: string, label: string): Promise<void> {
   const reply = await client.request('ACCOUNT', ['PASSKEY', 'RENAME', id, label]);
-  const err = failure(reply);
-  if (err) throw new Error(err);
+  expectAck(reply, 'PASSKEY_RENAMED');
 }
 
 /** Whether a WebAuthn failure was the user dismissing the prompt. */

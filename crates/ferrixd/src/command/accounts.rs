@@ -341,7 +341,16 @@ impl Session {
         };
         if sub == "TOKEN" {
             // A bearer token for the web endpoints (uploads), valid 12 h.
-            match self.server.web_tokens.issue(&account, state::now_millis()) {
+            let created_ms = self
+                .server
+                .accounts
+                .info(&account)
+                .map_or(0, |i| i.created_ms);
+            match self
+                .server
+                .web_tokens
+                .issue(&account, created_ms, state::now_millis())
+            {
                 Ok((token, expires)) => self.note(
                     "ACCOUNT",
                     "TOKEN",
@@ -650,27 +659,40 @@ impl Session {
                 };
                 // The user handle is random (not the account name) and fixed
                 // once chosen, so every passkey maps to the same WebAuthn user.
+                // It is chosen under the account's lock: two sessions asking
+                // for their first challenge at once get the same handle.
                 let (_, handle) = self.server.accounts.passkeys(account);
                 let handle = match handle {
                     Some(h) => h,
-                    None => match passkey::random_bytes::<16>() {
-                        Ok(bytes) => {
-                            use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-                            let h = URL_SAFE_NO_PAD.encode(bytes);
-                            self.server
-                                .accounts
-                                .update_managed(account, |r| r.user_handle = Some(h.clone()));
-                            self.server.sync_account(account);
-                            h
-                        }
-                        Err(_) => {
+                    None => {
+                        let Ok(bytes) = passkey::random_bytes::<16>() else {
                             self.fail("ACCOUNT", "TEMPORARILY_UNAVAILABLE", &[account], "Try again");
                             return;
+                        };
+                        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+                        let fresh = URL_SAFE_NO_PAD.encode(bytes);
+                        let mut chosen = None;
+                        let mut created = false;
+                        let updated = self.server.accounts.update_managed(account, |r| {
+                            if r.user_handle.is_none() {
+                                r.user_handle = Some(fresh);
+                                created = true;
+                            }
+                            chosen = r.user_handle.clone();
+                        });
+                        let Some(h) = chosen.filter(|_| updated) else {
+                            self.fail("ACCOUNT", "TEMPORARILY_UNAVAILABLE", &[account], "Try again");
+                            return;
+                        };
+                        if created {
+                            self.server.sync_account(account);
                         }
-                    },
+                        h
+                    }
                 };
                 let encoded = challenge.b64();
-                self.passkey_reg = Some((challenge, String::new()));
+                let issuer = self.server.fold(account);
+                self.passkey_reg = Some((challenge, String::new(), issuer));
                 self.note(
                     "ACCOUNT",
                     "PASSKEY_CHALLENGE",
@@ -683,7 +705,13 @@ impl Session {
                     self.fail("ACCOUNT", "NEED_MORE_PARAMS", &["PASSKEY"], "Usage: ACCOUNT PASSKEY DATA <chunk>");
                     return;
                 };
-                let Some((_, buffer)) = self.passkey_reg.as_mut() else {
+                let folded = self.server.fold(account);
+                let Some((_, buffer, _)) = self
+                    .passkey_reg
+                    .as_mut()
+                    .filter(|(_, _, issuer)| *issuer == folded)
+                else {
+                    self.passkey_reg = None;
                     self.fail("ACCOUNT", "PASSKEY_NO_CHALLENGE", &[account], "Request a challenge first");
                     return;
                 };
@@ -695,7 +723,12 @@ impl Session {
                 buffer.push_str(chunk);
             }
             Some("ADD") => {
-                let Some((challenge, data)) = self.passkey_reg.take() else {
+                let folded = self.server.fold(account);
+                let Some((challenge, data, _)) = self
+                    .passkey_reg
+                    .take()
+                    .filter(|(_, _, issuer)| *issuer == folded)
+                else {
                     self.fail("ACCOUNT", "PASSKEY_NO_CHALLENGE", &[account], "Request a challenge first");
                     return;
                 };
@@ -728,24 +761,47 @@ impl Session {
                     return;
                 }
                 let id = credential.id_b64();
-                let mut full = false;
+                let raw_id = credential.id.clone();
+                // The whole account record travels in one `SACCT` line: a
+                // passkey that would push it past the link limit is refused
+                // rather than leaving linked servers without the account's
+                // later changes.
+                let (mut full, mut too_big) = (false, false);
                 self.server.accounts.update_managed(account, |r| {
                     if r.passkeys.len() >= MAX_PASSKEYS {
                         full = true;
-                    } else {
-                        r.passkeys.push(credential);
+                        return;
+                    }
+                    r.passkeys.push(credential);
+                    if !crate::account::fits_sync_line(r) {
+                        r.passkeys.pop();
+                        too_big = true;
                     }
                 });
-                if full {
+                if full || too_big {
+                    let why = if full {
+                        format!("At most {MAX_PASSKEYS} passkeys per account")
+                    } else {
+                        "No room for another passkey of this size on this account".to_owned()
+                    };
+                    self.fail("ACCOUNT", "TOO_MANY_PASSKEYS", &[account], &why);
+                    return;
+                }
+                // Acknowledge only a passkey that is stored: if the database
+                // write fails, take it back out so a retry starts clean.
+                if !self.server.persist_account(account) {
+                    self.server
+                        .accounts
+                        .update_managed(account, |r| r.passkeys.retain(|c| c.id != raw_id));
                     self.fail(
                         "ACCOUNT",
-                        "TOO_MANY_PASSKEYS",
+                        "TEMPORARILY_UNAVAILABLE",
                         &[account],
-                        &format!("At most {MAX_PASSKEYS} passkeys per account"),
+                        "The passkey could not be saved; try again later",
                     );
                     return;
                 }
-                self.server.sync_account(account);
+                self.server.announce_account(account);
                 self.note("ACCOUNT", "PASSKEY_ADDED", &[account, &id], "Passkey added");
             }
             Some(verb @ ("DEL" | "RENAME")) => {

@@ -54,8 +54,10 @@ pub struct Session {
     /// connection (brute-force guard for a session logged in another way).
     pub password_failures: u8,
     /// A passkey registration in progress (`ACCOUNT PASSKEY CHALLENGE` →
-    /// `DATA` → `ADD`): the challenge and the payload received so far.
-    pub passkey_reg: Option<(crate::passkey::Challenge, String)>,
+    /// `DATA` → `ADD`): the challenge, the payload received so far, and the
+    /// (folded) account that asked for the challenge — a registration never
+    /// completes for another account.
+    pub passkey_reg: Option<(crate::passkey::Challenge, String, String)>,
     /// Registered as an RFC 2812 service (`SERVICE`), not a user — dispatch
     /// restricts the commands it may use.
     pub is_service: bool,
