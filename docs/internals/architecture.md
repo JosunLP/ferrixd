@@ -68,7 +68,7 @@ Module map (all under `crates/ferrixd/src/`):
 | IRCv3         | `cap`, `deliver` (per-recipient tagging), `batch`/multiline handling                                            |
 | Identity      | `account` (Argon2), `sasl`, `scram`, `passkey` (WebAuthn, `ACCOUNT TOKEN`), `verify` + `mail` (e-mail verification, SMTP), `nickhold`, `cloak`, `mask` (glob matching) |
 | Durability    | `history`, `persist` (SQLite write-behind), `search` (FTS5), `chanreg`                                          |
-| Web           | `httpd` (the HTTP(S) server), `web` (client, `/irc`, `/config.json`), `filehost` (uploads, local/S3), `admin` (dashboard API) |
+| Web           | `httpd` (the HTTP(S) server), `web` (client, `/irc`, `/config.json`), `filehost` (uploads, local/S3; end-to-end encrypted container by default), `admin` (dashboard API) |
 | Real-time     | `calls` (1:1 and channel calls, SFU tokens, TURN credentials), `e2ee` (key directory)                            |
 | Federation    | `s2s` (protocol), `link` (transport), `ts6` (TS6 bridge), `service` (RFC 2812 services)                          |
 | Extensibility | `plugin` (WASM host), `pluginpkg` (manifests), `bot` (bot pseudo-clients), `netclient` (shared outbound TLS for SMTP, ACME, S3 and plugin HTTP) |

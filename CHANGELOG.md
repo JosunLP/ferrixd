@@ -6,14 +6,32 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.7.0] — 2026-12-09
+
+Zero-knowledge file uploads: everything the web client uploads is end-to-end
+encrypted in the browser, and the server stores only ciphertext.
+
 ### Upgrading from 1.6
 
 - **Uploads are now end-to-end encrypted by default** (`[filehost]
   encryption = "required"`): the server accepts only files the client
   encrypted, so IRC clients that upload plain files (gamja, Goguma,
   senpai …) get `415`. Set `encryption = "optional"` to accept those as
-  well. Existing uploads stay readable. Reload open web-client tabs, and
-  deploy the new web client (it adds `view.html`).
+  well. Existing uploads (and avatars) stay readable as they are.
+- **Deploy the new web client together with the server** (the bundle adds
+  `view.html`, the decrypting viewer) and reload open tabs: a 1.6 tab
+  still uploads plain files, which a `required` server refuses.
+- Encryption needs a secure context in the browser: serve `[web]` over
+  HTTPS (or use it on `localhost`). The web client refuses to upload
+  rather than fall back to a plain upload.
+- With encryption, `allowed_types` and `voice_max_secs` apply only to plain
+  uploads, and `max_bytes` counts the padded ciphertext (up to ~12 % more
+  than the file).
+- Behind a caching reverse proxy, honour `Vary: Sec-Fetch-Dest` on
+  `/files/` (or don't cache it): the same URL serves the viewer to a
+  browser tab and the ciphertext to everything else.
+- Configuration, CLI, S2S protocol and Plugin ABI stay compatible; the new
+  key is `REHASH`-reloadable.
 
 ### Added
 
@@ -31,6 +49,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   people on other IRC clients) gets a viewer page that decrypts locally.
   New `[filehost] encryption = "required" | "optional"`, advertised as
   `ISUPPORT ferrix.chat/FILEHOST-E2EE` and in `/config.json`.
+- Decrypted content is only ever shown inline as a raster image, audio or
+  video; HTML, SVG and everything else is offered as a download, so a
+  malicious encrypted file cannot run script in the server's origin.
+- The container format is documented for other client developers
+  ([File Uploads → Implementing the format](https://josunlp.github.io/ferrixd/guide/uploads#encrypted-upload-format)).
+
+### Changed
+
+- `Accept-Post` on `/upload` lists only `application/vnd.ferrix.encrypted`
+  while encryption is required.
+- `ferrixd check` shows the upload encryption mode.
 
 ## [1.6.0] — 2026-12-08
 
@@ -891,7 +920,8 @@ daemon is the product, the crates are its implementation.
 - Bounded SendQ, token-bucket rate limits, per-IP connection throttling, ping
   timeouts, K/D/G-lines, and HMAC host cloaking.
 
-[Unreleased]: https://github.com/josunlp/ferrixd/compare/v1.6.0...HEAD
+[Unreleased]: https://github.com/josunlp/ferrixd/compare/v1.7.0...HEAD
+[1.7.0]: https://github.com/josunlp/ferrixd/releases/tag/v1.7.0
 [1.6.0]: https://github.com/josunlp/ferrixd/releases/tag/v1.6.0
 [1.5.0]: https://github.com/josunlp/ferrixd/releases/tag/v1.5.0
 [1.4.1]: https://github.com/josunlp/ferrixd/releases/tag/v1.4.1

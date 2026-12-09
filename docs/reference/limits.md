@@ -107,11 +107,12 @@ All of these are off by default; values are the defaults when enabled.
 
 | Limit | Default | Adjustable | Notes |
 | --- | --- | --- | --- |
-| Upload size | 25 MiB | `[filehost] max_bytes` | larger uploads are refused (413) |
+| Upload size | 25 MiB | `[filehost] max_bytes` | larger uploads are refused (413); for encrypted uploads this counts the padded ciphertext (up to ~12 % over the file) |
 | Upload quota | 500 MiB per account | `[filehost] quota_bytes` | `0` = unlimited |
 | Upload rate | 60 per account per hour | `[filehost] uploads_per_hour` | |
 | Upload retention | 30 days | `[filehost] retention_days` | `0` = keep forever |
-| Voice message length | 300 s | `[filehost] voice_max_secs` | Ogg/Opus only |
+| Voice message length | 300 s | `[filehost] voice_max_secs` | plain Ogg/Opus uploads only — the server cannot read encrypted ones; the web client stops recordings at 10 min |
+| Upload encryption | required | `[filehost] encryption` | `optional` also accepts plain files (415 otherwise) |
 | Call offers | 5 per user per minute | `[calls] offers_per_minute` | `FAIL TAGMSG RATE_LIMITED` |
 | Call duration | 4 h | `[calls] max_duration_secs` | the server hangs up |
 | Call ban decisions (local) | 6 KiB per call per server | fixed | counts only identities this server's moderators added (not replicated ones); `FAIL CALL CALL_LIMIT` for a new identity past it; changing a recorded decision takes no more of it, and fails only when no later decision time is left (the decision or the eviction floor is already at the latest time peers accept). A new decision on a full merged list is recorded just after the newest decision it pushes out, so it never evicts itself |

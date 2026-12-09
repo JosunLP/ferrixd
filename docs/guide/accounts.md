@@ -346,7 +346,7 @@ every login, on every device, and are visible on linked servers.
 | `homepage` | 256 | `http(s)://` URL |
 | `location` | 64 | |
 | `timezone` | 64 | IANA name, e.g. `Europe/Berlin` |
-| `avatar` | 256 | `https://` image URL (the web client uploads to `[filehost]`) |
+| `avatar` | 256 | `https://` image URL (the web client uploads to `[filehost]`, end-to-end encrypted: the key is in the URL's `#fragment`, so the avatar is visible to everyone who can see the profile, but the server stores only ciphertext) |
 | `color` | 7 | `#rrggbb` accent colour |
 
 ```

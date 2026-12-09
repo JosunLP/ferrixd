@@ -328,6 +328,7 @@ dashboard stays on loopback. See [Web Client & Admin](/guide/web-client).
 enabled = true                      # needs [web]
 quota_bytes = 524288000             # 500 MiB per account
 retention_days = 30
+encryption = "required"             # default: end-to-end encrypted uploads only
 
 [filehost.storage]
 kind = "local"                      # or "s3"
@@ -335,7 +336,10 @@ path = "/var/lib/ferrixd/uploads"
 ```
 
 Authenticated users can share files and voice messages
-(`soju.im/FILEHOST`). See [File Uploads](/guide/uploads).
+(`soju.im/FILEHOST`). Uploads are end-to-end encrypted by the client by
+default, so the server only stores ciphertext (zero knowledge); set
+`encryption = "optional"` to also accept plain files from IRC clients that
+do not encrypt. See [File Uploads](/guide/uploads).
 
 ### `[account_registration]` — who may register {#account-registration-who-may-register}
 
@@ -435,7 +439,7 @@ service passwords and `cloak_key` still live in the file — keep it
 `REHASH` (oper-only, or `ferrixd ctl rehash`) re-reads the config file and
 applies the reloadable subset — accounts, operators, bans, the MOTD, WEBIRC
 gateways, services, the connection password, registration, nick, DNSBL,
-multiclient, call, E2EE and upload-limit settings, plugin grants, link
+multiclient, call, E2EE and upload settings (limits and encryption), plugin grants, link
 definitions and the TLS certificate/key — without dropping a single
 connection. Listener bind addresses, `[limits]`, `[persistence]`, `[web]`,
 `[admin]`, `[control]` and the plugins themselves still require a restart.

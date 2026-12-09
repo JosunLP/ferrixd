@@ -5,6 +5,12 @@ messages — so web and mobile clients don't depend on third-party pastebins.
 It implements [`soju.im/FILEHOST`](https://soju.im/filehost), which clients
 such as gamja, Goguma and senpai already understand.
 
+By default every upload is **end-to-end encrypted** in the uploader's
+browser and the server only ever stores ciphertext — see
+[End-to-end encryption](#end-to-end-encryption). Clients that upload plain
+files, which includes most IRC clients today, need
+`encryption = "optional"`.
+
 ## Enabling it
 
 Uploads are served by the built-in HTTP(S) server, `[web]`:
@@ -123,8 +129,15 @@ other request (`fetch`, `curl`, bots) gets the opaque container.
 message that carries it, so anyone who can read that message can open the
 file. Messages pass through the IRC server like any other; for content
 that must stay hidden from the server operator too, send the link in an
-end-to-end encrypted message (`ferrix.chat/e2ee`). The server also knows
-who uploaded how much, and when.
+end-to-end encrypted message (`ferrix.chat/e2ee`, with a client that
+supports it — the web client does not encrypt text messages yet). Links
+in channel history stay openable for as long as the file is retained. The
+server also knows who uploaded how much, and when.
+
+**Browser requirements.** Encryption uses the browser's Web Crypto API,
+which needs a secure context: serve `[web]` over HTTPS (or reach it on
+`localhost`). Without it the web client refuses to upload rather than
+fall back to a plain upload.
 
 **Trade-offs.** The server cannot check what it cannot read:
 `allowed_types` and `voice_max_secs` apply only to plain uploads (the web
@@ -136,6 +149,29 @@ tell from `ISUPPORT ferrix.chat/FILEHOST-E2EE=required|optional` and from
 `Accept-Post`, which lists only `application/vnd.ferrix.encrypted` when
 encryption is required.
 
+### Implementing the format {#encrypted-upload-format}
+
+For client developers — version 1 (`FXE1`), as implemented in the web
+client's `web/src/filecrypt.ts`:
+
+| Step | Detail |
+| --- | --- |
+| Key | 32 random bytes from a CSPRNG, new for every file; written as unpadded base64url (43 characters) |
+| Header | UTF-8 JSON `{"n": <file name>, "t": <MIME type>, "s": <content length>}`, at most 4096 bytes |
+| Plaintext | `u32 big-endian header length ‖ header ‖ content ‖ zero bytes`, padded to `padme(4 + header + content)` |
+| Padmé | for `L ≥ 2`: `E = ⌊log2 L⌋`, `S = ⌊log2 E⌋ + 1`, round `L` up to a multiple of `2^(E − S)` |
+| Cipher | AES-256-GCM, random 12-byte IV, 128-bit tag, additional data = the 4 bytes `FXE1` |
+| Upload | body `FXE1 ‖ IV ‖ ciphertext ‖ tag`, `Content-Type: application/vnd.ferrix.encrypted`, no `Content-Disposition` needed (it is ignored) |
+| Link | the returned `Location` + `#fxe1.<kind>.<key>`, kind `i` (raster image: PNG, JPEG, GIF, WebP, AVIF), `a` (audio), `v` (video) or `f` (anything else) |
+
+To open a link: fetch the URL without the fragment, check the magic,
+decrypt (a failed tag means a wrong key or tampering — show nothing),
+read the header and take exactly `s` content bytes after it. Treat the
+decrypted name and type as untrusted input: sanitise the name, and never
+render a decrypted file as a document in your own origin — the web client
+shows only raster images, audio and video inline and saves everything
+else.
+
 ## Safety
 
 - Uploads are end-to-end encrypted by default (above). A decrypted file is
@@ -145,7 +181,8 @@ encryption is required.
 - Plain uploads (`encryption = "optional"`) must have a type on
   `allowed_types`; HTML and SVG are not in the default list.
 - Downloads carry `X-Content-Type-Options: nosniff` and a sandboxing
-  `Content-Security-Policy`, and are shown inline only for images, audio,
+  `Content-Security-Policy`. Encrypted files are always served as an
+  opaque attachment; plain ones are shown inline only for images, audio,
   video, PDF and plain text — everything else downloads as an attachment.
   An uploaded file can never run script in your server's origin.
 - File names are sanitised (no paths, quotes or control characters).

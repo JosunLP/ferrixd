@@ -55,9 +55,9 @@ as the server offers them:
 | Path | What it is |
 | --- | --- |
 | `/` | the web client (`client = true`) |
-| `/config.json` | discovery for the client: network and server name, version, WebSocket path, upload URL, and whether registration, calls, E2EE and passkeys (`"passkeys"`) are available |
+| `/config.json` | discovery for the client: network and server name, version, WebSocket path, upload URL and upload encryption mode (`"filehost_encryption"`), and whether registration, calls, E2EE and passkeys (`"passkeys"`) are available |
 | `/irc` | IRC over WebSocket (`irc = true`) |
-| `/upload`, `/files/…` | file uploads and downloads (`[filehost]`) |
+| `/upload`, `/files/…` | file uploads and downloads (`[filehost]`); a browser tab opening an encrypted upload gets the decrypting viewer `view.html` |
 
 ### Behind a reverse proxy
 
@@ -72,6 +72,11 @@ caveats:
   registration and login limits), D-lines and host cloaks all see that one
   address, so raise `max_clients_per_ip` and moderate by account instead.
 - Uploads are capped by the proxy as well (nginx: `client_max_body_size`).
+- `/files/…` answers a browser tab (`Sec-Fetch-Dest: document`) with the
+  decrypting viewer and everything else with the ciphertext, marked
+  `Vary: Sec-Fetch-Dest`. Pass that request header through unchanged
+  (nginx and Caddy do by default), and if the proxy caches, let it honour
+  `Vary` — or don't cache `/files/` at all.
 
 ### Features
 
