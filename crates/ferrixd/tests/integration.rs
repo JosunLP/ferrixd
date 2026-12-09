@@ -6520,6 +6520,47 @@ async fn profile_saves_stay_on_the_registration_the_session_logged_in_to() {
         Some("theirs"),
         "the new registration's profile is untouched"
     );
+    // Nor can it clear that profile; its own metadata stays as it was.
+    a.send("METADATA * CLEAR").await;
+    let refused = a.expect("FAIL").await;
+    assert!(refused.contains("TEMPORARILY_UNAVAILABLE"), "{refused}");
+    assert_eq!(
+        ctx.server
+            .accounts
+            .profile("alice")
+            .get("status")
+            .map(String::as_str),
+        Some("theirs")
+    );
+    a.send("METADATA * GET status").await;
+    assert!(a.expect("761").await.contains("mine"));
+
+    // A login to the new registration saves its own profile; the old
+    // session is not handed it.
+    let mut b = Conn::spawn(ctx.clone(), 9015);
+    b.send("CAP REQ :sasl draft/metadata-2 standard-replies")
+        .await;
+    b.expect("ACK").await;
+    b.send("NICK alice2").await;
+    b.send("USER a 0 * :A").await;
+    b.send("AUTHENTICATE PLAIN").await;
+    b.expect("AUTHENTICATE +").await;
+    b.send(&format!(
+        "AUTHENTICATE {}",
+        plain_payload("alice", "s3cret")
+    ))
+    .await;
+    b.expect("903").await;
+    b.send("CAP END").await;
+    b.expect("001").await;
+    b.send("METADATA * SET status :newer").await;
+    assert!(b.expect("761").await.contains("newer"));
+    a.send("METADATA * GET status").await;
+    let kept = a.expect("761").await;
+    assert!(
+        kept.contains("mine") && !kept.contains("newer"),
+        "the old session keeps its own profile: {kept}"
+    );
 }
 
 #[tokio::test]

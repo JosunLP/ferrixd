@@ -15,6 +15,8 @@ import type { Message } from './irc/message';
 export const PROFILE_KEYS = ['display-name', 'pronouns', 'status', 'bio', 'homepage', 'location', 'timezone', 'avatar', 'color'] as const;
 export type ProfileKey = (typeof PROFILE_KEYS)[number];
 export type Profile = Partial<Record<ProfileKey, string>>;
+/** How a profile save ended (see `Profiles.set`). */
+export type SaveResult = 'saved' | 'refused' | 'unconfirmed';
 
 /** Longest value the server accepts per key (mirrors ferrixd). */
 export const PROFILE_LIMITS: Record<ProfileKey, number> = {
@@ -99,23 +101,23 @@ export class Profiles {
 
   /**
    * Set (or clear, with an empty value) one of my profile keys. Resolves
-   * true only when the server confirmed it (a labelled reply without
-   * `FAIL`). A refusal puts the shown value back; no answer (timeout, or
-   * no `labeled-response`) leaves it unconfirmed. Either way it resolves
-   * false, so the edit can be retried.
+   * `saved` only when the server confirmed it (a labelled reply without
+   * `FAIL`); `refused` puts the shown value back; `unconfirmed` (no answer
+   * in time, or no `labeled-response`) leaves it, as the server may have
+   * stored it. Both of the latter leave the edit to retry.
    */
-  async set(key: ProfileKey, value: string): Promise<boolean> {
+  async set(key: ProfileKey, value: string): Promise<SaveResult> {
     const trimmed = value.trim() || undefined;
     const before = this.peek(this.client.nick.peek())[key];
     // The server echoes the change (we are subscribed); show it now.
     this.store(this.client.nick.peek(), key, trimmed);
     const reply = await this.client.request('METADATA', trimmed ? ['*', 'SET', key, trimmed] : ['*', 'SET', key]);
     const refused = reply.some((m) => m.command === 'FAIL');
-    if (reply.length > 0 && !refused) return true;
-    if (!refused) return false;
+    if (reply.length > 0 && !refused) return 'saved';
+    if (!refused) return 'unconfirmed';
     // Undo the optimistic value, unless something newer replaced it.
     if (this.peek(this.client.nick.peek())[key] === trimmed) this.store(this.client.nick.peek(), key, before);
-    return false;
+    return 'refused';
   }
 
   /** Ask for `nick`'s profile (when no shared channel delivered it). */

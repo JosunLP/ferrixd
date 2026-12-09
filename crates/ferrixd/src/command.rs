@@ -5191,15 +5191,22 @@ impl Session {
                     .metadata_snapshot(target)
                     .map(|m| m.keys().cloned().collect())
                     .unwrap_or_default();
+                // Profile keys live on the account: clearing them only on
+                // this connection would bring them back at the next login,
+                // and leave them on the account's other sessions. So they
+                // leave the account first; if that fails, nothing changes.
+                if self.is_self_target(target) && !self.clear_profile() {
+                    self.fail(
+                        "METADATA",
+                        "TEMPORARILY_UNAVAILABLE",
+                        &[target],
+                        "The profile could not be saved; try again later",
+                    );
+                    return;
+                }
                 if self.metadata_clear(target) {
                     for key in &keys {
                         self.announce_metadata(target, key, None);
-                    }
-                    // Profile keys live on the account: clearing them only
-                    // on this connection would bring them back at the next
-                    // login, and leave them on the account's other sessions.
-                    if self.is_self_target(target) {
-                        self.clear_profile();
                     }
                     self.numeric(RPL_METADATAEND, &[], Some("End of metadata"));
                 } else {
@@ -5366,9 +5373,9 @@ impl Session {
     /// `METADATA * CLEAR` for a logged-in user: remove every profile key
     /// from the account (persisted and synced once), and from the account's
     /// other local sessions.
-    fn clear_profile(&self) {
+    fn clear_profile(&self) -> bool {
         let Some(account) = self.account() else {
-            return;
+            return true;
         };
         let stored = self.server.accounts.profile(&account);
         let removals: Vec<(&str, Option<&str>)> = profile::KEYS
@@ -5376,9 +5383,7 @@ impl Session {
             .filter(|k| stored.contains_key(**k))
             .map(|k| (*k, None))
             .collect();
-        if !removals.is_empty() {
-            self.store_profile_keys(&removals);
-        }
+        removals.is_empty() || self.store_profile_keys(&removals)
     }
 
     /// [`Self::store_profile_key`] for several keys, with one account
@@ -5390,37 +5395,51 @@ impl Session {
         // Only on the registration this connection logged in to: a later
         // account of the same name (a linked server dropped and recreated
         // it) is not this login's to change.
-        let login = self.account_created_ms;
-        let Some((synced, writes)) =
-            self.server
-                .accounts
-                .update_profile(&account, login, changes, profile::KEYS.len())
-        else {
+        // A login whose registration is unknown (the account vanished while
+        // logging in) changes nothing.
+        let Some(login) = self.account_created_ms else {
             return false;
         };
-        if synced {
-            // A change that could not be saved is undone and not mirrored;
-            // only keys this write still holds (see `revert_profile`), so
-            // a concurrent change survives.
-            if !self.server.persist_account(&account) {
-                self.server
-                    .accounts
-                    .revert_profile(&account, login, &writes);
+        {
+            // Write, save and (on failure) undo as one step, so one failed
+            // save never takes another's unsaved value as its baseline.
+            let _saving = self.server.accounts.profile_save_lock();
+            let Some((synced, writes)) = self.server.accounts.update_profile(
+                &account,
+                Some(login),
+                changes,
+                profile::KEYS.len(),
+            ) else {
                 return false;
+            };
+            if synced {
+                // A change that could not be saved is undone and not
+                // mirrored; only keys this write still holds (see
+                // `revert_profile`), so a linked server's update survives.
+                if !self.server.persist_account(&account) {
+                    self.server
+                        .accounts
+                        .revert_profile(&account, Some(login), &writes);
+                    return false;
+                }
+                self.server.announce_account(&account);
             }
-            self.server.announce_account(&account);
         }
         let folded = self.server.fold(&account);
         for other in self.server.clients_snapshot() {
             if other.id == self.entry.id {
                 continue;
             }
-            let same = other
-                .data
-                .lock()
-                .account
-                .as_deref()
-                .is_some_and(|a| self.server.fold(a) == folded);
+            // Only the same registration's sessions: a session still logged
+            // in to an earlier account of this name keeps its own profile.
+            let same = {
+                let data = other.data.lock();
+                data.account_created_ms == Some(login)
+                    && data
+                        .account
+                        .as_deref()
+                        .is_some_and(|a| self.server.fold(a) == folded)
+            };
             if same {
                 for &(key, value) in changes {
                     if apply_metadata(&mut other.data.lock().metadata, key, value) {
@@ -6596,6 +6615,7 @@ impl Session {
         self.passkey_reg = None;
         self.account_created_ms =
             account.and_then(|a| self.server.accounts.info(a).map(|i| i.created_ms));
+        self.entry.data.lock().account_created_ms = self.account_created_ms;
         match account {
             Some(account) => self.load_profile(account),
             None => self.unload_profile(),

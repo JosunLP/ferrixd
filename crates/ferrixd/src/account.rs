@@ -345,6 +345,8 @@ pub struct AccountStore {
     /// still the latest, even when a later one stored the same value.
     profile_revs: DashMap<String, u64>,
     next_profile_rev: AtomicU64,
+    /// Held across a local profile save (write, persist, undo on failure).
+    profile_save: std::sync::Mutex<()>,
 }
 
 /// One profile key written by [`AccountStore::update_profile`]: what it
@@ -373,6 +375,7 @@ impl AccountStore {
             accounts: DashMap::new(),
             profile_revs: DashMap::new(),
             next_profile_rev: AtomicU64::new(0),
+            profile_save: std::sync::Mutex::new(()),
         }
     }
 
@@ -587,12 +590,20 @@ impl AccountStore {
                 // A record from an older peer lacks the extension fields:
                 // keep ours, but only for the same account (not one that was
                 // dropped and registered again meanwhile).
-                if !extensions && current.created_ms == record.created_ms {
+                let keeps_profile = !extensions && current.created_ms == record.created_ms;
+                if keeps_profile {
                     record.passkeys = current.passkeys.clone();
                     record.user_handle = current.user_handle.clone();
                     record.profile = current.profile.clone();
                 }
+                let folded = o.key().clone();
                 o.insert(Account::from_record(record));
+                drop(o);
+                // A linked server's profile supersedes local writes that are
+                // still waiting to be saved: their undo must not touch it.
+                if !keeps_profile {
+                    self.forget_profile_revs(&folded);
+                }
                 true
             }
             dashmap::mapref::entry::Entry::Vacant(v) => {
@@ -606,11 +617,17 @@ impl AccountStore {
     /// change predates that time (an S2S drop must not undo a newer
     /// re-registration). Returns whether one was removed.
     pub fn remove_managed(&self, name: &str, older_than: Option<u64>) -> bool {
-        self.accounts
-            .remove_if(&self.casemapping.fold(name), |_, a| {
+        let folded = self.casemapping.fold(name);
+        let removed = self
+            .accounts
+            .remove_if(&folded, |_, a| {
                 a.managed && older_than.is_none_or(|t| a.updated_ms <= t)
             })
-            .is_some()
+            .is_some();
+        if removed {
+            self.forget_profile_revs(&folded);
+        }
+        removed
     }
 
     /// Every account's display name, sorted.
@@ -709,6 +726,22 @@ impl AccountStore {
             .get(&self.casemapping.fold(name))
             .map(|a| a.profile.clone())
             .unwrap_or_default()
+    }
+
+    /// Serialize local profile saves: hold the guard across
+    /// [`Self::update_profile`], persisting, and [`Self::revert_profile`].
+    pub fn profile_save_lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.profile_save
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Forget the profile write revisions of `folded` (the account is gone,
+    /// or another record replaced its profile): a pending undo then leaves
+    /// the profile alone.
+    fn forget_profile_revs(&self, folded: &str) {
+        let prefix = format!("{folded}\0");
+        self.profile_revs.retain(|k, _| !k.starts_with(&prefix));
     }
 
     /// Write profile keys (`None` removes one) on the registration created
@@ -828,6 +861,7 @@ impl AccountStore {
     /// Remove all accounts (used before re-seeding on `REHASH`).
     pub fn clear(&self) {
         self.accounts.clear();
+        self.profile_revs.clear();
     }
 
     /// Number of accounts.
@@ -942,6 +976,29 @@ mod tests {
                 .update_profile("alice", Some(created + 1), &[("status", Some("x"))], 9)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_linked_servers_profile_outlives_a_failed_local_write() {
+        let store = AccountStore::new(CaseMapping::Ascii);
+        store.register("alice", "pw", None, None).unwrap();
+        let created = store.info("alice").unwrap().created_ms;
+        let (_, local) = store
+            .update_profile("alice", Some(created), &[("status", Some("busy"))], 9)
+            .unwrap();
+        // Before the local save is undone, a linked server's newer record
+        // arrives with the same value: it must survive the undo.
+        let mut remote = store.record("alice").unwrap();
+        remote.updated_ms += 1_000;
+        assert!(store.apply_record(remote, true));
+        store.revert_profile("alice", Some(created), &local);
+        assert_eq!(
+            store.profile("alice").get("status").map(String::as_str),
+            Some("busy")
+        );
+        // A removed account leaves no revisions behind.
+        assert!(store.remove_managed("alice", None));
+        assert!(store.profile_revs.is_empty());
     }
 
     #[test]
