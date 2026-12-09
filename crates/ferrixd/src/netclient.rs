@@ -23,8 +23,10 @@ pub fn client_config() -> std::io::Result<Arc<rustls::ClientConfig>> {
     }
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+    // Hybrid post-quantum groups first (see `crate::pqtls`); servers without
+    // them negotiate classical ECDHE as before.
+    let config = rustls::ClientConfig::builder_with_provider(crate::pqtls::provider_arc(
+        crate::pqtls::PostQuantum::Prefer,
     ))
     .with_safe_default_protocol_versions()
     .map_err(std::io::Error::other)?

@@ -925,6 +925,137 @@ pub(crate) fn truncate_chars(text: &str, max: usize) -> &str {
     }
 }
 
+/// Tell `owner`'s co-members (and `owner`) subscribed to `key` that it
+/// changed.
+fn announce_user_metadata(
+    server: &state::Server,
+    owner: &Arc<ClientEntry>,
+    key: &str,
+    value: Option<&str>,
+) {
+    let mut line = Line::server(&server.info.name)
+        .command("METADATA")
+        .param(&owner.nick())
+        .param(key)
+        .param("*");
+    if let Some(value) = value {
+        line = line.trailing(value);
+    }
+    let bytes = line.build();
+    let deliver_to = |entry: &Arc<ClientEntry>| {
+        let subscribed = entry.data.lock().metadata_subs.contains(key);
+        if subscribed && entry.caps().has(Cap::Metadata) {
+            entry.send(bytes.clone());
+        }
+    };
+    let mut seen: HashSet<u64> = HashSet::new();
+    let channels = owner.data.lock().channels.clone();
+    for folded in &channels {
+        if let Some(channel) = server.find_channel(folded) {
+            // +q/+a hide members from each other: no metadata through them.
+            if channel_hides_members(&channel) {
+                continue;
+            }
+            for (entry, _) in channel.member_snapshot() {
+                if seen.insert(entry.id) {
+                    deliver_to(&entry);
+                }
+            }
+        }
+    }
+    if seen.insert(owner.id) {
+        deliver_to(owner);
+    }
+}
+
+/// Account-bound profile keys: `draft/metadata-2` user metadata that is
+/// saved on the account, restored at login and shown in `WHOIS`.
+pub mod profile {
+    /// The profile keys, in `WHOIS` order.
+    pub const KEYS: &[&str] = &[
+        "display-name",
+        "pronouns",
+        "status",
+        "bio",
+        "homepage",
+        "location",
+        "timezone",
+        "avatar",
+        "color",
+    ];
+
+    /// The keys `WHOIS` shows, with their labels.
+    pub const WHOIS: &[(&str, &str)] = &[
+        ("display-name", "display name"),
+        ("pronouns", "pronouns"),
+        ("status", "status"),
+        ("homepage", "homepage"),
+        ("location", "location"),
+        ("timezone", "time zone"),
+    ];
+
+    /// Whether `key` is saved on the account.
+    #[must_use]
+    pub fn is_profile_key(key: &str) -> bool {
+        KEYS.contains(&key)
+    }
+
+    /// Check a profile value (other keys are only length-checked by the
+    /// caller).
+    ///
+    /// # Errors
+    ///
+    /// Why the value is refused.
+    pub fn validate(key: &str, value: &str) -> Result<(), &'static str> {
+        let max = match key {
+            "bio" => 300,
+            "avatar" | "homepage" => 256,
+            "status" => 128,
+            "display-name" | "location" | "timezone" => 64,
+            "pronouns" => 32,
+            "color" => 7,
+            _ => return Ok(()),
+        };
+        if value.chars().any(char::is_control) {
+            return Err("Control characters are not allowed");
+        }
+        if value.chars().count() > max {
+            return Err("Value too long");
+        }
+        match key {
+            "avatar" if !value.starts_with("https://") => Err("The avatar must be an https:// URL"),
+            "homepage" if !(value.starts_with("https://") || value.starts_with("http://")) => {
+                Err("The homepage must be an http(s) URL")
+            }
+            "color"
+                if !(value.len() == 7
+                    && value.starts_with('#')
+                    && value[1..].bytes().all(|b| b.is_ascii_hexdigit())) =>
+            {
+                Err("The colour must be #rrggbb")
+            }
+            _ => Ok(()),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::validate;
+
+        #[test]
+        fn profile_values_are_checked() {
+            assert!(validate("color", "#a1b2c3").is_ok());
+            assert!(validate("color", "red").is_err());
+            assert!(validate("avatar", "http://x/a.png").is_err());
+            assert!(validate("avatar", "https://x/a.png").is_ok());
+            assert!(validate("pronouns", "they/them").is_ok());
+            assert!(validate("bio", &"x".repeat(301)).is_err());
+            assert!(validate("status", &format!("bad{}", char::from(7))).is_err());
+            assert!(validate("custom-key", "anything").is_ok());
+        }
+    }
+}
+
 /// Metadata limits (draft/metadata-2).
 const MAX_METADATA_KEYS: usize = 20;
 /// Maximum keys one client may subscribe to.
@@ -943,15 +1074,43 @@ fn valid_metadata_key(key: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':' | b'/'))
 }
 
-/// Set or unset a metadata key, respecting the key-count limit.
-fn apply_metadata(map: &mut HashMap<String, String>, key: &str, value: Option<&str>) {
+/// Set or unset a user's metadata key, respecting the key-count limit.
+/// Profile keys live on the account and do not count against it (the
+/// account's profile is always mirrored whole). Returns whether the change
+/// was made.
+fn apply_metadata(map: &mut HashMap<String, String>, key: &str, value: Option<&str>) -> bool {
+    apply_metadata_with(map, key, value, true)
+}
+
+/// [`apply_metadata`] for a channel: every key counts against the limit.
+fn apply_channel_metadata(
+    map: &mut HashMap<String, String>,
+    key: &str,
+    value: Option<&str>,
+) -> bool {
+    apply_metadata_with(map, key, value, false)
+}
+
+fn apply_metadata_with(
+    map: &mut HashMap<String, String>,
+    key: &str,
+    value: Option<&str>,
+    profile_exempt: bool,
+) -> bool {
+    let exempt = |k: &str| profile_exempt && profile::is_profile_key(k);
     match value {
-        Some(v) if map.len() < MAX_METADATA_KEYS || map.contains_key(key) => {
-            map.insert(key.to_owned(), v.to_owned());
+        Some(v) => {
+            let others = map.keys().filter(|k| !exempt(k)).count();
+            if exempt(key) || others < MAX_METADATA_KEYS || map.contains_key(key) {
+                map.insert(key.to_owned(), v.to_owned());
+                true
+            } else {
+                false
+            }
         }
-        Some(_) => {} // at capacity, new key rejected
         None => {
             map.remove(key);
+            true
         }
     }
 }
@@ -1017,6 +1176,13 @@ impl Session {
                     self.server.registration.email_required(),
                     |c| self.server.cap_available(c),
                 );
+                if self.server.passkeys.rp().is_some() {
+                    let mechs = cap::SASL_MECHANISMS.join(",");
+                    line = line.replace(
+                        &format!("sasl={mechs}"),
+                        &format!("sasl={mechs},{}", cap::SASL_PASSKEY),
+                    );
+                }
                 if !self.server.registration.config().before_connect {
                     line = line.replace(
                         "draft/account-registration=before-connect,",
@@ -1146,10 +1312,16 @@ impl Session {
 
         match self.sasl.mechanism {
             None => match Mechanism::from_name(arg) {
+                Some(Mechanism::WebAuthn) if self.server.passkeys.rp().is_none() => {
+                    self.numeric(ERR_SASLFAIL, &[], Some("SASL authentication failed"));
+                }
                 Some(mechanism) => {
                     self.sasl.mechanism = Some(mechanism);
                     if mechanism == Mechanism::Scram {
                         self.sasl.scram = ScramPhase::AwaitingClientFirst;
+                    }
+                    if mechanism == Mechanism::WebAuthn {
+                        self.sasl.passkey = sasl::PasskeyPhase::AwaitingUser;
                     }
                     // Tell the client we are ready for the credential payload.
                     self.send(Line::bare().command("AUTHENTICATE").param("+"));
@@ -1168,6 +1340,7 @@ impl Session {
                 }
                 ChunkResult::Complete(data) => match mechanism {
                     Mechanism::Scram => self.scram_step(&data),
+                    Mechanism::WebAuthn => self.passkey_step(&data),
                     _ => self.finish_sasl(mechanism, &data),
                 },
             },
@@ -1189,7 +1362,7 @@ impl Session {
                     .as_ref()
                     .and_then(|fp| self.server.accounts.verify_fingerprint(&requested, fp).ok())
             }
-            Mechanism::Scram => None,
+            Mechanism::Scram | Mechanism::WebAuthn => None,
         };
         match result {
             Some(account) => self.sasl_success(&account),
@@ -1249,6 +1422,97 @@ impl Session {
                 self.sasl.reset();
                 self.numeric(ERR_SASLFAIL, &[], Some("SASL authentication failed"));
             }
+        }
+    }
+
+    /// Drive the `WEBAUTHN` exchange: account (or none) → challenge →
+    /// assertion.
+    fn passkey_step(&mut self, data: &[u8]) {
+        let fail = |this: &mut Self| {
+            this.sasl.reset();
+            this.numeric(ERR_SASLFAIL, &[], Some("SASL authentication failed"));
+        };
+        let Some(rp) = self.server.passkeys.rp() else {
+            return fail(self);
+        };
+        let now = state::now_millis();
+        match std::mem::take(&mut self.sasl.passkey) {
+            sasl::PasskeyPhase::AwaitingUser => {
+                let name = String::from_utf8_lossy(data).trim().to_owned();
+                let account = (!name.is_empty()).then_some(name);
+                let Ok(challenge) = crate::passkey::Challenge::new(now) else {
+                    return fail(self);
+                };
+                // An unknown account gets an empty allow list, exactly like
+                // one without passkeys: the response does not reveal which
+                // accounts exist.
+                let allow: Vec<String> = account
+                    .as_deref()
+                    .map(|a| self.server.accounts.passkeys(a).0)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(crate::passkey::Credential::id_b64)
+                    .collect();
+                let request = serde_json::json!({
+                    "challenge": challenge.b64(),
+                    "rpId": rp.id,
+                    "allowCredentials": allow,
+                    "userVerification": if rp.require_uv { "required" } else { "preferred" },
+                    "timeout": crate::passkey::CHALLENGE_TTL_MS,
+                });
+                for chunk in sasl::server_chunks(request.to_string().as_bytes()) {
+                    self.send(Line::bare().command("AUTHENTICATE").param(&chunk));
+                }
+                self.sasl.passkey = sasl::PasskeyPhase::AwaitingAssertion { challenge, account };
+            }
+            sasl::PasskeyPhase::AwaitingAssertion { challenge, account } => {
+                let Ok(assertion) = crate::passkey::Assertion::parse(data) else {
+                    return fail(self);
+                };
+                let Some(id) = assertion.credential_id() else {
+                    return fail(self);
+                };
+                let Some((owner, credential)) = self.server.accounts.passkey_owner(&id) else {
+                    return fail(self);
+                };
+                if account
+                    .as_deref()
+                    .is_some_and(|a| self.server.fold(a) != self.server.fold(&owner))
+                {
+                    return fail(self);
+                }
+                let (_, handle) = self.server.accounts.passkeys(&owner);
+                if let (Some(given), Some(stored)) = (&assertion.user_handle, &handle)
+                    && !given.is_empty()
+                    && crate::passkey::b64url(given) != crate::passkey::b64url(stored)
+                {
+                    return fail(self);
+                }
+                match crate::passkey::verify_assertion(
+                    &rp,
+                    &challenge,
+                    &credential,
+                    &assertion,
+                    now,
+                ) {
+                    Ok(count) => {
+                        self.server.accounts.update_managed(&owner, |r| {
+                            if let Some(c) = r.passkeys.iter_mut().find(|c| c.id == id) {
+                                c.sign_count = count;
+                                c.last_used_ms = now;
+                            }
+                        });
+                        self.server.sync_account(&owner);
+                        self.sasl.reset();
+                        self.sasl_success(&owner);
+                    }
+                    Err(err) => {
+                        tracing::debug!(account = %owner, %err, "passkey login refused");
+                        fail(self);
+                    }
+                }
+            }
+            sasl::PasskeyPhase::Idle => fail(self),
         }
     }
 
@@ -2020,6 +2284,7 @@ impl Session {
         if !self.caps().has(Cap::NoImplicitNames) {
             self.send_names(&channel, &display);
         }
+        self.sync_metadata_on_join(&channel);
 
         // Tell linked peers a local user joined this channel (with its prefix,
         // so a creator/founder's op status is visible network-wide).
@@ -3171,6 +3436,20 @@ impl Session {
                 if remote.bot {
                     self.numeric(RPL_WHOISBOT, &[&remote.nick], Some("is a bot"));
                 }
+                // A linked user's profile travels with its account record
+                // (`SACCT`), so it answers for the remote connection.
+                if let Some(account) = &remote.account {
+                    let stored = self.server.accounts.profile(account);
+                    for (key, label) in profile::WHOIS {
+                        if let Some(value) = stored.get(*key) {
+                            self.numeric(
+                                RPL_WHOISSPECIAL,
+                                &[&remote.nick],
+                                Some(&format!("{label}: {value}")),
+                            );
+                        }
+                    }
+                }
                 self.numeric(
                     RPL_WHOISSERVER,
                     &[&remote.nick, &remote.server_sid],
@@ -3233,11 +3512,23 @@ impl Session {
         };
         let requester_oper = self.entry.data.lock().oper;
         let is_self = entry.id == self.entry.id;
-        let target_bot = entry.data.lock().bot;
+        let (target_bot, target_kx, target_meta) = {
+            let d = entry.data.lock();
+            (d.bot, d.tls_kx.clone(), d.metadata.clone())
+        };
 
         self.numeric(RPL_WHOISUSER, &[&nick, &user, &host, "*"], Some(&realname));
         if target_bot {
             self.numeric(RPL_WHOISBOT, &[&nick], Some("is a bot"));
+        }
+        for (key, label) in profile::WHOIS {
+            if let Some(value) = target_meta.get(*key) {
+                self.numeric(
+                    RPL_WHOISSPECIAL,
+                    &[&nick],
+                    Some(&format!("{label}: {value}")),
+                );
+            }
         }
 
         // Operators (and the user themselves) see the real IP behind any cloak.
@@ -3294,11 +3585,14 @@ impl Session {
             self.numeric(RPL_WHOISOPERATOR, &[&nick], Some("is an IRC operator"));
         }
         if target_secure {
-            self.numeric(
-                RPL_WHOISSECURE,
-                &[&nick],
-                Some("is using a secure connection"),
-            );
+            let text = match &target_kx {
+                Some(kx) if crate::pqtls::is_hybrid_name(kx) => {
+                    format!("is using a secure connection (post-quantum key exchange {kx})")
+                }
+                Some(kx) => format!("is using a secure connection (key exchange {kx})"),
+                None => "is using a secure connection".to_owned(),
+            };
+            self.numeric(RPL_WHOISSECURE, &[&nick], Some(&text));
         }
         let idle = now_unix().saturating_sub(last_active);
         self.numeric(
@@ -4810,7 +5104,11 @@ impl Session {
                     return;
                 }
                 let value = params.get(3).copied().filter(|v| !v.is_empty());
-                if value.is_some_and(|v| v.len() > MAX_METADATA_VALUE_LEN) {
+                // Profile keys have their own limits, in characters
+                // (`profile::validate`); other keys a byte limit.
+                if !profile::is_profile_key(key)
+                    && value.is_some_and(|v| v.len() > MAX_METADATA_VALUE_LEN)
+                {
                     self.fail(
                         "METADATA",
                         "VALUE_INVALID",
@@ -4819,12 +5117,75 @@ impl Session {
                     );
                     return;
                 }
-                if !self.metadata_set(target, key, value) {
+                if let Some(v) = value
+                    && let Err(why) = profile::validate(key, v)
+                {
+                    self.fail("METADATA", "VALUE_INVALID", &[target, key], why);
+                    return;
+                }
+                let profile_write = self.is_self_target(target) && profile::is_profile_key(key);
+                // A profile write holds the profile save lock from the local
+                // change through the save and the replies, so no other save
+                // (or CLEAR) lands in between and leaves this connection
+                // showing something the account does not hold.
+                let _saving = profile_write.then(|| self.server.accounts.profile_save_lock());
+                let before = if profile_write {
+                    self.entry.data.lock().metadata.get(key).cloned()
+                } else {
+                    None
+                };
+                match self.metadata_set(target, key, value) {
+                    Some(true) => {}
+                    Some(false) => {
+                        self.fail(
+                            "METADATA",
+                            "LIMIT_REACHED",
+                            &[target],
+                            "Metadata limit reached",
+                        );
+                        return;
+                    }
+                    None => {
+                        self.fail(
+                            "METADATA",
+                            "KEY_NO_PERMISSION",
+                            &[target, key],
+                            "Permission denied",
+                        );
+                        return;
+                    }
+                }
+                // A profile key is saved on the account first: if that
+                // fails, nothing changes and the client is told.
+                if profile_write && !self.store_profile_keys_locked(&[(key, value)]) {
+                    // Undo only this write: a later SET that replaced the
+                    // value in the meantime stays.
+                    let mut data = self.entry.data.lock();
+                    if data.metadata.get(key).map(String::as_str) == value {
+                        apply_metadata(&mut data.metadata, key, before.as_deref());
+                    }
+                    drop(data);
+                    // Then follow the account (what a linked server may have
+                    // left there meanwhile).
+                    if let Some(account) = self.account()
+                        && self
+                            .server
+                            .accounts
+                            .info(&account)
+                            .is_some_and(|i| Some(i.created_ms) == self.account_created_ms)
+                    {
+                        let stored = self.server.accounts.profile(&account);
+                        apply_metadata(
+                            &mut self.entry.data.lock().metadata,
+                            key,
+                            stored.get(key).map(String::as_str),
+                        );
+                    }
                     self.fail(
                         "METADATA",
-                        "KEY_NO_PERMISSION",
+                        "TEMPORARILY_UNAVAILABLE",
                         &[target, key],
-                        "Permission denied",
+                        "The profile could not be saved; try again later",
                     );
                     return;
                 }
@@ -4832,13 +5193,31 @@ impl Session {
                 self.announce_metadata(target, key, value);
             }
             "CLEAR" => {
+                // Profile keys live on the account: clearing them only on
+                // this connection would bring them back at the next login,
+                // and leave them on the account's other sessions. So they
+                // leave the account first; if that fails, nothing changes.
+                // The whole clear holds the profile save lock, so a save
+                // from another session cannot land (and be mirrored here)
+                // between the account update and the local clear.
+                let own = self.is_self_target(target);
+                let _saving = own.then(|| self.server.accounts.profile_save_lock());
                 let keys: Vec<String> = self
                     .metadata_snapshot(target)
                     .map(|m| m.keys().cloned().collect())
                     .unwrap_or_default();
+                if own && !self.clear_profile_locked() {
+                    self.fail(
+                        "METADATA",
+                        "TEMPORARILY_UNAVAILABLE",
+                        &[target],
+                        "The profile could not be saved; try again later",
+                    );
+                    return;
+                }
                 if self.metadata_clear(target) {
-                    for key in keys {
-                        self.announce_metadata(target, &key, None);
+                    for key in &keys {
+                        self.announce_metadata(target, key, None);
                     }
                     self.numeric(RPL_METADATAEND, &[], Some("End of metadata"));
                 } else {
@@ -4961,19 +5340,7 @@ impl Session {
             self.server.find_client(&self.server.fold(target))
         };
         let Some(owner) = owner else { return };
-        let channels = owner.data.lock().channels.clone();
-        for folded in &channels {
-            if let Some(channel) = self.server.find_channel(folded) {
-                for (entry, _) in channel.member_snapshot() {
-                    if seen.insert(entry.id) {
-                        deliver_to(&entry);
-                    }
-                }
-            }
-        }
-        if seen.insert(owner.id) {
-            deliver_to(&owner);
-        }
+        announce_user_metadata(&self.server, &owner, key, value);
     }
 
     /// Whether `target` addresses this client's own metadata.
@@ -4994,29 +5361,271 @@ impl Session {
                 .find_channel(&self.server.fold(target))
                 .map(|c| c.data.lock().metadata.clone());
         }
-        self.server
-            .find_client(&self.server.fold(target))
-            .map(|c| c.data.lock().metadata.clone())
+        if let Some(client) = self.server.find_client(&self.server.fold(target)) {
+            return Some(client.data.lock().metadata.clone());
+        }
+        // A user on a linked server: its account's profile (synced with the
+        // account record) stands in for its connection metadata.
+        let remote = self.server.find_remote_user(&self.server.fold(target))?;
+        Some(
+            remote
+                .account
+                .map(|a| self.server.accounts.profile(&a).into_iter().collect())
+                .unwrap_or_default(),
+        )
     }
 
-    /// Set metadata on a permitted target. Returns `false` if not permitted.
-    fn metadata_set(&self, target: &str, key: &str, value: Option<&str>) -> bool {
-        if self.is_self_target(target) {
-            apply_metadata(&mut self.entry.data.lock().metadata, key, value);
+    /// `METADATA * CLEAR` for a logged-in user: remove every profile key
+    /// from the account (persisted and synced once), and from the account's
+    /// other local sessions.
+    /// The caller holds the profile save lock.
+    fn clear_profile_locked(&self) -> bool {
+        let Some(account) = self.account() else {
             return true;
-        }
-        if self.server.is_channel(target) {
-            let Some(channel) = self.server.find_channel(&self.server.fold(target)) else {
+        };
+        let stored = self.server.accounts.profile(&account);
+        let removals: Vec<(&str, Option<&str>)> = profile::KEYS
+            .iter()
+            .filter(|k| stored.contains_key(**k))
+            .map(|k| (*k, None))
+            .collect();
+        removals.is_empty() || self.store_profile_keys_locked(&removals)
+    }
+
+    /// Save profile keys on the logged-in account (persisted and synced to
+    /// linked servers, with one account update and one S2S sync), and
+    /// mirror them to the account's other local sessions.
+    ///
+    /// The caller holds the profile save lock
+    /// ([`crate::account::AccountStore::profile_save_lock`]) through its whole
+    /// change: write, save, (on failure) undo and mirror happen as one step,
+    /// so one failed save never takes another's unsaved value as its
+    /// baseline, and no other save lands between this connection's own
+    /// change and the account's.
+    fn store_profile_keys_locked(&self, changes: &[(&str, Option<&str>)]) -> bool {
+        let Some(account) = self.account() else {
+            return true;
+        };
+        // Only on the registration this connection logged in to: a later
+        // account of the same name (a linked server dropped and recreated
+        // it) is not this login's to change.
+        // A login whose registration is unknown (the account vanished while
+        // logging in) changes nothing.
+        let Some(login) = self.account_created_ms else {
+            return false;
+        };
+        {
+            let Some((synced, writes)) = self.server.accounts.update_profile(
+                &account,
+                Some(login),
+                changes,
+                profile::KEYS.len(),
+            ) else {
                 return false;
             };
+            if synced {
+                // A change that could not be saved is undone and not
+                // mirrored; only keys this write still holds (see
+                // `revert_profile`), so a linked server's update survives.
+                if !self.server.persist_account(&account) {
+                    self.server
+                        .accounts
+                        .revert_profile(&account, Some(login), &writes);
+                    return false;
+                }
+                self.server.announce_account(&account);
+            }
+            self.mirror_profile(&account, login, changes);
+        }
+        true
+    }
+
+    /// Copy saved profile changes to this registration's other sessions.
+    fn mirror_profile(&self, account: &str, login: u64, changes: &[(&str, Option<&str>)]) {
+        let folded = self.server.fold(account);
+        for other in self.server.clients_snapshot() {
+            if other.id == self.entry.id {
+                continue;
+            }
+            // Only the same registration's sessions: a session still logged
+            // in to an earlier account of this name keeps its own profile.
+            // Checked and written under one lock, so a session that logs in
+            // to another account meanwhile is never handed this profile.
+            let changed: Vec<(&str, Option<&str>)> = {
+                let mut data = other.data.lock();
+                let same = data.account_created_ms == Some(login)
+                    && data
+                        .account
+                        .as_deref()
+                        .is_some_and(|a| self.server.fold(a) == folded);
+                if same {
+                    changes
+                        .iter()
+                        .copied()
+                        .filter(|&(key, value)| apply_metadata(&mut data.metadata, key, value))
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            };
+            for (key, value) in changed {
+                announce_user_metadata(&self.server, &other, key, value);
+            }
+        }
+    }
+
+    /// After a login: the account's profile becomes this connection's
+    /// metadata (the account is the source of truth for profile keys). A key
+    /// the client set as a guest, which the account lacks, is kept and saved
+    /// to the account; keys loaded from an account the client was logged in
+    /// to before are dropped, never copied into the new one.
+    pub(crate) fn load_profile(&self, account: &str) {
+        let folded = self.server.fold(account);
+        let previous = self
+            .entry
+            .data
+            .lock()
+            .profile_account
+            .replace(folded.clone());
+        // Logging in to the same account again still reconciles: the record
+        // may have changed meanwhile (a linked server's update).
+        let from_guest = previous.is_none();
+        // Read, compare and apply in step with saves: one landing in between
+        // would otherwise be mirrored here and then overwritten by the older
+        // value read before it.
+        let _saving = self.server.accounts.profile_save_lock();
+        let stored = self.server.accounts.profile(account);
+        let mut imported: Vec<(&str, Option<&str>)> = Vec::new();
+        let olds: Vec<Option<String>> = {
+            let d = self.entry.data.lock();
+            profile::KEYS
+                .iter()
+                .map(|k| d.metadata.get(*k).cloned())
+                .collect()
+        };
+        for (key, old) in profile::KEYS.iter().zip(&olds) {
+            let new = stored.get(*key).map(String::as_str);
+            if old.as_deref() == new {
+                continue;
+            }
+            match (new, old.as_deref()) {
+                (None, Some(v)) if from_guest => imported.push((key, Some(v))),
+                _ => {
+                    if apply_metadata(&mut self.entry.data.lock().metadata, key, new) {
+                        announce_user_metadata(&self.server, &self.entry, key, new);
+                    }
+                }
+            }
+        }
+        if !imported.is_empty() && !self.store_profile_keys_locked(&imported) {
+            // The account could not take them: this connection follows the
+            // account (which lacks them) rather than show keys that a later
+            // login would silently drop, and the client is told.
+            for &(key, _) in &imported {
+                if apply_metadata(&mut self.entry.data.lock().metadata, key, None) {
+                    announce_user_metadata(&self.server, &self.entry, key, None);
+                }
+            }
+            self.fail(
+                "METADATA",
+                "TEMPORARILY_UNAVAILABLE",
+                &["*"],
+                "Your profile could not be saved to the account; set it again later",
+            );
+        }
+    }
+
+    /// After a logout: the account's profile keys leave this connection's
+    /// metadata (they stay on the account).
+    pub(crate) fn unload_profile(&self) {
+        if self.entry.data.lock().profile_account.take().is_none() {
+            return;
+        }
+        for key in profile::KEYS {
+            let had = self.entry.data.lock().metadata.remove(*key).is_some();
+            if had {
+                announce_user_metadata(&self.server, &self.entry, key, None);
+            }
+        }
+    }
+
+    /// On JOIN: the joiner learns the subscribed metadata of the channel and
+    /// its members, and members learn the joiner's (draft/metadata-2).
+    fn sync_metadata_on_join(&self, channel: &Arc<ChannelEntry>) {
+        let me_caps = self.caps().has(Cap::Metadata);
+        let my_subs = self.entry.data.lock().metadata_subs.clone();
+        let (chan_name, chan_meta) = {
+            let d = channel.data.lock();
+            (d.name.clone(), d.metadata.clone())
+        };
+        let line = |target: &str, key: &str, value: &str| {
+            Line::server(self.server_name())
+                .command("METADATA")
+                .param(target)
+                .param(key)
+                .param("*")
+                .trailing(value)
+                .build()
+        };
+        let pull = me_caps && !my_subs.is_empty();
+        if pull {
+            for (key, value) in &chan_meta {
+                if my_subs.contains(key) {
+                    self.entry.send(line(&chan_name, key, value));
+                }
+            }
+        }
+        // +q/+a hide members from each other: no metadata exchange.
+        if channel_hides_members(channel) {
+            return;
+        }
+        let my_meta = self.entry.data.lock().metadata.clone();
+        let my_nick = self.entry.nick();
+        for (member, _) in channel.member_snapshot() {
+            if member.id == self.entry.id {
+                continue;
+            }
+            if pull {
+                let (nick, meta) = {
+                    let d = member.data.lock();
+                    (d.nick.clone(), d.metadata.clone())
+                };
+                for (key, value) in &meta {
+                    if my_subs.contains(key) {
+                        self.entry.send(line(&nick, key, value));
+                    }
+                }
+            }
+            if !my_meta.is_empty() && member.caps().has(Cap::Metadata) {
+                let subs = member.data.lock().metadata_subs.clone();
+                for (key, value) in &my_meta {
+                    if subs.contains(key) {
+                        member.send(line(&my_nick, key, value));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Set metadata on a permitted target. `None` if not permitted,
+    /// `Some(false)` if the target is at its key limit.
+    fn metadata_set(&self, target: &str, key: &str, value: Option<&str>) -> Option<bool> {
+        if self.is_self_target(target) {
+            return Some(apply_metadata(
+                &mut self.entry.data.lock().metadata,
+                key,
+                value,
+            ));
+        }
+        if self.server.is_channel(target) {
+            let channel = self.server.find_channel(&self.server.fold(target))?;
             let mut data = channel.data.lock();
             if !data.member(self.entry.id).is_some_and(|m| m.prefix.op) {
-                return false;
+                return None;
             }
-            apply_metadata(&mut data.metadata, key, value);
-            return true;
+            return Some(apply_channel_metadata(&mut data.metadata, key, value));
         }
-        false // cannot set another user's metadata
+        None // cannot set another user's metadata
     }
 
     /// Clear metadata on a permitted target. Returns `false` if not permitted.
@@ -6041,7 +6650,16 @@ impl Session {
 
     /// Tell co-members with `account-notify` that this client's login state
     /// changed: `:nick!user@host ACCOUNT <account|*>`.
-    fn announce_account(&self, account: Option<&str>) {
+    fn announce_account(&mut self, account: Option<&str>) {
+        // A passkey challenge belongs to the login that asked for it.
+        self.passkey_reg = None;
+        self.account_created_ms =
+            account.and_then(|a| self.server.accounts.info(a).map(|i| i.created_ms));
+        self.entry.data.lock().account_created_ms = self.account_created_ms;
+        match account {
+            Some(account) => self.load_profile(account),
+            None => self.unload_profile(),
+        }
         let (nick, user, host) = self.identity();
         let body = Line::user(&nick, &user, &host)
             .command("ACCOUNT")

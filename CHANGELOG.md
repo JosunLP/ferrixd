@@ -6,6 +6,181 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.6.0] — 2026-12-08
+
+Post-quantum transport security, passwordless login, profiles and voice
+messages. Every new server feature is opt-in except post-quantum key
+exchange, which is preferred by default and falls back to classical ECDHE.
+
+### Upgrading from 1.5
+
+- TLS endpoints now **prefer hybrid post-quantum key exchange**. Clients
+  without it negotiate classical ECDHE as before; set
+  `[tls] post_quantum = "off"` to restore the old behaviour exactly.
+- **End-to-end encrypted calls use a new key format** (hybrid P-384 +
+  ML-KEM-1024). Web clients from 1.5 cannot take part in encrypted calls
+  with updated ones; reload open tabs after upgrading. Unencrypted calls
+  are unaffected.
+- The account store gains an `extra` column (passkeys, profile); the
+  migration runs automatically. Linked servers on 1.5 ignore the new
+  `SACCT` fields, so passkeys and profiles sync only between upgraded
+  servers.
+- Configuration, CLI, client protocol and Plugin ABI stay compatible;
+  `[tls] post_quantum` and `[passkeys]` are both `REHASH`-reloadable.
+
+### Added
+
+- **Post-quantum TLS (BSI TR-02102).** Hybrid ML-KEM + ECDHE key exchange
+  — `SecP384r1MLKEM1024`, `SecP256r1MLKEM768`, `X25519MLKEM768` — on client
+  listeners, WebSocket, HTTPS and both directions of S2S links, with
+  `[tls] post_quantum = "prefer" | "require" | "off"`. `WHOIS` names the
+  negotiated group; links log it. Interoperability tested against
+  OpenSSL 3.5 in both directions.
+- **Post-quantum call encryption.** End-to-end encrypted calls agree their
+  keys with a hybrid of ECDH P-384 and ML-KEM-1024 (FIPS 203): each pair of
+  participants combines the ECDH secret with one ML-KEM secret encapsulated
+  by each side, so call media stays secret as long as either holds. The
+  announced public key commits to the ML-KEM key, so the safety code covers
+  both; ML-KEM keys and ciphertexts travel in chunked call frames.
+- **Passkeys (WebAuthn).** `[passkeys]` enables passkey enrolment
+  (`ACCOUNT PASSKEY CHALLENGE|DATA|ADD|LIST|DEL|RENAME`) and passwordless
+  login with the SASL mechanism `WEBAUTHN` (ES256, ES384, EdDSA, RS256;
+  discoverable credentials; user verification required by default; sign
+  counters checked). `ACCOUNT TOKEN` issues a 12-hour bearer token for
+  uploads to sessions logged in without a password; `/upload` and
+  `DELETE /files/<id>` accept it as `Authorization: Bearer`, and
+  `/config.json` reports whether passkeys are enabled.
+- **Profiles.** The `draft/metadata-2` keys `display-name`, `pronouns`,
+  `status`, `bio`, `homepage`, `location`, `timezone`, `avatar` and `color`
+  are validated, saved on the account, restored at login, synced across
+  linked servers (new `SACCT` fields `pk`, `uh`, `pf`), and shown in
+  `WHOIS`; invalid values fail with `FAIL METADATA VALUE_INVALID`.
+- **Web client**
+  - Passkey login on the login screen; passkey management and a
+    connection-security panel (post-quantum or classical) under
+    Settings → Security.
+  - Profiles: avatars in messages and the member list, profile cards with
+    local time, and a profile editor with avatar upload (cropped to a
+    256 px square).
+  - Voice messages: recording bar with timer, live waveform, discard and
+    send; a player with seekable waveform, duration and 1×/1.5×/2× speed;
+    duration and waveform travel in the `+ferrix.chat/voice` client tag.
+  - Screen sharing transmits the sound of the shared tab, window or screen
+    (unprocessed stereo, 48 kHz, up to 128 kbit/s) as its own track in
+    1:1, mesh and SFU calls; viewers can mute it, and the sharer is told
+    when no sound is shared.
+  - A redesigned interface: new design tokens and typography, a settings
+    dialog with tabs (profile, appearance, notifications, calls, security),
+    a compact density option, reply jumps, own-reaction highlighting,
+    presence dots, refreshed login screen and admin dashboard.
+
+### Fixed
+
+- Shared screens from other participants played no sound: the screen
+  video element was always muted.
+- `METADATA * CLEAR` removed profile keys only from the current
+  connection: they stayed on the account, on its other sessions and on
+  linked servers, and came back at the next login. It now clears them on
+  the account, like `METADATA * SET <key>` without a value.
+- `WHOIS` for a user on a linked server now shows that user's profile
+  fields (`320`), as it does for local users.
+- Passkeys and profiles on linked servers: an account record from a 1.5
+  peer no longer wipes the passkeys, WebAuthn user handle and profile its
+  receiver holds; a stale record is never written over a newer one in the
+  database; an account whose record with another passkey would exceed one
+  link line refuses that passkey (`TOO_MANY_PASSKEYS`) instead of no longer
+  syncing.
+- Passkey enrolment: a passkey that could not be saved is not reported as
+  added; a challenge can be completed only by the account that asked for it
+  (not after switching accounts); two concurrent challenges no longer race
+  for the account's WebAuthn user handle.
+- `[passkeys] origins` (and the default from `[web] public_url`) are
+  compared as browsers send them, so `https://host:443` matches; an origin
+  with a path is refused at load.
+- `ACCOUNT TOKEN` bearer tokens work only while their account exists and is
+  verified, and never for a later account registered under the same name.
+- Metadata in quiet (`+q`) and anonymous (`+a`) channels: members' metadata
+  is no longer revealed to each other at `JOIN` or on a change.
+- Profile keys: switching accounts no longer copies the old account's
+  profile into the new one, and a logout drops them from the connection;
+  they no longer count against the 20-key metadata limit, so a connection
+  at the limit still gets its profile at login. A key refused at the limit
+  now fails with `FAIL METADATA LIMIT_REACHED` instead of being reported as
+  set.
+- Passkey removal and renaming are acknowledged only once stored (a failed
+  database write restores the passkey, so the command can be retried), and
+  a passkey added while a `REHASH` replaced the account store is no longer
+  reported as saved.
+- A passkey challenge is bound to the login and to the account's
+  incarnation and WebAuthn user handle: it is cleared on every login and
+  logout, and a challenge whose handle a linked server replaced must be
+  requested again instead of enrolling a passkey that could never log in.
+- An `ACCOUNT TOKEN` is issued only for the account the connection logged
+  in to (not a later account of the same name), and clients without
+  `standard-replies` now receive the token in the notice text.
+- A legacy (1.5) account record keeps the receiver's passkeys and profile
+  only for the same account, not for one registered again under its name.
+- `[passkeys] origins` with a zero-padded default port (`:0443`) are
+  canonicalized too.
+- The account record keeps enough room for a profile at every limit even
+  when every character needs escaping, so it always fits one link line.
+- Logging in to the same account again refreshes the connection's profile
+  keys from the account; channel metadata still counts profile-named keys
+  against its 20-key limit.
+- A certificate reload (file watch, ACME) running alongside `REHASH`, or two
+  `REHASH`es, can no longer reinstall a TLS policy from an older read of the
+  configuration.
+- Passkey removal and renaming are refused for a login to an earlier
+  account of the same name, and a failed save undoes only that change
+  (never a concurrent one).
+- A profile key that cannot be saved on the account fails with
+  `FAIL METADATA TEMPORARILY_UNAVAILABLE` and changes nothing, instead of
+  being acknowledged and lost at the next restart.
+- Profile values are limited in characters, as documented, not in bytes: a
+  bio of 300 emoji is accepted.
+- A passkey rename that would make the account record too large for one
+  `SACCT` link line fails with `PASSKEY_TOO_LONG` and keeps the old name,
+  instead of being saved but never reaching linked servers.
+- A profile save that fails only takes back its own write, never one a
+  concurrent save stored in the meantime (even of the same value).
+- Profile changes apply only to the account registration the connection
+  logged in to: after a linked server replaced the account with a new
+  registration of the same name, they (and `METADATA * CLEAR`) fail instead
+  of editing it, and the new registration's profile is no longer copied to
+  a session still logged in to the old one. `METADATA * CLEAR` removes the
+  profile from the account before clearing the connection, and changes
+  nothing when that fails.
+- Local profile saves are serialized (including their copies to the
+  account's other sessions, a failed save's recovery, the whole of
+  `METADATA * SET` and `METADATA * CLEAR` on a profile key, and the
+  profile reconciliation at login; a guest's keys that cannot be saved to
+  the account at login leave the connection and are reported with
+  `FAIL METADATA TEMPORARILY_UNAVAILABLE`), a session that switches accounts is never handed the
+  previous account's profile, and a linked
+  server's newer profile
+  is never undone by a failed local save; deleted accounts leave no
+  bookkeeping behind.
+- The web client keeps a refused or unanswered profile edit (and puts a
+  refused one's old value back) so Save can retry it, and reports the
+  failure instead of "Profile saved" (a missing confirmation is reported as
+  such, not as a refusal); an edit made while a save is pending is not lost
+  when that save is confirmed, and an uploaded avatar whose save was not
+  confirmed stays in the editor to save again. A refused save goes back to
+  the value the server last confirmed, never to another unconfirmed edit,
+  and an avatar upload that finishes after the avatar was removed or edited
+  no longer brings the old picture back. Resetting the profile colour is
+  saved as "no colour" (retried by Save if it fails), never as the picker's
+  default colour.
+- `[passkeys] origins` ports are compared by number (`:08443` is `:8443`).
+- Web client: an avatar URL typed into the profile editor is saved again,
+  and a refused one shows why.
+- Web client: passkey changes are reported done only when the server
+  confirms them; the profile editor saves only the fields edited in it; a
+  moderator's mute silences the participant's screen-share sound too;
+  screen-share sound is sent again after a moderator's unmute and stopped
+  when a call ends; a share that loses its sound keeps playing; Enter on
+  the voice message's discard button discards it.
+
 ## [1.5.0] — 2026-12-07
 
 Calls are complete, and operations become verifiable. Channel calls,
@@ -690,7 +865,8 @@ daemon is the product, the crates are its implementation.
 - Bounded SendQ, token-bucket rate limits, per-IP connection throttling, ping
   timeouts, K/D/G-lines, and HMAC host cloaking.
 
-[Unreleased]: https://github.com/josunlp/ferrixd/compare/v1.5.0...HEAD
+[Unreleased]: https://github.com/josunlp/ferrixd/compare/v1.6.0...HEAD
+[1.6.0]: https://github.com/josunlp/ferrixd/releases/tag/v1.6.0
 [1.5.0]: https://github.com/josunlp/ferrixd/releases/tag/v1.5.0
 [1.4.1]: https://github.com/josunlp/ferrixd/releases/tag/v1.4.1
 [1.4.0]: https://github.com/josunlp/ferrixd/releases/tag/v1.4.0

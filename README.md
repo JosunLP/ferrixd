@@ -33,7 +33,7 @@ afternoon. What it never had was a server built like it matters — memory-safe,
 spec-complete, hostile-input-proof, and honest about persistence. **ferrixd**
 is that server: element 26, oxidised into software.
 
-**Version 1.5.0** builds on the stable 1.0 line: a security-hardened, IRCv3
+**Version 1.6.0** builds on the stable 1.0 line: a security-hardened, IRCv3
 server with persistent message history, a federated server-to-server mesh, a
 sandboxed WASM plugin host, and a demonstrated density of ~100k concurrent
 connections per node. 1.4 was the platform release — a first-party
@@ -41,13 +41,18 @@ connections per node. 1.4 was the platform release — a first-party
 an experimental **E2EE key directory**, **multiclient / always-on** sessions,
 account **self-service**, built-in **ACME**, a **control socket**
 (`ferrixd ctl`), **JSON logs**, **DNSBL**, the rest of **RFC 2811/2812** and
-**Plugin ABI v4**. New in 1.5: **voice and video calls** — 1:1 across
+**Plugin ABI v4**. 1.5 completed **voice and video calls** — 1:1 across
 devices and in channels, via mesh or a LiveKit-compatible SFU, across linked
-servers, with screen sharing and **end-to-end encrypted media** — in the web
-client; **backups with a stated recovery point** and `ferrixd verify-backup`;
-**drain progress** (`ctl drain --wait`); **S2S certificate rotation** with
-overlapping pins; and a latency-measuring **`loadtest traffic`** mode.
-Everything new is off by default. The
+servers, with screen sharing and **end-to-end encrypted media** — and made
+operations verifiable (backups with a stated recovery point,
+`ferrixd verify-backup`, drain progress, S2S certificate rotation). New in
+1.6: **post-quantum TLS** on every endpoint (hybrid ML-KEM + ECDHE, per BSI
+TR-02102) and **post-quantum call encryption** (ML-KEM-1024 + ECDH P-384);
+**passkeys** — passwordless login with WebAuthn (SASL `WEBAUTHN`);
+account-bound **profiles** with avatars; and in the web client **voice
+messages** with a waveform player, **screen sharing with sound** and a
+redesigned interface. Everything new is off by default, except that
+post-quantum key exchange is preferred (with a classical fallback). The
 [documentation](https://josunlp.github.io/ferrixd/) (source in
 [`docs/`](docs/), deployed via GitHub Pages) covers installation, the full
 configuration and command reference, operators, federation, and the plugin API
@@ -127,8 +132,11 @@ to 100 targets. Channel modes `+o/+v/+i/+m/+n/+s/+t/+k/+l` plus `+b/+e/+I` lists
 
 ### Accounts & authentication
 
-SASL `PLAIN`, `EXTERNAL`, and `SCRAM-SHA-256` (challenge/response, stored
-keys); passwords are Argon2id-hashed and verified in constant time. Users can
+SASL `PLAIN`, `EXTERNAL`, `SCRAM-SHA-256` (challenge/response, stored
+keys) and **`WEBAUTHN` — passwordless login with passkeys**; passwords are
+Argon2id-hashed and verified in constant time. Account-bound **profiles**
+(display name, pronouns, status, bio, avatar, time zone, …) follow a user
+to every device and linked server. Users can
 self-register with `REGISTER` (`draft/account-registration`), optionally
 confirmed by an e-mail code (`VERIFY`), and manage their account themselves
 (`ACCOUNT PASSWORD|CERT|EMAIL|DROP`); accounts are persisted in SQLite,
@@ -172,12 +180,14 @@ connections.
 
 One HTTPS port (`[web]`) serves a mobile-first, installable **web client**
 (TypeScript on bQuery — history, read markers, replies, reactions, uploads,
-voice messages, light/dark, EN/DE), **IRC over WebSocket** at `/irc`, and
+voice messages with waveform player, profiles with avatars, passkey login,
+light/dark, EN/DE), **IRC over WebSocket** at `/irc`, and
 **file uploads** (`soju.im/FILEHOST`) to a local directory or any S3-compatible
 store with quotas and retention. **Voice and video calls** — 1:1 across
 several devices and in channels, through a peer-to-peer mesh or a
-LiveKit-compatible SFU, with screen sharing, moderation and end-to-end
-encrypted media — work across linked servers and are built into the web
+LiveKit-compatible SFU, with screen sharing (including the shared app's
+or window's sound), moderation and end-to-end
+encrypted media (post-quantum hybrid: ML-KEM-1024 + ECDH P-384) — work across linked servers and are built into the web
 client. An experimental **E2EE key directory** brokers Signal-style prekey
 bundles.
 
@@ -237,6 +247,11 @@ checked at load and an audit trail for network actions — see the
 ### Hardening
 
 - `unsafe_code = "forbid"` across the whole workspace.
+- **Post-quantum TLS** on every endpoint: hybrid ML-KEM + ECDHE
+  (`SecP384r1MLKEM1024`, `SecP256r1MLKEM768`, `X25519MLKEM768`) as BSI
+  TR-02102 recommends, preferred by default and enforceable with
+  `post_quantum = "require"`. End-to-end encrypted calls agree their keys
+  with ML-KEM-1024 + ECDH P-384 as well.
 - No `panic!`/`unwrap`/`expect` in the data path — enforced as clippy lints
   promoted to errors in CI.
 - The parser lives in its own dependency-light crate
@@ -325,7 +340,7 @@ irm https://raw.githubusercontent.com/josunlp/ferrixd/main/scripts/install.ps1 |
 Defaults: binaries land in `/usr/local/bin` (as root) or `~/.local/bin`
 (as user) — `$PREFIX/bin` on Termux, `%LOCALAPPDATA%\Programs\ferrixd` on
 Windows (added to the user `PATH`). Pin a version with
-`sh -s -- install --version v1.5.0` (PowerShell: `... install v1.5.0`);
+`sh -s -- install --version v1.6.0` (PowerShell: `... install v1.6.0`);
 override the directory with `--dir`/`-Dir` or `$FERRIXD_INSTALL_DIR`.
 
 Cutting a release: bump `version` in `Cargo.toml`, then publish a GitHub Release
@@ -389,7 +404,7 @@ docker compose up -d
 Prebuilt multi-arch images (amd64/arm64, with the web client bundled at
 `/usr/share/ferrixd/web`) are published for every release:
 `docker pull ghcr.io/josunlp/ferrixd:latest` (or a version tag such as
-`1.5.0`). Map `8443` as well when you enable the `[web]` listener.
+`1.6.0`). Map `8443` as well when you enable the `[web]` listener.
 
 Paths inside the container: the config is expected at `/etc/ferrixd/ferrixd.toml`
 (the image's workdir, so the default `./ferrixd.toml` resolves there), and

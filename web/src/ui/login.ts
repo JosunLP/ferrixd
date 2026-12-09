@@ -7,13 +7,16 @@ import { signal } from '@bquery/bquery/reactive';
 
 import { t } from '../i18n';
 import type { ServerConfig } from '../config';
-import { Scope, h } from './dom';
+import { passkeySupported } from '../passkey';
+import { Scope, h, icon } from './dom';
 
 export interface LoginResult {
   url: string;
   nick: string;
   account?: string;
   password?: string;
+  /** Log in with a passkey instead of a password. */
+  passkey?: boolean;
   /** Register this account (with this e-mail or `*`) once connected. */
   register?: { email: string };
   remember: boolean;
@@ -24,6 +27,7 @@ export interface SavedLogin {
   nick?: string;
   account?: string;
   password?: string;
+  passkey?: boolean;
 }
 
 type Mode = 'guest' | 'account' | 'register';
@@ -100,7 +104,36 @@ export function loginView(
     errorBox.hidden = !e;
   });
 
-  const submitButton = h('button', { type: 'submit', class: 'primary' });
+  const submitButton = h('button', { type: 'submit', class: 'primary block' });
+  // Passkey login: the account is optional (the authenticator offers the
+  // passkeys it holds for this site); the nick defaults to the account.
+  const passkeyButton = h(
+    'button',
+    {
+      type: 'button',
+      class: 'passkey-button block',
+      onclick: () => {
+        if (!url.reportValidity()) return;
+        const acct = account.value.trim();
+        const n = nick.value.trim() || acct;
+        if (!n) {
+          nick.required = true;
+          nick.reportValidity();
+          return;
+        }
+        submit({ url: url.value.trim(), nick: n, ...(acct ? { account: acct } : {}), passkey: true, remember: remember.checked });
+      },
+    },
+    icon('key'),
+    t('login.passkey'),
+  );
+  const divider = h('div', { class: 'divider', role: 'separator' }, h('span', {}, t('login.or')));
+  const canPasskey = passkeySupported() && config.passkeys !== false;
+  scope.effect(() => {
+    const show = canPasskey && mode.value === 'account';
+    passkeyButton.hidden = !show;
+    divider.hidden = !show;
+  });
   scope.text(submitButton, () => (mode.value === 'register' ? t('login.registerButton') : t('login.connect')));
 
   const tab = (m: Mode, label: string) => {
@@ -131,7 +164,7 @@ export function loginView(
         submit(result);
       },
     },
-    h('h1', {}, t('login.heading', { network: config.network ?? 'IRC' })),
+    h('div', { class: 'brand' }, h('img', { src: '/icon.svg', alt: '', width: 48, height: 48 }), h('div', {}, h('h1', {}, t('login.heading', { network: config.network ?? 'IRC' })), h('p', { class: 'muted' }, t('login.tagline')))),
     tabs,
     serverField,
     nickField,
@@ -141,8 +174,11 @@ export function loginView(
     h('div', { class: 'field inline' }, remember, h('label', { for: id('remember') }, t('login.remember'))),
     errorBox,
     submitButton,
+    divider,
+    passkeyButton,
+    h('p', { class: 'login-foot muted small' }, icon('shield'), t('login.secure')),
   );
-  return h('main', { class: 'login-screen' }, form);
+  return h('main', { class: 'login-screen' }, h('div', { class: 'login-art', 'aria-hidden': 'true' }), form);
 }
 
 /** The e-mail verification step after `REGISTER … VERIFICATION_REQUIRED`. */

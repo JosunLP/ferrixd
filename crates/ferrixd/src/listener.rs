@@ -63,7 +63,8 @@ pub async fn run_tls(
                 .peer_certificates()
                 .and_then(<[_]>::first)
                 .map(crate::tls::cert_fingerprint);
-            connection::serve(tls, peer, params, cert_fp, true)
+            let kx = crate::tls::kx_group(tls.get_ref().1);
+            connection::serve(tls, peer, params, cert_fp, true, kx)
                 .instrument(info_span!("conn", %peer))
                 .await;
         });
@@ -90,7 +91,7 @@ pub async fn run_plain(listener: TcpListener, params: ConnContext) -> Result<()>
 
         let params = params.clone();
         tokio::spawn(async move {
-            connection::serve(stream, peer, params, None, false)
+            connection::serve(stream, peer, params, None, false, None)
                 .instrument(info_span!("conn", %peer))
                 .await;
         });
@@ -140,7 +141,7 @@ pub async fn run_ws(
                     return;
                 }
             };
-            connection::serve(ws, peer, params, None, false)
+            connection::serve(ws, peer, params, None, false, None)
                 .instrument(info_span!("conn", %peer))
                 .await;
         });
@@ -192,6 +193,7 @@ pub async fn run_wss(
                 .peer_certificates()
                 .and_then(<[_]>::first)
                 .map(crate::tls::cert_fingerprint);
+            let kx = crate::tls::kx_group(tls.get_ref().1);
             let max_line = params.max_line;
             let ws = match tokio::time::timeout(
                 handshake_timeout,
@@ -209,7 +211,7 @@ pub async fn run_wss(
                     return;
                 }
             };
-            connection::serve(ws, peer, params, cert_fp, true)
+            connection::serve(ws, peer, params, cert_fp, true, kx)
                 .instrument(info_span!("conn", %peer))
                 .await;
         });

@@ -643,6 +643,10 @@ pub struct Server {
     /// The `[tls]` section last applied, for certificate reloads that do not
     /// re-read the whole file (file watch, ACME renewal).
     tls_config: RwLock<Option<crate::config::TlsConfig>>,
+    /// Serializes `REHASH` and TLS-only reloads (file watch, ACME), so a
+    /// reload that read the `[tls]` section before a `REHASH` cannot install
+    /// that stale policy after it.
+    tls_reload: Mutex<()>,
     /// The message-search index (`soju.im/search`), attached with persistence.
     search: OnceLock<Arc<crate::search::SearchIndex>>,
     /// Self-registration policy (`[account_registration]`).
@@ -657,6 +661,10 @@ pub struct Server {
     pub calls: crate::calls::Calls,
     /// The E2EE key directory (`[e2ee]`).
     pub keys: crate::e2ee::KeyDirectory,
+    /// The passkey relying party (`[passkeys]`).
+    pub passkeys: crate::passkey::Passkeys,
+    /// Bearer tokens for the web upload endpoint (`ACCOUNT TOKEN`).
+    pub web_tokens: crate::passkey::WebTokens,
     /// File uploads (`[filehost]`), set at startup when enabled.
     pub filehost: std::sync::OnceLock<Arc<crate::filehost::FileHost>>,
     /// Runtime setting overrides and where they persist.
@@ -823,6 +831,7 @@ impl Server {
             server_bans: Mutex::new(Vec::new()),
             ip_bans: Mutex::new(Vec::new()),
             tls_config: RwLock::new(None),
+            tls_reload: Mutex::new(()),
             search: OnceLock::new(),
             registration: crate::verify::Registration::default(),
             dnsbl: crate::dnsbl::Dnsbl::default(),
@@ -830,6 +839,8 @@ impl Server {
             multiclient: RwLock::new(crate::config::MulticlientConfig::default()),
             calls: crate::calls::Calls::default(),
             keys: crate::e2ee::KeyDirectory::default(),
+            passkeys: crate::passkey::Passkeys::default(),
+            web_tokens: crate::passkey::WebTokens::default(),
             filehost: std::sync::OnceLock::new(),
             overrides: RwLock::new(crate::overrides::Overrides::default()),
             overrides_path: RwLock::new(None),
@@ -3790,6 +3801,9 @@ impl Server {
             .lock()
             .clone()
             .ok_or_else(|| "no config path recorded".to_owned())?;
+        // Held from reading the file on: two REHASHes (or a REHASH and a
+        // certificate reload) install in the order they read.
+        let _tls_reload = self.tls_reload.lock();
         let config = Config::load(&path).map_err(|e| e.to_string())?;
 
         // Stage every reloadable piece first — nothing is committed until all
@@ -3841,6 +3855,7 @@ impl Server {
     ///
     /// Returns a message if no TLS config is known or the material is bad.
     pub fn reload_tls_material(&self) -> Result<(), String> {
+        let _tls_reload = self.tls_reload.lock();
         let cfg = self
             .tls_config
             .read()
@@ -3939,6 +3954,7 @@ impl Server {
         *self.multiclient.write() = config.multiclient.clone();
         self.calls.set_config(config.calls.clone());
         self.keys.set_config(config.e2ee.clone());
+        self.passkeys.set(config.relying_party().ok().flatten());
         if let Some(host) = self.filehost.get() {
             host.set_config(config.filehost.clone());
         }
@@ -3975,20 +3991,31 @@ impl Server {
     }
 
     /// Persist an account's current record (no-op without a backend, or for
-    /// a config-seeded account).
-    pub fn persist_account(&self, name: &str) {
+    /// a config-seeded account). Returns `false` only when a configured
+    /// store failed to write it.
+    pub fn persist_account(&self, name: &str) -> bool {
         let Some(store) = self.chanreg.get() else {
-            return;
+            return true;
         };
-        if let Some(record) = self.accounts.record(name) {
-            store.upsert_account(&self.fold(name), &record);
+        // A record that vanished meanwhile (a concurrent REHASH or drop)
+        // was not written: the caller must not report it as saved.
+        match self.accounts.record(name) {
+            Some(record) => store.upsert_account(&self.fold(name), &record),
+            None => false,
         }
     }
 
     /// Persist a self-managed account and announce its new state to the
-    /// network (`SACCT`). Call after every change.
-    pub fn sync_account(&self, name: &str) {
-        self.persist_account(name);
+    /// network (`SACCT`). Call after every change. Returns `false` when the
+    /// configured store failed to write it (the change is still announced).
+    pub fn sync_account(&self, name: &str) -> bool {
+        let persisted = self.persist_account(name);
+        self.announce_account(name);
+        persisted
+    }
+
+    /// Announce an account's current record to the network (`SACCT`).
+    pub fn announce_account(&self, name: &str) {
         if self.links.is_empty() {
             return;
         }
@@ -4011,7 +4038,8 @@ impl Server {
         else {
             return false;
         };
-        if !self.accounts.apply_record(record) {
+        let extensions = crate::account::AccountRecord::carries_extensions(fields);
+        if !self.accounts.apply_record(record, extensions) {
             return false;
         }
         self.persist_account(account);
@@ -4038,6 +4066,7 @@ impl Server {
         if !self.accounts.remove_managed(name, older_than) {
             return false;
         }
+        self.web_tokens.revoke_account(&folded, |a| self.fold(a));
         if let Some(store) = self.chanreg.get() {
             store.delete_account(&folded);
         }
@@ -6672,6 +6701,8 @@ pub struct ClientData {
     pub oper: bool,
     /// Whether the connection is TLS-secured (`RPL_WHOISSECURE`).
     pub secure: bool,
+    /// The TLS key exchange group (e.g. `X25519MLKEM768`), when known.
+    pub tls_kx: Option<String>,
     /// Umode `+i`: invisible (excluded from the LUSERS visible count and from
     /// mask-based WHO by non-co-members).
     pub invisible: bool,
@@ -6689,6 +6720,14 @@ pub struct ClientData {
     /// it receives a `METADATA` event whenever any visible user or channel
     /// changes one of them.
     pub metadata_subs: HashSet<String>,
+    /// The folded account whose profile keys this connection's metadata
+    /// holds (`None`: any profile keys were set as a guest).
+    pub profile_account: Option<String>,
+    /// The registration (creation time) of the account this connection is
+    /// logged in to: profile changes are mirrored only between sessions of
+    /// the same registration, not to a login to an earlier account of the
+    /// same name.
+    pub account_created_ms: Option<u64>,
     /// `SILENCE` list: `nick!user@host` globs whose private messages this
     /// client refuses (a personal, server-side ignore).
     pub silence: HashSet<String>,
@@ -6718,12 +6757,15 @@ impl ClientData {
             account: None,
             oper: false,
             secure: false,
+            tls_kx: None,
             invisible: false,
             wallops: false,
             bot: false,
             monitor: HashSet::new(),
             metadata: HashMap::new(),
             metadata_subs: HashSet::new(),
+            profile_account: None,
+            account_created_ms: None,
             silence: HashSet::new(),
             service: false,
             dnsbl_mark: None,
@@ -8001,6 +8043,66 @@ mod tests {
     }
 
     #[test]
+    fn a_record_from_a_1_5_peer_keeps_passkeys_and_profile() {
+        let server = test_server();
+        server
+            .accounts
+            .register("Alice", "pw", None, None)
+            .expect("registers");
+        server.accounts.update_managed("alice", |r| {
+            r.user_handle = Some("aGFuZGxl".to_owned());
+            r.profile = [("pronouns".to_owned(), "she/her".to_owned())].into();
+        });
+        let mine = server.accounts.record("alice").expect("managed");
+
+        // A 1.5 server's record (no extensions marker, no 1.6 fields)
+        // changes the e-mail and leaves the 1.6 fields alone.
+        let mut legacy = mine.clone();
+        legacy.email = Some("new@example.test".to_owned());
+        legacy.updated_ms = mine.updated_ms + 10;
+        let fields: String = legacy
+            .encode_fields()
+            .split(';')
+            .filter(|p| !["x=", "uh=", "pf=", "pk="].iter().any(|k| p.starts_with(k)))
+            .collect::<Vec<_>>()
+            .join(";");
+        assert!(!crate::account::AccountRecord::carries_extensions(&fields));
+        assert!(server.apply_remote_account("Alice", legacy.updated_ms, &fields));
+        let after = server.accounts.record("alice").expect("managed");
+        assert_eq!(after.email.as_deref(), Some("new@example.test"));
+        assert_eq!(after.user_handle.as_deref(), Some("aGFuZGxl"));
+        assert_eq!(
+            after.profile.get("pronouns").map(String::as_str),
+            Some("she/her")
+        );
+
+        // A 1.6 record that clears the profile does clear it.
+        let mut cleared = after.clone();
+        cleared.profile.clear();
+        cleared.updated_ms = after.updated_ms + 10;
+        assert!(server.apply_remote_account("Alice", cleared.updated_ms, &cleared.encode_fields()));
+        assert!(server.accounts.profile("alice").is_empty());
+
+        // A legacy record of another account of the same name (dropped and
+        // registered again on the 1.5 side) does not inherit ours.
+        server.accounts.update_managed("alice", |r| {
+            r.profile = [("pronouns".to_owned(), "she/her".to_owned())].into();
+        });
+        let mut other = server.accounts.record("alice").expect("managed");
+        other.created_ms += 1;
+        other.updated_ms += 100;
+        let fields: String = other
+            .encode_fields()
+            .split(';')
+            .filter(|p| !["x=", "uh=", "pf=", "pk="].iter().any(|k| p.starts_with(k)))
+            .collect::<Vec<_>>()
+            .join(";");
+        assert!(server.apply_remote_account("Alice", other.updated_ms, &fields));
+        let after = server.accounts.record("alice").expect("managed");
+        assert!(after.profile.is_empty() && after.user_handle.is_none());
+    }
+
+    #[test]
     fn managed_accounts_are_burst_to_a_new_peer() {
         let server = test_server();
         server
@@ -8135,6 +8237,7 @@ mod tests {
             dev_hostnames: vec!["localhost".to_owned()],
             reload_interval_secs: 0,
             acme: None,
+            post_quantum: Default::default(),
         };
         let server = test_server();
         assert!(server.link_client_config().is_none());

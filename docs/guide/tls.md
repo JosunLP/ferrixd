@@ -153,6 +153,50 @@ This is also the recommended setup for **S2S links**, which don't use CA
 validation at all — peers authenticate each other by pinned fingerprint
 plus a shared secret. See [Federation](/guide/federation).
 
+## Post-quantum key exchange
+
+ferrixd negotiates **hybrid post-quantum key exchange** on every TLS
+endpoint: client listeners, WebSocket, the HTTPS listener (`[web]`,
+`[admin]`) and both directions of S2S links. A hybrid group combines
+ML-KEM (FIPS 203) with classical ECDHE, so the session key stays secret as
+long as *either* part holds — the approach BSI TR-02102-1 recommends against
+"harvest now, decrypt later" attacks, which also forbids relying on ML-KEM
+alone.
+
+| Group | Code point | Parts |
+| --- | --- | --- |
+| `SecP384r1MLKEM1024` | `0x11ED` | ML-KEM-1024 + ECDH P-384 (BSI's preferred strength) |
+| `SecP256r1MLKEM768` | `0x11EB` | ML-KEM-768 + ECDH P-256 |
+| `X25519MLKEM768` | `0x11EC` | ML-KEM-768 + X25519 (what current browsers send) |
+
+The server prefers them in this order; the client picks the share it sends,
+so browsers normally end up on `X25519MLKEM768`, and two ferrixd servers
+linking to each other on `SecP384r1MLKEM1024`.
+
+```toml
+[tls]
+post_quantum = "prefer"   # default: hybrids first, classical ECDHE as fallback
+# post_quantum = "require"  # hybrids only, TLS 1.3 only
+# post_quantum = "off"      # classical ECDHE only
+```
+
+`require` refuses every peer that cannot do a hybrid exchange (older
+clients, TLS 1.2), so turn it on only once your users' clients support it;
+OpenSSL 3.5+, Chrome/Edge 131+, Firefox 132+ and Safari 26+ do.
+
+To see what a connection got: `WHOIS` shows it (to anyone who asks, like the secure-connection line itself)
+(`671 … :is using a secure connection (post-quantum key exchange
+X25519MLKEM768)`), S2S links log the group when they come up, and from a
+shell:
+
+```sh
+openssl s_client -connect irc.example.org:6697 -groups X25519MLKEM768 </dev/null 2>/dev/null | grep -i 'negotiated\|group'
+```
+
+The certificate signature itself is still classical (ECDSA/RSA): it only
+has to hold at handshake time, so it does not need protection against a
+future quantum computer today.
+
 ## Client certificates (SASL EXTERNAL)
 
 ferrixd accepts TLS client certificates and can use their SHA-256

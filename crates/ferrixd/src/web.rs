@@ -75,6 +75,7 @@ impl WebService {
                 "registration": self.server.registration_open(),
                 "calls": self.server.cap_available(crate::cap::Cap::Calls),
                 "e2ee": self.server.cap_available(crate::cap::Cap::E2ee),
+                "passkeys": self.server.passkeys.rp().is_some(),
             }),
         )
         .with("Cache-Control", "no-cache")
@@ -141,6 +142,33 @@ impl WebService {
                 "Basic realm=\"ferrixd\", charset=\"UTF-8\"",
             )
         };
+        // A bearer upload token (`ACCOUNT TOKEN`), for sessions that logged
+        // in without a password (passkeys, client certificates).
+        if let Some(token) = request.header("authorization").and_then(|v| {
+            v.strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))
+        }) {
+            // The token is good only while its account is: still there,
+            // still verified, and the same account (not a later one
+            // registered under the same name).
+            let live =
+                self.server
+                    .web_tokens
+                    .check(token.trim())
+                    .filter(|(account, created_ms)| {
+                        self.server
+                            .accounts
+                            .info(account)
+                            .is_some_and(|i| i.verified && i.created_ms == *created_ms)
+                    });
+            return match live {
+                Some((account, _)) => Ok(self.server.fold(&account)),
+                None => {
+                    self.record_failure(ip);
+                    Err(unauthorized())
+                }
+            };
+        }
         let Some(encoded) = request.header("authorization").and_then(|v| {
             v.strip_prefix("Basic ")
                 .or_else(|| v.strip_prefix("basic "))
@@ -304,9 +332,16 @@ impl Service for WebService {
                 }
             };
             use tracing::Instrument;
-            crate::connection::serve(ws, peer, self.ctx.clone(), None, request.secure)
-                .instrument(tracing::info_span!("conn", %peer))
-                .await;
+            crate::connection::serve(
+                ws,
+                peer,
+                self.ctx.clone(),
+                None,
+                request.secure,
+                request.kx.clone(),
+            )
+            .instrument(tracing::info_span!("conn", %peer))
+            .await;
         })
     }
 }

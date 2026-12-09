@@ -9,9 +9,12 @@ import { signal } from '@bquery/bquery/reactive';
 import { t } from '../i18n';
 import type { Buffer, Chat, Line } from '../state';
 import { isMessage } from '../state';
-import { UploadError, VoiceRecorder, upload, voiceMime } from '../upload';
+import { UploadError, upload, type UploadTarget } from '../upload';
+import { VOICE_TAG, encodeVoice, voiceMime } from '../voice';
 import { Scope, h, icon } from './dom';
 import { previews, renderText } from './format';
+import { avatar, openProfileCard } from './profile';
+import { startRecording } from './voice';
 
 const QUICK_REACTIONS = ['👍', '❤️', '😂', '😮', '😢', '🎉'];
 /** Messages by the same nick within this window are grouped. */
@@ -40,7 +43,7 @@ export interface MessageContext {
   chat: Chat;
   showEvents: () => boolean;
   canUpload: () => boolean;
-  uploadTarget: () => { endpoint: string; account: string; password: string } | null;
+  uploadTarget: () => UploadTarget | null;
 }
 
 function eventText(line: Line): string {
@@ -96,21 +99,52 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     if (!isMessage(line.kind)) {
       return h('li', { class: `line event ${line.kind}` }, h('time', { datetime: new Date(line.time).toISOString() }, time(line.time)), h('span', { class: 'text' }, eventText(line)));
     }
-    const classes = ['line', line.kind, continuation ? 'cont' : '', line.self ? 'self' : '', line.highlight ? 'highlight' : ''].filter(Boolean).join(' ');
+    const classes = ['line', line.kind, continuation ? 'cont' : '', line.self ? 'self' : '', line.highlight ? 'highlight' : '', line.voice ? 'voice' : ''].filter(Boolean).join(' ');
     const li = h('li', { class: classes, 'data-key': line.key });
+    const gutter = h('div', { class: 'gutter' });
+    const content = h('div', { class: 'content' });
+    li.append(gutter, content);
+    const showProfile = () => openProfileCard(chat, line.nick, { message: () => chat.openQuery(line.nick), ...(line.account ? { account: line.account } : {}) });
     if (line.replyTo) {
       const parent = byMsgid(line.replyTo);
-      li.append(
-        h('div', { class: 'quote' }, parent ? h('strong', { class: `nick c${nickColour(parent.nick)}` }, parent.nick) : null, ' ', parent ? (parent.redacted ? t('chat.deleted') : parent.text.slice(0, 140)) : '…'),
+      const jump = () => {
+        if (!parent) return;
+        const target = list.querySelector<HTMLElement>(`[data-key="${CSS.escape(parent.key)}"]`);
+        target?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        target?.classList.add('flash');
+        setTimeout(() => target?.classList.remove('flash'), 1600);
+      };
+      const quoteName = h('strong', { class: parent ? `nick c${nickColour(parent.nick)}` : 'nick' });
+      if (parent) scope.text(quoteName, () => chat.profiles.displayName(parent.nick));
+      content.append(
+        h('button', { type: 'button', class: 'quote', onclick: jump }, icon('reply'), parent ? quoteName : null, ' ', h('span', { class: 'quote-text' }, parent ? (parent.redacted ? t('chat.deleted') : parent.voice ? t('voice.message') : parent.text.slice(0, 140)) : '…')),
       );
     }
-    const head = h('div', { class: 'head' });
     if (!continuation || line.replyTo) {
-      head.append(
-        h('button', { class: `nick c${nickColour(line.nick)}`, type: 'button', onclick: () => !line.self && chat.openQuery(line.nick) }, line.nick),
-        h('time', { datetime: new Date(line.time).toISOString(), title: new Date(line.time).toLocaleString() }, time(line.time)),
+      gutter.append(h('button', { type: 'button', class: 'avatar-button', tabindex: '-1', 'aria-hidden': 'true', onclick: showProfile }, avatar(scope, chat, line.nick, 'md')));
+      const name = h('button', { class: `nick c${nickColour(line.nick)}`, type: 'button', onclick: showProfile });
+      const handle = h('span', { class: 'handle' });
+      scope.effect(() => {
+        const p = chat.profiles.get(line.nick);
+        const display = p['display-name']?.trim();
+        name.textContent = display || line.nick;
+        if (p.color && /^#[0-9a-fA-F]{6}$/.test(p.color)) name.style.setProperty('--nick', p.color);
+        else name.style.removeProperty('--nick');
+        handle.textContent = display && display !== line.nick ? line.nick : '';
+        handle.hidden = !handle.textContent;
+      });
+      content.append(
+        h(
+          'div',
+          { class: 'head' },
+          name,
+          handle,
+          line.account && !line.self ? h('span', { class: 'verified', title: t('profile.loggedInAs', { account: line.account }) }, icon('check')) : null,
+          h('time', { datetime: new Date(line.time).toISOString(), title: new Date(line.time).toLocaleString() }, time(line.time)),
+        ),
       );
-      li.append(head);
+    } else {
+      gutter.append(h('time', { class: 'hover-time', datetime: new Date(line.time).toISOString(), title: new Date(line.time).toLocaleString() }, time(line.time)));
     }
     const body = h('div', { class: 'body' });
     if (line.redacted) {
@@ -119,19 +153,31 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
       if (line.kind === 'action') body.append(h('span', { class: 'muted' }, `* ${line.nick} `));
       body.append(...renderText(line.text));
     }
-    li.append(body);
+    content.append(body);
     if (!line.redacted) {
-      const media = previews(line.text);
-      if (media.length) li.append(h('div', { class: 'media' }, ...media));
+      const media = previews(line.text, line.voice ?? null);
+      if (media.length) content.append(h('div', { class: 'media' }, ...media));
+      // A voice message's URL is shown by its player.
+      if (line.voice && media.some((m) => m.classList.contains('voice-player'))) body.hidden = true;
     }
     const reactions = Object.entries(line.reactions);
     if (reactions.length) {
-      li.append(
+      content.append(
         h(
           'div',
           { class: 'reactions' },
           ...reactions.map(([emoji, who]) =>
-            h('button', { type: 'button', class: 'reaction', title: who.join(', '), onclick: () => line.msgid && chat.react(buffer, line.msgid, emoji) }, `${emoji} ${who.length}`),
+            h(
+              'button',
+              {
+                type: 'button',
+                class: `reaction${who.some((n) => chat.client.fold(n) === chat.client.fold(chat.client.nick.peek())) ? ' mine' : ''}`,
+                title: who.join(', '),
+                onclick: () => line.msgid && chat.react(buffer, line.msgid, emoji),
+              },
+              h('span', { class: 'emoji' }, emoji),
+              h('span', { class: 'count' }, String(who.length)),
+            ),
           ),
         ),
       );
@@ -239,6 +285,7 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
     }
     input.value = '';
     replyTo.value = null;
+    form.classList.remove('has-text');
     resize();
   };
   input.addEventListener('keydown', (e) => {
@@ -250,17 +297,19 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
     }
   });
   input.addEventListener('input', () => {
+    form.classList.toggle('has-text', input.value.trim().length > 0);
     resize();
     if (input.value) chat.typing(buffer);
   });
 
-  const doUpload = async (file: Blob, name: string) => {
+  const doUpload = async (file: Blob, name: string, tags: Record<string, string> = {}) => {
     const target = ctx.uploadTarget();
     if (!target) return;
     busy.value = t('chat.uploading');
     try {
-      const url = await upload(target.endpoint, { account: target.account, password: target.password }, file, name);
-      chat.say(buffer, url);
+      const url = await upload(target.endpoint, target.auth, file, name);
+      chat.say(buffer, url, replyTo.peek()?.msgid, tags);
+      replyTo.value = null;
     } catch (err) {
       chat.toast(err instanceof UploadError ? err.message : String(err), 'error');
     } finally {
@@ -282,51 +331,45 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
   });
 
   const attach = h('button', { type: 'button', class: 'icon-button', title: t('chat.upload'), 'aria-label': t('chat.upload'), onclick: () => fileInput.click() }, icon('clip'));
-  let recorder: VoiceRecorder | null = null;
+  // Voice messages: the recording bar replaces the composer row while
+  // it runs (Escape cancels, Enter sends).
+  let activeRecording: { cancel: () => void } | null = null;
   // Set while the microphone permission prompt is open, so a second click
   // cannot start a second (leaked, still-live) recording.
   let starting = false;
   let disposed = false;
-  const recording = signal(false);
-  const mic = h('button', {
-    type: 'button',
-    class: 'icon-button',
-    onclick: async () => {
-      if (starting) return;
-      if (recorder) {
-        const r = recorder;
-        recorder = null;
-        recording.value = false;
-        const { blob, name } = await r.stop();
-        void doUpload(blob, name);
+  const mic = h('button', { type: 'button', class: 'icon-button', title: t('chat.record'), 'aria-label': t('chat.record') }, icon('mic'));
+  mic.addEventListener('click', async () => {
+    if (starting || activeRecording) return;
+    starting = true;
+    try {
+      const started = await startRecording({
+        send: (recording) => void doUpload(recording.blob, recording.name, { [VOICE_TAG]: encodeVoice(recording.meta) }),
+        done: () => {
+          activeRecording = null;
+          bar?.remove();
+          row.hidden = false;
+          input.focus();
+        },
+        error: (message) => chat.toast(message, 'error'),
+      });
+      if (!started) return;
+      if (disposed) {
+        started.cancel();
         return;
       }
-      starting = true;
-      try {
-        const started = await VoiceRecorder.start();
-        if (disposed) {
-          started.cancel();
-          return;
-        }
-        recorder = started;
-        recording.value = true;
-      } catch (err) {
-        chat.toast(String(err), 'error');
-      } finally {
-        starting = false;
-      }
-    },
+      activeRecording = started;
+      bar = started.el;
+      row.hidden = true;
+      row.after(bar);
+    } finally {
+      starting = false;
+    }
   });
-  scope.effect(() => {
-    const on = recording.value;
-    mic.replaceChildren(icon(on ? 'stop' : 'mic'));
-    mic.title = on ? t('chat.stopRecording') : t('chat.record');
-    mic.setAttribute('aria-label', mic.title);
-    mic.classList.toggle('recording', on);
-  });
+  let bar: HTMLElement | null = null;
   scope.onCleanup(() => {
     disposed = true;
-    recorder?.cancel();
+    activeRecording?.cancel();
   });
   scope.effect(() => {
     const allowed = ctx.canUpload();
@@ -353,7 +396,8 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
   scope.text(status, () => busy.value);
 
   // Drag and drop onto the composer.
-  const form = h('div', { class: 'composer' }, replyBanner, status, h('div', { class: 'composer-row' }, attach, mic, input, sendButton), fileInput);
+  const row = h('div', { class: 'composer-row' }, attach, input, mic, sendButton);
+  const form = h('div', { class: 'composer' }, replyBanner, status, row, fileInput);
   form.addEventListener('dragover', (e) => {
     if (ctx.canUpload()) e.preventDefault();
   });

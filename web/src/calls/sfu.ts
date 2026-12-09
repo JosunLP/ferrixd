@@ -54,7 +54,7 @@ export class SfuSession {
   /** Tracks set (or cleared) before that, applied once connected: the
    * latest wish per source, and the callers waiting for its outcome. */
   private readonly deferred = new Map<
-    'microphone' | 'camera' | 'screen',
+    'microphone' | 'camera' | 'screen' | 'screenAudio',
     { track: MediaStreamTrack | null; waiters: { resolve: () => void; reject: (err: unknown) => void }[] }
   >();
 
@@ -201,36 +201,49 @@ export class SfuSession {
       if (!stream.getVideoTracks().length) {
         map.delete(sid);
         this.events.onScreen(sid, null);
+      } else {
+        // The share goes on without its sound: tell the player.
+        this.events.onScreen(sid, stream);
       }
       return;
     }
     this.events.onStream(sid, stream);
   }
 
-  private source(kind: 'microphone' | 'camera' | 'screen'): import('livekit-client').Track.Source | undefined {
+  private source(kind: 'microphone' | 'camera' | 'screen' | 'screenAudio'): import('livekit-client').Track.Source | undefined {
     const lk = this.lk;
     if (!lk) return undefined;
-    return kind === 'microphone' ? lk.Track.Source.Microphone : kind === 'camera' ? lk.Track.Source.Camera : lk.Track.Source.ScreenShare;
+    switch (kind) {
+      case 'microphone':
+        return lk.Track.Source.Microphone;
+      case 'camera':
+        return lk.Track.Source.Camera;
+      case 'screen':
+        return lk.Track.Source.ScreenShare;
+      case 'screenAudio':
+        return lk.Track.Source.ScreenShareAudio;
+    }
   }
 
-  private publication(kind: 'microphone' | 'camera' | 'screen'): LocalTrackPublication | undefined {
+  private publication(kind: 'microphone' | 'camera' | 'screen' | 'screenAudio'): LocalTrackPublication | undefined {
     const source = this.source(kind);
     if (source === undefined || !this.room) return undefined;
     return this.room.localParticipant.getTrackPublication(source);
   }
 
-  private async publish(track: MediaStreamTrack, kind: 'microphone' | 'camera' | 'screen'): Promise<void> {
+  private async publish(track: MediaStreamTrack, kind: 'microphone' | 'camera' | 'screen' | 'screenAudio'): Promise<void> {
     const source = this.source(kind);
     if (source === undefined || !this.room) return;
     const kbps = this.maxBitrateKbps;
     await this.room.localParticipant.publishTrack(track, {
       source,
-      ...(kbps && kind !== 'microphone' ? { videoEncoding: { maxBitrate: kbps * 1000, maxFramerate: kind === 'screen' ? 15 : 30 } } : {}),
+      ...(kind === 'screenAudio' ? { dtx: false, red: false, audioPreset: { maxBitrate: 128_000 } } : {}),
+      ...(kbps && kind !== 'microphone' && kind !== 'screenAudio' ? { videoEncoding: { maxBitrate: kbps * 1000, maxFramerate: kind === 'screen' ? 15 : 30 } } : {}),
       ...(kind === 'screen' ? { simulcast: false } : {}),
     });
   }
 
-  private async put(kind: 'microphone' | 'camera' | 'screen', track: MediaStreamTrack | null): Promise<void> {
+  private async put(kind: 'microphone' | 'camera' | 'screen' | 'screenAudio', track: MediaStreamTrack | null): Promise<void> {
     if (!this.connected) {
       if (this.closed) return;
       // Not in the room yet: `connect` applies the latest wish when it is,
@@ -259,6 +272,11 @@ export class SfuSession {
   /** Share a screen (or with `null` stop sharing). */
   async setScreen(track: MediaStreamTrack | null): Promise<void> {
     await this.put('screen', track);
+  }
+
+  /** Share the screen's sound (or with `null` stop). */
+  async setScreenAudio(track: MediaStreamTrack | null): Promise<void> {
+    await this.put('screenAudio', track);
   }
 
   /** Route remote audio to an output device. */

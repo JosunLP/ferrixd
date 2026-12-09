@@ -44,16 +44,25 @@ Connected clients see the upload endpoint in `ISUPPORT`:
 
 | Request | Result |
 | --- | --- |
-| `POST /upload` with `Authorization: Basic <account:password>`, `Content-Type` and optionally `Content-Disposition: attachment; filename="…"` | `201 Created`, `Location: <file URL>` (also the body) |
+| `POST /upload` with `Authorization: Basic <account:password>` (or `Bearer <token>`, see below), `Content-Type` and optionally `Content-Disposition: attachment; filename="…"` | `201 Created`, `Location: <file URL>` (also the body) |
 | `HEAD` / `OPTIONS /upload` | `Accept-Post` lists the accepted types; CORS preflight for browser clients |
 | `GET /files/<id>/<name>` | the file — no authentication, the random id is the capability |
-| `DELETE /files/<id>` (Basic auth) | `204` — owners can delete their uploads |
+| `DELETE /files/<id>` (Basic or Bearer auth) | `204` — owners can delete their uploads |
 
 ```sh
 curl -u alice:secret -H 'Content-Type: image/png' \
      -H 'Content-Disposition: attachment; filename="cat.png"' \
      --data-binary @cat.png https://chat.example.org/upload
 ```
+
+A session that logged in without a password — with a
+[passkey](/guide/accounts#passkeys-webauthn) or a client certificate — has
+no password to send. It asks the server for a bearer token over IRC with
+[`ACCOUNT TOKEN`](/guide/accounts#upload-tokens-account-token) and sends
+`Authorization: Bearer <token>` instead. A token is valid for 12 hours on
+the server that issued it (tokens live in memory: a restart revokes them),
+and dropping the account revokes it at once. Failed bearer attempts count
+towards the same per-IP lockout as failed passwords.
 
 Errors: `401` (credentials; ten failures per IP within ten minutes lock the
 IP out for the rest of the window), `411` (chunked uploads — send a

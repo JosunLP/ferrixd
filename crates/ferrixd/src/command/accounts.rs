@@ -339,6 +339,57 @@ impl Session {
             );
             return;
         };
+        if sub == "TOKEN" {
+            // A bearer token for the web endpoints (uploads), valid 12 h.
+            // Only for the account this connection logged in to: if it was
+            // dropped and its name registered again, this login does not
+            // speak for the new account.
+            let Some(created_ms) = self.account_created_ms.filter(|c| {
+                self.server
+                    .accounts
+                    .info(&account)
+                    .is_some_and(|i| i.verified && i.created_ms == *c)
+            }) else {
+                self.fail(
+                    "ACCOUNT",
+                    "ACCOUNT_REQUIRED",
+                    &["TOKEN"],
+                    "You must be logged in",
+                );
+                return;
+            };
+            match self
+                .server
+                .web_tokens
+                .issue(&account, created_ms, state::now_millis())
+            {
+                Ok((token, expires)) => {
+                    // Without standard-replies the NOTE becomes a NOTICE
+                    // that carries only its text: put the token there too.
+                    let text = if self.caps().has(Cap::StandardReplies) {
+                        "Upload token (HTTP Authorization: Bearer)".to_owned()
+                    } else {
+                        format!(
+                            "Upload token for {account}, valid until {}: {token} (HTTP Authorization: Bearer)",
+                            expires / 1000
+                        )
+                    };
+                    self.note(
+                        "ACCOUNT",
+                        "TOKEN",
+                        &[&account, &token, &(expires / 1000).to_string()],
+                        &text,
+                    );
+                }
+                Err(_) => self.fail(
+                    "ACCOUNT",
+                    "TEMPORARILY_UNAVAILABLE",
+                    &[&account],
+                    "Try again later",
+                ),
+            }
+            return;
+        }
         if !self.server.accounts.is_managed(&account) {
             self.fail(
                 "ACCOUNT",
@@ -366,6 +417,7 @@ impl Session {
                 self.account_set_password(&account, new);
             }
             "CERT" => self.account_cert(&account, args),
+            "PASSKEY" => self.account_passkey(&account, args),
             "EMAIL" => {
                 let Some(&addr) = args.first() else {
                     self.fail(
@@ -397,7 +449,7 @@ impl Session {
                 "ACCOUNT",
                 "UNKNOWN_SUBCOMMAND",
                 &[&sub],
-                "Unknown subcommand (INFO, PASSWORD, CERT, EMAIL, DROP, SET)",
+                "Unknown subcommand (INFO, PASSWORD, CERT, PASSKEY, TOKEN, EMAIL, DROP, SET)",
             ),
         }
     }
@@ -569,6 +621,345 @@ impl Session {
             &[account],
             "Password changed",
         );
+    }
+
+    /// `ACCOUNT PASSKEY …` — WebAuthn credentials for `WEBAUTHN` login:
+    ///
+    /// - `CHALLENGE` → `PASSKEY_CHALLENGE <account> <challenge> <rp-id>
+    ///   <user-handle> :<rp-name>`, the parameters for
+    ///   `navigator.credentials.create`;
+    /// - `DATA <chunk>` (repeat) — the base64url `clientDataJSON` and
+    ///   `attestationObject`, joined by `.`, in pieces of at most 400 bytes;
+    /// - `ADD :<label>` — verify and store it;
+    /// - `LIST`, `DEL <id>`, `RENAME <id> :<label>`.
+    fn account_passkey(&mut self, account: &str, args: &[&str]) {
+        use crate::passkey::{self, MAX_NAME_LEN, MAX_PASSKEYS};
+        let Some(rp) = self.server.passkeys.rp() else {
+            self.fail(
+                "ACCOUNT",
+                "PASSKEYS_DISABLED",
+                &[account],
+                "Passkeys are not enabled on this server",
+            );
+            return;
+        };
+        let action = args.first().map(|a| a.to_ascii_uppercase());
+        let now = state::now_millis();
+        match action.as_deref() {
+            Some("LIST") | None => {
+                let (creds, _) = self.server.accounts.passkeys(account);
+                for c in &creds {
+                    let label = format!(
+                        "{} ({}): {}",
+                        c.id_b64(),
+                        passkey::alg_name(c.alg),
+                        if c.name.is_empty() { "-" } else { &c.name }
+                    );
+                    self.note(
+                        "ACCOUNT",
+                        "PASSKEY",
+                        &[
+                            account,
+                            &c.id_b64(),
+                            passkey::alg_name(c.alg),
+                            &c.created_ms.to_string(),
+                            &c.last_used_ms.to_string(),
+                            if c.synced { "synced" } else { "device" },
+                        ],
+                        &label,
+                    );
+                }
+                self.note(
+                    "ACCOUNT",
+                    "PASSKEY_END",
+                    &[account, &rp.id],
+                    &format!("{} passkey(s)", creds.len()),
+                );
+            }
+            Some("CHALLENGE") => {
+                let Ok(challenge) = passkey::Challenge::new(now) else {
+                    self.fail("ACCOUNT", "TEMPORARILY_UNAVAILABLE", &[account], "Try again");
+                    return;
+                };
+                // The user handle is random (not the account name) and fixed
+                // once chosen, so every passkey maps to the same WebAuthn user.
+                // It is chosen under the account's lock: two sessions asking
+                // for their first challenge at once get the same handle.
+                let (_, handle) = self.server.accounts.passkeys(account);
+                let handle = match handle {
+                    Some(h) => h,
+                    None => {
+                        let Ok(bytes) = passkey::random_bytes::<16>() else {
+                            self.fail("ACCOUNT", "TEMPORARILY_UNAVAILABLE", &[account], "Try again");
+                            return;
+                        };
+                        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+                        let fresh = URL_SAFE_NO_PAD.encode(bytes);
+                        let mut chosen = None;
+                        let mut created = false;
+                        let updated = self.server.accounts.update_managed(account, |r| {
+                            if r.user_handle.is_none() {
+                                r.user_handle = Some(fresh);
+                                created = true;
+                            }
+                            chosen = r.user_handle.clone();
+                        });
+                        let Some(h) = chosen.filter(|_| updated) else {
+                            self.fail("ACCOUNT", "TEMPORARILY_UNAVAILABLE", &[account], "Try again");
+                            return;
+                        };
+                        if created {
+                            self.server.sync_account(account);
+                        }
+                        h
+                    }
+                };
+                let encoded = challenge.b64();
+                let Some(created_ms) = self.account_created_ms else {
+                    self.fail("ACCOUNT", "TEMPORARILY_UNAVAILABLE", &[account], "Try again");
+                    return;
+                };
+                self.passkey_reg = Some(crate::session::PasskeyEnrolment {
+                    challenge,
+                    data: String::new(),
+                    account: self.server.fold(account),
+                    created_ms,
+                    user_handle: handle.clone(),
+                });
+                self.note(
+                    "ACCOUNT",
+                    "PASSKEY_CHALLENGE",
+                    &[account, &encoded, &rp.id, &handle],
+                    &rp.name,
+                );
+            }
+            Some("DATA") => {
+                let Some(&chunk) = args.get(1) else {
+                    self.fail("ACCOUNT", "NEED_MORE_PARAMS", &["PASSKEY"], "Usage: ACCOUNT PASSKEY DATA <chunk>");
+                    return;
+                };
+                let folded = self.server.fold(account);
+                let Some(reg) = self
+                    .passkey_reg
+                    .as_mut()
+                    .filter(|r| r.account == folded)
+                else {
+                    self.passkey_reg = None;
+                    self.fail("ACCOUNT", "PASSKEY_NO_CHALLENGE", &[account], "Request a challenge first");
+                    return;
+                };
+                if reg.data.len() + chunk.len() > crate::sasl::MAX_SASL_LEN * 2 {
+                    self.passkey_reg = None;
+                    self.fail("ACCOUNT", "PASSKEY_TOO_LONG", &[account], "Registration data too long");
+                    return;
+                }
+                reg.data.push_str(chunk);
+            }
+            Some("ADD") => {
+                let folded = self.server.fold(account);
+                // The challenge must come from this login, to this very
+                // account (not an earlier one of the same name).
+                let current = self.server.accounts.info(account).map(|i| i.created_ms);
+                let login = self.account_created_ms;
+                let Some(crate::session::PasskeyEnrolment {
+                    challenge,
+                    data,
+                    created_ms,
+                    user_handle,
+                    ..
+                }) = self.passkey_reg.take().filter(|r| {
+                    r.account == folded && current == Some(r.created_ms) && login == Some(r.created_ms)
+                })
+                else {
+                    self.fail("ACCOUNT", "PASSKEY_NO_CHALLENGE", &[account], "Request a challenge first");
+                    return;
+                };
+                let label: String = args[1..].join(" ").chars().take(MAX_NAME_LEN).collect();
+                let (client_data, attestation) = data
+                    .split_once('.')
+                    .and_then(|(c, a)| Some((passkey::b64url(c)?, passkey::b64url(a)?)))
+                    .unwrap_or_default();
+                let mut credential = match passkey::verify_registration(
+                    &rp,
+                    &challenge,
+                    &client_data,
+                    &attestation,
+                    now,
+                ) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        self.fail(
+                            "ACCOUNT",
+                            "PASSKEY_INVALID",
+                            &[account],
+                            &format!("Passkey refused: {err}"),
+                        );
+                        return;
+                    }
+                };
+                credential.name = label;
+                if self.server.accounts.passkey_owner(&credential.id).is_some() {
+                    self.fail("ACCOUNT", "PASSKEY_IN_USE", &[account], "This passkey is already registered");
+                    return;
+                }
+                let id = credential.id_b64();
+                let raw_id = credential.id.clone();
+                // The whole account record travels in one `SACCT` line: a
+                // passkey that would push it past the link limit is refused
+                // rather than leaving linked servers without the account's
+                // later changes.
+                // The authenticator stored the user handle sent with the
+                // challenge: if the account's handle has changed since (a
+                // linked server chose another one first), that passkey could
+                // never log in, so the challenge is stale.
+                let (mut full, mut too_big, mut stale) = (false, false, false);
+                self.server.accounts.update_managed(account, |r| {
+                    if r.created_ms != created_ms
+                        || r.user_handle.as_deref() != Some(user_handle.as_str())
+                    {
+                        stale = true;
+                        return;
+                    }
+                    if r.passkeys.len() >= MAX_PASSKEYS {
+                        full = true;
+                        return;
+                    }
+                    r.passkeys.push(credential);
+                    if !crate::account::fits_sync_line(r) {
+                        r.passkeys.pop();
+                        too_big = true;
+                    }
+                });
+                if stale {
+                    self.fail(
+                        "ACCOUNT",
+                        "PASSKEY_NO_CHALLENGE",
+                        &[account],
+                        "The account changed; request a new challenge",
+                    );
+                    return;
+                }
+                if full || too_big {
+                    let why = if full {
+                        format!("At most {MAX_PASSKEYS} passkeys per account")
+                    } else {
+                        "No room for another passkey of this size on this account".to_owned()
+                    };
+                    self.fail("ACCOUNT", "TOO_MANY_PASSKEYS", &[account], &why);
+                    return;
+                }
+                // Acknowledge only a passkey that is stored: if the database
+                // write fails, take it back out so a retry starts clean.
+                if !self.server.persist_account(account) {
+                    self.server
+                        .accounts
+                        .update_managed(account, |r| r.passkeys.retain(|c| c.id != raw_id));
+                    self.fail(
+                        "ACCOUNT",
+                        "TEMPORARILY_UNAVAILABLE",
+                        &[account],
+                        "The passkey could not be saved; try again later",
+                    );
+                    return;
+                }
+                self.server.announce_account(account);
+                self.note("ACCOUNT", "PASSKEY_ADDED", &[account, &id], "Passkey added");
+            }
+            Some(verb @ ("DEL" | "RENAME")) => {
+                let Some(id) = args.get(1).and_then(|i| passkey::b64url(i)) else {
+                    self.fail("ACCOUNT", "NEED_MORE_PARAMS", &["PASSKEY"], "Usage: ACCOUNT PASSKEY DEL|RENAME <id> [label]");
+                    return;
+                };
+                let label: String = args[2..].join(" ").chars().take(MAX_NAME_LEN).collect();
+                let rename = verb == "RENAME";
+                let new_name = label.clone();
+                // Only for the account this connection logged in to (not a
+                // later account of the same name). What changed is kept, so
+                // a failed save undoes exactly this change.
+                let login = self.account_created_ms;
+                let (mut found, mut other_account, mut too_big) = (false, false, false);
+                let mut old_name: Option<String> = None;
+                let mut removed: Option<passkey::Credential> = None;
+                self.server.accounts.update_managed(account, |r| {
+                    if login != Some(r.created_ms) {
+                        other_account = true;
+                        return;
+                    }
+                    if rename {
+                        if let Some(at) = r.passkeys.iter().position(|c| c.id == id) {
+                            found = true;
+                            let old = std::mem::replace(&mut r.passkeys[at].name, label);
+                            // A longer name must still let the record
+                            // reach linked servers in one SACCT line.
+                            if crate::account::fits_sync_line(r) {
+                                old_name = Some(old);
+                            } else {
+                                r.passkeys[at].name = old;
+                                too_big = true;
+                            }
+                        }
+                    } else if let Some(at) = r.passkeys.iter().position(|c| c.id == id) {
+                        removed = Some(r.passkeys.remove(at));
+                        found = true;
+                    }
+                });
+                if other_account {
+                    self.fail("ACCOUNT", "ACCOUNT_REQUIRED", &[verb], "You must be logged in");
+                    return;
+                }
+                let shown = args.get(1).copied().unwrap_or_default();
+                if !found {
+                    self.fail("ACCOUNT", "NO_SUCH_PASSKEY", &[shown], "No such passkey on this account");
+                    return;
+                }
+                if too_big {
+                    self.fail(
+                        "ACCOUNT",
+                        "PASSKEY_TOO_LONG",
+                        &[account],
+                        "No room for a name this long on this account",
+                    );
+                    return;
+                }
+                // Acknowledge only a change that is stored: if the database
+                // write fails, restore the passkeys so a retry works.
+                if !self.server.persist_account(account) {
+                    self.server.accounts.update_managed(account, |r| {
+                        if let Some(name) = old_name {
+                            // Not over a later rename of the same passkey.
+                            if let Some(c) = r.passkeys.iter_mut().find(|c| c.id == id)
+                                && c.name == new_name
+                            {
+                                c.name = name;
+                            }
+                        } else if let Some(c) = removed
+                            && !r.passkeys.iter().any(|p| p.id == c.id)
+                        {
+                            r.passkeys.push(c);
+                        }
+                    });
+                    self.fail(
+                        "ACCOUNT",
+                        "TEMPORARILY_UNAVAILABLE",
+                        &[account],
+                        "The change could not be saved; try again later",
+                    );
+                    return;
+                }
+                self.server.announce_account(account);
+                if rename {
+                    self.note("ACCOUNT", "PASSKEY_RENAMED", &[account, shown], "Passkey renamed");
+                } else {
+                    self.note("ACCOUNT", "PASSKEY_REMOVED", &[account, shown], "Passkey removed");
+                }
+            }
+            Some(other) => self.fail(
+                "ACCOUNT",
+                "UNKNOWN_SUBCOMMAND",
+                &[other],
+                "Usage: ACCOUNT PASSKEY CHALLENGE | DATA <chunk> | ADD <label> | LIST | DEL <id> | RENAME <id> <label>",
+            ),
+        }
     }
 
     /// `CERT ADD [fp]` / `CERT DEL <fp>` / `CERT LIST` for `account`.

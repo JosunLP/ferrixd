@@ -56,7 +56,7 @@ Status-targeted messages are not recorded in the shared channel history.
 | Command | | Description |
 | --- | --- | --- |
 | `WHO <mask> [%fields]` | | classic (352) or WHOX (354) with field selection; mask-based and network-wide |
-| `WHOIS <nick>` | | user details incl. account (330), idle (317), operator (313), secure connection (671), actual host for privileged viewers (338); works cross-server |
+| `WHOIS <nick>` | | user details incl. account (330), idle (317), operator (313), secure connection (671, naming the TLS key exchange group, e.g. `post-quantum key exchange X25519MLKEM768`), profile fields — display name, pronouns, status, homepage, location, time zone — (320), actual host for privileged viewers (338); works cross-server |
 | `WHOWAS <nick> [count]` | | recently-departed identities (314/369); fed by disconnects and nick changes |
 | `USERHOST <nick>…` | | up to 5 nicks, short form |
 | `ISON <nick>…` | | presence poll |
@@ -85,7 +85,7 @@ Status-targeted messages are not recorded in the shared channel history.
 | `CALL MUTE\|UNMUTE\|KICK\|BAN\|UNBAN\|END …` | | moderate a channel call (`moderate_level`) — [guide](/guide/calls-e2ee#channel-calls) |
 | `KEYS PUBLISH\|PREKEYS\|DEVICES\|FETCH\|REMOVE …` | | the E2EE prekey directory (`ferrix.chat/e2ee`) — [guide](/guide/calls-e2ee#end-to-end-encryption-key-directory) |
 | `CHATHISTORY <sub> …` | | `LATEST` / `BEFORE` / `AFTER` / `AROUND` / `BETWEEN` / `TARGETS` — full grammar in the [CHATHISTORY reference](/reference/chathistory); with `draft/event-playback`, JOIN/PART/QUIT/NICK/KICK/TOPIC/MODE events are replayed too |
-| `METADATA <target> GET\|LIST\|SET\|CLEAR\|SUB\|UNSUB\|SUBS …` | | `draft/metadata-2` key-value store on users and channels; ≤ 20 keys, key ≤ 32 chars, value ≤ 300 chars; channel keys are op-gated (`FAIL METADATA KEY_NO_PERMISSION`). `SUB`/`UNSUB`/`SUBS` (770/771/772) manage key subscriptions — a subscriber gets a `METADATA` event whenever a visible user or channel changes that key |
+| `METADATA <target> GET\|LIST\|SET\|CLEAR\|SUB\|UNSUB\|SUBS …` | | `draft/metadata-2` key-value store on users and channels; ≤ 20 keys (`FAIL METADATA LIMIT_REACHED` beyond; profile keys do not count), key ≤ 32 chars, value ≤ 300 chars; channel keys are op-gated (`FAIL METADATA KEY_NO_PERMISSION`). `SUB`/`UNSUB`/`SUBS` (770/771/772) manage key subscriptions — a subscriber gets a `METADATA` event whenever a visible user or channel changes that key |
 | `MARKREAD <target> [timestamp=…]` | | get or set your read marker (`draft/read-marker`); markers only move forward and sync to every connection of the same account |
 | `REDACT <target> <msgid> [:<reason>]` | | delete a sent message from history (`draft/message-redaction`); channel ops may redact anything, everyone else only their own; federated over S2S |
 | `RENAME <#old> <#new> [:<reason>]` | | rename a channel in place (`draft/channel-rename`, op-only); members, modes, topic, history, registration and read markers follow; non-supporting members get a PART/JOIN resync |
@@ -97,6 +97,8 @@ Status-targeted messages are not recorded in the shared channel history.
 | `REGISTER <acct\|*> <email\|*> <password>` | ○ | self-register an account (`draft/account-registration`, also before registration completes); persisted when `[persistence]` is on, synced network-wide; with e-mail verification on, answers `REGISTER VERIFICATION_REQUIRED` — [details](/guide/accounts#self-registration-register) |
 | `VERIFY <account> <code>` | ○ | complete a registration (and log in) or confirm an `ACCOUNT EMAIL` change — [details](/guide/accounts#e-mail-verification-verify) |
 | `ACCOUNT INFO\|PASSWORD\|CERT\|EMAIL\|DROP …` | | manage your self-registered account; `ACCOUNT SET <account> …` for operators — [details](/guide/accounts#managing-your-account-account) |
+| `ACCOUNT PASSKEY CHALLENGE\|DATA\|ADD\|LIST\|DEL\|RENAME …` | | enrol and manage passkeys (WebAuthn) — [details](/guide/accounts#passkeys-webauthn) |
+| `ACCOUNT TOKEN` | | a 12-hour bearer token for the HTTP endpoints (uploads) for sessions logged in without a password — [details](/guide/accounts#upload-tokens-account-token) |
 | `OPER <name> <password>` | | authenticate as an IRC operator; the block's optional `hosts` list gates by hostmask/IP (491), then the password is checked (464/381) |
 
 *(Both spellings of `REGISTER` — channel and account — are distinguished by
@@ -126,7 +128,10 @@ All require the oper flag; without it: `481 ERR_NOPRIVILEGES`. Guide:
 
 With the `standard-replies` capability, errors outside the numeric system
 arrive as `FAIL <command> <code> [context] :<description>`; without the
-cap, the same content falls back to a server `NOTICE`. Codes ferrixd emits:
+cap, the same content falls back to a server `NOTICE`. Commands whose
+specification requires standard replies (`BATCH`, `CHATHISTORY`,
+`MARKREAD`, `METADATA`, `REDACT`, `REGISTER`, `RENAME`, `SEARCH`,
+`VERIFY`) always answer with `FAIL`, cap or not. Codes ferrixd emits:
 
 | Command | Codes |
 | --- | --- |
@@ -135,7 +140,7 @@ cap, the same content falls back to a server `NOTICE`. Codes ferrixd emits:
 | `JOIN` | `JOIN_BLOCKED` (plugin veto) |
 | `PRIVMSG`/`NOTICE` | `MSG_BLOCKED` (plugin veto) |
 | `TOPIC` | `TOPIC_BLOCKED` (plugin veto) |
-| `METADATA` | `INVALID_PARAMS`, `INVALID_TARGET`, `KEY_NOT_SET`, `KEY_INVALID`, `VALUE_INVALID`, `KEY_NO_PERMISSION`, `TOO_MANY_SUBS` |
+| `METADATA` | `INVALID_PARAMS`, `INVALID_TARGET`, `KEY_NOT_SET`, `KEY_INVALID`, `VALUE_INVALID`, `KEY_NO_PERMISSION`, `LIMIT_REACHED`, `TOO_MANY_SUBS`, `TEMPORARILY_UNAVAILABLE` |
 | `MARKREAD` | `NEED_MORE_PARAMS`, `INVALID_PARAMS` |
 | `REDACT` | `NEED_MORE_PARAMS`, `INVALID_TARGET`, `UNKNOWN_MSGID`, `REDACT_FORBIDDEN` |
 | `RENAME` | `NEED_MORE_PARAMS`, `CANNOT_RENAME`, `CHANNEL_NAME_IN_USE` |
@@ -145,7 +150,7 @@ cap, the same content falls back to a server `NOTICE`. Codes ferrixd emits:
 | `TAGMSG` | `INVALID_CALL`, `CALL_NOT_ALLOWED`, `CALL_UNAVAILABLE`, `CALL_ENDED`, `NO_SUCH_CALL`, `CALL_LIMIT`, `ACCOUNT_REQUIRED`, `RATE_LIMITED` (call signalling) |
 | `CALL` | `INVALID_PARAMS`, `ACCOUNT_REQUIRED`, `NOT_ON_CHANNEL`, `NO_SUCH_CALL`, `CALL_NOT_ALLOWED`, `NOT_PERMITTED`, `ALREADY_ACTIVE`, `CALL_FULL`, `BANNED_FROM_CALL`, `NOT_IN_CALL`, `ALREADY_IN_CALL`, `USER_NOT_ON_CHANNEL`, `CALL_UNAVAILABLE`, `MUTED`, `CALL_LIMIT`, `RATE_LIMITED`, `SFU_UNAVAILABLE`, `E2EE_REQUIRED`, `RELAY_UNAVAILABLE` (`ICE`, or a mesh `START`/`JOIN`, under `relay_only` without TURN) |
 | `KEYS` | `INVALID_PARAMS`, `ACCOUNT_REQUIRED`, `INVALID_BUNDLE`, `TOO_MANY_DEVICES`, `TOO_MANY_PREKEYS`, `NO_SUCH_DEVICE`, `RATE_LIMITED` |
-| `ACCOUNT` | `NEED_MORE_PARAMS`, `UNKNOWN_SUBCOMMAND`, `ACCOUNT_REQUIRED`, `ACCOUNT_READONLY`, `NO_SUCH_ACCOUNT`, `INVALID_PASSWORD`, `WEAK_PASSWORD`, `NO_CERTIFICATE`, `INVALID_CERT`, `CERT_IN_USE`, `TOO_MANY_CERTS`, `NO_SUCH_CERT`, `INVALID_EMAIL`, `TEMPORARILY_UNAVAILABLE` |
+| `ACCOUNT` | `NEED_MORE_PARAMS`, `UNKNOWN_SUBCOMMAND`, `ACCOUNT_REQUIRED`, `ACCOUNT_READONLY`, `NO_SUCH_ACCOUNT`, `INVALID_PASSWORD`, `WEAK_PASSWORD`, `NO_CERTIFICATE`, `INVALID_CERT`, `CERT_IN_USE`, `TOO_MANY_CERTS`, `NO_SUCH_CERT`, `INVALID_EMAIL`, `TEMPORARILY_UNAVAILABLE`; passkeys: `PASSKEYS_DISABLED`, `PASSKEY_NO_CHALLENGE`, `PASSKEY_INVALID`, `PASSKEY_IN_USE`, `PASSKEY_TOO_LONG`, `TOO_MANY_PASSKEYS`, `NO_SUCH_PASSKEY` |
 
 ## Services
 

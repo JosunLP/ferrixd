@@ -13,7 +13,11 @@ use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use dashmap::DashMap;
 use subtle::ConstantTimeEq;
 
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::casemap::CaseMapping;
+use crate::passkey::Credential;
 use crate::scram::{self, ScramCreds};
 
 /// PBKDF2 iterations for SCRAM credential derivation.
@@ -48,6 +52,12 @@ struct Account {
     created_ms: u64,
     /// Last change (epoch ms) — the S2S sync's last-writer-wins clock.
     updated_ms: u64,
+    /// Registered passkeys (WebAuthn).
+    passkeys: Vec<Credential>,
+    /// The WebAuthn user handle (base64url), fixed at the first passkey.
+    user_handle: Option<String>,
+    /// Profile fields (`draft/metadata-2` keys bound to the account).
+    profile: BTreeMap<String, String>,
 }
 
 impl Account {
@@ -63,6 +73,9 @@ impl Account {
             pending: None,
             created_ms: 0,
             updated_ms: 0,
+            passkeys: Vec::new(),
+            user_handle: None,
+            profile: BTreeMap::new(),
         }
     }
 
@@ -77,6 +90,9 @@ impl Account {
             pending: self.pending.clone(),
             created_ms: self.created_ms,
             updated_ms: self.updated_ms,
+            passkeys: self.passkeys.clone(),
+            user_handle: self.user_handle.clone(),
+            profile: self.profile.clone(),
         }
     }
 
@@ -92,6 +108,9 @@ impl Account {
             pending: record.pending,
             created_ms: record.created_ms,
             updated_ms: record.updated_ms,
+            passkeys: record.passkeys,
+            user_handle: record.user_handle,
+            profile: record.profile,
         }
     }
 }
@@ -110,7 +129,7 @@ pub struct PendingVerification {
 
 /// The portable form of a self-managed account: what persistence stores and
 /// what the S2S account sync carries.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct AccountRecord {
     /// Display name.
     pub display: String,
@@ -130,7 +149,39 @@ pub struct AccountRecord {
     pub created_ms: u64,
     /// Last change (epoch ms).
     pub updated_ms: u64,
+    /// Registered passkeys.
+    pub passkeys: Vec<Credential>,
+    /// WebAuthn user handle (base64url).
+    pub user_handle: Option<String>,
+    /// Profile fields.
+    pub profile: BTreeMap<String, String>,
 }
+
+/// Room an account's profile can take in a `SACCT` line once JSON-encoded
+/// and tag-escaped, with every key at its limit and every character the
+/// costliest (4 bytes: a backslash, or a 4-byte UTF-8 character).
+const PROFILE_RESERVE: usize = 5120;
+
+/// Whether `record` still fits in one `SACCT` link line, so it can be
+/// synced: with room for the source prefix and the frame's other
+/// parameters, and for a profile filled to every limit (profile changes are
+/// not checked again, so the passkeys leave that room).
+#[must_use]
+pub fn fits_sync_line(record: &AccountRecord) -> bool {
+    const FRAME_OVERHEAD: usize = 128;
+    let without_profile = AccountRecord {
+        profile: BTreeMap::new(),
+        ..record.clone()
+    };
+    without_profile.display.len()
+        + without_profile.encode_fields().len()
+        + FRAME_OVERHEAD
+        + PROFILE_RESERVE
+        <= crate::state::LINK_LINE_LIMIT
+}
+
+/// The `SACCT` field that marks a record carrying the 1.6 fields.
+const EXTENSIONS_MARKER: &str = "x";
 
 impl AccountRecord {
     /// Serialise everything but the name and clock as an IRCv3-tag-style
@@ -164,7 +215,52 @@ impl AccountRecord {
             }
         }
         push("cr", &self.created_ms.to_string());
+        if !self.passkeys.is_empty() {
+            push("pk", &crate::passkey::encode_list(&self.passkeys));
+        }
+        if let Some(handle) = &self.user_handle {
+            push("uh", handle);
+        }
+        if !self.profile.is_empty()
+            && let Ok(json) = serde_json::to_string(&self.profile)
+        {
+            push("pf", &json);
+        }
+        // Marks a record that carries the 1.6 fields, so an empty `pk`/`pf`
+        // means "none" — not "sent by a 1.5 server that does not know them".
+        push(EXTENSIONS_MARKER, "1");
         parts.join(";")
+    }
+
+    /// Whether an encoded record comes from a server that knows the 1.6
+    /// fields (passkeys, user handle, profile). A record without the marker
+    /// (from a 1.5 server) says nothing about them.
+    #[must_use]
+    pub fn carries_extensions(fields: &str) -> bool {
+        fields
+            .split(';')
+            .any(|p| p.split_once('=').map_or(p, |(k, _)| k) == EXTENSIONS_MARKER)
+    }
+
+    /// The 1.6 additions alone (passkeys, user handle, profile), in the
+    /// same `key=value;…` form — the `extra` column of the accounts table.
+    /// (The extensions marker is left out: the column holds only these.)
+    #[must_use]
+    pub fn encode_extra(&self) -> String {
+        self.encode_fields()
+            .split(';')
+            .filter(|p| p.starts_with("pk=") || p.starts_with("uh=") || p.starts_with("pf="))
+            .collect::<Vec<_>>()
+            .join(";")
+    }
+
+    /// Apply an `extra` column value (see [`AccountRecord::encode_extra`]).
+    pub fn apply_extra(&mut self, extra: &str) {
+        if let Some(parsed) = Self::decode_fields(&self.display, self.updated_ms, extra) {
+            self.passkeys = parsed.passkeys;
+            self.user_handle = parsed.user_handle;
+            self.profile = parsed.profile;
+        }
     }
 
     /// The inverse of [`AccountRecord::encode_fields`].
@@ -181,6 +277,9 @@ impl AccountRecord {
             pending: None,
             created_ms: 0,
             updated_ms,
+            passkeys: Vec::new(),
+            user_handle: None,
+            profile: BTreeMap::new(),
         };
         let (mut code, mut expires, mut new_email) = (None, None, None);
         for part in fields.split(';').filter(|p| !p.is_empty()) {
@@ -202,6 +301,9 @@ impl AccountRecord {
                 "pe" => expires = value.parse().ok(),
                 "pn" => new_email = Some(value),
                 "cr" => record.created_ms = value.parse().unwrap_or(0),
+                "pk" => record.passkeys = crate::passkey::decode_list(&value),
+                "uh" => record.user_handle = Some(value),
+                "pf" => record.profile = serde_json::from_str(&value).unwrap_or_default(),
                 _ => {}
             }
         }
@@ -238,6 +340,23 @@ pub struct AccountInfo {
 pub struct AccountStore {
     casemapping: CaseMapping,
     accounts: DashMap<String, Account>,
+    /// The last local write to each profile key, by `<folded account>\0<key>`
+    /// (in memory only): a failed save is undone only while its write is
+    /// still the latest, even when a later one stored the same value.
+    profile_revs: DashMap<String, u64>,
+    next_profile_rev: AtomicU64,
+    /// Held across a local profile save (write, persist, undo on failure).
+    profile_save: std::sync::Mutex<()>,
+}
+
+/// One profile key written by [`AccountStore::update_profile`]: what it
+/// held before, what was written, and the write's revision.
+#[derive(Debug, Clone)]
+pub struct ProfileWrite {
+    pub key: String,
+    pub before: Option<String>,
+    pub written: Option<String>,
+    pub rev: u64,
 }
 
 /// Why an authentication attempt failed.
@@ -254,6 +373,9 @@ impl AccountStore {
         Self {
             casemapping,
             accounts: DashMap::new(),
+            profile_revs: DashMap::new(),
+            next_profile_rev: AtomicU64::new(0),
+            profile_save: std::sync::Mutex::new(()),
         }
     }
 
@@ -453,15 +575,34 @@ impl AccountStore {
     }
 
     /// Apply a record from a linked server (last writer wins). A
-    /// config-seeded account is never overwritten. Returns whether the store
-    /// changed.
-    pub fn apply_record(&self, record: AccountRecord) -> bool {
+    /// config-seeded account is never overwritten. Without `extensions` (a
+    /// record from a 1.5 server) the stored passkeys, user handle and
+    /// profile are kept, since such a record cannot carry them. Returns
+    /// whether the store changed.
+    pub fn apply_record(&self, mut record: AccountRecord, extensions: bool) -> bool {
         let key = self.casemapping.fold(&record.display);
         match self.accounts.entry(key) {
             dashmap::mapref::entry::Entry::Occupied(mut o) => {
                 let current = o.get();
                 if !current.managed || current.updated_ms >= record.updated_ms {
                     return false;
+                }
+                // A record from an older peer lacks the extension fields:
+                // keep ours, but only for the same account (not one that was
+                // dropped and registered again meanwhile).
+                let keeps_profile = !extensions && current.created_ms == record.created_ms;
+                if keeps_profile {
+                    record.passkeys = current.passkeys.clone();
+                    record.user_handle = current.user_handle.clone();
+                    record.profile = current.profile.clone();
+                }
+                // A linked server's profile supersedes local writes that are
+                // still waiting to be saved: their undo must not touch it.
+                // Forgotten while the entry is still held, so a local write
+                // that follows this record keeps its own revision.
+                if !keeps_profile {
+                    let folded = o.key().clone();
+                    self.forget_profile_revs(&folded);
                 }
                 o.insert(Account::from_record(record));
                 true
@@ -477,11 +618,19 @@ impl AccountStore {
     /// change predates that time (an S2S drop must not undo a newer
     /// re-registration). Returns whether one was removed.
     pub fn remove_managed(&self, name: &str, older_than: Option<u64>) -> bool {
-        self.accounts
-            .remove_if(&self.casemapping.fold(name), |_, a| {
-                a.managed && older_than.is_none_or(|t| a.updated_ms <= t)
-            })
-            .is_some()
+        let folded = self.casemapping.fold(name);
+        match self.accounts.entry(folded) {
+            dashmap::mapref::entry::Entry::Occupied(o)
+                if o.get().managed && older_than.is_none_or(|t| o.get().updated_ms <= t) =>
+            {
+                // Under the entry lock: a registration of the same name made
+                // right after keeps its own revisions.
+                self.forget_profile_revs(o.key());
+                o.remove();
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Every account's display name, sorted.
@@ -549,6 +698,145 @@ impl AccountStore {
         }
     }
 
+    /// An account's passkeys and WebAuthn user handle.
+    #[must_use]
+    pub fn passkeys(&self, name: &str) -> (Vec<Credential>, Option<String>) {
+        self.accounts
+            .get(&self.casemapping.fold(name))
+            .map(|a| (a.passkeys.clone(), a.user_handle.clone()))
+            .unwrap_or_default()
+    }
+
+    /// The account holding a passkey with this credential id, and the
+    /// credential.
+    #[must_use]
+    pub fn passkey_owner(&self, id: &[u8]) -> Option<(String, Credential)> {
+        self.accounts.iter().find_map(|a| {
+            if !a.verified {
+                return None;
+            }
+            a.passkeys
+                .iter()
+                .find(|c| c.id == id)
+                .map(|c| (a.display.clone(), c.clone()))
+        })
+    }
+
+    /// An account's profile fields.
+    #[must_use]
+    pub fn profile(&self, name: &str) -> BTreeMap<String, String> {
+        self.accounts
+            .get(&self.casemapping.fold(name))
+            .map(|a| a.profile.clone())
+            .unwrap_or_default()
+    }
+
+    /// Serialize local profile saves: hold the guard across
+    /// [`Self::update_profile`], persisting, and [`Self::revert_profile`].
+    pub fn profile_save_lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.profile_save
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Forget the profile write revisions of `folded` (the account is gone,
+    /// or another record replaced its profile): a pending undo then leaves
+    /// the profile alone.
+    fn forget_profile_revs(&self, folded: &str) {
+        let prefix = format!("{folded}\0");
+        self.profile_revs.retain(|k, _| !k.starts_with(&prefix));
+    }
+
+    /// Write profile keys (`None` removes one) on the registration created
+    /// at `created_ms` (any, for `None`). Returns `None` when the account is
+    /// gone or was replaced by another registration of the same name;
+    /// otherwise whether the change is clocked for the S2S sync (a
+    /// self-managed account: persist and sync it; a config-defined account
+    /// keeps its profile in memory), and what each key held before. A key
+    /// is not added beyond `max_keys`.
+    pub fn update_profile(
+        &self,
+        name: &str,
+        created_ms: Option<u64>,
+        changes: &[(&str, Option<&str>)],
+        max_keys: usize,
+    ) -> Option<(bool, Vec<ProfileWrite>)> {
+        let folded = self.casemapping.fold(name);
+        let mut entry = self.accounts.get_mut(&folded)?;
+        if created_ms.is_some_and(|c| c != entry.created_ms) {
+            return None;
+        }
+        let mut writes = Vec::with_capacity(changes.len());
+        let mut apply = |p: &mut BTreeMap<String, String>| {
+            for &(key, value) in changes {
+                let before = p.get(key).cloned();
+                match value {
+                    Some(v) if p.len() < max_keys || p.contains_key(key) => {
+                        p.insert(key.to_owned(), v.to_owned());
+                    }
+                    Some(_) => {}
+                    None => {
+                        p.remove(key);
+                    }
+                }
+                let rev = self.next_profile_rev.fetch_add(1, Ordering::Relaxed) + 1;
+                self.profile_revs.insert(format!("{folded}\0{key}"), rev);
+                writes.push(ProfileWrite {
+                    key: key.to_owned(),
+                    before,
+                    written: p.get(key).cloned(),
+                    rev,
+                });
+            }
+        };
+        if !entry.managed {
+            apply(&mut entry.profile);
+            return Some((false, writes));
+        }
+        let mut record = entry.to_record();
+        apply(&mut record.profile);
+        record.updated_ms = crate::state::now_millis().max(entry.updated_ms + 1);
+        *entry = Account::from_record(record);
+        Some((true, writes))
+    }
+
+    /// Undo [`Self::update_profile`] writes that could not be saved: a key
+    /// is restored only while this write is still its latest (no later
+    /// local write, even of the same value) and it still holds the written
+    /// value (no linked server's update since), on the same registration.
+    pub fn revert_profile(&self, name: &str, created_ms: Option<u64>, writes: &[ProfileWrite]) {
+        let folded = self.casemapping.fold(name);
+        let Some(mut entry) = self.accounts.get_mut(&folded) else {
+            return;
+        };
+        if created_ms.is_some_and(|c| c != entry.created_ms) {
+            return;
+        }
+        let revert = |p: &mut BTreeMap<String, String>| {
+            for w in writes {
+                let latest = self
+                    .profile_revs
+                    .get(&format!("{folded}\0{}", w.key))
+                    .is_some_and(|r| *r == w.rev);
+                if !latest || p.get(&w.key) != w.written.as_ref() {
+                    continue;
+                }
+                match &w.before {
+                    Some(v) => p.insert(w.key.clone(), v.clone()),
+                    None => p.remove(&w.key),
+                };
+            }
+        };
+        if !entry.managed {
+            revert(&mut entry.profile);
+            return;
+        }
+        let mut record = entry.to_record();
+        revert(&mut record.profile);
+        record.updated_ms = crate::state::now_millis().max(entry.updated_ms + 1);
+        *entry = Account::from_record(record);
+    }
+
     /// The account a certificate fingerprint is registered to, if any.
     #[must_use]
     pub fn fingerprint_owner(&self, fingerprint: &str) -> Option<String> {
@@ -576,6 +864,7 @@ impl AccountStore {
     /// Remove all accounts (used before re-seeding on `REHASH`).
     pub fn clear(&self) {
         self.accounts.clear();
+        self.profile_revs.clear();
     }
 
     /// Number of accounts.
@@ -656,6 +945,95 @@ fn random_salt_bytes() -> Result<[u8; 16], String> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+
+    #[test]
+    fn a_failed_profile_write_never_undoes_a_later_one() {
+        let store = AccountStore::new(CaseMapping::Ascii);
+        store.register("alice", "pw", None, None).unwrap();
+        let created = store.info("alice").unwrap().created_ms;
+        let (_, first) = store
+            .update_profile("alice", Some(created), &[("status", Some("busy"))], 9)
+            .unwrap();
+        // A second session saves the same value before the first one's
+        // failed save is undone: the undo must leave it.
+        store
+            .update_profile("alice", Some(created), &[("status", Some("busy"))], 9)
+            .unwrap();
+        store.revert_profile("alice", Some(created), &first);
+        assert_eq!(
+            store.profile("alice").get("status").map(String::as_str),
+            Some("busy")
+        );
+        // Without a later write, the undo restores the old value.
+        let (_, last) = store
+            .update_profile("alice", Some(created), &[("status", Some("away"))], 9)
+            .unwrap();
+        store.revert_profile("alice", Some(created), &last);
+        assert_eq!(
+            store.profile("alice").get("status").map(String::as_str),
+            Some("busy")
+        );
+        // Another registration of the name is not this login's to change.
+        assert!(
+            store
+                .update_profile("alice", Some(created + 1), &[("status", Some("x"))], 9)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_linked_servers_profile_outlives_a_failed_local_write() {
+        let store = AccountStore::new(CaseMapping::Ascii);
+        store.register("alice", "pw", None, None).unwrap();
+        let created = store.info("alice").unwrap().created_ms;
+        let (_, local) = store
+            .update_profile("alice", Some(created), &[("status", Some("busy"))], 9)
+            .unwrap();
+        // Before the local save is undone, a linked server's newer record
+        // arrives with the same value: it must survive the undo.
+        let mut remote = store.record("alice").unwrap();
+        remote.updated_ms += 1_000;
+        assert!(store.apply_record(remote, true));
+        store.revert_profile("alice", Some(created), &local);
+        assert_eq!(
+            store.profile("alice").get("status").map(String::as_str),
+            Some("busy")
+        );
+        // A removed account leaves no revisions behind.
+        assert!(store.remove_managed("alice", None));
+        assert!(store.profile_revs.is_empty());
+    }
+
+    #[test]
+    fn the_profile_reserve_covers_the_costliest_profile() {
+        // The profile limits (`command::profile::validate`).
+        let limits = [
+            ("display-name", 64),
+            ("pronouns", 32),
+            ("status", 128),
+            ("bio", 300),
+            ("homepage", 256),
+            ("location", 64),
+            ("timezone", 64),
+            ("avatar", 256),
+            ("color", 7),
+        ];
+        let empty = AccountRecord {
+            display: "a".into(),
+            ..AccountRecord::default()
+        };
+        let base = empty.encode_fields().len();
+        for c in ['\\', '"', ';', ' ', '\u{1F600}', '\u{FFFF}'] {
+            let mut record = empty.clone();
+            for (key, max) in limits {
+                record
+                    .profile
+                    .insert(key.to_owned(), std::iter::repeat_n(c, max).collect());
+            }
+            let cost = record.encode_fields().len() - base;
+            assert!(cost <= super::PROFILE_RESERVE, "{c:?}: {cost}");
+        }
+    }
     use super::*;
 
     fn store() -> AccountStore {

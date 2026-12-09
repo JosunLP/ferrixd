@@ -22,7 +22,7 @@ notes:
 
 | Capability | Spec status | What it gives the client |
 | --- | --- | --- |
-| `sasl` | ratified | authentication during registration; mechanisms `PLAIN`, `EXTERNAL`, `SCRAM-SHA-256` — [guide](/guide/accounts) |
+| `sasl` | ratified | authentication during registration; mechanisms `PLAIN`, `EXTERNAL`, `SCRAM-SHA-256`, and `WEBAUTHN` (passkeys) while `[passkeys]` is enabled — [guide](/guide/accounts#passkeys-webauthn) |
 | `message-tags` | ratified | send/receive message tags, incl. client-only `+tags` and `TAGMSG` |
 | `server-time` | ratified | `time=` tag (millisecond UTC) on all relayed messages — essential for history |
 | `echo-message` | ratified | your own messages echoed back with their final tags (`msgid`, `time`) |
@@ -69,6 +69,8 @@ rather than `CAP`, so clients never `REQ` them:
 | Network icon | `ISUPPORT draft/ICON=<url>` | set via `[server].icon`; a URL (ideally HTTPS, square) to the network's icon, with an optional `{size}` template |
 | WEBIRC | `WEBIRC` command | trusted gateways (`[[webirc]]`) rewrite a client's apparent host/IP after a constant-time password check and a source-address allow-list |
 | WebSockets | `ws://` / `wss://` listeners | `ws_bind`/`wss_bind`; negotiates the `text.ircv3.net` and `binary.ircv3.net` subprotocols, one IRC line per WebSocket message |
+| Profiles | `draft/metadata-2` keys | `display-name`, `pronouns`, `status`, `bio`, `homepage`, `location`, `timezone`, `avatar`, `color` are saved on the logged-in account and restored at every login — [guide](/guide/accounts#profiles) |
+| Voice messages | client tag `+ferrix.chat/voice` | `<milliseconds>.<waveform>` (48 base-32 bar heights) on a `PRIVMSG` whose text is the audio file's URL; relayed like any client tag, so other clients see a plain link |
 
 ## A note on tagged delivery
 

@@ -255,6 +255,148 @@ Accounts seeded from `[[accounts]]` in the config file are **read-only**
 from IRC (`FAIL ACCOUNT ACCOUNT_READONLY`) — the file stays the source of
 truth for them.
 
+## Passkeys (WebAuthn)
+
+With `[passkeys] enabled = true` an account can log in **without a
+password**: with a passkey kept by the device (Touch ID, Windows Hello,
+Android, a password manager) or a security key. The server stores only the
+public key; every login signs a fresh challenge bound to the web client's
+origin, so a passkey cannot be phished or replayed. The bundled web client
+does all of this from **Settings → Security** and the login screen's
+**Sign in with a passkey** button.
+
+```toml
+[web]
+public_url = "https://chat.example.org"
+
+[passkeys]
+enabled = true            # rp_id and origins default to public_url
+```
+
+### Enrolment: `ACCOUNT PASSKEY`
+
+| Command | What it does |
+| --- | --- |
+| `ACCOUNT PASSKEY CHALLENGE` | `NOTE ACCOUNT PASSKEY_CHALLENGE <account> <challenge> <rpId> <userHandle> :<rpName>` — the input to `navigator.credentials.create()`; valid 5 minutes |
+| `ACCOUNT PASSKEY DATA <chunk>` | the attestation as `<clientDataJSON>.<attestationObject>` (base64url), sent in pieces of up to 400 bytes |
+| `ACCOUNT PASSKEY ADD [name]` | verify the uploaded attestation against the challenge, origin and RP ID and store the key (`NOTE ACCOUNT PASSKEY_ADDED`) |
+| `ACCOUNT PASSKEY LIST` | one `NOTE ACCOUNT PASSKEY <account> <id> <alg> <created> <lastUsed> synced\|device :<id> (<alg>): <name>` per key, then `PASSKEY_END <account> <rpId>` |
+| `ACCOUNT PASSKEY DEL <id>` / `RENAME <id> <name>` | remove / rename one (`PASSKEY_TOO_LONG` when the new name would not leave the account room to sync) |
+
+Accepted algorithms are ES256, ES384, EdDSA and RS256; an account holds at
+most 10 passkeys. Passkeys are kept with the account (persisted, synced to
+linked servers, deleted with `ACCOUNT DROP`).
+
+Passkeys belong to **self-managed accounts** (registered with `REGISTER` or
+created with `ferrixd ctl account create`): an account seeded from `[[accounts]]`
+answers `ACCOUNT PASSKEY` with `FAIL ACCOUNT ACCOUNT_READONLY`. Only a
+verified account can log in with a passkey. The passkeys are bound to the
+relying-party ID — changing `[passkeys] rp_id` (or the host of
+`[web] public_url` it defaults to) makes every enrolled passkey unusable.
+Every linked server that should accept passkey logins needs the same
+`rp_id` and `origins`.
+
+### Login: SASL `WEBAUTHN`
+
+`CAP LS` lists `WEBAUTHN` in `sasl=` while passkeys are enabled.
+
+```
+→ AUTHENTICATE WEBAUTHN
+← AUTHENTICATE +
+→ AUTHENTICATE YWxpY2U=        (base64 account name, or "+" for any passkey)
+← AUTHENTICATE eyJjaGFsbGVuZ2Ui…   ({"challenge","rpId","allowCredentials","userVerification","timeout"}, in 400-byte chunks)
+→ AUTHENTICATE eyJpZCI6…         (the assertion: {"id","clientDataJSON","authenticatorData","signature","userHandle"})
+← 900 … / 903 …
+```
+
+With no account named, the account is found through the passkey (a
+discoverable credential). The server checks the signature, the challenge,
+the origin, the RP ID hash, user presence and — by default — user
+verification, and that the signature counter moved forward.
+
+### Upload tokens: `ACCOUNT TOKEN`
+
+The HTTP endpoints (`/upload`) accept HTTP Basic with the account password.
+A session that logged in without one (passkey, client certificate) asks for
+a bearer token instead:
+
+```
+→ ACCOUNT TOKEN
+← NOTE ACCOUNT TOKEN alice <token> <expires-unix> :Upload token (HTTP Authorization: Bearer)
+```
+
+The token is valid for 12 hours and is revoked with the account: it is
+accepted only while the account it was issued to exists and is verified, so
+a token of a dropped account never works for a later account of the same
+name. A client without `standard-replies` gets the token in the notice text
+instead. The web client renews it automatically.
+
+## Profiles
+
+Users describe themselves with `draft/metadata-2` keys. For a logged-in
+user these **profile keys** are saved on the account: they come back at
+every login, on every device, and are visible on linked servers.
+
+| Key | Limit | Notes |
+| --- | --- | --- |
+| `display-name` | 64 | shown instead of the nick in the web client |
+| `pronouns` | 32 | |
+| `status` | 128 | a short status line |
+| `bio` | 300 | |
+| `homepage` | 256 | `http(s)://` URL |
+| `location` | 64 | |
+| `timezone` | 64 | IANA name, e.g. `Europe/Berlin` |
+| `avatar` | 256 | `https://` image URL (the web client uploads to `[filehost]`) |
+| `color` | 7 | `#rrggbb` accent colour |
+
+```
+METADATA * SET pronouns :they/them
+METADATA * SET avatar :https://files.example.org/u/alice/avatar.webp
+```
+
+`WHOIS` shows display name, pronouns, status, homepage, location and time
+zone (`320` lines). Other keys work as before and last for the connection.
+
+How profile keys behave:
+
+- **Validation.** Besides the length limits above, values may not contain
+  control characters, `avatar` must be an `https://` URL, `homepage` an
+  `http://` or `https://` URL, and `color` exactly `#rrggbb`. A refused value
+  fails with `FAIL METADATA VALUE_INVALID <target> <key> :<reason>`.
+- **Every session of the account.** Setting or deleting a profile key
+  (`METADATA * SET <key>` without a value deletes it; `METADATA * CLEAR`
+  deletes all of them) changes it on the account itself and on the
+  account's other connections too, and subscribers see the change for each
+  of them. At login the account's profile replaces the connection's profile
+  keys; a key set as a guest before logging in that the account does not
+  have yet is kept and saved to the account (if that save fails, the keys
+  leave the connection too and the client gets
+  `FAIL METADATA TEMPORARILY_UNAVAILABLE *`). Switching accounts (SASL
+  re-authentication) never carries the old account's profile into the new
+  one, and after a logout the profile keys leave the connection. Profile
+  keys do not count against the 20-key metadata limit.
+- **Saved before acknowledged.** With `[persistence]` configured, a
+  profile key is written to the database before the server answers
+  (without it, accounts and their profiles live in this server's memory
+  only). If the write fails, or the account was meanwhile replaced by a new
+  registration of the same name (dropped and registered again on a linked
+  server), the change fails with
+  `FAIL METADATA TEMPORARILY_UNAVAILABLE <target> [<key>]` and nothing
+  changes; `METADATA * CLEAR` then leaves the connection's metadata as it
+  was too.
+- **Hidden members.** In quiet (`+q`) and anonymous (`+a`) channels members
+  learn nothing about each other's metadata, neither at `JOIN` nor on a
+  change.
+- **Across linked servers.** The profile travels with the account record
+  (`SACCT`), so `METADATA <nick> GET` and `WHOIS` for a user on another
+  server answer from that user's account profile. Servers on 1.5 ignore
+  the profile fields.
+- **Config-seeded accounts** (`[[accounts]]`) keep their profile in memory
+  only: it is shared by their sessions on this server, but is neither
+  persisted nor synced, and is gone after a restart.
+- Guests (not logged in) can set the same keys, with the same validation;
+  they last for the connection, as any other metadata.
+
 ## What an account changes
 
 Once logged in (any mechanism):

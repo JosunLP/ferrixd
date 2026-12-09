@@ -11,7 +11,10 @@ completes calls — channel calls, multi-device 1:1 calls, calls across
 linked servers, screen sharing and end-to-end encrypted media, all in the
 web client — and makes operations verifiable: backups with a stated
 recovery point and an isolated restore test, drain progress, and S2S
-certificate rotation through overlapping pins (see
+certificate rotation through overlapping pins. **1.6.0** brings
+post-quantum key exchange to every TLS endpoint and to call encryption,
+passwordless login with passkeys, account-bound profiles, and voice
+messages and screen-share audio in a redesigned web client (see
 [below](#since-1-0) and the
 [changelog](https://github.com/josunlp/ferrixd/blob/main/CHANGELOG.md)).
 This page records what the current release contains, what the stability promise
@@ -128,7 +131,7 @@ holding the 1.x stability promise:
     **1:1 calls** that ring every device and survive a short reconnect;
     `CALL PRIVACY`;
   - calls **across linked servers** (`SCALL*` frames), **screen sharing** and
-    **end-to-end encrypted media** (ECDH P-256 + AES-GCM in the browser, with
+    **end-to-end encrypted media** (ECDH + AES-GCM in the browser, with
     a safety code) — all of it in the **web client**;
   - **backups with a recovery point** (`ferrixd ctl backup` waits for the
     persistence backlog and writes a manifest) and
@@ -138,6 +141,21 @@ holding the 1.x stability promise:
   - **S2S certificate rotation** with `next_fingerprint`/`rotation_ends`;
   - one documented **visibility rule** for `SEARCH` and `CHATHISTORY`, and
     a `loadtest traffic` mode that measures end-to-end delivery latency.
+- **1.6 — post-quantum security and identity.**
+  - **post-quantum TLS** (BSI TR-02102): hybrid ML-KEM + ECDHE groups
+    (`SecP384r1MLKEM1024`, `SecP256r1MLKEM768`, `X25519MLKEM768`) on client,
+    WebSocket, HTTPS and S2S endpoints, preferred by default,
+    `post_quantum = "require"` to enforce; `WHOIS` and link logs name the
+    negotiated group;
+  - **post-quantum call encryption**: E2EE call keys agreed with
+    ECDH P-384 + ML-KEM-1024, covered by the safety code;
+  - **passkeys**: `ACCOUNT PASSKEY` enrolment and the SASL mechanism
+    `WEBAUTHN`, plus `ACCOUNT TOKEN` bearer tokens for uploads;
+  - account-bound **profiles** (`draft/metadata-2` keys, persisted, synced
+    over S2S, shown in `WHOIS`);
+  - in the web client: passkey login and management, profiles with
+    avatars, **voice messages** with a waveform player, **screen sharing
+    with sound**, and a redesigned interface.
 
 ## Horizon
 

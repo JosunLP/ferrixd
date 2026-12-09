@@ -383,15 +383,38 @@ interface TileView {
   avatar: HTMLElement;
 }
 
-/** A shared screen, shown whole (not cropped) above the people. */
-function screenView(): TileView {
+/** A shared screen, shown whole (not cropped) above the people, with its
+ * sound (a speaker toggle mutes it locally). Our own share stays silent
+ * here: we already hear what we share. */
+function screenView(self: boolean): TileView & { sound: HTMLButtonElement; moderate: (muted: boolean) => void } {
   const video = h('video', { autoplay: true, playsinline: true });
   video.muted = true;
   const label = h('span', { class: 'tile-name' });
   const state = h('span', { class: 'tile-state' });
   const avatar = h('span', { hidden: true });
-  const root = h('li', { class: 'tile screen has-video' }, video, h('div', { class: 'tile-caption' }, label, state));
-  return { root, video, label, state, avatar };
+  const sound = h('button', { type: 'button', class: 'icon-button tile-sound', hidden: true });
+  let silenced = false;
+  // A moderator's mute silences the sharer's screen sound too.
+  let moderated = false;
+  const paint = () => {
+    sound.replaceChildren(icon(silenced ? 'volumeOff' : 'volume'));
+    sound.title = silenced ? t('call.screenSoundOn') : t('call.screenSoundOff');
+    sound.setAttribute('aria-label', sound.title);
+    sound.setAttribute('aria-pressed', String(silenced));
+    video.muted = self || silenced || moderated;
+  };
+  sound.addEventListener('click', () => {
+    silenced = !silenced;
+    paint();
+  });
+  paint();
+  const root = h('li', { class: 'tile screen has-video' }, video, h('div', { class: 'tile-caption' }, label, state, sound));
+  const moderate = (muted: boolean) => {
+    if (moderated === muted) return;
+    moderated = muted;
+    paint();
+  };
+  return { root, video, label, state, avatar, sound, moderate };
 }
 
 function tileView(tile: Tile): TileView {
@@ -416,7 +439,7 @@ export function callPanel(scope: Scope, calls: CallManager, chat: Chat): HTMLEle
   const status = h('span', { class: 'call-status', role: 'status' });
   const grid = h('ul', { class: 'tiles', 'aria-label': t('nav.members') });
   const views = new Map<string, TileView>();
-  const screens = new Map<string, TileView>();
+  const screens = new Map<string, ReturnType<typeof screenView>>();
   const lock = h('span', { class: 'call-lock', role: 'img' });
 
   const mic = h('button', { type: 'button', class: 'icon-button ctl', 'aria-label': t('call.mute'), 'aria-keyshortcuts': 'Alt+M', onclick: () => void calls.toggleAudio() });
@@ -570,9 +593,14 @@ export function callPanel(scope: Scope, calls: CallManager, chat: Chat): HTMLEle
       if (!tile.screen) continue;
       let view = screens.get(tile.sid);
       if (!view) {
-        view = screenView();
+        view = screenView(tile.self);
         screens.set(tile.sid, view);
+        if (!tile.self) void setOutput(view.video, calls.devices.peek().audioOutput);
       }
+      const hasSound = !tile.self && (tile.screen.getAudioTracks?.().length ?? 0) > 0;
+      view.sound.hidden = !hasSound;
+      view.moderate(tile.muted);
+      view.state.replaceChildren(...(tile.self && !calls.local.peek().screenAudio ? [h('span', { class: 'tile-hint' }, t('call.screenNoSound'))] : []));
       if (view.video.srcObject !== tile.screen) {
         try {
           view.video.srcObject = tile.screen;
@@ -592,6 +620,7 @@ export function callPanel(scope: Scope, calls: CallManager, chat: Chat): HTMLEle
   scope.effect(() => {
     const output = calls.devices.value.audioOutput;
     for (const view of views.values()) if (!view.root.classList.contains('self')) void setOutput(view.video, output);
+    for (const view of screens.values()) void setOutput(view.video, output);
   });
 
   // Participants and moderation.

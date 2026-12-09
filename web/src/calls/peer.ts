@@ -54,6 +54,8 @@ export class PeerLink {
   private closed = false;
   private readonly remote = new Map<string, MediaStream>();
   private screen: RTCRtpSender | null = null;
+  /** The screen share's sound: its own sender, in the screen's stream. */
+  private screenAudio: RTCRtpSender | null = null;
   private readonly vp8 = new WeakSet<RTCRtpTransceiver>();
 
   constructor(private readonly options: PeerOptions) {
@@ -121,7 +123,7 @@ export class PeerLink {
   private attachTrack(track: MediaStreamTrack, stream: MediaStream): void {
     const free = this.pc
       .getTransceivers()
-      .find((t) => t.receiver.track.kind === track.kind && !t.sender.track && t.sender !== this.screen && t.currentDirection !== 'stopped');
+      .find((t) => t.receiver.track.kind === track.kind && !t.sender.track && !this.isScreenSender(t.sender) && t.currentDirection !== 'stopped');
     if (free) {
       void free.sender.replaceTrack(track);
       free.direction = free.direction === 'recvonly' ? 'sendrecv' : free.direction === 'inactive' ? 'sendonly' : free.direction;
@@ -196,10 +198,10 @@ export class PeerLink {
   /** Swap (or add, or with `null` stop sending) the track of a kind. */
   async setTrack(kind: 'audio' | 'video', track: MediaStreamTrack | null, stream: MediaStream): Promise<void> {
     const sender =
-      this.pc.getSenders().find((s) => s.track?.kind === kind && s !== this.screen) ??
+      this.pc.getSenders().find((s) => s.track?.kind === kind && !this.isScreenSender(s)) ??
       this.pc
         .getTransceivers()
-        .find((t) => t.receiver.track.kind === kind && t.sender !== this.screen && (t.direction === 'sendrecv' || t.direction === 'sendonly'))?.sender;
+        .find((t) => t.receiver.track.kind === kind && !this.isScreenSender(t.sender) && (t.direction === 'sendrecv' || t.direction === 'sendonly'))?.sender;
     if (sender) {
       await sender.replaceTrack(track);
       return;
@@ -218,6 +220,27 @@ export class PeerLink {
     this.screen = this.pc.addTransceiver(track, { direction: 'sendonly', streams: [stream] }).sender;
     this.secure();
     void this.limitBitrate();
+  }
+
+  /** Share (or with `null` stop sharing) the screen's sound, in the
+   * screen's `stream`, so the other side plays it with the screen. */
+  async setScreenAudio(track: MediaStreamTrack | null, stream: MediaStream): Promise<void> {
+    if (this.screenAudio) {
+      await this.screenAudio.replaceTrack(track);
+      return;
+    }
+    if (!track) return;
+    this.screenAudio = this.pc.addTransceiver(track, { direction: 'sendonly', streams: [stream] }).sender;
+    // Music, not speech: allow stereo and a higher Opus bitrate.
+    const params = this.screenAudio.getParameters();
+    if (!params.encodings?.length) params.encodings = [{}];
+    for (const e of params.encodings) e.maxBitrate = 128_000;
+    void this.screenAudio.setParameters(params).catch(() => undefined);
+    this.secure();
+  }
+
+  private isScreenSender(sender: RTCRtpSender): boolean {
+    return sender === this.screen || sender === this.screenAudio;
   }
 
   /** Apply the configured per-track bitrate cap. */

@@ -63,10 +63,10 @@ Module map (all under `crates/ferrixd/src/`):
 
 | Area          | Modules                                                                                                         |
 | ------------- | --------------------------------------------------------------------------------------------------------------- |
-| Boot & I/O    | `cli`, `config`, `tls` (+ `acme`), `codec`, `listener`, `connection`, `websocket`                               |
+| Boot & I/O    | `cli`, `config`, `tls` (+ `acme`, `pqtls`: hybrid post-quantum key exchange), `codec`, `listener`, `connection`, `websocket` |
 | Core model    | `state` (registries), `session` (per-connection), `command` (dispatch + handlers, with `command/` submodules for accounts, calls, RFC 2812 and search), `casemap`, `wire`, `numeric` |
 | IRCv3         | `cap`, `deliver` (per-recipient tagging), `batch`/multiline handling                                            |
-| Identity      | `account` (Argon2), `sasl`, `scram`, `verify` + `mail` (e-mail verification, SMTP), `nickhold`, `cloak`, `mask` (glob matching) |
+| Identity      | `account` (Argon2), `sasl`, `scram`, `passkey` (WebAuthn, `ACCOUNT TOKEN`), `verify` + `mail` (e-mail verification, SMTP), `nickhold`, `cloak`, `mask` (glob matching) |
 | Durability    | `history`, `persist` (SQLite write-behind), `search` (FTS5), `chanreg`                                          |
 | Web           | `httpd` (the HTTP(S) server), `web` (client, `/irc`, `/config.json`), `filehost` (uploads, local/S3), `admin` (dashboard API) |
 | Real-time     | `calls` (1:1 and channel calls, SFU tokens, TURN credentials), `e2ee` (key directory)                            |

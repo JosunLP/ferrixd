@@ -49,6 +49,7 @@ Identity and listeners.
 | `self_signed_dev` | bool | `false` | generate an ephemeral self-signed cert at startup — **development only**; ignored when `cert`/`key` are set |
 | `dev_hostnames` | array of string | `["localhost"]` | SANs for the dev certificate |
 | `reload_interval_secs` | int | `60` | how often the certificate/key files are checked; a changed, valid pair is installed live (a broken one is ignored). `0` disables |
+| `post_quantum` | `"prefer"` \| `"require"` \| `"off"` | `"prefer"` | hybrid post-quantum key exchange on every TLS endpoint (IRC, WebSocket, HTTPS, S2S links): `SecP384r1MLKEM1024`, `SecP256r1MLKEM768`, `X25519MLKEM768`, as BSI TR-02102 recommends. `prefer` offers them first and falls back to classical ECDHE; `require` accepts nothing else and TLS 1.3 only; `off` disables them — [details](/guide/tls#post-quantum-key-exchange) |
 
 **Validation:** `cert` and `key` must be set together; if neither is set,
 `[tls.acme]` must be configured or `self_signed_dev` must be `true`.
@@ -338,6 +339,23 @@ The experimental end-to-end encryption key directory (`ferrix.chat/e2ee`).
 | `max_prekeys` | int | `100` | one-time prekeys per device |
 | `fetches_per_minute` | int | `30` | bundle fetches per user per minute |
 
+## `[passkeys]` — optional {#passkeys-optional}
+
+Passwordless login with passkeys (WebAuthn): enrolment with
+`ACCOUNT PASSKEY`, login with SASL `WEBAUTHN` — see
+[Passkeys](/guide/accounts#passkeys-webauthn).
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `enabled` | bool | `false` | offer passkey enrolment and the `WEBAUTHN` mechanism |
+| `rp_id` | string | host of `[web] public_url` | the relying-party ID: the web client's host name or a parent domain of it. Passkeys are bound to it — changing it invalidates every enrolled passkey |
+| `rp_name` | string | `[server] network` | the name authenticators show |
+| `origins` | array of string | origin of `[web] public_url` | origins allowed to run the ceremony; each `scheme://host[:port]` without a path, `https://` (or `http://localhost`), on the RP ID or a subdomain. Compared as browsers send them: case-insensitive, with a default port (`:443`) dropped |
+| `require_user_verification` | bool | `true` | require a PIN or biometric on every use; turn off only to accept bare security keys |
+
+**Validation:** with `enabled = true`, either `rp_id` or `[web] public_url`
+must be set, and every origin must belong to the RP ID.
+
 ## `[control]` — optional {#control-optional}
 
 The local administration endpoint for [`ferrixd ctl`](/reference/cli#ferrixd-ctl)
@@ -450,10 +468,13 @@ S2S peer definitions. See [Federation](/guide/federation).
 
 | Reloadable at runtime | Restart required |
 | --- | --- |
-| `[[accounts]]`, `[[operators]]`, `[[bans]]`, `[[webirc]]`, `[[services]]`, `[nicks]`, `[dnsbl]`, `[account_registration]`, `[multiclient]`, `[calls]`, `[e2ee]`, `[filehost]` limits, `[plugins.grants]`, `server.motd`, `server.password`, `[tls]` certificate/key, `[[links]]` definitions | listener bind addresses, `[limits]`, `[persistence]`, `[metrics]`, `[web]`, `[admin]`, `[control]`, `[filehost.storage]`, the rest of `[plugins]` (plugins are loaded at startup), `sid`, `cloak_key`, `casemapping` |
+| `[[accounts]]`, `[[operators]]`, `[[bans]]`, `[[webirc]]`, `[[services]]`, `[nicks]`, `[dnsbl]`, `[account_registration]`, `[multiclient]`, `[calls]`, `[e2ee]`, `[passkeys]`, `[filehost]` limits, `[plugins.grants]`, `server.motd`, `server.password`, `[tls]` certificate/key and `post_quantum`, `[[links]]` definitions | listener bind addresses, `[limits]`, `[persistence]`, `[metrics]`, `[web]`, `[admin]`, `[control]`, `[filehost.storage]`, the rest of `[plugins]` (plugins are loaded at startup), `sid`, `cloak_key`, `casemapping` |
 
 `[tls]` certificate/key reload is live for every TLS listener (no dropped
-connections; a bad PEM leaves the previous material armed).
+connections; a bad PEM leaves the previous material armed). A changed
+`post_quantum` applies the same way: to every handshake after the reload
+(listeners and outbound links), while connections already up keep the
+group they negotiated.
 
 `[[links]]` after a `REHASH`:
 

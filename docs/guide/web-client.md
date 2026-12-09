@@ -55,7 +55,7 @@ as the server offers them:
 | Path | What it is |
 | --- | --- |
 | `/` | the web client (`client = true`) |
-| `/config.json` | discovery for the client: network and server name, version, WebSocket path, upload URL, and whether registration, calls and E2EE are available |
+| `/config.json` | discovery for the client: network and server name, version, WebSocket path, upload URL, and whether registration, calls, E2EE and passkeys (`"passkeys"`) are available |
 | `/irc` | IRC over WebSocket (`irc = true`) |
 | `/upload`, `/files/…` | file uploads and downloads (`[filehost]`) |
 
@@ -76,8 +76,15 @@ caveats:
 ### Features
 
 - **Login**: as a guest, with an account (SASL SCRAM-SHA-256 with a PLAIN
-  fallback), or by creating an account in the client
-  (`draft/account-registration`, including e-mail verification codes).
+  fallback), with a **passkey** (SASL `WEBAUTHN`, when `[passkeys]` is on),
+  or by creating an account in the client (`draft/account-registration`,
+  including e-mail verification codes). Passkeys are added, renamed and
+  removed under Settings → Security, which also shows whether the
+  connection uses post-quantum key exchange.
+- **Profiles**: avatar, display name, pronouns, status, bio, homepage,
+  location, time zone and accent colour (`draft/metadata-2`, saved on the
+  account). Avatars appear in messages and the member list; clicking a name
+  opens a profile card with the person's local time.
 - **Conversations**: channels and direct messages, member list with prefixes
   and away state, topics, nick changes, `/join`, `/msg`, `/me`, `/topic`,
   `/away`, `/nick`, `/quote`.
@@ -86,15 +93,23 @@ caveats:
   (`draft/read-marker`), multi-line messages (`draft/multiline`), replies,
   emoji reactions, typing indicators, deleting your own messages
   (`draft/message-redaction`), `server-time`, `echo-message`.
-- **Files and voice**: attach, paste or drop files, record voice messages
-  (Ogg/Opus where the browser can) — uploaded to `[filehost]` with your
-  account; image, audio and video links are previewed inline.
+- **Files and voice messages**: attach, paste or drop files. The microphone
+  button records a voice message (Ogg/Opus where the browser can, else
+  WebM/Opus) with a timer and a live waveform; Escape discards it, Enter
+  sends it. It is uploaded to `[filehost]` (with the password or, after a
+  passkey login, an `ACCOUNT TOKEN`) and sent as a link, so every IRC client
+  can play it; ferrix clients add the client tag
+  `+ferrix.chat/voice=<milliseconds>.<waveform>` and show a player with a
+  seekable waveform and 1×/1.5×/2× speed. Image and video links are
+  previewed inline.
 - **Calls**: voice and video calls with users (phone and camera buttons in
   a direct conversation) and in channels (start or join from the channel
   header; everyone on the channel sees a running call). A preview lets you
   check camera and microphone and pick devices before joining; during a
   call you can mute (Alt+M), switch the camera (Alt+V), change devices and
-  the speaker, share your screen, invite channel members and — as a
+  the speaker, share your screen **with its sound** (a tab's, a window's
+  or the whole system's audio, where the browser offers it), invite
+  channel members and — as a
   moderator — mute, remove or ban participants. Calls are end-to-end
   encrypted when the server's policy allows it (`e2ee` not `"off"`),
   encryption is chosen for the call (always for 1:1 calls the browsers
@@ -111,7 +126,7 @@ caveats:
   44 px touch targets.
 - **Installable PWA** with an offline app shell; reconnects with backoff and
   on network change or when the tab becomes visible again.
-- Light/dark theme, English and German, keyboard navigation (Alt+↑/↓ switches
+- Light/dark theme, comfortable or compact density, English and German, keyboard navigation (Alt+↑/↓ switches
   conversations, Escape closes drawers), screen-reader labels and live
   regions. Accessibility audits run in CI.
 
