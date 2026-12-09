@@ -99,8 +99,10 @@ export class Profiles {
 
   /**
    * Set (or clear, with an empty value) one of my profile keys. Resolves
-   * false when the server refused it (`FAIL METADATA`); the shown value is
-   * then put back, so the edit can be retried.
+   * true only when the server confirmed it (a labelled reply without
+   * `FAIL`). A refusal puts the shown value back; no answer (timeout, or
+   * no `labeled-response`) leaves it unconfirmed. Either way it resolves
+   * false, so the edit can be retried.
    */
   async set(key: ProfileKey, value: string): Promise<boolean> {
     const trimmed = value.trim() || undefined;
@@ -108,7 +110,9 @@ export class Profiles {
     // The server echoes the change (we are subscribed); show it now.
     this.store(this.client.nick.peek(), key, trimmed);
     const reply = await this.client.request('METADATA', trimmed ? ['*', 'SET', key, trimmed] : ['*', 'SET', key]);
-    if (!reply.some((m) => m.command === 'FAIL')) return true;
+    const refused = reply.some((m) => m.command === 'FAIL');
+    if (reply.length > 0 && !refused) return true;
+    if (!refused) return false;
     // Undo the optimistic value, unless something newer replaced it.
     if (this.peek(this.client.nick.peek())[key] === trimmed) this.store(this.client.nick.peek(), key, before);
     return false;

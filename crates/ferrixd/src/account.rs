@@ -14,6 +14,7 @@ use dashmap::DashMap;
 use subtle::ConstantTimeEq;
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::casemap::CaseMapping;
 use crate::passkey::Credential;
@@ -339,6 +340,21 @@ pub struct AccountInfo {
 pub struct AccountStore {
     casemapping: CaseMapping,
     accounts: DashMap<String, Account>,
+    /// The last local write to each profile key, by `<folded account>\0<key>`
+    /// (in memory only): a failed save is undone only while its write is
+    /// still the latest, even when a later one stored the same value.
+    profile_revs: DashMap<String, u64>,
+    next_profile_rev: AtomicU64,
+}
+
+/// One profile key written by [`AccountStore::update_profile`]: what it
+/// held before, what was written, and the write's revision.
+#[derive(Debug, Clone)]
+pub struct ProfileWrite {
+    pub key: String,
+    pub before: Option<String>,
+    pub written: Option<String>,
+    pub rev: u64,
 }
 
 /// Why an authentication attempt failed.
@@ -355,6 +371,8 @@ impl AccountStore {
         Self {
             casemapping,
             accounts: DashMap::new(),
+            profile_revs: DashMap::new(),
+            next_profile_rev: AtomicU64::new(0),
         }
     }
 
@@ -693,21 +711,94 @@ impl AccountStore {
             .unwrap_or_default()
     }
 
-    /// Change an account's profile. A self-managed account's change is
-    /// clocked for the S2S sync (returns `true`: persist and sync it); a
-    /// config-defined account keeps its profile in memory (returns `false`).
+    /// Write profile keys (`None` removes one) on the registration created
+    /// at `created_ms` (any, for `None`). Returns `None` when the account is
+    /// gone or was replaced by another registration of the same name;
+    /// otherwise whether the change is clocked for the S2S sync (a
+    /// self-managed account: persist and sync it; a config-defined account
+    /// keeps its profile in memory), and what each key held before. A key
+    /// is not added beyond `max_keys`.
     pub fn update_profile(
         &self,
         name: &str,
-        change: impl FnOnce(&mut BTreeMap<String, String>),
-    ) -> bool {
-        if self.is_managed(name) {
-            return self.update_managed(name, |r| change(&mut r.profile));
+        created_ms: Option<u64>,
+        changes: &[(&str, Option<&str>)],
+        max_keys: usize,
+    ) -> Option<(bool, Vec<ProfileWrite>)> {
+        let folded = self.casemapping.fold(name);
+        let mut entry = self.accounts.get_mut(&folded)?;
+        if created_ms.is_some_and(|c| c != entry.created_ms) {
+            return None;
         }
-        if let Some(mut a) = self.accounts.get_mut(&self.casemapping.fold(name)) {
-            change(&mut a.profile);
+        let mut writes = Vec::with_capacity(changes.len());
+        let mut apply = |p: &mut BTreeMap<String, String>| {
+            for &(key, value) in changes {
+                let before = p.get(key).cloned();
+                match value {
+                    Some(v) if p.len() < max_keys || p.contains_key(key) => {
+                        p.insert(key.to_owned(), v.to_owned());
+                    }
+                    Some(_) => {}
+                    None => {
+                        p.remove(key);
+                    }
+                }
+                let rev = self.next_profile_rev.fetch_add(1, Ordering::Relaxed) + 1;
+                self.profile_revs.insert(format!("{folded}\0{key}"), rev);
+                writes.push(ProfileWrite {
+                    key: key.to_owned(),
+                    before,
+                    written: p.get(key).cloned(),
+                    rev,
+                });
+            }
+        };
+        if !entry.managed {
+            apply(&mut entry.profile);
+            return Some((false, writes));
         }
-        false
+        let mut record = entry.to_record();
+        apply(&mut record.profile);
+        record.updated_ms = crate::state::now_millis().max(entry.updated_ms + 1);
+        *entry = Account::from_record(record);
+        Some((true, writes))
+    }
+
+    /// Undo [`Self::update_profile`] writes that could not be saved: a key
+    /// is restored only while this write is still its latest (no later
+    /// local write, even of the same value) and it still holds the written
+    /// value (no linked server's update since), on the same registration.
+    pub fn revert_profile(&self, name: &str, created_ms: Option<u64>, writes: &[ProfileWrite]) {
+        let folded = self.casemapping.fold(name);
+        let Some(mut entry) = self.accounts.get_mut(&folded) else {
+            return;
+        };
+        if created_ms.is_some_and(|c| c != entry.created_ms) {
+            return;
+        }
+        let revert = |p: &mut BTreeMap<String, String>| {
+            for w in writes {
+                let latest = self
+                    .profile_revs
+                    .get(&format!("{folded}\0{}", w.key))
+                    .is_some_and(|r| *r == w.rev);
+                if !latest || p.get(&w.key) != w.written.as_ref() {
+                    continue;
+                }
+                match &w.before {
+                    Some(v) => p.insert(w.key.clone(), v.clone()),
+                    None => p.remove(&w.key),
+                };
+            }
+        };
+        if !entry.managed {
+            revert(&mut entry.profile);
+            return;
+        }
+        let mut record = entry.to_record();
+        revert(&mut record.profile);
+        record.updated_ms = crate::state::now_millis().max(entry.updated_ms + 1);
+        *entry = Account::from_record(record);
     }
 
     /// The account a certificate fingerprint is registered to, if any.
@@ -817,6 +908,41 @@ fn random_salt_bytes() -> Result<[u8; 16], String> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+
+    #[test]
+    fn a_failed_profile_write_never_undoes_a_later_one() {
+        let store = AccountStore::new(CaseMapping::Ascii);
+        store.register("alice", "pw", None, None).unwrap();
+        let created = store.info("alice").unwrap().created_ms;
+        let (_, first) = store
+            .update_profile("alice", Some(created), &[("status", Some("busy"))], 9)
+            .unwrap();
+        // A second session saves the same value before the first one's
+        // failed save is undone: the undo must leave it.
+        store
+            .update_profile("alice", Some(created), &[("status", Some("busy"))], 9)
+            .unwrap();
+        store.revert_profile("alice", Some(created), &first);
+        assert_eq!(
+            store.profile("alice").get("status").map(String::as_str),
+            Some("busy")
+        );
+        // Without a later write, the undo restores the old value.
+        let (_, last) = store
+            .update_profile("alice", Some(created), &[("status", Some("away"))], 9)
+            .unwrap();
+        store.revert_profile("alice", Some(created), &last);
+        assert_eq!(
+            store.profile("alice").get("status").map(String::as_str),
+            Some("busy")
+        );
+        // Another registration of the name is not this login's to change.
+        assert!(
+            store
+                .update_profile("alice", Some(created + 1), &[("status", Some("x"))], 9)
+                .is_none()
+        );
+    }
 
     #[test]
     fn the_profile_reserve_covers_the_costliest_profile() {

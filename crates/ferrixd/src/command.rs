@@ -5160,6 +5160,21 @@ impl Session {
                         apply_metadata(&mut data.metadata, key, before.as_deref());
                     }
                     drop(data);
+                    // Then follow the account (what a newer save left there).
+                    if let Some(account) = self.account()
+                        && self
+                            .server
+                            .accounts
+                            .info(&account)
+                            .is_some_and(|i| Some(i.created_ms) == self.account_created_ms)
+                    {
+                        let stored = self.server.accounts.profile(&account);
+                        apply_metadata(
+                            &mut self.entry.data.lock().metadata,
+                            key,
+                            stored.get(key).map(String::as_str),
+                        );
+                    }
                     self.fail(
                         "METADATA",
                         "TEMPORARILY_UNAVAILABLE",
@@ -5372,42 +5387,25 @@ impl Session {
         let Some(account) = self.account() else {
             return true;
         };
-        // Per key: the value before this change and the value it wrote.
-        type Undo = (String, Option<String>, Option<String>);
-        let mut previous: Vec<Undo> = Vec::new();
-        let synced = self.server.accounts.update_profile(&account, |p| {
-            for &(key, value) in changes {
-                let old = p.get(key).cloned();
-                match value {
-                    Some(v) => {
-                        if p.len() < profile::KEYS.len() || p.contains_key(key) {
-                            p.insert(key.to_owned(), v.to_owned());
-                        }
-                    }
-                    None => {
-                        p.remove(key);
-                    }
-                }
-                previous.push((key.to_owned(), old, p.get(key).cloned()));
-            }
-        });
+        // Only on the registration this connection logged in to: a later
+        // account of the same name (a linked server dropped and recreated
+        // it) is not this login's to change.
+        let login = self.account_created_ms;
+        let Some((synced, writes)) =
+            self.server
+                .accounts
+                .update_profile(&account, login, changes, profile::KEYS.len())
+        else {
+            return false;
+        };
         if synced {
-            // A change that could not be saved is undone and not mirrored:
-            // only these keys, and only where the value is still the one
-            // written here, so a concurrent change (to these keys or
-            // others) survives.
+            // A change that could not be saved is undone and not mirrored;
+            // only keys this write still holds (see `revert_profile`), so
+            // a concurrent change survives.
             if !self.server.persist_account(&account) {
-                self.server.accounts.update_profile(&account, |p| {
-                    for (key, old, written) in previous {
-                        if p.get(&key) != written.as_ref() {
-                            continue;
-                        }
-                        match old {
-                            Some(v) => p.insert(key, v),
-                            None => p.remove(&key),
-                        };
-                    }
-                });
+                self.server
+                    .accounts
+                    .revert_profile(&account, login, &writes);
                 return false;
             }
             self.server.announce_account(&account);

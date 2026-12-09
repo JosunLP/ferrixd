@@ -117,6 +117,12 @@ const FIELD_ICONS: Record<ProfileKey, string> = {
   color: 'palette',
 };
 
+/** Mark a field as edited, with a new edit revision (see the Save button). */
+function markEdited(input: HTMLInputElement | HTMLTextAreaElement): void {
+  input.dataset.touched = 'yes';
+  input.dataset.rev = String(Number(input.dataset.rev ?? '0') + 1);
+}
+
 /** The profile editor (settings). */
 export function profileEditor(scope: Scope, chat: Chat, uploadTarget: () => UploadTarget | null): HTMLElement {
   const profiles = chat.profiles;
@@ -137,7 +143,7 @@ export function profileEditor(scope: Scope, chat: Chat, uploadTarget: () => Uplo
   // Avatar row: preview, upload, remove.
   const avatarInput = h('input', { id: id('avatar'), type: 'url', value: current.avatar ?? '', placeholder: 'https://…', maxlength: PROFILE_LIMITS.avatar });
   inputs.set('avatar', avatarInput);
-  avatarInput.addEventListener('input', () => (avatarInput.dataset.touched = 'yes'));
+  avatarInput.addEventListener('input', () => markEdited(avatarInput));
   const avatarError = h('p', { class: 'field-error', role: 'alert', hidden: true });
   errors.set('avatar', avatarError);
   const picker = h('input', { type: 'file', accept: 'image/png,image/jpeg,image/webp,image/gif,image/avif', hidden: true, tabindex: '-1', 'aria-label': t('profile.uploadAvatar') });
@@ -195,7 +201,7 @@ export function profileEditor(scope: Scope, chat: Chat, uploadTarget: () => Uplo
     if (key === 'homepage') input.setAttribute('placeholder', 'https://');
     if (key === 'pronouns') input.setAttribute('placeholder', t('profile.pronounsHint'));
     inputs.set(key, input);
-    input.addEventListener('input', () => (input.dataset.touched = 'yes'));
+    input.addEventListener('input', () => markEdited(input));
     const error = h('p', { class: 'field-error', role: 'alert', hidden: true });
     errors.set(key, error);
     const counter = h('span', { class: 'counter' });
@@ -229,7 +235,6 @@ export function profileEditor(scope: Scope, chat: Chat, uploadTarget: () => Uplo
     onclick: async () => {
       let failed = false;
       let refused = false;
-      const mine = profiles.peek(client.nick.peek());
       const pending: Promise<void>[] = [];
       for (const [key, input] of inputs) {
         // Only fields edited here are saved: an untouched field may hold a
@@ -246,16 +251,14 @@ export function profileEditor(scope: Scope, chat: Chat, uploadTarget: () => Uplo
           failed = true;
           continue;
         }
-        if ((mine[key] ?? '') === value) {
-          delete input.dataset.touched;
-          continue;
-        }
-        // The field counts as saved only once the server has taken it: a
-        // refused save stays touched, so Save retries it.
+        // The field counts as saved only once the server has confirmed
+        // it, and only if it was not edited again meanwhile: otherwise it
+        // stays marked, so the next Save sends it (again).
+        const rev = input.dataset.rev;
         pending.push(
           profiles.set(key, value).then((ok) => {
-            if (ok) delete input.dataset.touched;
-            else refused = true;
+            if (!ok) refused = true;
+            else if (input.dataset.rev === rev) delete input.dataset.touched;
           }),
         );
       }
