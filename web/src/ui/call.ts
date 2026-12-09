@@ -386,7 +386,7 @@ interface TileView {
 /** A shared screen, shown whole (not cropped) above the people, with its
  * sound (a speaker toggle mutes it locally). Our own share stays silent
  * here: we already hear what we share. */
-function screenView(self: boolean): TileView & { sound: HTMLButtonElement } {
+function screenView(self: boolean): TileView & { sound: HTMLButtonElement; moderate: (muted: boolean) => void } {
   const video = h('video', { autoplay: true, playsinline: true });
   video.muted = true;
   const label = h('span', { class: 'tile-name' });
@@ -394,12 +394,14 @@ function screenView(self: boolean): TileView & { sound: HTMLButtonElement } {
   const avatar = h('span', { hidden: true });
   const sound = h('button', { type: 'button', class: 'icon-button tile-sound', hidden: true });
   let silenced = false;
+  // A moderator's mute silences the sharer's screen sound too.
+  let moderated = false;
   const paint = () => {
     sound.replaceChildren(icon(silenced ? 'volumeOff' : 'volume'));
     sound.title = silenced ? t('call.screenSoundOn') : t('call.screenSoundOff');
     sound.setAttribute('aria-label', sound.title);
     sound.setAttribute('aria-pressed', String(silenced));
-    video.muted = self || silenced;
+    video.muted = self || silenced || moderated;
   };
   sound.addEventListener('click', () => {
     silenced = !silenced;
@@ -407,7 +409,12 @@ function screenView(self: boolean): TileView & { sound: HTMLButtonElement } {
   });
   paint();
   const root = h('li', { class: 'tile screen has-video' }, video, h('div', { class: 'tile-caption' }, label, state, sound));
-  return { root, video, label, state, avatar, sound };
+  const moderate = (muted: boolean) => {
+    if (moderated === muted) return;
+    moderated = muted;
+    paint();
+  };
+  return { root, video, label, state, avatar, sound, moderate };
 }
 
 function tileView(tile: Tile): TileView {
@@ -592,6 +599,7 @@ export function callPanel(scope: Scope, calls: CallManager, chat: Chat): HTMLEle
       }
       const hasSound = !tile.self && (tile.screen.getAudioTracks?.().length ?? 0) > 0;
       view.sound.hidden = !hasSound;
+      view.moderate(tile.muted);
       view.state.replaceChildren(...(tile.self && !calls.local.peek().screenAudio ? [h('span', { class: 'tile-hint' }, t('call.screenNoSound'))] : []));
       if (view.video.srcObject !== tile.screen) {
         try {

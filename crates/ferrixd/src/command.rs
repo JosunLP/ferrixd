@@ -952,6 +952,10 @@ fn announce_user_metadata(
     let channels = owner.data.lock().channels.clone();
     for folded in &channels {
         if let Some(channel) = server.find_channel(folded) {
+            // +q/+a hide members from each other: no metadata through them.
+            if channel_hides_members(&channel) {
+                continue;
+            }
             for (entry, _) in channel.member_snapshot() {
                 if seen.insert(entry.id) {
                     deliver_to(&entry);
@@ -1070,15 +1074,23 @@ fn valid_metadata_key(key: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':' | b'/'))
 }
 
-/// Set or unset a metadata key, respecting the key-count limit.
-fn apply_metadata(map: &mut HashMap<String, String>, key: &str, value: Option<&str>) {
+/// Set or unset a metadata key, respecting the key-count limit. Profile
+/// keys live on the account and do not count against it (the account's
+/// profile is always mirrored whole). Returns whether the change was made.
+fn apply_metadata(map: &mut HashMap<String, String>, key: &str, value: Option<&str>) -> bool {
     match value {
-        Some(v) if map.len() < MAX_METADATA_KEYS || map.contains_key(key) => {
-            map.insert(key.to_owned(), v.to_owned());
+        Some(v) => {
+            let others = map.keys().filter(|k| !profile::is_profile_key(k)).count();
+            if profile::is_profile_key(key) || others < MAX_METADATA_KEYS || map.contains_key(key) {
+                map.insert(key.to_owned(), v.to_owned());
+                true
+            } else {
+                false
+            }
         }
-        Some(_) => {} // at capacity, new key rejected
         None => {
             map.remove(key);
+            true
         }
     }
 }
@@ -1487,6 +1499,8 @@ impl Session {
     /// Common success path for any SASL mechanism.
     fn sasl_success(&mut self, account: &str) {
         self.entry.data.lock().account = Some(account.to_owned());
+        // A passkey challenge belongs to the account that asked for it.
+        self.passkey_reg = None;
         self.announce_account(Some(account));
         let (nick, user, host) = self.identity();
         let nick = if nick == "*" { "*".to_owned() } else { nick };
@@ -5087,14 +5101,26 @@ impl Session {
                     self.fail("METADATA", "VALUE_INVALID", &[target, key], why);
                     return;
                 }
-                if !self.metadata_set(target, key, value) {
-                    self.fail(
-                        "METADATA",
-                        "KEY_NO_PERMISSION",
-                        &[target, key],
-                        "Permission denied",
-                    );
-                    return;
+                match self.metadata_set(target, key, value) {
+                    Some(true) => {}
+                    Some(false) => {
+                        self.fail(
+                            "METADATA",
+                            "LIMIT_REACHED",
+                            &[target],
+                            "Metadata limit reached",
+                        );
+                        return;
+                    }
+                    None => {
+                        self.fail(
+                            "METADATA",
+                            "KEY_NO_PERMISSION",
+                            &[target, key],
+                            "Permission denied",
+                        );
+                        return;
+                    }
                 }
                 self.numeric(RPL_KEYVALUE, &[target, key, "*"], value);
                 self.announce_metadata(target, key, value);
@@ -5333,8 +5359,9 @@ impl Session {
                 .is_some_and(|a| self.server.fold(a) == folded);
             if same {
                 for &(key, value) in changes {
-                    apply_metadata(&mut other.data.lock().metadata, key, value);
-                    announce_user_metadata(&self.server, &other, key, value);
+                    if apply_metadata(&mut other.data.lock().metadata, key, value) {
+                        announce_user_metadata(&self.server, &other, key, value);
+                    }
                 }
             }
         }
@@ -5342,23 +5369,59 @@ impl Session {
 
     /// After a login: the account's profile becomes this connection's
     /// metadata (the account is the source of truth for profile keys). A key
-    /// the client set before logging in, which the account lacks, is kept
-    /// and saved to the account.
+    /// the client set as a guest, which the account lacks, is kept and saved
+    /// to the account; keys loaded from an account the client was logged in
+    /// to before are dropped, never copied into the new one.
     pub(crate) fn load_profile(&self, account: &str) {
+        let folded = self.server.fold(account);
+        let previous = self
+            .entry
+            .data
+            .lock()
+            .profile_account
+            .replace(folded.clone());
+        if previous.as_deref() == Some(folded.as_str()) {
+            return;
+        }
+        let from_guest = previous.is_none();
         let stored = self.server.accounts.profile(account);
-        for key in profile::KEYS {
+        let mut imported: Vec<(&str, Option<&str>)> = Vec::new();
+        let olds: Vec<Option<String>> = {
+            let d = self.entry.data.lock();
+            profile::KEYS
+                .iter()
+                .map(|k| d.metadata.get(*k).cloned())
+                .collect()
+        };
+        for (key, old) in profile::KEYS.iter().zip(&olds) {
             let new = stored.get(*key).map(String::as_str);
-            let old = self.entry.data.lock().metadata.get(*key).cloned();
             if old.as_deref() == new {
                 continue;
             }
             match (new, old.as_deref()) {
-                (Some(v), _) => {
-                    apply_metadata(&mut self.entry.data.lock().metadata, key, Some(v));
-                    announce_user_metadata(&self.server, &self.entry, key, new);
+                (None, Some(v)) if from_guest => imported.push((key, Some(v))),
+                _ => {
+                    if apply_metadata(&mut self.entry.data.lock().metadata, key, new) {
+                        announce_user_metadata(&self.server, &self.entry, key, new);
+                    }
                 }
-                (None, Some(v)) => self.store_profile_key(key, Some(v)),
-                (None, None) => {}
+            }
+        }
+        if !imported.is_empty() {
+            self.store_profile_keys(&imported);
+        }
+    }
+
+    /// After a logout: the account's profile keys leave this connection's
+    /// metadata (they stay on the account).
+    pub(crate) fn unload_profile(&self) {
+        if self.entry.data.lock().profile_account.take().is_none() {
+            return;
+        }
+        for key in profile::KEYS {
+            let had = self.entry.data.lock().metadata.remove(*key).is_some();
+            if had {
+                announce_user_metadata(&self.server, &self.entry, key, None);
             }
         }
     }
@@ -5389,6 +5452,10 @@ impl Session {
                 }
             }
         }
+        // +q/+a hide members from each other: no metadata exchange.
+        if channel_hides_members(channel) {
+            return;
+        }
         let my_meta = self.entry.data.lock().metadata.clone();
         let my_nick = self.entry.nick();
         for (member, _) in channel.member_snapshot() {
@@ -5417,24 +5484,25 @@ impl Session {
         }
     }
 
-    /// Set metadata on a permitted target. Returns `false` if not permitted.
-    fn metadata_set(&self, target: &str, key: &str, value: Option<&str>) -> bool {
+    /// Set metadata on a permitted target. `None` if not permitted,
+    /// `Some(false)` if the target is at its key limit.
+    fn metadata_set(&self, target: &str, key: &str, value: Option<&str>) -> Option<bool> {
         if self.is_self_target(target) {
-            apply_metadata(&mut self.entry.data.lock().metadata, key, value);
-            return true;
+            return Some(apply_metadata(
+                &mut self.entry.data.lock().metadata,
+                key,
+                value,
+            ));
         }
         if self.server.is_channel(target) {
-            let Some(channel) = self.server.find_channel(&self.server.fold(target)) else {
-                return false;
-            };
+            let channel = self.server.find_channel(&self.server.fold(target))?;
             let mut data = channel.data.lock();
             if !data.member(self.entry.id).is_some_and(|m| m.prefix.op) {
-                return false;
+                return None;
             }
-            apply_metadata(&mut data.metadata, key, value);
-            return true;
+            return Some(apply_metadata(&mut data.metadata, key, value));
         }
-        false // cannot set another user's metadata
+        None // cannot set another user's metadata
     }
 
     /// Clear metadata on a permitted target. Returns `false` if not permitted.
@@ -6460,8 +6528,9 @@ impl Session {
     /// Tell co-members with `account-notify` that this client's login state
     /// changed: `:nick!user@host ACCOUNT <account|*>`.
     fn announce_account(&self, account: Option<&str>) {
-        if let Some(account) = account {
-            self.load_profile(account);
+        match account {
+            Some(account) => self.load_profile(account),
+            None => self.unload_profile(),
         }
         let (nick, user, host) = self.identity();
         let body = Line::user(&nick, &user, &host)

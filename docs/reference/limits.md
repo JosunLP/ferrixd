@@ -54,7 +54,7 @@ in `[limits]` (see the [configuration reference](/reference/config));
 
 | Limit | Value |
 | --- | --- |
-| Keys per target | 20 |
+| Keys per target | 20 (`FAIL METADATA LIMIT_REACHED` beyond); a user's profile keys do not count |
 | Key length | 32 |
 | Value length | 300 |
 
@@ -72,7 +72,7 @@ refuse control characters (`FAIL METADATA VALUE_INVALID`); see
 | AUTHENTICATE chunk | 400 B | per spec |
 | Password hashing | Argon2id | constant-time verify |
 | SCRAM iterations | 4,096 | PBKDF2, stored-key scheme |
-| Passkeys per account | 10 | `FAIL ACCOUNT TOO_MANY_PASSKEYS` beyond |
+| Passkeys per account | 10 | `FAIL ACCOUNT TOO_MANY_PASSKEYS` beyond, also when the account record with one more would not fit one 16 KiB `SACCT` link line |
 | Passkey name | 64 characters | longer names are truncated |
 | Passkey challenge | 5 minutes, single use | enrolment (`ACCOUNT PASSKEY CHALLENGE`) and SASL `WEBAUTHN` |
 | Passkey enrolment data | 16,384 B | sum of `ACCOUNT PASSKEY DATA` chunks; `FAIL ACCOUNT PASSKEY_TOO_LONG` beyond |

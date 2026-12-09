@@ -220,8 +220,12 @@ impl ChanRegStore {
         Ok(())
     }
 
-    /// Insert or replace a self-registered account (best-effort; logs on failure).
-    pub fn upsert_account(&self, folded: &str, record: &AccountRecord) {
+    /// Insert or replace a self-registered account. A row with a newer
+    /// `updated_ms` is kept: a snapshot read before a later change (two
+    /// sessions writing at once) cannot undo that change, a removed passkey
+    /// included. Returns whether the write succeeded (a skipped stale write
+    /// counts as success); a failure is also logged.
+    pub fn upsert_account(&self, folded: &str, record: &AccountRecord) -> bool {
         let (salt, iterations, stored_key, server_key) = match &record.scram {
             Some(creds) => (
                 Some(creds.salt.clone()),
@@ -233,11 +237,28 @@ impl ChanRegStore {
         };
         let pending = record.pending.as_ref();
         let result = self.connection.lock().execute(
-            "INSERT OR REPLACE INTO accounts
+            "INSERT INTO accounts
                 (folded, display, password_hash, scram_salt, scram_iterations,
                  scram_stored_key, scram_server_key, email, verified, fingerprints,
                  pending_code, pending_expires, pending_email, created_ms, updated_ms, extra)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+             ON CONFLICT(folded) DO UPDATE SET
+                display = excluded.display,
+                password_hash = excluded.password_hash,
+                scram_salt = excluded.scram_salt,
+                scram_iterations = excluded.scram_iterations,
+                scram_stored_key = excluded.scram_stored_key,
+                scram_server_key = excluded.scram_server_key,
+                email = excluded.email,
+                verified = excluded.verified,
+                fingerprints = excluded.fingerprints,
+                pending_code = excluded.pending_code,
+                pending_expires = excluded.pending_expires,
+                pending_email = excluded.pending_email,
+                created_ms = excluded.created_ms,
+                updated_ms = excluded.updated_ms,
+                extra = excluded.extra
+             WHERE excluded.updated_ms >= accounts.updated_ms",
             params![
                 folded,
                 record.display,
@@ -257,8 +278,12 @@ impl ChanRegStore {
                 record.encode_extra(),
             ],
         );
-        if let Err(err) = result {
-            warn!(%err, account = %record.display, "account registration write failed");
+        match result {
+            Ok(_) => true,
+            Err(err) => {
+                warn!(%err, account = %record.display, "account registration write failed");
+                false
+            }
         }
     }
 
@@ -561,6 +586,17 @@ mod tests {
         assert!(!got.verified);
         assert_eq!(got.pending, record.pending);
         assert_eq!((got.created_ms, got.updated_ms), (1, 2));
+
+        // A newer row (here: the passkey removed) is not undone by an older
+        // snapshot written after it; a newer write still replaces it.
+        let mut newer = record.clone();
+        newer.passkeys.clear();
+        newer.updated_ms = 3;
+        assert!(store.upsert_account("alice", &newer));
+        assert!(store.upsert_account("alice", &record)); // stale: skipped
+        let got = &store.load_accounts()[0];
+        assert!(got.passkeys.is_empty());
+        assert_eq!(got.updated_ms, 3);
 
         store.delete_account("alice");
         assert!(store.load_accounts().is_empty());

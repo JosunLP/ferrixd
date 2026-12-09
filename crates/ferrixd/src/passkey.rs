@@ -117,7 +117,7 @@ impl RelyingParty {
         if !cfg.enabled {
             return Ok(None);
         }
-        let public_origin = public_url.map(origin_of);
+        let public_origin = public_url.map(origin_of).map(|o| canonical_origin(&o));
         let id = match (&cfg.rp_id, &public_origin) {
             (Some(id), _) => id.to_ascii_lowercase(),
             (None, Some(origin)) => host_of(origin).to_owned(),
@@ -128,11 +128,21 @@ impl RelyingParty {
         if id.is_empty() || id.contains(['/', ':', ' ']) {
             return Err(format!("[passkeys] rp_id {id:?} must be a bare host name"));
         }
-        let mut origins: Vec<String> = cfg
-            .origins
-            .iter()
-            .map(|o| o.trim_end_matches('/').to_owned())
-            .collect();
+        let mut origins: Vec<String> = Vec::new();
+        for configured in &cfg.origins {
+            let trimmed = configured.trim_end_matches('/');
+            let Some((_, rest)) = trimmed.split_once("://") else {
+                return Err(format!(
+                    "[passkeys] origin {configured} must be scheme://host[:port]"
+                ));
+            };
+            if rest.is_empty() || rest.contains(['/', '?', '#', '@']) {
+                return Err(format!(
+                    "[passkeys] origin {configured} must be scheme://host[:port], with no path"
+                ));
+            }
+            origins.push(canonical_origin(trimmed));
+        }
         if origins.is_empty() {
             origins.extend(public_origin);
         }
@@ -166,6 +176,23 @@ fn origin_of(url: &str) -> String {
     let (scheme, rest) = url.split_once("://").unwrap_or(("https", url));
     let authority = rest.split('/').next().unwrap_or(rest);
     format!("{scheme}://{}", authority.to_ascii_lowercase())
+}
+
+/// An origin as browsers serialize it in `clientDataJSON`: lower-case, with
+/// the scheme's default port (`:443`, `:80`) left out.
+fn canonical_origin(origin: &str) -> String {
+    let lower = origin.to_ascii_lowercase();
+    if let Some(stripped) = lower.strip_suffix(":443")
+        && stripped.starts_with("https://")
+    {
+        return stripped.to_owned();
+    }
+    if let Some(stripped) = lower.strip_suffix(":80")
+        && stripped.starts_with("http://")
+    {
+        return stripped.to_owned();
+    }
+    lower
 }
 
 /// The host of an origin (without port).
@@ -202,10 +229,12 @@ impl Passkeys {
 
 /// Short-lived bearer tokens for the web endpoints (`ACCOUNT TOKEN`): a
 /// session that logged in without a password (passkey, certificate) still
-/// needs to authenticate uploads. Only a SHA-256 of each token is kept.
+/// needs to authenticate uploads. Only a SHA-256 of each token is kept,
+/// with the account and its creation time (so a token never outlives the
+/// account it was issued for, even if the name is registered again).
 #[derive(Debug, Default)]
 pub struct WebTokens {
-    tokens: dashmap::DashMap<[u8; 32], (String, u64)>,
+    tokens: dashmap::DashMap<[u8; 32], (String, u64, u64)>,
 }
 
 /// How long a web token is valid.
@@ -214,13 +243,19 @@ pub const WEB_TOKEN_TTL_MS: u64 = 12 * 60 * 60 * 1000;
 const MAX_WEB_TOKENS: usize = 100_000;
 
 impl WebTokens {
-    /// Issue a token for `account`: (token, expiry ms).
+    /// Issue a token for `account`, created at `created_ms`: (token, expiry
+    /// ms).
     ///
     /// # Errors
     ///
     /// Fails only if the CSPRNG fails.
-    pub fn issue(&self, account: &str, now_ms: u64) -> Result<(String, u64), PasskeyError> {
-        self.tokens.retain(|_, (_, expires)| *expires > now_ms);
+    pub fn issue(
+        &self,
+        account: &str,
+        created_ms: u64,
+        now_ms: u64,
+    ) -> Result<(String, u64), PasskeyError> {
+        self.tokens.retain(|_, (_, _, expires)| *expires > now_ms);
         if self.tokens.len() >= MAX_WEB_TOKENS {
             return Err(PasskeyError::Rejected("too many tokens"));
         }
@@ -228,25 +263,26 @@ impl WebTokens {
         let expires = now_ms + WEB_TOKEN_TTL_MS;
         self.tokens.insert(
             Sha256::digest(token.as_bytes()).into(),
-            (account.to_owned(), expires),
+            (account.to_owned(), created_ms, expires),
         );
         Ok((token, expires))
     }
 
-    /// The account a live token belongs to.
+    /// The account a live token belongs to, and that account's creation
+    /// time when the token was issued.
     #[must_use]
-    pub fn check(&self, token: &str) -> Option<String> {
+    pub fn check(&self, token: &str) -> Option<(String, u64)> {
         let key: [u8; 32] = Sha256::digest(token.as_bytes()).into();
         let now = crate::state::now_millis();
         self.tokens
             .get(&key)
-            .filter(|e| e.1 > now)
-            .map(|e| e.0.clone())
+            .filter(|e| e.2 > now)
+            .map(|e| (e.0.clone(), e.1))
     }
 
     /// Revoke every token of `account` (logout everywhere, account drop).
     pub fn revoke_account(&self, account_folded: &str, fold: impl Fn(&str) -> String) {
-        self.tokens.retain(|_, (a, _)| fold(a) != account_folded);
+        self.tokens.retain(|_, (a, _, _)| fold(a) != account_folded);
     }
 }
 
@@ -1111,11 +1147,11 @@ mod tests {
     fn web_tokens_expire_and_map_to_accounts() {
         let tokens = WebTokens::default();
         let now = crate::state::now_millis();
-        let (t, exp) = tokens.issue("alice", now).unwrap();
+        let (t, exp) = tokens.issue("alice", 7, now).unwrap();
         assert!(exp > now);
-        assert_eq!(tokens.check(&t).as_deref(), Some("alice"));
+        assert_eq!(tokens.check(&t), Some(("alice".to_owned(), 7)));
         assert_eq!(tokens.check("nope"), None);
-        let (old, _) = tokens.issue("bob", now - WEB_TOKEN_TTL_MS - 1).unwrap();
+        let (old, _) = tokens.issue("bob", 7, now - WEB_TOKEN_TTL_MS - 1).unwrap();
         assert_eq!(tokens.check(&old), None);
         tokens.revoke_account("alice", str::to_owned);
         assert_eq!(tokens.check(&t), None);
@@ -1158,6 +1194,34 @@ mod tests {
             ..PasskeyConfig::default()
         };
         assert!(RelyingParty::resolve(&bad, None, "Net").is_err());
+        // The default port is left out, as browsers report the origin.
+        let rp = RelyingParty::resolve(&cfg, Some("https://chat.example.org:443/"), "Net")
+            .unwrap()
+            .unwrap();
+        assert_eq!(rp.origins, ["https://chat.example.org"]);
+        let listed = PasskeyConfig {
+            enabled: true,
+            rp_id: Some("example.org".into()),
+            origins: vec![
+                "HTTPS://Example.org:443/".into(),
+                "https://a.example.org:8443".into(),
+            ],
+            ..PasskeyConfig::default()
+        };
+        let rp = RelyingParty::resolve(&listed, None, "Net")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rp.origins,
+            ["https://example.org", "https://a.example.org:8443"]
+        );
+        let with_path = PasskeyConfig {
+            enabled: true,
+            rp_id: Some("example.org".into()),
+            origins: vec!["https://example.org/app".into()],
+            ..PasskeyConfig::default()
+        };
+        assert!(RelyingParty::resolve(&with_path, None, "Net").is_err());
         assert_eq!(
             RelyingParty::resolve(&PasskeyConfig::default(), None, "N"),
             Ok(None)

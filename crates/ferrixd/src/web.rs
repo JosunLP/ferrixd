@@ -148,8 +148,21 @@ impl WebService {
             v.strip_prefix("Bearer ")
                 .or_else(|| v.strip_prefix("bearer "))
         }) {
-            return match self.server.web_tokens.check(token.trim()) {
-                Some(account) => Ok(self.server.fold(&account)),
+            // The token is good only while its account is: still there,
+            // still verified, and the same account (not a later one
+            // registered under the same name).
+            let live =
+                self.server
+                    .web_tokens
+                    .check(token.trim())
+                    .filter(|(account, created_ms)| {
+                        self.server
+                            .accounts
+                            .info(account)
+                            .is_some_and(|i| i.verified && i.created_ms == *created_ms)
+                    });
+            return match live {
+                Some((account, _)) => Ok(self.server.fold(&account)),
                 None => {
                     self.record_failure(ip);
                     Err(unauthorized())

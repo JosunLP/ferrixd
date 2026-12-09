@@ -4260,6 +4260,32 @@ async fn filehost_uploads_over_http() {
     .unwrap();
     assert_eq!(big.status, 413);
 
+    // A bearer token is good only for the account it was issued to: one
+    // for a missing account, or for an earlier account of the same name
+    // (another creation time), is refused.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    for (account, created_ms, status) in [("alice", 0, 201), ("alice", 5, 401), ("ghost", 0, 401)] {
+        let (token, _) = ctx
+            .server
+            .web_tokens
+            .issue(account, created_ms, now)
+            .unwrap();
+        let bearer = format!("Bearer {token}");
+        let got = request(
+            "POST",
+            &upload,
+            &[("Authorization", &bearer), ("Content-Type", "text/plain")],
+            Some(b"t"),
+            Limits::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.status, status, "{account} {created_ms}");
+    }
+
     let created = request(
         "POST",
         &upload,
@@ -6248,6 +6274,122 @@ async fn metadata_clear_removes_the_profile_from_the_account() {
     c.send("METADATA * GET pronouns").await;
     let got = c.expect("FAIL").await;
     assert!(got.contains("KEY_NOT_SET"), "{got}");
+}
+
+/// Log in to `account` with SASL PLAIN while registering `nick`.
+async fn sasl_login(ctx: &ConnContext, port: u16, nick: &str, account: &str) -> Conn {
+    let mut c = Conn::spawn(ctx.clone(), port);
+    c.send("CAP REQ :sasl draft/metadata-2 standard-replies")
+        .await;
+    c.expect("ACK").await;
+    c.send(&format!("NICK {nick}")).await;
+    c.send("USER a 0 * :A").await;
+    c.send("AUTHENTICATE PLAIN").await;
+    c.expect("AUTHENTICATE +").await;
+    c.send(&format!(
+        "AUTHENTICATE {}",
+        plain_payload(account, "s3cret")
+    ))
+    .await;
+    c.expect("903").await;
+    c.send("CAP END").await;
+    c.expect("001").await;
+    c
+}
+
+#[tokio::test]
+async fn quiet_channels_do_not_carry_user_metadata() {
+    let ctx = test_context_with_oper("root", "pw");
+    let mut a = Conn::spawn(ctx.clone(), 9003);
+    a.register_caps("alice", "draft/metadata-2").await;
+    a.send("OPER root pw").await;
+    a.expect("381").await;
+    a.send("JOIN #q").await;
+    a.expect("366").await;
+    a.send("MODE #q +q").await;
+    a.expect("MODE #q +q").await;
+    a.send("METADATA * SET pronouns :she/her").await;
+    a.expect("761").await;
+
+    let mut b = Conn::spawn(ctx.clone(), 9004);
+    b.register_caps("bob", "draft/metadata-2").await;
+    b.send("METADATA * SUB pronouns").await;
+    b.expect("770").await;
+    b.send("JOIN #q").await;
+    b.expect("366").await;
+    a.send("METADATA * SET pronouns :they/them").await;
+    a.expect("761").await;
+    let seen = b.sync().await;
+    assert!(
+        !seen.contains("METADATA alice"),
+        "quiet metadata leaked: {seen}"
+    );
+}
+
+#[tokio::test]
+async fn reauthentication_does_not_copy_a_profile_between_accounts() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 9005);
+    a.register_caps("anna", "draft/metadata-2 standard-replies")
+        .await;
+    a.send("REGISTER * * s3cret").await;
+    a.expect("REGISTER").await;
+    a.send("METADATA * SET pronouns :she/her").await;
+    a.expect("761").await;
+    let mut b = Conn::spawn(ctx.clone(), 9006);
+    b.register_caps("bert", "standard-replies").await;
+    b.send("REGISTER * * s3cret").await;
+    b.expect("REGISTER").await;
+
+    // Logged in as anna, then switch to bert.
+    let mut x = sasl_login(&ctx, 9007, "xavier", "anna").await;
+    x.send("METADATA * GET pronouns").await;
+    assert!(x.expect("761").await.contains("she/her"));
+    x.send("AUTHENTICATE PLAIN").await;
+    x.expect("AUTHENTICATE +").await;
+    x.send(&format!("AUTHENTICATE {}", plain_payload("bert", "s3cret")))
+        .await;
+    x.expect("903").await;
+    x.send("METADATA * GET pronouns").await;
+    let got = x.expect("FAIL").await;
+    assert!(got.contains("KEY_NOT_SET"), "{got}");
+
+    // bert's account did not get anna's pronouns.
+    let mut y = sasl_login(&ctx, 9008, "yvonne", "bert").await;
+    y.send("METADATA * GET pronouns").await;
+    let got = y.expect("FAIL").await;
+    assert!(got.contains("KEY_NOT_SET"), "{got}");
+}
+
+#[tokio::test]
+async fn profile_keys_do_not_count_against_the_metadata_limit() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 9009);
+    a.register_caps("pia", "draft/metadata-2 standard-replies")
+        .await;
+    a.send("REGISTER * * s3cret").await;
+    a.expect("REGISTER").await;
+    a.send("METADATA * SET display-name :Pia").await;
+    a.expect("761").await;
+
+    // A guest at the key limit still gets the profile at login.
+    let mut g = Conn::spawn(ctx.clone(), 9010);
+    g.register_caps("guest", "sasl draft/metadata-2 standard-replies")
+        .await;
+    for i in 0..20 {
+        g.send(&format!("METADATA * SET k{i} v")).await;
+        g.expect("761").await;
+    }
+    g.send("METADATA * SET k20 v").await;
+    let got = g.expect("FAIL").await;
+    assert!(got.contains("LIMIT_REACHED"), "{got}");
+    g.send("AUTHENTICATE PLAIN").await;
+    g.expect("AUTHENTICATE +").await;
+    g.send(&format!("AUTHENTICATE {}", plain_payload("pia", "s3cret")))
+        .await;
+    g.expect("903").await;
+    g.send("METADATA * GET display-name").await;
+    assert!(g.expect("761").await.contains("Pia"));
 }
 
 #[tokio::test]

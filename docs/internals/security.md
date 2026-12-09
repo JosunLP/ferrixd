@@ -55,7 +55,11 @@ plaintext never needs to touch a production config.
   sign counter that must increase (a cloned authenticator is refused).
   Only public keys are stored.
 - Upload tokens (`ACCOUNT TOKEN`) are 256-bit random, expire after 12 hours,
-  and are revoked when the account is dropped.
+  and are revoked when the account is dropped; each is bound to the
+  account's creation time, so it never authenticates a later account
+  registered under the same name.
+- Passkey origins are compared as browsers serialize them (lower-case, no
+  default port); `[passkeys] origins` with a path are refused at load.
 
 ## DoS controls
 
