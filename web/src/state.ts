@@ -506,6 +506,9 @@ export class Chat {
       case 'FAIL':
         // Call failures are reported by the call UI.
         if (p[0] === 'CALL' || (p[0] === 'TAGMSG' && CALL_FAIL_CODES.has(p[1] ?? ''))) break;
+        // An unset profile key is an empty field, not an error: the
+        // profile store clears it (see `Profiles`).
+        if (p[0] === 'METADATA' && p[1] === 'KEY_NOT_SET') break;
         this.toast(p.at(-1) ?? 'Error', 'error');
         this.info(`${p[0]} ${p[1]}: ${p.at(-1)}`, 'error');
         break;

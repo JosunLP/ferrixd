@@ -178,6 +178,11 @@ export class Profiles {
         // RPL_KEYVALUE <me> <target> <key> <visibility> :<value>
         if (p[1] && p[2] && !this.client.isChannel(p[1])) this.heard(p[1], p[2], p[4]);
         break;
+      case 'FAIL':
+        // FAIL METADATA KEY_NOT_SET <target> <key> :Key not set — the answer
+        // to a GET for an empty field: forget any value we still hold.
+        if (p[0] === 'METADATA' && p[1] === 'KEY_NOT_SET' && p[2] && p[3] && !this.client.isChannel(p[2])) this.heard(p[2], p[3], undefined);
+        break;
       case 'NICK':
         if (msg.source?.name && p[0]) this.rename(msg.source.name, p[0]);
         break;

@@ -6,6 +6,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.7.1] — 2026-12-10
+
+Bug-fix release for the web client. No configuration, protocol, CLI, S2S or
+plugin-ABI changes; a drop-in upgrade from 1.7.0. Deploy the new web client
+bundle (or the new container image) and reload open tabs.
+
+### Fixed
+
+- **Web client: empty profile fields no longer show up as errors**
+  ([#84](https://github.com/josunlp/ferrixd/issues/84)). Opening the
+  profile of a user without a display name (a plugin bot, for example)
+  fetches the profile with `METADATA <nick> GET`, and the server answers
+  `FAIL METADATA KEY_NOT_SET` for every key that is not set, as
+  `draft/metadata-2` specifies. The client reported each of these as an
+  error — up to nine toasts and red lines per profile card. It now reads
+  `KEY_NOT_SET` as "field empty": no toast, no error line, and the key is
+  cleared from the cached profile so no stale value stays on the card.
+  Other `METADATA` failures are still reported.
+
 ## [1.7.0] — 2026-12-10
 
 Zero-knowledge file uploads: everything the web client uploads is end-to-end
@@ -968,7 +987,8 @@ daemon is the product, the crates are its implementation.
 - Bounded SendQ, token-bucket rate limits, per-IP connection throttling, ping
   timeouts, K/D/G-lines, and HMAC host cloaking.
 
-[Unreleased]: https://github.com/josunlp/ferrixd/compare/v1.7.0...HEAD
+[Unreleased]: https://github.com/josunlp/ferrixd/compare/v1.7.1...HEAD
+[1.7.1]: https://github.com/josunlp/ferrixd/releases/tag/v1.7.1
 [1.7.0]: https://github.com/josunlp/ferrixd/releases/tag/v1.7.0
 [1.6.0]: https://github.com/josunlp/ferrixd/releases/tag/v1.6.0
 [1.5.0]: https://github.com/josunlp/ferrixd/releases/tag/v1.5.0
