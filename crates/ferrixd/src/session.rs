@@ -112,7 +112,7 @@ pub struct Session {
     label: RefCell<Option<String>>,
     label_buffer: RefCell<Option<Vec<Bytes>>>,
     /// A reply too large for the SendQ, sent with backpressure once the
-    /// command is done ([`Session::stream_reply`]).
+    /// command is done ([`Session::finish_snapshot`]).
     stream: RefCell<Option<Vec<Bytes>>>,
     /// The reference of a reply batch this connection's handler has open
     /// (see [`Session::open_reply_batch`]): every reply sent meanwhile is
@@ -541,37 +541,50 @@ impl Session {
         }
     }
 
-    /// Send a long reply waiting for room in the connection's queue line by
-    /// line, instead of queueing it at once and overflowing the SendQ: the
-    /// connection sends it once the command is done, before it reads its
-    /// next line, so at most one such reply is ever pending. Framed as one
-    /// `kind` batch (for a client with `batch`), which carries the command's
-    /// label.
-    pub fn stream_reply(&self, kind: &str, params: &[&str], lines: Vec<Bytes>) {
+    /// Open the `kind` batch of a snapshot reply (`METADATA SYNC`) on the
+    /// connection itself, before the snapshot is read: a live update queued
+    /// after the read then arrives inside the open batch, where the client
+    /// can tell it is newer than the batch's values (an update queued
+    /// before the opener would look older than them). The batch carries
+    /// the command's label; whatever the command queued before goes first.
+    /// `None` without `batch` (nor a label): the reply goes out plain.
+    /// Finish with [`Session::finish_snapshot`].
+    pub fn open_snapshot(&self, kind: &str, params: &[&str]) -> Option<String> {
         let label = self.label.borrow_mut().take();
-        // Whatever this command queued already goes first.
         if let Some(buffer) = self.label_buffer.borrow_mut().take() {
             for line in buffer {
                 self.conn.send_direct(line);
             }
         }
-        let mut out = Vec::with_capacity(lines.len() + 2);
         // A labelled request is answered in a batch that carries the label,
         // as [`Session::end_label`] frames a labelled multi-line reply.
-        if self.caps().has(Cap::Batch) || label.is_some() {
-            let reference = self.server.history.next_msgid();
-            let mut open = Line::server(self.server_name())
-                .command("BATCH")
-                .param(&format!("+{reference}"))
-                .param(kind);
-            for param in params {
-                open = open.param(param);
-            }
-            let open = open.build();
-            out.push(match &label {
-                Some(label) => prepend_tag(&open, &format!("label={label}")),
-                None => open,
-            });
+        if !self.caps().has(Cap::Batch) && label.is_none() {
+            return None;
+        }
+        let reference = self.server.history.next_msgid();
+        let mut open = Line::server(self.server_name())
+            .command("BATCH")
+            .param(&format!("+{reference}"))
+            .param(kind);
+        for param in params {
+            open = open.param(param);
+        }
+        let open = open.build();
+        self.conn.send_direct(match &label {
+            Some(label) => prepend_tag(&open, &format!("label={label}")),
+            None => open,
+        });
+        Some(reference)
+    }
+
+    /// Send the rows of a snapshot [`Session::open_snapshot`] opened, and
+    /// close its batch. With `stream` the rows wait for room in the
+    /// connection's queue line by line instead of overflowing the SendQ:
+    /// the connection sends them once the command is done, before it reads
+    /// its next line, so at most one such reply is ever pending.
+    pub fn finish_snapshot(&self, reference: Option<String>, lines: Vec<Bytes>, stream: bool) {
+        let mut out = Vec::with_capacity(lines.len() + 1);
+        if let Some(reference) = &reference {
             let tag = format!("batch={reference}");
             out.extend(lines.iter().map(|line| prepend_tag(line, &tag)));
             out.push(
@@ -583,16 +596,21 @@ impl Session {
         } else {
             out.extend(lines);
         }
-        // Sent by the connection before it reads its next line (see
-        // [`Session::take_stream`]): one streamed reply at a time, and none
-        // waiting in the background.
-        self.stream
-            .borrow_mut()
-            .get_or_insert_with(Vec::new)
-            .extend(out);
+        if stream {
+            // Sent by the connection before it reads its next line (see
+            // [`Session::take_stream`]).
+            self.stream
+                .borrow_mut()
+                .get_or_insert_with(Vec::new)
+                .extend(out);
+        } else {
+            for line in out {
+                self.conn.send_direct(line);
+            }
+        }
     }
 
-    /// The streamed reply [`Session::stream_reply`] left for the
+    /// The streamed reply [`Session::finish_snapshot`] left for the
     /// connection to send, waiting for room, before it reads on.
     pub fn take_stream(&self) -> Option<Vec<Bytes>> {
         self.stream.borrow_mut().take()

@@ -30,7 +30,7 @@ use crate::session::Session;
 use crate::state::{ClientEntry, MailboxRx, Outbound, Server};
 use crate::wire::Line;
 
-/// How long a streamed reply (see `Session::stream_reply`) may take to
+/// How long a streamed reply (see `Session::finish_snapshot`) may take to
 /// drain into a client's SendQ before the connection is closed.
 const STREAM_TIMEOUT: Duration = Duration::from_secs(60);
 

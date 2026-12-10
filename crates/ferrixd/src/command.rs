@@ -6313,6 +6313,7 @@ impl Session {
     /// channel, also of its members) in a `metadata` batch.
     fn metadata_sync(&self, target: &str) {
         let subs = self.entry.data.lock().metadata_subs.clone();
+        let reference;
         let mut out: Vec<(String, String, String)> = Vec::new();
         let mut add = |who: &str, meta: &HashMap<String, String>| {
             let mut keys: Vec<(&String, &String)> =
@@ -6342,6 +6343,9 @@ impl Session {
                 );
                 return;
             }
+            // The batch opens before anything is read (see
+            // [`Session::open_snapshot`]).
+            reference = self.open_snapshot("metadata", &[target]);
             let (name, meta, member) = {
                 let d = channel.data.lock();
                 (
@@ -6375,7 +6379,7 @@ impl Session {
                 }
             }
         } else {
-            let Some(map) = self.metadata_snapshot(target) else {
+            if self.metadata_snapshot(target).is_none() {
                 self.fail(
                     "METADATA",
                     "INVALID_TARGET",
@@ -6383,7 +6387,11 @@ impl Session {
                     "Invalid metadata target",
                 );
                 return;
-            };
+            }
+            reference = self.open_snapshot("metadata", &[target]);
+            // Read again after the opener: a target gone meanwhile has no
+            // metadata left to show.
+            let map = self.metadata_snapshot(target).unwrap_or_default();
             let who = if self.is_self_target(target) {
                 self.entry.nick()
             } else {
@@ -6405,15 +6413,8 @@ impl Session {
             .collect();
         // A large channel can yield more rows than the SendQ holds at once:
         // stream those instead of overflowing it (and dropping the client).
-        if lines.len() + SYNC_HEADROOM > self.conn.send_room() {
-            self.stream_reply("metadata", &[target], lines);
-            return;
-        }
-        self.open_reply_batch("metadata", &[target]);
-        for line in lines {
-            self.send_bytes(line);
-        }
-        self.close_reply_batch();
+        let stream = lines.len() + SYNC_HEADROOM > self.conn.send_room();
+        self.finish_snapshot(reference, lines, stream);
     }
 
     /// On JOIN: the joiner learns the subscribed metadata of the channel and
