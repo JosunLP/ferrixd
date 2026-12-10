@@ -41,6 +41,48 @@ describe('chat model', () => {
     expect(c.members.peek().has('robert')).toBe(true);
   });
 
+  it('takes reactions back with +draft/unreact', () => {
+    const { chat, feed, sent } = fakeChat();
+    feed(
+      ':me!u@h JOIN #c',
+      ':srv 353 me = #c :me bob',
+      ':srv 366 me #c :End',
+      '@msgid=m1 :bob!u@h PRIVMSG #c :hi',
+      '@+draft/react=👍;+reply=m1 :me!u@h TAGMSG #c',
+      '@+draft/react=👍;+reply=m1 :bob!u@h TAGMSG #c',
+    );
+    const c = chat.find('#c')!;
+    // My second click on the same reaction sends an unreact.
+    chat.react(c, 'm1', '👍');
+    expect(sent.at(-1)).toContain('+draft/unreact=👍');
+    expect(sent.at(-1)).not.toContain('+draft/react=');
+    feed('@+draft/unreact=👍;+reply=m1 :me!u@h TAGMSG #c');
+    expect(c.lines.peek().find((l) => l.msgid === 'm1')!.reactions['👍']).toEqual(['bob']);
+    feed('@+draft/unreact=👍;+reply=m1 :bob!u@h TAGMSG #c');
+    expect(c.lines.peek().find((l) => l.msgid === 'm1')!.reactions).toEqual({});
+  });
+
+  it('handles netsplit and netjoin batches line by line', () => {
+    const { chat, feed } = fakeChat();
+    feed(':me!u@h JOIN #c', ':srv 353 me = #c :me bob dan', ':srv 366 me #c :End');
+    const c = chat.find('#c')!;
+    feed(
+      ':srv BATCH +s1 netsplit *.net *.split',
+      '@batch=s1 :bob!u@h QUIT :*.net *.split',
+      '@batch=s1 :dan!u@h QUIT :*.net *.split',
+      ':srv BATCH -s1',
+    );
+    expect([...c.members.peek().keys()]).toEqual(['me']);
+    feed(':srv BATCH +j1 netjoin *.net *.join', '@batch=j1 :bob!u@h JOIN #c', ':srv BATCH -j1');
+    expect(c.members.peek().has('bob')).toBe(true);
+  });
+
+  it('reads ISUPPORT from a draft/isupport batch', () => {
+    const { chat, feed } = fakeChat();
+    feed(':srv BATCH +i1 draft/isupport', '@batch=i1 :srv 005 me NETWORK=Example NICKLEN=30 :are supported', ':srv BATCH -i1');
+    expect(chat.client.isupport.get('NETWORK')).toBe('Example');
+  });
+
   it('opens queries and deduplicates history', () => {
     const { chat, feed } = fakeChat();
     feed(

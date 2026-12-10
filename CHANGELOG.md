@@ -40,6 +40,23 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   password change on a server without login tokens ends them too). A
   password that happens to start like a token still logs in.
 
+- **IRCv3: every ratified specification and the current drafts, checked
+  against the specification repository.** New: `ACCOUNTEXTBAN=a` and
+  `NAMELEN=150` in ISUPPORT; `908 RPL_SASLMECHS` for an unknown SASL
+  mechanism; the `ISUPPORT` command (also before registration with
+  `draft/extended-isupport`) and the `draft/isupport` batch; `netsplit` and
+  `netjoin` batches (a split's QUITs and a peer burst's JOINs, for clients
+  with `batch`); the `draft/oper-tag` capability (a `draft/oper` tag on what
+  IRC operators send, visible to every client that asks for it);
+  `draft/chathistory-end` on the last history page; `METADATA … SYNC`; the
+  `draft/metadata-2` value `max-subs=20,max-keys=20,max-value-bytes=300`
+  and `max-password-length=512` in the `draft/account-registration` value;
+  the client-batch errors `FAIL BATCH INVALID_REFTAG`, `UNKNOWN_TYPE` and
+  `TIMEOUT`.
+- **Web client:** `+draft/unreact` (a second click on your own reaction
+  takes it back); `netsplit`, `netjoin`, `metadata` and `draft/isupport`
+  batches are handled line by line.
+
 ### Security
 
 Fixes from a security audit of the whole project. Upgrading is recommended
@@ -168,6 +185,26 @@ for every public server.
 
 ### Changed
 
+- **IRCv3 conformance.** Events caused by users on linked servers (QUIT,
+  PART, NICK, KICK, TOPIC, MODE, AWAY, ACCOUNT, CHGHOST, SETNAME) now carry
+  `time`, `account`, `bot` and `draft/oper` like local ones. `SETNAME`
+  refuses an empty or over-long realname (`FAIL SETNAME INVALID_REALNAME`)
+  and more than five changes a minute (`CANNOT_CHANGE_REALNAME`); `USER`
+  cuts the realname to `NAMELEN`. `draft/multiline` counts the joining line
+  feeds towards `max-bytes`, refuses a line to another target
+  (`MULTILINE_INVALID_TARGET`) or mixed `PRIVMSG`/`NOTICE`, and needs the
+  capability (otherwise `UNKNOWN_TYPE`).
+- **`draft/metadata-2` replies follow the current specification.** Clients
+  written against the old replies need an update (the bundled web client is
+  updated): `GET` answers an unset key with `766 RPL_KEYNOTSET` instead of
+  `FAIL METADATA KEY_NOT_SET`; `GET`, `LIST` and `CLEAR` (a 766 per cleared
+  key) reply in a `metadata` batch instead of ending with 762, which is
+  gone; `SUBS` replies in a `metadata-subs` batch; `SET` without a value
+  answers 766, or `FAIL METADATA KEY_NOT_SET` when the key was not set;
+  `KEY_INVALID` names only the key and `VALUE_INVALID` nothing; an unknown
+  subcommand is `SUBCOMMAND_INVALID`; keys are limited to `a-z0-9_./-`.
+  With the capability, the registration burst carries the client's own
+  metadata.
 - `[plugins.http]` entries without a port allow only 443/80; add the port
   (`"127.0.0.1:11434"`) for a model server on another port.
 

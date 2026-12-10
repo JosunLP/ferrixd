@@ -247,6 +247,9 @@ pub async fn run_link_listener(
     }
 }
 
+/// The longest a peer's burst may keep its `netjoin` batch open.
+const NETJOIN_MAX: Duration = Duration::from_secs(30);
+
 /// Run the handshake, register the link, burst, then drive it until it drops.
 async fn establish<S>(
     stream: S,
@@ -322,6 +325,16 @@ where
         bail!("link refused: {reason}");
     }
     info!(event = "link.up", peer = %name, %sid, protocol = "ferrix", "S2S link established");
+    // The peer's burst JOINs reach local clients in one `netjoin` batch,
+    // closed at its end-of-burst PING (or after NETJOIN_MAX at the latest).
+    {
+        let reference = server.begin_netjoin(&sid);
+        let (server, sid) = (server.clone(), sid.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(NETJOIN_MAX).await;
+            server.end_netjoin_ref(&sid, &reference);
+        });
+    }
 
     // Full-duplex: a writer task drains the mailbox; announce + burst; read loop.
     let shutdown = handle.shutdown_signal();
@@ -816,6 +829,10 @@ where
                 }
             }
             LinkMessage::Ping { token } => {
+                // The peer's burst ends with a PING carrying its own SID.
+                if token == peer_sid {
+                    server.end_netjoin(peer_sid);
+                }
                 server.send_to_link(peer_sid, LinkMessage::Pong { token }.to_line());
             }
             LinkMessage::Squit { sid, reason } => {
@@ -1064,6 +1081,16 @@ where
         bail!("link refused: {reason}");
     }
     info!(event = "link.up", peer = %name, %sid, protocol = "ts6", "TS6 link established");
+    // The peer's burst JOINs reach local clients in one `netjoin` batch,
+    // closed at its end-of-burst PING (or after NETJOIN_MAX at the latest).
+    {
+        let reference = server.begin_netjoin(&sid);
+        let (server, sid) = (server.clone(), sid.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(NETJOIN_MAX).await;
+            server.end_netjoin_ref(&sid, &reference);
+        });
+    }
 
     let ctx = Ts6Ctx {
         mapper: Arc::new(Mutex::new(UidMapper::default())),
@@ -1608,6 +1635,8 @@ where
                 }
             }
             Ts6In::Ping { origin } => {
+                // TS6 peers end their burst with a PING.
+                server.end_netjoin(peer_sid);
                 server.send_to_link(peer_sid, LinkMessage::Pong { token: origin }.to_line());
             }
             Ts6In::Squit { sid, reason } => {

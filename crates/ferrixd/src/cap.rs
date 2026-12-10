@@ -12,6 +12,10 @@ pub const SASL_MECHANISMS: &[&str] = &["PLAIN", "EXTERNAL", "SCRAM-SHA-256"];
 /// is enabled.
 pub const SASL_PASSKEY: &str = "WEBAUTHN";
 
+/// The longest password `REGISTER` accepts, in bytes (advertised as the
+/// `draft/account-registration` key `max-password-length`).
+pub const MAX_PASSWORD_LEN: usize = 512;
+
 /// `draft/multiline` limits, advertised as the capability's value and enforced
 /// when a batch is assembled (a client cannot honour a limit it is not told).
 pub const MULTILINE_MAX_BYTES: usize = 4096;
@@ -60,6 +64,9 @@ pub enum Cap {
     /// `draft/webpush` (also offered as `soju.im/webpush`) — Web Push
     /// notifications (`[webpush] enabled`).
     WebPush,
+    /// `draft/oper-tag` — a `draft/oper` tag on everything an IRC operator
+    /// sends.
+    OperTag,
 }
 
 impl Cap {
@@ -98,6 +105,7 @@ impl Cap {
         Cap::Calls,
         Cap::E2ee,
         Cap::WebPush,
+        Cap::OperTag,
     ];
 
     /// This capability's bit in a [`CapSet`].
@@ -143,6 +151,7 @@ impl Cap {
             Cap::Calls => "ferrix.chat/calls",
             Cap::E2ee => "ferrix.chat/e2ee",
             Cap::WebPush => "draft/webpush",
+            Cap::OperTag => "draft/oper-tag",
         }
     }
 
@@ -173,8 +182,17 @@ impl Cap {
             // The registration policy a client must satisfy (IRCv3
             // draft/account-registration): no e-mail, and any account name.
             Cap::AccountRegistration => {
-                "draft/account-registration=before-connect,custom-account-name".to_owned()
+                format!(
+                    "draft/account-registration=before-connect,custom-account-name,max-password-length={MAX_PASSWORD_LEN}"
+                )
             }
+            // The limits a client must respect (draft/metadata-2).
+            Cap::Metadata => format!(
+                "draft/metadata-2=max-subs={},max-keys={},max-value-bytes={}",
+                crate::command::MAX_METADATA_SUBS,
+                crate::command::MAX_METADATA_KEYS,
+                crate::command::MAX_METADATA_VALUE_LEN
+            ),
             // The signalling protocol version (features: `CALL INFO`).
             Cap::Calls => format!(
                 "ferrix.chat/calls=version={}",
@@ -482,7 +500,7 @@ mod tests {
     fn ls_line_flags_email_required_when_verifying() {
         assert!(!ls_line(None, false, |_| true).contains("email-required"));
         assert!(ls_line(None, true, |_| true).contains(
-            "draft/account-registration=before-connect,custom-account-name,email-required"
+            "draft/account-registration=before-connect,custom-account-name,max-password-length=512,email-required"
         ));
     }
 

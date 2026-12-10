@@ -30,7 +30,7 @@ Legend: **○** available pre-registration · **⚙** requires IRC operator ·
 | `TAGMSG <target>` | | client-tags-only message (reactions, typing indicators) — requires `message-tags` |
 | `BATCH +<ref> <type>` … `BATCH -<ref>` | | client-initiated batches; `draft/multiline` batches are accepted (≤ 100 lines) |
 | `AWAY [:<reason>]` | ○ | set/clear away state (`away-notify` broadcasts to common channels; propagated over S2S); with `draft/pre-away`, accepted before registration completes |
-| `SETNAME :<realname>` | | change realname live (`setname` cap; propagated over S2S) |
+| `SETNAME :<realname>` | | change realname live (`setname` cap; propagated over S2S); at most `NAMELEN` (150) characters, else `FAIL SETNAME INVALID_REALNAME`; 5 changes per minute, then `FAIL SETNAME CANNOT_CHANGE_REALNAME`. `USER` cuts a longer realname to `NAMELEN` |
 
 STATUSMSG: `PRIVMSG`/`NOTICE` to `@#chan` or `+#chan` deliver only to
 members holding at least that prefix (advertised as `STATUSMSG=@+`).
@@ -67,6 +67,7 @@ Status-targeted messages are not recorded in the shared channel history.
 | `LUSERS` | | population statistics incl. operators (252) and unknown connections (253) |
 | `MOTD` | | message of the day |
 | `VERSION` / `TIME` / `ADMIN` / `INFO` | | server metadata |
+| `ISUPPORT` | | the `RPL_ISUPPORT` (005) list again; with `draft/extended-isupport` also before registration, and in a `draft/isupport` batch when `batch` is negotiated too |
 | `LINKS` | | the servers of the network with uplinks and hop counts (364/365) |
 | `STATS u\|o\|k\|d` | | uptime is public; operator/ban reports require the oper flag |
 | `HELP [topic]` | | command index, or usage for one command (704/705/706) |
@@ -86,7 +87,7 @@ Status-targeted messages are not recorded in the shared channel history.
 | `WEBPUSH REGISTER <endpoint> <keys>` / `WEBPUSH UNREGISTER <endpoint>` | | register or remove a Web Push subscription for the logged-in account (`draft/webpush`, `soju.im/webpush`) — [guide](/guide/web-push#protocol) |
 | `KEYS PUBLISH\|PREKEYS\|DEVICES\|FETCH\|REMOVE …` | | the E2EE prekey directory (`ferrix.chat/e2ee`) — [guide](/guide/calls-e2ee#end-to-end-encryption-key-directory) |
 | `CHATHISTORY <sub> …` | | `LATEST` / `BEFORE` / `AFTER` / `AROUND` / `BETWEEN` / `TARGETS` — full grammar in the [CHATHISTORY reference](/reference/chathistory); with `draft/event-playback`, JOIN/PART/QUIT/NICK/KICK/TOPIC/MODE events are replayed too |
-| `METADATA <target> GET\|LIST\|SET\|CLEAR\|SUB\|UNSUB\|SUBS …` | | `draft/metadata-2` key-value store on users and channels; ≤ 20 keys (`FAIL METADATA LIMIT_REACHED` beyond; profile keys do not count), key ≤ 32 chars, value ≤ 300 chars; channel keys are op-gated (`FAIL METADATA KEY_NO_PERMISSION`). `SUB`/`UNSUB`/`SUBS` (770/771/772) manage key subscriptions — a subscriber gets a `METADATA` event whenever a visible user or channel changes that key |
+| `METADATA <target> GET\|LIST\|SET\|CLEAR\|SUB\|UNSUB\|SUBS\|SYNC …` | | `draft/metadata-2` key-value store on users and channels; ≤ 20 keys (`FAIL METADATA LIMIT_REACHED` beyond; profile keys do not count), key ≤ 32 chars of `a-z0-9_./-`, value ≤ 300 bytes; channel keys are op-gated (`FAIL METADATA KEY_NO_PERMISSION`). `GET` answers each key with `761 RPL_KEYVALUE` or `766 RPL_KEYNOTSET`, `LIST` with 761s, `CLEAR` with a 766 per cleared key, all in a `metadata` batch; `SET` answers 761, or 766 when it removed the key (removing an unset key is `FAIL METADATA KEY_NOT_SET`). `SUB`/`UNSUB` (770/771) manage key subscriptions and `SUBS` lists them (772, in a `metadata-subs` batch) — a subscriber gets a `METADATA` event whenever a visible user or channel changes that key. `SYNC` sends the subscribed keys of a user, or of a channel and its members, in a `metadata` batch. With `draft/metadata-2` the registration burst carries the client's own metadata in a `metadata` batch |
 | `MARKREAD <target> [timestamp=…]` | | get or set your read marker (`draft/read-marker`); markers only move forward and sync to every connection of the same account |
 | `REDACT <target> <msgid> [:<reason>]` | | delete a sent message from history (`draft/message-redaction`); channel ops may redact anything, everyone else only their own (sent from the same account, or without one from the same `nick!user@host`); federated over S2S |
 | `RENAME <#old> <#new> [:<reason>]` | | rename a channel in place (`draft/channel-rename`, op-only); members, modes, topic, history, registration and read markers follow; non-supporting members get a PART/JOIN resync |
@@ -137,12 +138,13 @@ specification requires standard replies (`BATCH`, `CHATHISTORY`,
 
 | Command | Codes |
 | --- | --- |
-| `BATCH` | `MULTILINE_INVALID_TARGET`, `MULTILINE_MAX_LINES`, `MULTILINE_MAX_BYTES` |
+| `BATCH` | `INVALID_REFTAG`, `UNKNOWN_TYPE`, `TIMEOUT` (client-batch: the batch's lines are dropped); `MULTILINE_INVALID_TARGET`, `MULTILINE_INVALID`, `MULTILINE_MAX_LINES`, `MULTILINE_MAX_BYTES` |
 | `CHATHISTORY` | `NEED_MORE_PARAMS`, `INVALID_TARGET`, `INVALID_PARAMS` |
+| `SETNAME` | `INVALID_REALNAME`, `CANNOT_CHANGE_REALNAME` |
 | `JOIN` | `JOIN_BLOCKED` (plugin veto) |
 | `PRIVMSG`/`NOTICE` | `MSG_BLOCKED` (plugin veto) |
 | `TOPIC` | `TOPIC_BLOCKED` (plugin veto) |
-| `METADATA` | `INVALID_PARAMS`, `INVALID_TARGET`, `KEY_NOT_SET`, `KEY_INVALID`, `VALUE_INVALID`, `KEY_NO_PERMISSION`, `LIMIT_REACHED`, `TOO_MANY_SUBS`, `TEMPORARILY_UNAVAILABLE` |
+| `METADATA` | `INVALID_PARAMS`, `INVALID_TARGET`, `KEY_NOT_SET` (`SET` removing an unset key), `KEY_INVALID`, `VALUE_INVALID`, `KEY_NO_PERMISSION`, `LIMIT_REACHED`, `TOO_MANY_SUBS`, `SUBCOMMAND_INVALID`, `TEMPORARILY_UNAVAILABLE` |
 | `MARKREAD` | `NEED_MORE_PARAMS`, `INVALID_PARAMS` |
 | `REDACT` | `NEED_MORE_PARAMS`, `INVALID_TARGET`, `UNKNOWN_MSGID`, `REDACT_FORBIDDEN` |
 | `RENAME` | `NEED_MORE_PARAMS`, `CANNOT_RENAME`, `CHANNEL_NAME_IN_USE` |

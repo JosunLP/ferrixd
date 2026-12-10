@@ -51,11 +51,12 @@ pub const ERR_SASLFAIL: u16 = 904;
 pub const ERR_SASLTOOLONG: u16 = 905;
 pub const ERR_SASLABORTED: u16 = 906;
 pub const ERR_SASLALREADY: u16 = 907;
+pub const RPL_SASLMECHS: u16 = 908;
 pub const RPL_WHOISACCOUNT: u16 = 330;
 
 // --- Metadata (draft/metadata-2) ---
 pub const RPL_KEYVALUE: u16 = 761;
-pub const RPL_METADATAEND: u16 = 762;
+pub const RPL_KEYNOTSET: u16 = 766;
 pub const RPL_SILELIST: u16 = 271;
 pub const RPL_ENDOFSILELIST: u16 = 272;
 pub const RPL_MAP: u16 = 15;

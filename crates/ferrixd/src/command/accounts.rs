@@ -72,7 +72,7 @@ impl Session {
         }
         // Same rule as `ACCOUNT SET PASSWORD`: an empty password (`REGISTER
         // a * :`) would make an account anyone can log into.
-        if password.is_empty() || password.len() > 512 {
+        if password.is_empty() || password.len() > crate::cap::MAX_PASSWORD_LEN {
             self.fail(
                 "REGISTER",
                 "WEAK_PASSWORD",
@@ -717,7 +717,7 @@ impl Session {
     }
 
     fn account_set_password(&mut self, account: &str, new: &str) {
-        if new.is_empty() || new.len() > 512 {
+        if new.is_empty() || new.len() > crate::cap::MAX_PASSWORD_LEN {
             self.fail(
                 "ACCOUNT",
                 "WEAK_PASSWORD",

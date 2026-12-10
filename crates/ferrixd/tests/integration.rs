@@ -817,7 +817,7 @@ async fn metadata_set_get_list_on_self() {
     assert!(a.expect("761").await.contains("Alice A"), "GET failed");
 
     a.send("METADATA * LIST").await;
-    let list = a.expect("762").await;
+    let list = a.sync().await;
     assert!(list.contains("display-name"), "LIST missing key: {list}");
 }
 
@@ -2118,7 +2118,7 @@ async fn metadata_subscribers_are_notified() {
     );
 
     bob.send("METADATA * SUBS").await;
-    let subs = bob.expect("End of metadata subscriptions").await;
+    let subs = bob.sync().await;
     assert!(subs.contains("avatar"), "SUBS did not list the key: {subs}");
 }
 
@@ -6748,17 +6748,17 @@ async fn metadata_clear_removes_the_profile_from_the_account() {
     assert!(b.expect("761").await.contains("Alice Liddell"));
 
     a.send("METADATA * CLEAR").await;
-    a.expect("762").await;
+    a.expect(" 766 ").await; // RPL_KEYNOTSET per cleared key
 
     // Cleared on the account's other session …
     b.send("METADATA * GET display-name").await;
-    let got = b.expect("FAIL").await;
-    assert!(got.contains("KEY_NOT_SET"), "{got}");
+    let got = b.expect(" 766 ").await; // RPL_KEYNOTSET
+    assert!(!got.contains("FAIL"), "{got}");
     // … and on the account: a new login does not bring it back.
     let mut c = login(&ctx, 9736, "alice3").await;
     c.send("METADATA * GET pronouns").await;
-    let got = c.expect("FAIL").await;
-    assert!(got.contains("KEY_NOT_SET"), "{got}");
+    let got = c.expect(" 766 ").await; // RPL_KEYNOTSET
+    assert!(!got.contains("FAIL"), "{got}");
 }
 
 /// Log in to `account` with SASL PLAIN while registering `nick`.
@@ -6836,14 +6836,14 @@ async fn reauthentication_does_not_copy_a_profile_between_accounts() {
         .await;
     x.expect("903").await;
     x.send("METADATA * GET pronouns").await;
-    let got = x.expect("FAIL").await;
-    assert!(got.contains("KEY_NOT_SET"), "{got}");
+    let got = x.expect(" 766 ").await; // RPL_KEYNOTSET
+    assert!(!got.contains("FAIL"), "{got}");
 
     // bert's account did not get anna's pronouns.
     let mut y = sasl_login(&ctx, 9008, "yvonne", "bert").await;
     y.send("METADATA * GET pronouns").await;
-    let got = y.expect("FAIL").await;
-    assert!(got.contains("KEY_NOT_SET"), "{got}");
+    let got = y.expect(" 766 ").await; // RPL_KEYNOTSET
+    assert!(!got.contains("FAIL"), "{got}");
 }
 
 #[tokio::test]
@@ -7585,4 +7585,348 @@ async fn a_banned_member_listens_in_channel_calls() {
     let event = alice.expect("bob JOIN").await;
     let line = event.lines().find(|l| l.contains("bob JOIN")).unwrap();
     assert!(line.contains("muted=yes"), "{line}");
+}
+
+// ------------------------------------------------- IRCv3 conformance ---
+
+#[tokio::test]
+async fn isupport_advertises_accountextban_and_namelen() {
+    let mut a = Conn::spawn(test_context(), 12001);
+    let burst = a.register("alice").await;
+    let burst = burst + &a.expect(" 422 ").await;
+    assert!(burst.contains("EXTBAN=~,a"), "{burst}");
+    assert!(burst.contains("ACCOUNTEXTBAN=a"), "{burst}");
+    assert!(burst.contains("NAMELEN=150"), "{burst}");
+}
+
+#[tokio::test]
+async fn setname_refuses_invalid_names_and_rate_limits() {
+    let mut a = Conn::spawn(test_context(), 12002);
+    a.register_caps("alice", "setname standard-replies").await;
+    a.send(&format!("SETNAME :{}", "x".repeat(151))).await;
+    assert!(
+        a.expect("FAIL")
+            .await
+            .contains("FAIL SETNAME INVALID_REALNAME")
+    );
+    for i in 0..5 {
+        a.send(&format!("SETNAME :Name {i}")).await;
+        a.expect(&format!("SETNAME :Name {i}")).await;
+    }
+    a.send("SETNAME :One too many").await;
+    let refused = a.expect("FAIL").await;
+    assert!(
+        refused.contains("FAIL SETNAME CANNOT_CHANGE_REALNAME"),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
+async fn user_realname_is_held_to_namelen() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 12003);
+    let mut b = Conn::spawn(ctx.clone(), 12004);
+    a.send("NICK alice").await;
+    a.send(&format!("USER alice 0 * :{}", "r".repeat(400)))
+        .await;
+    a.expect("001").await;
+    b.register("bob").await;
+    b.send("WHOIS alice").await;
+    let whois = b.expect("318").await;
+    let line = whois.lines().find(|l| l.contains(" 311 ")).unwrap();
+    let realname = line.rsplit(" :").next().unwrap();
+    assert_eq!(realname.chars().count(), 150, "{line}");
+}
+
+#[tokio::test]
+async fn unknown_sasl_mechanism_lists_the_available_ones() {
+    let mut a = Conn::spawn(test_context(), 12005);
+    a.send("CAP REQ :sasl").await;
+    a.expect("ACK").await;
+    a.send("AUTHENTICATE DIGEST-MD5").await;
+    let reply = a.expect(" 904 ").await;
+    assert!(
+        reply.contains(" 908 * PLAIN,EXTERNAL,SCRAM-SHA-256 :are available SASL mechanisms"),
+        "{reply}"
+    );
+}
+
+#[tokio::test]
+async fn isupport_command_works_before_registration_and_is_batched() {
+    let mut a = Conn::spawn(test_context(), 12006);
+    // Without the cap, ISUPPORT needs registration.
+    a.send("ISUPPORT").await;
+    a.expect(" 451 ").await;
+    a.send("CAP LS 302").await;
+    a.expect("LS").await;
+    a.send("CAP REQ :batch draft/extended-isupport").await;
+    a.expect("ACK").await;
+    a.send("ISUPPORT").await;
+    let reply = a.expect("BATCH -").await;
+    let open = reply.lines().find(|l| l.contains("BATCH +")).unwrap();
+    assert!(open.ends_with("draft/isupport"), "{reply}");
+    let reference = open.split('+').nth(1).unwrap().split(' ').next().unwrap();
+    let isupport: Vec<&str> = reply.lines().filter(|l| l.contains(" 005 ")).collect();
+    assert!(!isupport.is_empty(), "{reply}");
+    assert!(
+        isupport
+            .iter()
+            .all(|l| l.starts_with(&format!("@batch={reference} "))),
+        "{reply}"
+    );
+    // Sent already: the registration burst does not repeat it.
+    a.send("NICK alice").await;
+    a.send("USER alice 0 * :A").await;
+    a.send("CAP END").await;
+    let burst = a.expect(" 422 ").await;
+    assert!(!burst.contains(" 005 "), "{burst}");
+    // After registration it answers, batched as well.
+    a.send("ISUPPORT").await;
+    let again = a.expect("BATCH -").await;
+    assert!(
+        again.contains("draft/isupport") && again.contains("NETWORK=TestNet"),
+        "{again}"
+    );
+}
+
+#[tokio::test]
+async fn client_batches_with_a_bad_reference_or_type_are_refused() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 12007);
+    let mut b = Conn::spawn(ctx.clone(), 12008);
+    a.register_caps(
+        "alice",
+        "batch draft/multiline message-tags standard-replies",
+    )
+    .await;
+    b.register("bob").await;
+
+    a.send("BATCH +bad_ref draft/multiline bob").await;
+    assert!(
+        a.expect("FAIL")
+            .await
+            .contains("FAIL BATCH INVALID_REFTAG bad_ref")
+    );
+    a.send("@batch=bad_ref PRIVMSG bob :dropped one").await;
+    a.send("BATCH -bad_ref").await;
+
+    a.send("BATCH +x1 example.org/unknown bob").await;
+    let fail = a.expect("FAIL").await;
+    assert!(
+        fail.contains("FAIL BATCH UNKNOWN_TYPE x1 example.org/unknown"),
+        "{fail}"
+    );
+    a.send("@batch=x1 PRIVMSG bob :dropped two").await;
+    a.send("BATCH -x1").await;
+
+    a.send("PRIVMSG bob :after").await;
+    let seen = b.expect("after").await;
+    assert!(!seen.contains("dropped"), "{seen}");
+}
+
+#[tokio::test]
+async fn multiline_without_the_cap_is_an_unknown_batch_type() {
+    let mut a = Conn::spawn(test_context(), 12009);
+    a.register_caps("alice", "batch standard-replies").await;
+    a.send("BATCH +m1 draft/multiline alice").await;
+    assert!(
+        a.expect("FAIL")
+            .await
+            .contains("UNKNOWN_TYPE m1 draft/multiline")
+    );
+}
+
+#[tokio::test]
+async fn multiline_checks_targets_commands_and_counts_line_feeds() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 12010);
+    let mut b = Conn::spawn(ctx.clone(), 12011);
+    a.register_caps(
+        "alice",
+        "batch draft/multiline message-tags standard-replies",
+    )
+    .await;
+    b.register("bob").await;
+
+    a.send("BATCH +t1 draft/multiline bob").await;
+    a.send("@batch=t1 PRIVMSG carol :wrong target").await;
+    a.send("BATCH -t1").await;
+    let fail = a.expect("FAIL").await;
+    assert!(
+        fail.contains("FAIL BATCH MULTILINE_INVALID_TARGET bob carol"),
+        "{fail}"
+    );
+
+    a.send("BATCH +t2 draft/multiline bob").await;
+    a.send("@batch=t2 PRIVMSG bob :one").await;
+    a.send("@batch=t2 NOTICE bob :two").await;
+    a.send("BATCH -t2").await;
+    assert!(
+        a.expect("FAIL")
+            .await
+            .contains("FAIL BATCH MULTILINE_INVALID")
+    );
+
+    // Nine lines of 455 bytes are 4095 bytes of text; the eight joining
+    // line feeds make it 4103, over `max-bytes`.
+    let chunk = "y".repeat(455);
+    a.send("BATCH +t3 draft/multiline bob").await;
+    for _ in 0..9 {
+        a.send(&format!("@batch=t3 PRIVMSG bob :{chunk}")).await;
+    }
+    a.send("BATCH -t3").await;
+    assert!(a.expect("FAIL").await.contains("MULTILINE_MAX_BYTES 4096"));
+    // With the concat tag there are no line feeds: it fits.
+    a.send("BATCH +t4 draft/multiline bob").await;
+    a.send(&format!("@batch=t4 PRIVMSG bob :{chunk}")).await;
+    for _ in 0..8 {
+        a.send(&format!(
+            "@batch=t4;draft/multiline-concat PRIVMSG bob :{chunk}"
+        ))
+        .await;
+    }
+    a.send("BATCH -t4").await;
+    a.send("PRIVMSG bob :done").await;
+    let seen = b.expect("done").await;
+    assert!(
+        !seen.contains("wrong target") && !seen.contains(":two"),
+        "{seen}"
+    );
+    assert_eq!(
+        seen.matches(&chunk).count(),
+        9,
+        "the fitting batch was not delivered"
+    );
+}
+
+#[tokio::test]
+async fn oper_tag_marks_what_an_operator_sends() {
+    let ctx = test_context_with_oper("admin", "secret");
+    let mut a = Conn::spawn(ctx.clone(), 12012);
+    let mut b = Conn::spawn(ctx.clone(), 12013);
+    let mut c = Conn::spawn(ctx.clone(), 12014);
+    a.register("alice").await;
+    b.register_caps("bob", "draft/oper-tag").await;
+    c.register_caps("carol", "message-tags").await;
+    a.send("PRIVMSG bob :before").await;
+    let before = b.expect("before").await;
+    assert!(!before.contains("draft/oper"), "{before}");
+    a.send("OPER admin secret").await;
+    a.expect("381").await;
+    a.send("PRIVMSG bob :hello").await;
+    let line = b.expect("hello").await;
+    assert!(line.contains("@draft/oper :alice!"), "{line}");
+    // Only clients that asked for the cap see it.
+    a.send("PRIVMSG carol :hi carol").await;
+    let other = c.expect("hi carol").await;
+    assert!(!other.contains("draft/oper"), "{other}");
+}
+
+#[tokio::test]
+async fn metadata_replies_follow_the_spec() {
+    let mut a = Conn::spawn(test_context(), 12015);
+    a.send("CAP LS 302").await;
+    let ls = a.expect("LS :").await;
+    assert!(
+        ls.contains("draft/metadata-2=max-subs=20,max-keys=20,max-value-bytes=300"),
+        "{ls}"
+    );
+    a.send("CAP REQ :draft/metadata-2 batch standard-replies")
+        .await;
+    a.expect("ACK").await;
+    a.send("NICK alice").await;
+    a.send("USER alice 0 * :A").await;
+    a.send("CAP END").await;
+    // The registration burst brings the (empty) own metadata in a batch.
+    let burst = a.expect(" 422 ").await;
+    assert!(
+        burst.contains("BATCH +") && burst.contains("metadata alice"),
+        "{burst}"
+    );
+
+    // GET: one reply per key, in a `metadata` batch, 766 for an unset key.
+    a.send("METADATA * SET homepage :https://example.org").await;
+    a.expect(" 761 ").await;
+    a.send("METADATA * GET homepage status BAD!").await;
+    let got = a.expect("BATCH -").await;
+    assert!(got.contains("metadata *"), "{got}");
+    assert!(
+        got.contains(" 761 alice * homepage * :https://example.org"),
+        "{got}"
+    );
+    assert!(got.contains(" 766 alice * status :"), "{got}");
+    assert!(got.contains("FAIL METADATA KEY_INVALID BAD!"), "{got}");
+    assert!(
+        got.lines()
+            .filter(|l| !l.contains("BATCH"))
+            .all(|l| l.starts_with("@batch=")),
+        "{got}"
+    );
+
+    // Removing a key that is not set fails; removing a set one answers 766.
+    a.send("METADATA * SET status").await;
+    assert!(
+        a.expect("FAIL")
+            .await
+            .contains("FAIL METADATA KEY_NOT_SET * status")
+    );
+    a.send("METADATA * SET homepage").await;
+    assert!(a.expect(" 766 ").await.contains(" 766 alice * homepage :"));
+
+    // SUBS comes in a `metadata-subs` batch; SYNC in a `metadata` batch.
+    a.send("METADATA * SUB status").await;
+    a.expect(" 770 ").await;
+    a.send("METADATA * SUBS").await;
+    let subs = a.expect("BATCH -").await;
+    assert!(
+        subs.contains("metadata-subs") && subs.contains(" 772 alice status"),
+        "{subs}"
+    );
+    a.send("METADATA * SET status :busy").await;
+    a.expect(" 761 ").await;
+    a.send("METADATA * SYNC").await;
+    let sync = a.expect("BATCH -").await;
+    assert!(sync.contains("METADATA alice status * :busy"), "{sync}");
+
+    // CLEAR answers 766 per cleared key, in a batch.
+    a.send("METADATA * CLEAR").await;
+    let cleared = a.expect("BATCH -").await;
+    assert!(cleared.contains(" 766 alice * status :"), "{cleared}");
+
+    // An unknown subcommand.
+    a.send("METADATA * EXPLODE").await;
+    assert!(
+        a.expect("FAIL")
+            .await
+            .contains("SUBCOMMAND_INVALID EXPLODE")
+    );
+}
+
+#[tokio::test]
+async fn chathistory_marks_the_last_page() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 12016);
+    a.register_caps("alice", "batch message-tags draft/chathistory")
+        .await;
+    a.send("JOIN #h").await;
+    a.expect("End of /NAMES").await;
+    for i in 0..3 {
+        a.send(&format!("PRIVMSG #h :m{i}")).await;
+    }
+    a.send("CHATHISTORY LATEST #h * 2").await;
+    let page = a.expect("BATCH -").await;
+    let open = page.lines().find(|l| l.contains("BATCH +")).unwrap();
+    assert!(!open.contains("chathistory-end"), "{page}");
+    a.send("CHATHISTORY LATEST #h * 10").await;
+    let all = a.expect("BATCH -").await;
+    let open = all.lines().find(|l| l.contains("BATCH +")).unwrap();
+    assert!(open.starts_with("@draft/chathistory-end :"), "{all}");
+}
+
+#[tokio::test]
+async fn account_registration_advertises_the_password_limit() {
+    let mut a = Conn::spawn(test_context(), 12017);
+    a.send("CAP LS 302").await;
+    let ls = a.expect("LS :").await;
+    assert!(ls.contains("max-password-length=512"), "{ls}");
 }

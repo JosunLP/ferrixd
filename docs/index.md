@@ -39,7 +39,7 @@ features:
   - icon: 📡
     title: IRCv3-complete
     details: >-
-      32 negotiable capabilities including server-time, message-tags,
+      34 negotiable capabilities including server-time, message-tags,
       batch, labeled-response, draft/chathistory, draft/multiline,
       draft/read-marker and soju.im/search — implemented against the spec
       text and checked by the irctest conformance suite in CI.

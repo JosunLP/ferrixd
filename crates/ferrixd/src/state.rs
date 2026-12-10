@@ -729,6 +729,10 @@ pub struct Server {
     /// reject a peer that tries to speak for a SID it does not route (S2S
     /// origin enforcement — see [`Server::route_authorize`]).
     remote_routes: DashMap<String, String>,
+    /// The `netjoin` batch of each directly-linked peer whose burst is still
+    /// arriving (IRCv3 netsplit/netjoin batch types); closed at the peer's
+    /// end-of-burst `PING` or when the link drops.
+    net_joins: DashMap<String, Arc<crate::deliver::NetBatch>>,
     /// Servers beyond our direct peers (multi-hop topology), keyed by SID.
     /// Kept in sync by `SSERVER` introductions and `SQUIT` splits; consulted to
     /// refuse links and introductions that would close a cycle.
@@ -881,6 +885,7 @@ impl Server {
             #[cfg(test)]
             relay_waits: AtomicUsize::new(0),
             remote_routes: DashMap::new(),
+            net_joins: DashMap::new(),
             remote_servers: DashMap::new(),
             remote_users: DashMap::new(),
             remote_by_uid: DashMap::new(),
@@ -2841,10 +2846,14 @@ impl Server {
                 u.uid.clone()
             })
             .collect();
-        for uid in uids {
-            crate::calls::remote_user_gone(self, &uid, true);
-            self.remote_quit(&uid, reason);
-        }
+        let batch = self.net_batch("netsplit");
+        crate::deliver::with_net_batch(&batch, || {
+            for uid in uids {
+                crate::calls::remote_user_gone(self, &uid, true);
+                self.remote_quit(&uid, reason);
+            }
+        });
+        batch.close();
         self.services.remove_servers(&split);
     }
 
@@ -2858,6 +2867,48 @@ impl Server {
             description: handle.description.clone(),
         };
         self.forward_to_links(&handle.sid, &msg.to_line());
+    }
+
+    /// A fresh `netsplit`/`netjoin` batch from this server.
+    fn net_batch(&self, kind: &'static str) -> Arc<crate::deliver::NetBatch> {
+        crate::deliver::NetBatch::new(self.history.next_msgid(), kind, &self.info.name)
+    }
+
+    /// The burst from peer `sid` begins: its JOINs go into a `netjoin` batch.
+    /// Returns the batch reference (see [`Server::end_netjoin_ref`]).
+    pub fn begin_netjoin(&self, sid: &str) -> String {
+        let batch = self.net_batch("netjoin");
+        let reference = batch.reference.clone();
+        if let Some(old) = self.net_joins.insert(sid.to_owned(), batch) {
+            old.close();
+        }
+        reference
+    }
+
+    /// Close peer `sid`'s `netjoin` batch if it is still the one with
+    /// `reference` (a safety net for a burst that never signals its end).
+    pub fn end_netjoin_ref(&self, sid: &str, reference: &str) {
+        if let Some((_, batch)) = self
+            .net_joins
+            .remove_if(sid, |_, b| b.reference == reference)
+        {
+            batch.close();
+        }
+    }
+
+    /// The burst from peer `sid` is complete (or the link dropped): close
+    /// its `netjoin` batch.
+    pub fn end_netjoin(&self, sid: &str) {
+        if let Some((_, batch)) = self.net_joins.remove(sid) {
+            batch.close();
+        }
+    }
+
+    /// The `netjoin` batch a JOIN by a user on `server_sid` belongs to, if
+    /// that server's link is still bursting.
+    fn netjoin_for(&self, server_sid: &str) -> Option<Arc<crate::deliver::NetBatch>> {
+        let peer = self.remote_routes.get(server_sid).map(|p| p.clone())?;
+        self.net_joins.get(&peer).map(|b| b.clone())
     }
 
     /// Drop a peer link: netsplit — quit all of its users from every channel
@@ -2886,9 +2937,14 @@ impl Server {
                 u.uid.clone()
             })
             .collect();
-        for uid in uids {
-            self.remote_quit(&uid, "*.net *.split");
-        }
+        self.end_netjoin(sid);
+        let batch = self.net_batch("netsplit");
+        crate::deliver::with_net_batch(&batch, || {
+            for uid in uids {
+                self.remote_quit(&uid, "*.net *.split");
+            }
+        });
+        batch.close();
         let mut gone: HashSet<String> = split_sids.into_iter().collect();
         gone.insert(sid.to_owned());
         self.services.remove_servers(&gone);
@@ -3129,10 +3185,13 @@ impl Server {
         self.calls
             .rename_remote_direct(uid, &old_folded, &new_folded, &key);
 
-        let line = Line::user(&old.nick, &old.user, &old.host)
-            .command("NICK")
-            .param(new_nick)
-            .build();
+        let line = self.remote_user_event(
+            &old,
+            Line::user(&old.nick, &old.user, &old.host)
+                .command("NICK")
+                .param(new_nick)
+                .body(),
+        );
         let mut notified: HashSet<u64> = HashSet::new();
         for channel in self.remote_membership_channels(uid) {
             let is_member = {
@@ -3148,7 +3207,7 @@ impl Server {
             if is_member {
                 for (entry, _) in channel.member_snapshot() {
                     if notified.insert(entry.id) {
-                        entry.send(line.clone());
+                        crate::deliver::to_client(&entry, &line);
                     }
                 }
                 // draft/event-playback: the nick change appears in each
@@ -3204,10 +3263,18 @@ impl Server {
         };
         let user = self.remote_user_by_uid(uid);
         let quit = user.as_ref().map(|user| {
-            Line::user(&user.nick, &user.user, &user.host)
-                .command("QUIT")
-                .trailing(reason)
-                .build()
+            let event = self.remote_user_event(
+                user,
+                Line::user(&user.nick, &user.user, &user.host)
+                    .command("QUIT")
+                    .trailing(reason)
+                    .body(),
+            );
+            // A netsplit's QUITs travel in its `netsplit` batch.
+            match crate::deliver::current_net_batch() {
+                Some(batch) => event.with_batch(crate::cap::Cap::Batch, batch.reference.clone()),
+                None => event,
+            }
         });
         let mut notified: HashSet<u64> = HashSet::new();
         for folded in folded_set {
@@ -3222,7 +3289,10 @@ impl Server {
                 if let Some(quit) = &quit {
                     for (entry, _) in channel.member_snapshot() {
                         if notified.insert(entry.id) {
-                            entry.send(quit.clone());
+                            if let Some(batch) = crate::deliver::current_net_batch() {
+                                batch.open_for(&entry);
+                            }
+                            crate::deliver::to_client(&entry, quit);
                         }
                     }
                 }
@@ -3980,7 +4050,7 @@ impl Server {
         let folded_target = self.fold(target);
         let source_nick = source.split('!').next().unwrap_or(source);
         if let Some(client) = self.find_client(&folded_target) {
-            let (account, bot) = self.remote_source_meta(source_nick);
+            let (account, bot, oper) = self.remote_source_meta(source_nick);
             let push_account = account.clone();
             // Keep the origin's msgid/time when the wire carried them, so the
             // message is identical on every server (cross-server msgid refs).
@@ -4009,7 +4079,8 @@ impl Server {
                 .with_time(format_server_time(now_ms))
                 .with_account(account)
                 .with_msgid(msgid)
-                .with_bot(bot);
+                .with_bot(bot)
+                .with_oper(oper);
             if let Some(tags) = tags {
                 event = event.with_client_tags(tags);
             }
@@ -4041,11 +4112,34 @@ impl Server {
     /// both values and returns immediately, so the `remote_users` shard guard
     /// is never held across delivery fan-out (which could block writers or
     /// deadlock if a delivery path touched the same shard).
-    fn remote_source_meta(&self, source_nick: &str) -> (Option<String>, bool) {
+    fn remote_source_meta(&self, source_nick: &str) -> (Option<String>, bool, bool) {
         match self.remote_users.get(&self.fold(source_nick)) {
-            Some(user) => (user.account.clone(), user.bot),
-            None => (None, false),
+            Some(user) => (user.account.clone(), user.bot, user.oper),
+            None => (None, false, false),
         }
+    }
+
+    /// An event `source` (a remote user's mask or nick, or a server name)
+    /// caused, tagged for each local recipient like a local user's would be:
+    /// `time`, `account`, `bot` and `draft/oper` (IRCv3 server-time,
+    /// account-tag, bot-mode, oper-tag).
+    pub(crate) fn remote_event(&self, source: &str, body: String) -> crate::deliver::Event {
+        let nick = source.split('!').next().unwrap_or(source);
+        let (account, bot, oper) = self.remote_source_meta(nick);
+        crate::deliver::Event::new(body)
+            .with_time(format_server_time(now_millis()))
+            .with_account(account)
+            .with_bot(bot)
+            .with_oper(oper)
+    }
+
+    /// [`Server::remote_event`] for a known remote user.
+    fn remote_user_event(&self, user: &RemoteUser, body: String) -> crate::deliver::Event {
+        crate::deliver::Event::new(body)
+            .with_time(format_server_time(now_millis()))
+            .with_account(user.account.clone())
+            .with_bot(user.bot)
+            .with_oper(user.oper)
     }
 
     /// Deliver a relayed `TAGMSG` (tags-only message) to local recipients and
@@ -4053,7 +4147,7 @@ impl Server {
     /// the route to a remote user's server.
     pub fn deliver_tagmsg(&self, origin_sid: &str, source: &str, target: &str, tags: &str) {
         let source_nick = source.split('!').next().unwrap_or(source);
-        let (account, bot) = self.remote_source_meta(source_nick);
+        let (account, bot, oper) = self.remote_source_meta(source_nick);
         // Call signalling only ever goes to a user, and only to connections
         // that negotiated `ferrix.chat/calls` (never as chat to others).
         let call_frame = tags
@@ -4076,7 +4170,8 @@ impl Server {
                         .with_client_tags(tags.to_owned())
                         .with_time(format_server_time(now_millis()))
                         .with_account(account)
-                        .with_bot(bot);
+                        .with_bot(bot)
+                        .with_oper(oper);
                 for conn in crate::calls::call_connections(&client, true, only) {
                     conn.send_direct(event.render_for(conn.own_caps()));
                 }
@@ -4094,7 +4189,8 @@ impl Server {
                 .with_time(format_server_time(now_millis()))
                 .with_msgid(self.history.next_msgid())
                 .with_account(account)
-                .with_bot(bot);
+                .with_bot(bot)
+                .with_oper(oper);
             crate::deliver::to_channel_capped(&channel, &event, crate::cap::Cap::MessageTags, None);
             self.relay_tagmsg(source, &display, tags, Some(origin_sid));
         } else if let Some(client) = self.find_client(&self.fold(target)) {
@@ -4105,7 +4201,8 @@ impl Server {
                         .with_time(format_server_time(now_millis()))
                         .with_msgid(self.history.next_msgid())
                         .with_account(account)
-                        .with_bot(bot);
+                        .with_bot(bot)
+                        .with_oper(oper);
                 crate::deliver::to_client(&client, &event);
             }
         } else if let Some(remote) = self.find_remote_user(&self.fold(target)) {
@@ -5696,10 +5793,13 @@ impl Server {
             user.realname = realname.to_owned();
             user.clone()
         };
-        let line = Line::user(&user.nick, &user.user, &user.host)
-            .command("SETNAME")
-            .trailing(realname)
-            .build();
+        let line = self.remote_user_event(
+            &user,
+            Line::user(&user.nick, &user.user, &user.host)
+                .command("SETNAME")
+                .trailing(realname)
+                .body(),
+        );
         self.announce_to_remote_comembers(uid, &line, crate::cap::Cap::SetName);
     }
 
@@ -5716,11 +5816,14 @@ impl Server {
             let old_host = std::mem::replace(&mut user.host, host.to_owned());
             (user.clone(), old_host)
         };
-        let line = Line::user(&user.nick, &user.user, &old_host)
-            .command("CHGHOST")
-            .param(&user.user)
-            .param(host)
-            .build();
+        let line = self.remote_user_event(
+            &user,
+            Line::user(&user.nick, &user.user, &old_host)
+                .command("CHGHOST")
+                .param(&user.user)
+                .param(host)
+                .body(),
+        );
         self.announce_to_remote_comembers(uid, &line, crate::cap::Cap::ChgHost);
     }
 
@@ -5888,13 +5991,22 @@ impl Server {
             .param(&display)
             .body();
         let account_token = user.account.clone().unwrap_or_else(|| "*".to_owned());
-        let join = crate::deliver::Event::new(body)
+        let mut join = crate::deliver::Event::new(body)
             .with_time(format_server_time(now_millis()))
             .with_account(user.account.clone())
+            .with_bot(user.bot)
+            .with_oper(user.oper)
             .with_suffix(
                 crate::cap::Cap::ExtendedJoin,
                 format!(" {account_token} :{}", user.realname),
             );
+        // During the peer's burst the JOINs travel in its `netjoin` batch.
+        if let Some(batch) = self.netjoin_for(&user.server_sid) {
+            for (entry, _) in channel.member_snapshot() {
+                batch.open_for(&entry);
+            }
+            join = join.with_batch(crate::cap::Cap::Batch, batch.reference.clone());
+        }
         crate::deliver::to_channel(&channel, &join, None); // local members only
         self.record_channel_event(
             &self.fold(&display),
@@ -6003,12 +6115,15 @@ impl Server {
                 set.remove(&folded);
             }
             if let Some(user) = self.remote_user_by_uid(uid) {
-                let part = Line::user(&user.nick, &user.user, &user.host)
-                    .command("PART")
-                    .param(&display)
-                    .trailing(reason)
-                    .build();
-                channel.broadcast(&part, None);
+                let part = self.remote_user_event(
+                    &user,
+                    Line::user(&user.nick, &user.user, &user.host)
+                        .command("PART")
+                        .param(&display)
+                        .trailing(reason)
+                        .body(),
+                );
+                crate::deliver::to_channel(&channel, &part, None);
                 self.record_channel_event(
                     &folded,
                     &display,
@@ -6087,12 +6202,16 @@ impl Server {
             };
             d.name.clone()
         };
-        let topic = Line::server(&self.remote_source_mask(source))
-            .command("TOPIC")
-            .param(&display)
-            .trailing(text)
-            .build();
-        channel.broadcast(&topic, None);
+        let mask = self.remote_source_mask(source);
+        let topic = self.remote_event(
+            &mask,
+            Line::server(&mask)
+                .command("TOPIC")
+                .param(&display)
+                .trailing(text)
+                .body(),
+        );
+        crate::deliver::to_channel(&channel, &topic, None);
         // Topic bursts (`*` source) restate existing state; only user-driven
         // changes become history events.
         if source != "*" {
@@ -6304,14 +6423,16 @@ impl Server {
         if accum.is_empty() {
             return None;
         }
-        let mut line = Line::server(&self.remote_source_mask(source))
+        let mask = self.remote_source_mask(source);
+        let mut line = Line::server(&mask)
             .command("MODE")
             .param(&display)
             .param(&accum.flags);
         for arg in &applied_args {
             line = line.param(arg);
         }
-        channel.broadcast(&line.build(), None);
+        let event = self.remote_event(&mask, line.body());
+        crate::deliver::to_channel(&channel, &event, None);
         self.persist_registered(&folded);
         Some((accum.flags, applied_args, wire_args))
     }
@@ -6367,13 +6488,17 @@ impl Server {
             if !is_member {
                 return;
             }
-            let kick = Line::server(&mask)
-                .command("KICK")
-                .param(&display)
-                .param(&target.nick())
-                .trailing(reason)
-                .build();
-            channel.broadcast(&kick, None); // the target is still a member: it sees the kick
+            let kick = self.remote_event(
+                &mask,
+                Line::server(&mask)
+                    .command("KICK")
+                    .param(&display)
+                    .param(&target.nick())
+                    .trailing(reason)
+                    .body(),
+            );
+            // The target is still a member: it sees the kick.
+            crate::deliver::to_channel(&channel, &kick, None);
             self.record_channel_event(
                 &folded,
                 &display,
@@ -6394,13 +6519,16 @@ impl Server {
             if let Some(mut set) = self.remote_channels.get_mut(target_uid) {
                 set.remove(&folded);
             }
-            let kick = Line::server(&mask)
-                .command("KICK")
-                .param(&display)
-                .param(&member.nick)
-                .trailing(reason)
-                .build();
-            channel.broadcast(&kick, None);
+            let kick = self.remote_event(
+                &mask,
+                Line::server(&mask)
+                    .command("KICK")
+                    .param(&display)
+                    .param(&member.nick)
+                    .trailing(reason)
+                    .body(),
+            );
+            crate::deliver::to_channel(&channel, &kick, None);
             self.record_channel_event(
                 &folded,
                 &display,
@@ -6429,7 +6557,8 @@ impl Server {
         if let Some(reason) = reason {
             line = line.trailing(reason);
         }
-        self.announce_to_remote_comembers(uid, &line.build(), crate::cap::Cap::AwayNotify);
+        let line = self.remote_user_event(&user, line.body());
+        self.announce_to_remote_comembers(uid, &line, crate::cap::Cap::AwayNotify);
     }
 
     /// Apply a remote user's login-state change and announce it to local
@@ -6445,10 +6574,13 @@ impl Server {
             user.account = account.map(str::to_owned);
             user.clone()
         };
-        let line = Line::user(&user.nick, &user.user, &user.host)
-            .command("ACCOUNT")
-            .param(account.unwrap_or("*"))
-            .build();
+        let line = self.remote_user_event(
+            &user,
+            Line::user(&user.nick, &user.user, &user.host)
+                .command("ACCOUNT")
+                .param(account.unwrap_or("*"))
+                .body(),
+        );
         self.announce_to_remote_comembers(uid, &line, crate::cap::Cap::AccountNotify);
     }
 
@@ -6456,12 +6588,17 @@ impl Server {
     /// user `uid` and has negotiated `cap` (deduped). Clients monitoring the
     /// nick with `extended-monitor` (plus `cap`) hear about it too, even
     /// without a shared channel.
-    fn announce_to_remote_comembers(&self, uid: &str, bytes: &Bytes, cap: crate::cap::Cap) {
+    fn announce_to_remote_comembers(
+        &self,
+        uid: &str,
+        event: &crate::deliver::Event,
+        cap: crate::cap::Cap,
+    ) {
         let mut notified: HashSet<u64> = HashSet::new();
         for channel in self.remote_membership_channels(uid) {
             for (entry, _) in channel.member_snapshot() {
                 if entry.caps().has(cap) && notified.insert(entry.id) {
-                    entry.send(bytes.clone());
+                    crate::deliver::to_client(&entry, event);
                 }
             }
         }
@@ -6478,7 +6615,7 @@ impl Server {
             if let Some(watcher) = self.by_id.get(&id) {
                 let caps = watcher.caps();
                 if caps.has(crate::cap::Cap::ExtendedMonitor) && caps.has(cap) {
-                    watcher.send(bytes.clone());
+                    crate::deliver::to_client(&watcher, event);
                 }
             }
         }
@@ -6529,7 +6666,7 @@ impl Server {
         };
         let text = plugin_replacement.as_deref().unwrap_or(text);
         let display = channel.data.lock().name.clone();
-        let (account, bot) = self.remote_source_meta(source_nick);
+        let (account, bot, oper) = self.remote_source_meta(source_nick);
         let push_account = account.clone();
         // Keep the origin's msgid/time when the wire carried them, so the
         // message is identical on every server (cross-server msgid refs).
@@ -6568,7 +6705,8 @@ impl Server {
             .with_time(format_server_time(now_ms))
             .with_account(account)
             .with_msgid(msgid.clone())
-            .with_bot(bot);
+            .with_bot(bot)
+            .with_oper(oper);
         if let Some(tags) = tags.clone() {
             event = event.with_client_tags(tags);
         }
@@ -9220,6 +9358,161 @@ mod tests {
         );
         assert!(!channel.data.lock().has_member(alice.id));
         assert!(!alice.data.lock().channels.contains("#g"));
+    }
+
+    fn caps_of(caps: &[crate::cap::Cap]) -> crate::cap::CapSet {
+        crate::cap::CapSet::from_bits(caps.iter().fold(0, |bits, c| bits | c.bit()))
+    }
+
+    #[test]
+    fn netsplit_quits_travel_in_one_netsplit_batch() {
+        use crate::cap::Cap;
+        let server = test_server();
+        let (alice, mut alice_rx) = local_in_channel(&server, 1, "alice", "#g", false);
+        let (_carol, mut carol_rx) = local_in_channel(&server, 2, "carol", "#g", false);
+        alice.set_caps(caps_of(&[Cap::Batch, Cap::ServerTime]));
+        let (b, _b_rx) = link_handle("2BB", "irc.b");
+        server.try_register_link(b).expect("link registers");
+        assert!(server.route_authorize("2BB", "2BB"));
+        for (uid, nick) in [("2BBbob", "bob"), ("2BBdan", "dan")] {
+            assert!(
+                server
+                    .accept_remote_user(remote("2BB", uid, nick))
+                    .is_none()
+            );
+            server.remote_join("#g", uid, MemberPrefix::default(), 0);
+        }
+        let _ = (drain_mailbox(&mut alice_rx), drain_mailbox(&mut carol_rx));
+
+        server.drop_link("2BB");
+        let seen = drain_mailbox(&mut alice_rx);
+        let lines: Vec<&str> = seen.lines().collect();
+        assert_eq!(lines.len(), 4, "{seen}");
+        let open = lines[0];
+        assert!(
+            open.contains(" BATCH +") && open.ends_with("netsplit *.net *.split"),
+            "{seen}"
+        );
+        let reference = open.split('+').nth(1).unwrap().split(' ').next().unwrap();
+        for quit in &lines[1..3] {
+            assert!(
+                quit.starts_with(&format!("@batch={reference};time=")),
+                "{seen}"
+            );
+            assert!(quit.contains(" QUIT :*.net *.split"), "{seen}");
+        }
+        assert!(lines[3].ends_with(&format!("BATCH -{reference}")), "{seen}");
+        // Without `batch` the QUITs come plain.
+        let plain = drain_mailbox(&mut carol_rx);
+        assert!(!plain.contains("BATCH"), "{plain}");
+        assert_eq!(plain.matches(" QUIT ").count(), 2, "{plain}");
+    }
+
+    #[test]
+    fn burst_joins_travel_in_one_netjoin_batch_until_end_of_burst() {
+        use crate::cap::Cap;
+        let server = test_server();
+        let (alice, mut alice_rx) = local_in_channel(&server, 1, "alice", "#g", false);
+        alice.set_caps(caps_of(&[Cap::Batch]));
+        let (b, _b_rx) = link_handle("2BB", "irc.b");
+        server.try_register_link(b).expect("link registers");
+        assert!(server.route_authorize("2BB", "2BB"));
+        server.begin_netjoin("2BB");
+        for (uid, nick) in [("2BBbob", "bob"), ("2BBdan", "dan")] {
+            assert!(
+                server
+                    .accept_remote_user(remote("2BB", uid, nick))
+                    .is_none()
+            );
+            server.remote_join("#g", uid, MemberPrefix::default(), 0);
+        }
+        server.end_netjoin("2BB");
+        let seen = drain_mailbox(&mut alice_rx);
+        let lines: Vec<&str> = seen.lines().collect();
+        assert_eq!(lines.len(), 4, "{seen}");
+        assert!(lines[0].ends_with("netjoin *.net *.join"), "{seen}");
+        let reference = lines[0]
+            .split('+')
+            .nth(1)
+            .unwrap()
+            .split(' ')
+            .next()
+            .unwrap();
+        assert!(
+            lines[1].starts_with(&format!("@batch={reference} :bob!u@h JOIN #g")),
+            "{seen}"
+        );
+        assert!(
+            lines[2].starts_with(&format!("@batch={reference} :dan!u@h JOIN #g")),
+            "{seen}"
+        );
+        assert!(lines[3].ends_with(&format!("BATCH -{reference}")), "{seen}");
+
+        // After the burst, JOINs are plain again.
+        assert!(
+            server
+                .accept_remote_user(remote("2BB", "2BBeve", "eve"))
+                .is_none()
+        );
+        server.remote_join("#g", "2BBeve", MemberPrefix::default(), 0);
+        let later = drain_mailbox(&mut alice_rx);
+        assert!(!later.contains("batch"), "{later}");
+        // The safety net does nothing once the batch is closed.
+        server.end_netjoin_ref("2BB", reference);
+        assert!(drain_mailbox(&mut alice_rx).is_empty());
+    }
+
+    #[test]
+    fn remote_events_carry_time_account_bot_and_oper_tags() {
+        use crate::cap::Cap;
+        let server = test_server();
+        let (alice, mut alice_rx) = local_in_channel(&server, 1, "alice", "#g", false);
+        let (_carol, mut carol_rx) = local_in_channel(&server, 2, "carol", "#g", false);
+        alice.set_caps(caps_of(&[
+            Cap::ServerTime,
+            Cap::AccountTag,
+            Cap::MessageTags,
+            Cap::OperTag,
+            Cap::SetName,
+        ]));
+        assert!(server.route_authorize("2BB", "2BB"));
+        let mut bob = remote("2BB", "2BBbob", "bob");
+        bob.account = Some("bobacct".to_owned());
+        bob.bot = true;
+        bob.oper = true;
+        assert!(server.accept_remote_user(bob).is_none());
+        server.remote_join("#g", "2BBbob", MemberPrefix::default(), 0);
+        let joined = drain_mailbox(&mut alice_rx);
+        for tag in ["time=", "account=bobacct", "bot", "draft/oper"] {
+            assert!(joined.contains(tag), "JOIN lacks {tag}: {joined}");
+        }
+        let _ = drain_mailbox(&mut carol_rx);
+
+        server.remote_setname("2BBbob", "New Name");
+        server.remote_topic("#g", "2BBbob", "bob", 99, "hi");
+        server.remote_part("#g", "2BBbob", "bye");
+        let seen = drain_mailbox(&mut alice_rx);
+        for command in [" SETNAME ", " TOPIC ", " PART "] {
+            let line = seen
+                .lines()
+                .find(|l| l.contains(command))
+                .unwrap_or_default();
+            assert!(!line.is_empty(), "{command} missing: {seen}");
+            assert!(
+                line.starts_with('@') && line.contains("account=bobacct") && line.contains("time="),
+                "{line}"
+            );
+            assert!(
+                line.contains(";bot") && line.contains("draft/oper"),
+                "{line}"
+            );
+        }
+        // A client without the caps sees plain lines.
+        let plain = drain_mailbox(&mut carol_rx);
+        assert!(
+            !plain.contains('@') || !plain.lines().any(|l| l.starts_with('@')),
+            "{plain}"
+        );
     }
 
     #[test]

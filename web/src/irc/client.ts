@@ -73,6 +73,9 @@ export const WANTED_CAPS = [
   'draft/webpush',
 ];
 
+/** Batch types whose lines are processed individually when the batch ends. */
+const TRANSPARENT_BATCHES = new Set(['netsplit', 'netjoin', 'metadata', 'metadata-subs', 'draft/isupport']);
+
 type Listener<T> = (value: T) => void;
 
 /** Close codes/reasons that should not be retried automatically. */
@@ -420,6 +423,24 @@ export class IrcClient {
     const batch = this.openBatches.get(id);
     this.openBatches.delete(id);
     if (!batch) return;
+    // Batches that only group lines (netsplit/netjoin, metadata replies,
+    // ISUPPORT): their lines are handled one by one, as if unbatched.
+    if (TRANSPARENT_BATCHES.has(batch.type)) {
+      const label = batch.tags.label;
+      if (label && this.pendingLabels.has(label)) {
+        this.pendingLabels.get(label)?.(batch.messages);
+        this.pendingLabels.delete(label);
+      }
+      if (batch.parent && this.openBatches.has(batch.parent)) {
+        this.openBatches.get(batch.parent)?.messages.push(...batch.messages);
+        return;
+      }
+      for (const m of batch.messages) {
+        const { batch: _ref, ...tags } = m.tags;
+        this.handle({ ...m, tags });
+      }
+      return;
+    }
     // A multiline batch is one logical message.
     const result: Message | Batch =
       batch.type === 'draft/multiline' ? joinMultiline(batch) : batch;

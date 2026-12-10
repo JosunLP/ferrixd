@@ -117,7 +117,8 @@ export class Profiles {
     // The server echoes the change (we are subscribed); show it now.
     this.store(this.client.nick.peek(), key, trimmed);
     const reply = await this.client.request('METADATA', trimmed ? ['*', 'SET', key, trimmed] : ['*', 'SET', key]);
-    const refused = reply.some((m) => m.command === 'FAIL');
+    // Clearing a field that is already empty is not a refusal.
+    const refused = reply.some((m) => m.command === 'FAIL' && !(trimmed === undefined && m.params[1] === 'KEY_NOT_SET'));
     if (reply.length > 0 && !refused) return 'saved';
     if (!refused) return 'unconfirmed';
     // Back to what the server last confirmed, unless something newer
@@ -177,6 +178,10 @@ export class Profiles {
       case '761':
         // RPL_KEYVALUE <me> <target> <key> <visibility> :<value>
         if (p[1] && p[2] && !this.client.isChannel(p[1])) this.heard(p[1], p[2], p[4]);
+        break;
+      case '766':
+        // RPL_KEYNOTSET <me> <target> <key> :key not set — an empty field.
+        if (p[1] && p[2] && !this.client.isChannel(p[1])) this.heard(p[1], p[2], undefined);
         break;
       case 'FAIL':
         // FAIL METADATA KEY_NOT_SET <target> <key> :Key not set — the answer

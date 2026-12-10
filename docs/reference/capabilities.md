@@ -1,6 +1,6 @@
 # IRCv3 Capabilities
 
-ferrixd implements **33 negotiable capabilities**. 29 of them are always
+ferrixd implements **34 negotiable capabilities**. 30 of them are always
 advertised in `CAP LS 302`; the other four — `soju.im/search`,
 `draft/webpush`, `ferrix.chat/calls` and `ferrix.chat/e2ee` — only when
 their feature is enabled (search is on by default whenever `[persistence]`
@@ -30,36 +30,37 @@ notes:
 
 | Capability | Spec status | What it gives the client |
 | --- | --- | --- |
-| `sasl` | ratified | authentication during registration; mechanisms `PLAIN`, `EXTERNAL`, `SCRAM-SHA-256`, and `WEBAUTHN` (passkeys) while `[passkeys]` is enabled — [guide](/guide/accounts#passkeys-webauthn) |
+| `sasl` | ratified | authentication during registration and re-authentication later (SASL 3.2); mechanisms `PLAIN`, `EXTERNAL`, `SCRAM-SHA-256`, and `WEBAUTHN` (passkeys) while `[passkeys]` is enabled; an unknown mechanism gets `908 RPL_SASLMECHS` with the list — [guide](/guide/accounts#passkeys-webauthn) |
 | `message-tags` | ratified | send/receive message tags, incl. client-only `+tags` and `TAGMSG` |
 | `server-time` | ratified | `time=` tag (millisecond UTC) on all relayed messages — essential for history |
 | `echo-message` | ratified | your own messages echoed back with their final tags (`msgid`, `time`) |
-| `account-tag` | ratified | `account=` tag on messages from logged-in users |
+| `account-tag` | ratified | `account=` tag on everything a logged-in user sends, users on linked servers included |
 | `away-notify` | ratified | `AWAY` changes broadcast to common channels |
 | `extended-join` | ratified | `JOIN` carries account name and realname |
 | `chghost` | ratified | in-place `user@host` changes instead of quit/rejoin fakery |
-| `setname` | ratified | live realname changes via `SETNAME` |
+| `setname` | ratified | live realname changes via `SETNAME`, at most `NAMELEN` characters (`FAIL SETNAME INVALID_REALNAME` / `CANNOT_CHANGE_REALNAME`) |
 | `multi-prefix` | ratified | all prefixes in `NAMES`/`WHO` (`@+nick`) |
 | `userhost-in-names` | ratified | `NAMES` entries as full `nick!user@host` |
 | `cap-notify` | ratified | `CAP NEW`/`DEL` on capability changes |
 | `invite-notify` | ratified | channel ops see `INVITE`s issued by others |
-| `batch` | ratified | grouped message delivery (chathistory replay, netsplits) |
+| `batch` | ratified | grouped message delivery: `chathistory`, `labeled-response`, `netsplit` (the QUITs of a split, `*.net *.split`) and `netjoin` (the JOINs of a peer's burst, `*.net *.join`), `metadata`/`metadata-subs`, `draft/isupport`, `draft/multiline` |
 | `labeled-response` | ratified | `label=` tag echoed on all responses to a labeled command — including the `echo-message` echo itself, and on the `BATCH` reference when the handler frames its own batch (CHATHISTORY). A command with no response gets a labeled `ACK` |
 | `standard-replies` | ratified | machine-readable `FAIL`/`WARN`/`NOTE` — [codes ferrixd emits](/reference/commands#standard-replies-fail) |
 | `account-notify` | ratified | login/logout of channel members broadcast as `ACCOUNT` |
 | `extended-monitor` | ratified | `MONITOR` watchers also receive `AWAY`/`ACCOUNT`/`SETNAME`/`CHGHOST` for monitored nicks (each gated on the matching cap) |
 | `no-implicit-names` | ratified | suppress the automatic `NAMES` reply on `JOIN` (explicit `NAMES` still answers) — faster joins for clients that don't need member lists |
 | `sts` | ratified | strict transport security policy (`[server].sts` config); advertised per connection, never `REQ`able |
-| `draft/chathistory` | draft | server-side history replay — [reference](/reference/chathistory) |
-| `draft/metadata-2` | draft | key-value metadata on users and channels via `METADATA`, incl. `SUB`/`UNSUB`/`SUBS` subscriptions and push notifications when a subscribed key changes |
-| `draft/multiline` | draft | multi-line messages in a batch; the cap's value carries the limits (`max-bytes=4096,max-lines=100`), which are enforced (`FAIL BATCH MULTILINE_MAX_LINES/MULTILINE_MAX_BYTES`). Capable recipients receive a real batch; everyone else gets the lines as individual messages (the spec's fallback) |
-| `draft/account-registration` | draft | account self-registration via `REGISTER` / `VERIFY`; value `before-connect,custom-account-name`, plus `email-required` when `[account_registration] verification` is on |
+| `draft/chathistory` | draft | server-side history replay; the batch start carries `draft/chathistory-end` when no further page exists — [reference](/reference/chathistory) |
+| `draft/metadata-2` | draft | key-value metadata on users and channels via `METADATA`, incl. `SUB`/`UNSUB`/`SUBS` subscriptions, `SYNC`, and push notifications when a subscribed key changes; value `max-subs=20,max-keys=20,max-value-bytes=300` — [commands](/reference/commands#history-metadata) |
+| `draft/multiline` | draft | multi-line messages in a batch; the cap's value carries the limits (`max-bytes=4096,max-lines=100`, line feeds between lines count), which are enforced (`FAIL BATCH MULTILINE_MAX_LINES/MULTILINE_MAX_BYTES`), as are one target and one command per batch. Client batches follow the client-batch framework (`FAIL BATCH INVALID_REFTAG/UNKNOWN_TYPE/TIMEOUT`, 30 s). Capable recipients receive a real batch; everyone else gets the lines as individual messages (the spec's fallback) |
+| `draft/account-registration` | draft | account self-registration via `REGISTER` / `VERIFY`; value `before-connect,custom-account-name,max-password-length=512`, plus `email-required` when `[account_registration] verification` is on. `draft/ACCOUNTREQUIRED` is never advertised: no setting makes an account mandatory for connecting |
 | `draft/read-marker` | draft | per-account read markers via `MARKREAD`, synced across a user's connections |
 | `draft/event-playback` | draft | `CHATHISTORY` also replays JOIN/PART/QUIT/NICK/KICK/TOPIC/MODE events |
 | `draft/message-redaction` | draft | delete sent messages from history via `REDACT` (author or channel op), federated over S2S |
 | `draft/channel-rename` | draft | rename channels in place via `RENAME`; non-supporting members get a PART/JOIN resync |
 | `draft/pre-away` | draft | set `AWAY` before registration completes (bouncers, multi-connection clients) |
-| `draft/extended-isupport` | draft | receive `RPL_ISUPPORT` during CAP negotiation, before `RPL_WELCOME` |
+| `draft/extended-isupport` | draft | receive `RPL_ISUPPORT` during CAP negotiation, before `RPL_WELCOME`, and on request with the `ISUPPORT` command (also before registration); with `batch`, every 005 comes in a `draft/isupport` batch |
+| `draft/oper-tag` | draft | a bare `draft/oper` tag on everything an IRC operator sends (users on linked servers included), visible to every client that negotiated the cap |
 | `draft/webpush` | proposed | Web Push subscriptions via `WEBPUSH REGISTER`/`UNREGISTER`; direct messages and mentions are pushed, encrypted for the browser (RFC 8291), to a closed tab. Also offered as `soju.im/webpush`; the VAPID key is in `ISUPPORT VAPID` — [guide](/guide/web-push). Offered only with `[webpush] enabled = true` |
 | `soju.im/search` | vendor | server-side full-text message search via `SEARCH` — [guide](/guide/history#searching-history). Offered only when `[persistence]` is configured with `search = true` (the default); otherwise neither advertised nor grantable |
 | `ferrix.chat/calls` | vendor | voice/video calls: 1:1 signalling over `TAGMSG` and channel calls via `CALL`, across linked servers, with screen sharing and end-to-end encrypted media (advertised as `ferrix.chat/calls=version=2`) — [guide](/guide/calls-e2ee#calls). Offered only with `[calls] enabled = true` |
@@ -75,6 +76,8 @@ rather than `CAP`, so clients never `REQ` them:
 | File uploads | `ISUPPORT soju.im/FILEHOST=<url>` | the HTTPS upload endpoint when `[filehost]` is enabled — [guide](/guide/uploads) |
 | Encrypted uploads | `ISUPPORT ferrix.chat/FILEHOST-E2EE=required\|optional` | whether uploads must be end-to-end encrypted client-side (`application/vnd.ferrix.encrypted`) — [guide](/guide/uploads#end-to-end-encryption) |
 | Web Push key | `ISUPPORT VAPID=<base64url>` | the server's VAPID public key (P-256), for `PushManager.subscribe`; present while Web Push is offered — [guide](/guide/web-push) |
+| Account bans | `ISUPPORT EXTBAN=~,a ACCOUNTEXTBAN=a` | `MODE #chan +b ~a:<account>` bans (or with `+e`/`+I` excepts/invites) by account name (IRCv3 account-extban) |
+| Realname length | `ISUPPORT NAMELEN=150` | the longest realname `USER` keeps and `SETNAME` accepts |
 | Bot mode | `ISUPPORT BOT=B`, umode `+B` | a user sets `MODE <nick> +B` to declare itself a bot; shown in `WHOIS` (`RPL_WHOISBOT`, 335), the `WHO` flags, and a bare `@bot` message tag on its messages (for `message-tags` clients). Synced across S2S links |
 | UTF8ONLY | `ISUPPORT UTF8ONLY` | the wire protocol is UTF-8-validated at parse time, so non-UTF-8 content is never relayed |
 | Network icon | `ISUPPORT draft/ICON=<url>` | set via `[server].icon`; a URL (ideally HTTPS, square) to the network's icon, with an optional `{size}` template |

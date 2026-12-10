@@ -129,6 +129,7 @@ pub fn metric_label(msg: &Message<'_>) -> &'static str {
         "LUSERS" => "LUSERS",
         "MOTD" => "MOTD",
         "VERSION" => "VERSION",
+        "ISUPPORT" => "ISUPPORT",
         "TIME" => "TIME",
         "ADMIN" => "ADMIN",
         "INFO" => "INFO",
@@ -192,6 +193,15 @@ pub fn dispatch(session: &mut Session, msg: &Message<'_>) {
         // status before registration completes (bouncers/multi-connection).
         Some("AWAY") if session.entry.caps().has(Cap::PreAway) => {
             return session.cmd_away(params);
+        }
+        // draft/extended-isupport: the `ISUPPORT` list on request, also
+        // during the handshake for a client that negotiated the cap.
+        Some("ISUPPORT")
+            if session.registered || session.entry.caps().has(Cap::ExtendedIsupport) =>
+        {
+            session.send_isupport();
+            session.isupport_sent = true;
+            return;
         }
         _ => {}
     }
@@ -488,6 +498,10 @@ static HELP_TOPICS: &[(&str, &[&str])] = &[
     (
         "VERSION",
         &["VERSION", "Server version and ISUPPORT tokens."],
+    ),
+    (
+        "ISUPPORT",
+        &["ISUPPORT", "The ISUPPORT (005) tokens of this server."],
     ),
     ("TIME", &["TIME", "Server local time."]),
     ("ADMIN", &["ADMIN", "Administrative contact info."]),
@@ -971,6 +985,15 @@ pub(crate) const MAX_TOPIC_LEN: usize = 390;
 pub(crate) const MAX_KICK_LEN: usize = 300;
 /// Away-message length in characters (`AWAYLEN`).
 pub(crate) const MAX_AWAY_LEN: usize = 200;
+/// Realname length in characters (`NAMELEN`): `USER` truncates to it,
+/// `SETNAME` refuses a longer one (`FAIL SETNAME INVALID_REALNAME`).
+pub(crate) const MAX_REALNAME_LEN: usize = 150;
+/// `SETNAME` changes allowed per [`SETNAME_WINDOW`]; more are refused with
+/// `FAIL SETNAME CANNOT_CHANGE_REALNAME` (each change reaches every
+/// co-member, so an unthrottled loop floods whole channels).
+pub(crate) const SETNAME_BURST: usize = 5;
+/// The window [`SETNAME_BURST`] counts over.
+pub(crate) const SETNAME_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
 /// IRCv3 bot-mode user-mode letter, advertised as `ISUPPORT BOT=B` and enforced
 /// here (`MODE <nick> +B`), so the advertisement cannot drift from behaviour.
 pub(crate) const BOT_UMODE: char = 'B';
@@ -1116,24 +1139,24 @@ pub mod profile {
 }
 
 /// Metadata limits (draft/metadata-2).
-const MAX_METADATA_KEYS: usize = 20;
+pub(crate) const MAX_METADATA_KEYS: usize = 20;
 /// Maximum keys one client may subscribe to.
-const MAX_METADATA_SUBS: usize = 20;
+pub(crate) const MAX_METADATA_SUBS: usize = 20;
 /// Maximum masks in one client's `SILENCE` list (advertised as `SILENCE=`).
 pub(crate) const MAX_SILENCE_ENTRIES: usize = 32;
 /// Most nicks one client may watch, with `MONITOR` and `WATCH` together
 /// (advertised as `MONITOR=` and `WATCH=`).
 pub(crate) const MONITOR_LIMIT: usize = 100;
 const MAX_METADATA_KEY_LEN: usize = 32;
-const MAX_METADATA_VALUE_LEN: usize = 300;
+pub(crate) const MAX_METADATA_VALUE_LEN: usize = 300;
 
 /// Is `key` a valid metadata key?
 fn valid_metadata_key(key: &str) -> bool {
     !key.is_empty()
         && key.len() <= MAX_METADATA_KEY_LEN
-        && key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':' | b'/'))
+        && key.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.' | b'/')
+        })
 }
 
 /// Set or unset a user's metadata key, respecting the key-count limit.
@@ -1265,7 +1288,7 @@ impl Session {
                     let mechs = cap::SASL_MECHANISMS.join(",");
                     line = line.replace(
                         &format!("sasl={mechs}"),
-                        &format!("sasl={mechs},{}", cap::SASL_PASSKEY),
+                        &format!("sasl={}", self.sasl_mechanisms()),
                     );
                 }
                 if !self.server.registration.config().before_connect {
@@ -1376,6 +1399,27 @@ impl Session {
 
     // ------------------------------------------------------------ SASL / AUTH ---
 
+    /// The SASL mechanisms on offer right now: the `sasl` capability's value.
+    fn sasl_mechanisms(&self) -> String {
+        let mut mechs = cap::SASL_MECHANISMS.join(",");
+        if self.server.passkeys.rp().is_some() {
+            mechs.push(',');
+            mechs.push_str(cap::SASL_PASSKEY);
+        }
+        mechs
+    }
+
+    /// `RPL_SASLMECHS` (908), sent before `ERR_SASLFAIL` when a client asks
+    /// for a mechanism the server does not offer.
+    fn send_sasl_mechs(&self) {
+        let mechs = self.sasl_mechanisms();
+        self.numeric(
+            RPL_SASLMECHS,
+            &[&mechs],
+            Some("are available SASL mechanisms"),
+        );
+    }
+
     fn cmd_authenticate(&mut self, params: &[&str]) {
         // During the pre-registration handshake a client may authenticate only
         // once. After registration, a client that negotiated `sasl` may
@@ -1415,6 +1459,7 @@ impl Session {
         match self.sasl.mechanism {
             None => match Mechanism::from_name(arg) {
                 Some(Mechanism::WebAuthn) if self.server.passkeys.rp().is_none() => {
+                    self.send_sasl_mechs();
                     self.numeric(ERR_SASLFAIL, &[], Some("SASL authentication failed"));
                 }
                 Some(mechanism) => {
@@ -1428,7 +1473,11 @@ impl Session {
                     // Tell the client we are ready for the credential payload.
                     self.send(Line::bare().command("AUTHENTICATE").param("+"));
                 }
-                None => self.numeric(ERR_SASLFAIL, &[], Some("SASL authentication failed")),
+                None => {
+                    // SASL 3.1: tell the client which mechanisms do exist.
+                    self.send_sasl_mechs();
+                    self.numeric(ERR_SASLFAIL, &[], Some("SASL authentication failed"));
+                }
             },
             Some(mechanism) => match self.sasl.push_chunk(arg) {
                 ChunkResult::NeedMore => {}
@@ -1654,31 +1703,83 @@ impl Session {
 
     fn cmd_batch(&mut self, params: &[&str], client_tags: Option<String>) {
         let Some(&reference) = params.first() else {
+            self.need_more_params("BATCH");
             return;
         };
         if let Some(name) = reference.strip_prefix('+') {
-            // Only inbound draft/multiline batches are processed.
-            if params.get(1) == Some(&"draft/multiline") {
-                let Some(&target) = params.get(2) else {
-                    self.fail("BATCH", "MULTILINE_INVALID_TARGET", &[], "Missing target");
-                    return;
-                };
-                self.multiline = Some(MultilineBatch {
-                    reference: name.to_owned(),
-                    target: target.to_owned(),
-                    is_notice: false,
-                    lines: Vec::new(),
-                    bytes: 0,
-                    failed: false,
-                    // The labeled response to opening a batch is the echo of
-                    // the whole batch, sent when it closes.
-                    label: self.take_label(),
-                    client_tags,
-                });
+            let kind = params.get(1).copied().unwrap_or_default();
+            // IRCv3 client-batch: a bad reference or an unknown type is
+            // refused, and every message in that batch ignored.
+            if !crate::session::valid_batch_reference(name) {
+                self.fail(
+                    "BATCH",
+                    "INVALID_REFTAG",
+                    &[name],
+                    "Invalid batch reference tag",
+                );
+                self.ignored_batch = Some(name.to_owned());
+                return;
             }
+            let caps = self.caps();
+            let multiline_ok =
+                kind == "draft/multiline" && caps.has(Cap::Multiline) && caps.has(Cap::Batch);
+            if !multiline_ok {
+                self.fail(
+                    "BATCH",
+                    "UNKNOWN_TYPE",
+                    &[name, kind],
+                    "Unknown or not negotiated batch type",
+                );
+                self.ignored_batch = Some(name.to_owned());
+                return;
+            }
+            if self.multiline.is_some() {
+                // Batches do not nest, and only one may be open.
+                self.fail(
+                    "BATCH",
+                    "MULTILINE_INVALID",
+                    &[],
+                    "Another batch is still open",
+                );
+                return;
+            }
+            let Some(&target) = params.get(2) else {
+                self.fail("BATCH", "MULTILINE_INVALID_TARGET", &[], "Missing target");
+                return;
+            };
+            self.multiline = Some(MultilineBatch {
+                reference: name.to_owned(),
+                target: target.to_owned(),
+                is_notice: false,
+                lines: Vec::new(),
+                bytes: 0,
+                failed: false,
+                // The labeled response to opening a batch is the echo of
+                // the whole batch, sent when it closes.
+                label: self.take_label(),
+                client_tags,
+                opened: std::time::Instant::now(),
+            });
         } else if let Some(name) = reference.strip_prefix('-') {
+            if self.ignored_batch.as_deref() == Some(name) {
+                self.ignored_batch = None;
+                return;
+            }
             match self.multiline.take() {
-                Some(batch) if batch.reference == name => self.flush_multiline(batch),
+                Some(batch) if batch.reference == name => {
+                    if !batch.failed
+                        && batch.opened.elapsed() > crate::session::CLIENT_BATCH_TIMEOUT
+                    {
+                        self.fail(
+                            "BATCH",
+                            "TIMEOUT",
+                            &[name],
+                            "Batch was left open for too long",
+                        );
+                        return;
+                    }
+                    self.flush_multiline(batch);
+                }
                 other => self.multiline = other, // mismatched close: leave as-is
             }
         }
@@ -2170,7 +2271,8 @@ impl Session {
             return;
         }
         let username = sanitize_username(params[0]);
-        let realname = params[3];
+        // Held to the advertised `NAMELEN`, like every other `*LEN`.
+        let realname = truncate_chars(params[3], MAX_REALNAME_LEN);
         {
             let mut d = self.entry.data.lock();
             // No ident (RFC 1413) lookup is performed, so the username is
@@ -2206,6 +2308,25 @@ impl Session {
             self.need_more_params("SETNAME");
             return;
         };
+        // IRCv3 setname: an invalid realname (empty, or longer than the
+        // advertised `NAMELEN`) is refused, never silently cut.
+        if newname.is_empty() || newname.chars().count() > MAX_REALNAME_LEN {
+            self.fail("SETNAME", "INVALID_REALNAME", &[], "Realname is not valid");
+            return;
+        }
+        let now = std::time::Instant::now();
+        self.setname_times
+            .retain(|t| now.duration_since(*t) < SETNAME_WINDOW);
+        if self.setname_times.len() >= SETNAME_BURST {
+            self.fail(
+                "SETNAME",
+                "CANNOT_CHANGE_REALNAME",
+                &[],
+                "Slow down your realname changes",
+            );
+            return;
+        }
+        self.setname_times.push(now);
         self.entry.data.lock().realname = newname.to_owned();
         let (nick, user, host) = self.identity();
         let body = Line::user(&nick, &user, &host)
@@ -2685,7 +2806,10 @@ impl Session {
         // channel relay, and the DM relay below.
         let source_mask = format!("{nick}!{user}@{host}");
         let echo = self.caps().has(Cap::EchoMessage);
-        let is_bot = self.entry.data.lock().bot;
+        let (is_bot, is_oper) = {
+            let d = self.entry.data.lock();
+            (d.bot, d.oper)
+        };
         let msgid = self.server.history.next_msgid();
         // A line of a multiline batch being delivered shares the batch's time;
         // its msgid is on the batch start (fallback recipients see it on the
@@ -2815,7 +2939,7 @@ impl Session {
             // Web Push still compares the real account (internally only), so
             // an anonymous message never pushes to its own author's devices.
             let push_account = account.clone();
-            let (nick, user, host, source_mask, account, is_bot) = if anonymous {
+            let (nick, user, host, source_mask, account, is_bot, is_oper) = if anonymous {
                 let (n, u, h) = state::ANONYMOUS;
                 (
                     n.to_owned(),
@@ -2824,9 +2948,10 @@ impl Session {
                     format!("{n}!{u}@{h}"),
                     None,
                     false,
+                    false,
                 )
             } else {
-                (nick, user, host, source_mask, account, is_bot)
+                (nick, user, host, source_mask, account, is_bot, is_oper)
             };
 
             // Record for chathistory before delivery so the stored msgid matches
@@ -2861,6 +2986,7 @@ impl Session {
                 .with_time(state::format_server_time(now_ms))
                 .with_account(account)
                 .with_bot(is_bot)
+                .with_oper(is_oper)
                 .with_fallback_tags(fallback_tags.clone());
             if let Some(shown) = shown_msgid.clone() {
                 event = event.with_msgid(shown);
@@ -3014,7 +3140,8 @@ impl Session {
                             .with_time(state::format_server_time(now_ms))
                             .with_account(account)
                             .with_msgid(msgid)
-                            .with_bot(is_bot);
+                            .with_bot(is_bot)
+                            .with_oper(is_oper);
                         if let Some(tags) = client_tags {
                             event = event.with_client_tags(tags);
                         }
@@ -3052,6 +3179,7 @@ impl Session {
                 .with_time(state::format_server_time(now_ms))
                 .with_account(account)
                 .with_bot(is_bot)
+                .with_oper(is_oper)
                 .with_fallback_tags(fallback_tags);
             if let Some(shown) = shown_msgid {
                 event = event.with_msgid(shown);
@@ -3159,7 +3287,10 @@ impl Session {
         let (nick, user, host) = self.identity();
         let source_mask = format!("{nick}!{user}@{host}");
         let echo = self.caps().has(Cap::EchoMessage);
-        let is_bot = self.entry.data.lock().bot;
+        let (is_bot, is_oper) = {
+            let d = self.entry.data.lock();
+            (d.bot, d.oper)
+        };
         let msgid = self.server.history.next_msgid();
         let now_ms = state::now_millis();
         // TAGMSGs meant to last (`+draft/persist`, reactions) are kept in
@@ -3196,18 +3327,19 @@ impl Session {
             }
             // RFC 2811 `+a`: typing notices and reactions must not unmask the
             // sender either.
-            let (shown, account, is_bot) = if anonymous {
+            let (shown, account, is_bot, is_oper) = if anonymous {
                 let (n, u, h) = state::ANONYMOUS;
-                (format!("{n}!{u}@{h}"), None, false)
+                (format!("{n}!{u}@{h}"), None, false, false)
             } else {
-                (source_mask.clone(), self.account(), is_bot)
+                (source_mask.clone(), self.account(), is_bot, is_oper)
             };
             let event = Event::new(format!(":{shown} TAGMSG {display}"))
                 .with_client_tags(tagstr.clone())
                 .with_time(state::format_server_time(now_ms))
                 .with_msgid(msgid.clone())
                 .with_account(account)
-                .with_bot(is_bot);
+                .with_bot(is_bot)
+                .with_oper(is_oper);
             deliver::to_channel_capped(&channel, &event, Cap::MessageTags, Some(self.entry.id));
             if echo && self.caps().has(Cap::MessageTags) {
                 self.deliver_self(&event);
@@ -3247,7 +3379,8 @@ impl Session {
                             .with_time(state::format_server_time(now_ms))
                             .with_msgid(msgid.clone())
                             .with_account(self.account())
-                            .with_bot(is_bot);
+                            .with_bot(is_bot)
+                            .with_oper(is_oper);
                         self.deliver_self(&event);
                     }
                     return;
@@ -3260,7 +3393,8 @@ impl Session {
                 .with_time(state::format_server_time(now_ms))
                 .with_msgid(msgid.clone())
                 .with_account(self.account())
-                .with_bot(is_bot);
+                .with_bot(is_bot)
+                .with_oper(is_oper);
             if persist {
                 self.server.history.record(
                     &self.server.dm_key(&nick, &dest.nick()),
@@ -5019,6 +5153,11 @@ impl Session {
         // draft/event-playback: only capable clients get JOIN/PART/… events
         // replayed; everyone else sees pure PRIVMSG/NOTICE history.
         let events = self.caps().has(Cap::EventPlayback);
+        let mut limit = 0;
+        let mut limit_at = |idx: usize| {
+            limit = limit_at(idx);
+            limit
+        };
         let messages = match sub.as_str() {
             "LATEST" => {
                 let sel = rest
@@ -5064,23 +5203,38 @@ impl Session {
             }
         };
 
-        self.send_history_batch(target, &messages);
+        // Fewer messages than asked for: nothing further in that direction
+        // (`draft/chathistory-end`).
+        let end = messages.len() < limit;
+        self.send_history_batch(target, &messages, end);
+    }
+
+    /// The opening line of a history batch, with `draft/chathistory-end`
+    /// when no further page exists (for a client with `message-tags`).
+    fn history_batch_open(&self, reference: &str, kind: &str, target: Option<&str>, end: bool) {
+        let mut line = Line::server(self.server_name())
+            .command("BATCH")
+            .param(&format!("+{reference}"))
+            .param(kind);
+        if let Some(target) = target {
+            line = line.param(target);
+        }
+        let line = line.build();
+        if end && self.caps().has(Cap::MessageTags) {
+            self.send_bytes(crate::session::prepend_tag(&line, "draft/chathistory-end"));
+        } else {
+            self.send_bytes(line);
+        }
     }
 
     /// Send history messages wrapped in a `chathistory` batch (if the client has
     /// `batch`), each tagged per its capabilities.
-    fn send_history_batch(&self, target: &str, messages: &[Arc<StoredMessage>]) {
+    fn send_history_batch(&self, target: &str, messages: &[Arc<StoredMessage>], end: bool) {
         let caps = self.caps();
         let use_batch = caps.has(Cap::Batch);
         let reference = self.server.history.next_msgid();
         if use_batch {
-            self.send(
-                Line::server(self.server_name())
-                    .command("BATCH")
-                    .param(&format!("+{reference}"))
-                    .param("chathistory")
-                    .param(target),
-            );
+            self.history_batch_open(&reference, "chathistory", Some(target), end);
         }
         for message in messages {
             let batch = use_batch.then_some(reference.as_str());
@@ -5138,12 +5292,8 @@ impl Session {
         let use_batch = self.caps().has(Cap::Batch);
         let reference = self.server.history.next_msgid();
         if use_batch {
-            self.send(
-                Line::server(self.server_name())
-                    .command("BATCH")
-                    .param(&format!("+{reference}"))
-                    .param("draft/chathistory-targets"),
-            );
+            let end = found.len() < limit;
+            self.history_batch_open(&reference, "draft/chathistory-targets", None, end);
         }
         for (target, time_ms) in found {
             let mut line = Line::server(self.server_name())
@@ -5310,53 +5460,79 @@ impl Session {
         match sub.to_ascii_uppercase().as_str() {
             "GET" => {
                 let Some(map) = self.metadata_snapshot(target) else {
-                    self.fail("METADATA", "INVALID_TARGET", &[target], "No such target");
+                    self.fail(
+                        "METADATA",
+                        "INVALID_TARGET",
+                        &[target],
+                        "Invalid metadata target",
+                    );
                     return;
                 };
+                // One reply per key, in order, all in a `metadata` batch:
+                // the value, `RPL_KEYNOTSET` or `KEY_INVALID`.
+                self.open_reply_batch("metadata", &[target]);
                 for &key in &params[2..] {
+                    if !valid_metadata_key(key) {
+                        self.fail("METADATA", "KEY_INVALID", &[key], "Invalid key");
+                        continue;
+                    }
                     match map.get(key) {
                         Some(value) => self.numeric(RPL_KEYVALUE, &[target, key, "*"], Some(value)),
-                        None => self.fail("METADATA", "KEY_NOT_SET", &[target, key], "Key not set"),
+                        None => self.numeric(RPL_KEYNOTSET, &[target, key], Some("Key not set")),
                     }
                 }
+                self.close_reply_batch();
             }
             "LIST" => {
                 let Some(map) = self.metadata_snapshot(target) else {
-                    self.fail("METADATA", "INVALID_TARGET", &[target], "No such target");
+                    self.fail(
+                        "METADATA",
+                        "INVALID_TARGET",
+                        &[target],
+                        "Invalid metadata target",
+                    );
                     return;
                 };
-                for (key, value) in &map {
+                let mut entries: Vec<(&String, &String)> = map.iter().collect();
+                entries.sort();
+                self.open_reply_batch("metadata", &[target]);
+                for (key, value) in entries {
                     self.numeric(RPL_KEYVALUE, &[target, key, "*"], Some(value));
                 }
-                self.numeric(RPL_METADATAEND, &[], Some("End of metadata"));
+                self.close_reply_batch();
             }
+            "SYNC" => self.metadata_sync(target),
             "SET" => {
                 let Some(&key) = params.get(2) else {
                     self.fail("METADATA", "INVALID_PARAMS", &["SET"], "Missing key");
                     return;
                 };
                 if !valid_metadata_key(key) {
-                    self.fail("METADATA", "KEY_INVALID", &[target, key], "Invalid key");
+                    self.fail("METADATA", "KEY_INVALID", &[key], "Invalid key");
                     return;
                 }
                 let value = params.get(3).copied().filter(|v| !v.is_empty());
+                // Removing a key that is not set fails (`KEY_NOT_SET`).
+                if value.is_none()
+                    && self
+                        .metadata_snapshot(target)
+                        .is_some_and(|m| !m.contains_key(key))
+                {
+                    self.fail("METADATA", "KEY_NOT_SET", &[target, key], "Key not set");
+                    return;
+                }
                 // Profile keys have their own limits, in characters
                 // (`profile::validate`); other keys a byte limit.
                 if !profile::is_profile_key(key)
                     && value.is_some_and(|v| v.len() > MAX_METADATA_VALUE_LEN)
                 {
-                    self.fail(
-                        "METADATA",
-                        "VALUE_INVALID",
-                        &[target, key],
-                        "Value too long",
-                    );
+                    self.fail("METADATA", "VALUE_INVALID", &[], "Value too long");
                     return;
                 }
                 if let Some(v) = value
                     && let Err(why) = profile::validate(key, v)
                 {
-                    self.fail("METADATA", "VALUE_INVALID", &[target, key], why);
+                    self.fail("METADATA", "VALUE_INVALID", &[], why);
                     return;
                 }
                 let profile_write = self.is_self_target(target) && profile::is_profile_key(key);
@@ -5425,7 +5601,10 @@ impl Session {
                     );
                     return;
                 }
-                self.numeric(RPL_KEYVALUE, &[target, key, "*"], value);
+                match value {
+                    Some(value) => self.numeric(RPL_KEYVALUE, &[target, key, "*"], Some(value)),
+                    None => self.numeric(RPL_KEYNOTSET, &[target, key], Some("Key not set")),
+                }
                 self.announce_metadata(target, key, value);
             }
             "CLEAR" => {
@@ -5452,15 +5631,21 @@ impl Session {
                     return;
                 }
                 if self.metadata_clear(target) {
+                    let mut keys = keys;
+                    keys.sort();
+                    self.open_reply_batch("metadata", &[target]);
+                    for key in &keys {
+                        self.numeric(RPL_KEYNOTSET, &[target, key], Some("Key not set"));
+                    }
+                    self.close_reply_batch();
                     for key in &keys {
                         self.announce_metadata(target, key, None);
                     }
-                    self.numeric(RPL_METADATAEND, &[], Some("End of metadata"));
                 } else {
                     self.fail(
                         "METADATA",
                         "KEY_NO_PERMISSION",
-                        &[target],
+                        &[target, "*"],
                         "Permission denied",
                     );
                 }
@@ -5500,6 +5685,10 @@ impl Session {
                     return;
                 }
                 for &key in &params[2..] {
+                    if !valid_metadata_key(key) {
+                        self.fail("METADATA", "KEY_INVALID", &[key], "Invalid key");
+                        continue;
+                    }
                     self.entry.data.lock().metadata_subs.remove(key);
                     self.numeric(RPL_METADATAUNSUBOK, &[key], None);
                 }
@@ -5513,13 +5702,21 @@ impl Session {
                     .iter()
                     .cloned()
                     .collect();
+                let mut subs = subs;
+                subs.sort();
+                self.open_reply_batch("metadata-subs", &[]);
                 for chunk in subs.chunks(10) {
                     let refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
                     self.numeric(RPL_METADATASUBS, &refs, None);
                 }
-                self.numeric(RPL_METADATAEND, &[], Some("End of metadata subscriptions"));
+                self.close_reply_batch();
             }
-            other => self.fail("METADATA", "INVALID_PARAMS", &[other], "Unknown subcommand"),
+            other => self.fail(
+                "METADATA",
+                "SUBCOMMAND_INVALID",
+                &[other],
+                "Invalid subcommand",
+            ),
         }
     }
 
@@ -5786,6 +5983,88 @@ impl Session {
                 announce_user_metadata(&self.server, &self.entry, key, None);
             }
         }
+    }
+
+    /// `METADATA <target> SYNC`: the subscribed metadata of `target` (for a
+    /// channel, also of its members) in a `metadata` batch.
+    fn metadata_sync(&self, target: &str) {
+        let subs = self.entry.data.lock().metadata_subs.clone();
+        let mut out: Vec<(String, String, String)> = Vec::new();
+        let mut add = |who: &str, meta: &HashMap<String, String>| {
+            let mut keys: Vec<(&String, &String)> =
+                meta.iter().filter(|(k, _)| subs.contains(*k)).collect();
+            keys.sort();
+            for (key, value) in keys {
+                out.push((who.to_owned(), key.clone(), value.clone()));
+            }
+        };
+        if self.server.is_channel(target) {
+            let Some(channel) = self.server.find_channel(&self.server.fold(target)) else {
+                self.fail(
+                    "METADATA",
+                    "INVALID_TARGET",
+                    &[target],
+                    "Invalid metadata target",
+                );
+                return;
+            };
+            // A +s/+p channel stays hidden from outsiders, as in GET/LIST.
+            if !self.may_list_channel(&channel) {
+                self.fail(
+                    "METADATA",
+                    "INVALID_TARGET",
+                    &[target],
+                    "Invalid metadata target",
+                );
+                return;
+            }
+            let (name, meta, member) = {
+                let d = channel.data.lock();
+                (
+                    d.name.clone(),
+                    d.metadata.clone(),
+                    d.member(self.entry.id).is_some(),
+                )
+            };
+            add(&name, &meta);
+            if member && !channel_hides_members(&channel) {
+                for (entry, _) in channel.member_snapshot() {
+                    let (nick, meta) = {
+                        let d = entry.data.lock();
+                        (d.nick.clone(), d.metadata.clone())
+                    };
+                    add(&nick, &meta);
+                }
+            }
+        } else {
+            let Some(map) = self.metadata_snapshot(target) else {
+                self.fail(
+                    "METADATA",
+                    "INVALID_TARGET",
+                    &[target],
+                    "Invalid metadata target",
+                );
+                return;
+            };
+            let who = if self.is_self_target(target) {
+                self.entry.nick()
+            } else {
+                target.to_owned()
+            };
+            add(&who, &map);
+        }
+        self.open_reply_batch("metadata", &[target]);
+        for (who, key, value) in &out {
+            self.send(
+                Line::server(self.server_name())
+                    .command("METADATA")
+                    .param(who)
+                    .param(key)
+                    .param("*")
+                    .trailing(value),
+            );
+        }
+        self.close_reply_batch();
     }
 
     /// On JOIN: the joiner learns the subscribed metadata of the channel and
@@ -6956,6 +7235,7 @@ impl Session {
         Event::new(body)
             .with_time(self.now_time())
             .with_account(self.account())
+            .with_oper(self.entry.data.lock().oper)
     }
 
     /// Tell co-members with `account-notify` that this client's login state

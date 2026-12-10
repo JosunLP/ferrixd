@@ -330,6 +330,7 @@ export class Chat {
         const typing = msg.tags['+typing'];
         if (typing !== undefined && !this.me(nick)) buffer.setTyping(nick, typing === 'active');
         const react = msg.tags['+draft/react'];
+        const unreact = msg.tags['+draft/unreact'];
         const target = replyTag(msg.tags);
         if (react && target) {
           buffer.update(target, (l) => {
@@ -337,6 +338,8 @@ export class Chat {
             if (who.includes(nick)) return l;
             return { ...l, reactions: { ...l.reactions, [react]: [...who, nick] } };
           });
+        } else if (unreact && target) {
+          buffer.update(target, (l) => withoutReaction(l, unreact, nick));
         }
         break;
       }
@@ -684,8 +687,15 @@ export class Chat {
     }
   }
 
+  /** React with `emoji`, or take my reaction back when I already gave it. */
   react(buffer: Buffer, msgid: string, emoji: string): void {
-    this.client.send('TAGMSG', [buffer.name.peek()], { '+draft/react': emoji, ...replyTags(msgid) });
+    const me = this.client.nick.peek();
+    const line = buffer.lines.peek().find((l) => l.msgid === msgid);
+    const mine = line?.reactions[emoji]?.some((n) => this.client.fold(n) === this.client.fold(me)) ?? false;
+    const tag = mine ? '+draft/unreact' : '+draft/react';
+    this.client.send('TAGMSG', [buffer.name.peek()], { [tag]: emoji, ...replyTags(msgid) });
+    // No echo without echo-message: show the change right away.
+    if (mine && !this.client.has('echo-message')) buffer.update(msgid, (l) => withoutReaction(l, emoji, me));
   }
 
   redact(buffer: Buffer, msgid: string): void {
@@ -728,6 +738,17 @@ function sortBuffers(buffers: Buffer[]): Buffer[] {
   return buffers.sort(
     (a, b) => rank[a.kind] - rank[b.kind] || a.name.peek().localeCompare(b.name.peek(), undefined, { sensitivity: 'base' }),
   );
+}
+
+/** `line` without `nick`'s `emoji` reaction (`+draft/unreact`). */
+export function withoutReaction<T extends { reactions: Record<string, string[]> }>(line: T, emoji: string, nick: string): T {
+  const who = line.reactions[emoji];
+  if (!who) return line;
+  const rest = who.filter((n) => n.toLowerCase() !== nick.toLowerCase());
+  const reactions = { ...line.reactions };
+  if (rest.length) reactions[emoji] = rest;
+  else delete reactions[emoji];
+  return { ...line, reactions };
 }
 
 /** The message a line replies to: the ratified `+reply`, or the draft name

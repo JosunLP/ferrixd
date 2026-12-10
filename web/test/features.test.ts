@@ -158,6 +158,30 @@ describe('profiles', () => {
     expect(chat.toasts.peek().map((t) => t.kind)).toEqual(['error']);
   });
 
+  it('reads the current metadata replies: a batch with 761 and 766', () => {
+    const { chat, feed } = fakeChat();
+    (chat.client as unknown as { caps: Set<string> }).caps.add('draft/metadata-2');
+    feed(':srv 001 me :Welcome');
+    feed(':srv METADATA bob status * :old');
+    feed(
+      ':srv BATCH +m1 metadata bob',
+      '@batch=m1 :srv 761 me bob display-name * :Bob B.',
+      '@batch=m1 :srv 766 me bob status :key not set',
+      ':srv BATCH -m1',
+    );
+    expect(chat.profiles.peek('bob')).toEqual({ 'display-name': 'Bob B.' });
+    expect(chat.toasts.peek()).toEqual([]);
+  });
+
+  it('counts clearing an already empty field as saved', async () => {
+    const { chat, feed, sent } = fakeChat();
+    (chat.client as unknown as { caps: Set<string> }).caps.add('labeled-response');
+    const clearing = chat.profiles.set('status', '');
+    const label = /label=([^; ]+)/.exec(sent.at(-1) ?? '')?.[1];
+    feed(`@label=${label} :srv FAIL METADATA KEY_NOT_SET * status :Key not set`);
+    expect(await clearing).toBe('saved');
+  });
+
   it('sets and clears my keys', async () => {
     const { chat, feed, sent } = fakeChat();
     (chat.client as unknown as { caps: Set<string> }).caps.add('labeled-response');

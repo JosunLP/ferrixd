@@ -14,7 +14,7 @@ TLS-first, federated over mutual TLS, and load-tested to
 [![CI](https://github.com/josunlp/ferrixd/actions/workflows/ci.yml/badge.svg)](https://github.com/josunlp/ferrixd/actions/workflows/ci.yml)
 ![Rust](https://img.shields.io/badge/rust-stable-d4581e?logo=rust&logoColor=white)
 ![unsafe_code](https://img.shields.io/badge/unsafe__code-forbid-1b1815)
-![IRCv3](https://img.shields.io/badge/IRCv3-33_capabilities-d4581e)
+![IRCv3](https://img.shields.io/badge/IRCv3-34_capabilities-d4581e)
 ![License](https://img.shields.io/badge/license-MIT_%2F_Apache--2.0-1b1815)
 
 **[📖 Documentation](https://josunlp.github.io/ferrixd/)** ·
@@ -82,7 +82,7 @@ constant time.
 </td>
 <td width="33%" valign="top">
 <b>📡 IRCv3-complete</b><br>
-33 negotiable capabilities, from <code>server-time</code> and
+34 negotiable capabilities, from <code>server-time</code> and
 <code>message-tags</code> to <code>draft/chathistory</code>,
 <code>soju.im/search</code>, encrypted Web Push and live
 <code>CAP NEW/DEL</code>.

@@ -10,8 +10,100 @@
 use bytes::Bytes;
 use smallvec::SmallVec;
 
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::sync::Arc;
+
 use crate::cap::{Cap, CapSet};
 use crate::state::{ChannelEntry, ClientEntry};
+use crate::wire::Line;
+
+/// A server-initiated `netsplit` or `netjoin` batch (IRCv3 batch types):
+/// opened lazily for each local client with `batch` that receives one of
+/// its QUITs or JOINs, and closed for all of them at the end.
+#[derive(Debug)]
+pub struct NetBatch {
+    /// The batch reference tag.
+    pub reference: String,
+    kind: &'static str,
+    server: String,
+    opened: parking_lot::Mutex<(HashSet<u64>, Vec<Arc<ClientEntry>>)>,
+}
+
+impl NetBatch {
+    /// A `netsplit` (`*.net *.split`) or `netjoin` (`*.net *.join`) batch;
+    /// links are hidden, so the server names are the conventional masks.
+    #[must_use]
+    pub fn new(reference: String, kind: &'static str, server: &str) -> Arc<Self> {
+        Arc::new(Self {
+            reference,
+            kind,
+            server: server.to_owned(),
+            opened: parking_lot::Mutex::new((HashSet::new(), Vec::new())),
+        })
+    }
+
+    /// The second parameter of the batch: `*.split` or `*.join`.
+    fn tail(&self) -> &'static str {
+        if self.kind == "netsplit" {
+            "*.split"
+        } else {
+            "*.join"
+        }
+    }
+
+    /// Open the batch for `entry` (once) if it negotiated `batch`.
+    pub fn open_for(&self, entry: &Arc<ClientEntry>) {
+        if !entry.caps().has(Cap::Batch) {
+            return;
+        }
+        let mut opened = self.opened.lock();
+        if !opened.0.insert(entry.id) {
+            return;
+        }
+        opened.1.push(entry.clone());
+        drop(opened);
+        entry.send(
+            Line::server(&self.server)
+                .command("BATCH")
+                .param(&format!("+{}", self.reference))
+                .param(self.kind)
+                .param("*.net")
+                .param(self.tail())
+                .build(),
+        );
+    }
+
+    /// Close the batch for every client it was opened for.
+    pub fn close(&self) {
+        let entries = std::mem::take(&mut self.opened.lock().1);
+        let line = Line::server(&self.server)
+            .command("BATCH")
+            .param(&format!("-{}", self.reference))
+            .build();
+        for entry in entries {
+            entry.send(line.clone());
+        }
+    }
+}
+
+thread_local! {
+    static NET_BATCH: RefCell<Option<Arc<NetBatch>>> = const { RefCell::new(None) };
+}
+
+/// The netsplit batch the current (synchronous) split runs in, if any.
+#[must_use]
+pub fn current_net_batch() -> Option<Arc<NetBatch>> {
+    NET_BATCH.with(|b| b.borrow().clone())
+}
+
+/// Run `f` with `batch` as the current netsplit batch.
+pub fn with_net_batch<R>(batch: &Arc<NetBatch>, f: impl FnOnce() -> R) -> R {
+    let previous = NET_BATCH.with(|b| b.replace(Some(batch.clone())));
+    let result = f();
+    NET_BATCH.with(|b| *b.borrow_mut() = previous);
+    result
+}
 
 /// A message whose leading tags — and optionally a body suffix — depend on the
 /// recipient's capabilities.
@@ -42,6 +134,9 @@ pub struct Event {
     /// IRCv3 bot-mode: when the source is a bot (`+B`), a bare `@bot` tag is
     /// added for recipients with `message-tags`.
     bot: bool,
+    /// IRCv3 `draft/oper-tag`: when the source is an IRC operator, a bare
+    /// `@draft/oper` tag is added for recipients with that capability.
+    oper: bool,
 }
 
 impl Event {
@@ -58,6 +153,7 @@ impl Event {
             batch: None,
             fallback_tags: None,
             bot: false,
+            oper: false,
         }
     }
 
@@ -66,6 +162,13 @@ impl Event {
     #[must_use]
     pub fn with_bot(mut self, bot: bool) -> Self {
         self.bot = bot;
+        self
+    }
+
+    /// Mark this event as sent by an IRC operator (`draft/oper-tag`).
+    #[must_use]
+    pub fn with_oper(mut self, oper: bool) -> Self {
+        self.oper = oper;
         self
     }
 
@@ -134,6 +237,9 @@ impl Event {
         {
             mask |= Cap::MessageTags.bit();
         }
+        if self.oper {
+            mask |= Cap::OperTag.bit();
+        }
         if let Some((cap, _)) = &self.suffix {
             mask |= cap.bit();
         }
@@ -199,6 +305,10 @@ impl Event {
         if self.bot && caps.has(Cap::MessageTags) {
             sep(&mut out, &mut wrote_tag);
             out.push_str("bot");
+        }
+        if self.oper && caps.has(Cap::OperTag) {
+            sep(&mut out, &mut wrote_tag);
+            out.push_str("draft/oper");
         }
         if wrote_tag {
             out.push(' ');
