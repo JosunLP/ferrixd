@@ -30,7 +30,9 @@ The feature is off by default. `REHASH` turns it on or off; clients with
 - **`[persistence]`** (recommended). The VAPID key and the subscriptions
   are kept in the database. Without it both live in memory: after a restart
   every browser must subscribe again (the web client does this on its next
-  connect, but a closed tab gets nothing until then).
+  connect, but a closed tab gets nothing until then). If the stored
+  subscriptions cannot be read at startup, ferrixd refuses to start
+  rather than silently stop pushing to them.
 - **HTTPS outbound.** ferrixd posts to the browser's push service over
   `https://` (port 443 normally). Allow egress to the push services your
   users' browsers use.
@@ -50,8 +52,12 @@ The feature is off by default. `REHASH` turns it on or off; clients with
 | A `draft/multiline` batch sent on this server | once per batch, not once per line; in a channel, mentions are matched on the whole reassembled text (concatenated lines joined) |
 | A multiline message relayed from a linked server | once per line (it arrives as separate lines), within `pushes_per_minute` |
 
-At most `pushes_per_minute` pushes per account are sent per minute; the
-rest are skipped (they are still in the history). At most 256 pushes wait
+At most `pushes_per_minute` messages per account trigger a push per
+minute; the rest are skipped (they are still in the history). The limit
+counts triggering messages, not deliveries: each admitted message is sent
+once to every subscription of the account, so the outbound volume is at
+most `pushes_per_minute × max_subscriptions` requests per account and
+minute. At most 256 pushes wait
 for or use one of 32 delivery slots at a time; beyond that new pushes are
 dropped (counted as `dropped`), so a slow push service never delays chat
 traffic. A push that waited is skipped if Web Push was switched off or
@@ -71,7 +77,11 @@ switch appears when the server offers Web Push, the browser supports it,
 and you are logged in. It is **opt-in per account and browser**; turning
 it off unregisters the subscription at the server and at the push service.
 The client renews its subscription on every connect. Logging out turns
-push off for that account in this browser. When another account or a
+push off for that account in this browser: it unregisters the
+subscription at the server and drops it at the push service. Should both
+fail (the connection already gone and the push service unreachable), the
+subscription stays, and the account's notifications can still appear,
+until the next login on this browser removes it. When another account or a
 guest connects on a browser where push was left on, the client drops the
 old subscription instead of handing it over; if the browser refuses
 (the push service unreachable), it keeps trying on every connect, and

@@ -15,8 +15,10 @@ Push, so mentions and direct messages reach a closed tab.
 ### Upgrading from 1.6
 
 - **Uploads are now end-to-end encrypted by default** (`[filehost]
-  encryption = "required"`): the server accepts only files the client
-  encrypted, so IRC clients that upload plain files (gamja, Goguma,
+  encryption = "required"`): the server accepts only uploads in the
+  encrypted container format (its MIME type, the `FXE1` prefix and a
+  minimum length; it cannot check that the content really is encrypted
+  and relies on the client for that), so IRC clients that upload plain files (gamja, Goguma,
   senpai …) get `415`. Set `encryption = "optional"` to accept those as
   well. Existing uploads (and avatars) stay readable as they are.
 - **Deploy the new web client together with the server** (the bundle adds
@@ -26,8 +28,10 @@ Push, so mentions and direct messages reach a closed tab.
   HTTPS (or use it on `localhost`). The web client refuses to upload
   rather than fall back to a plain upload.
 - With encryption, `allowed_types` and `voice_max_secs` apply only to plain
-  uploads, and `max_bytes` counts the padded ciphertext (up to ~12 % more
-  than the file).
+  uploads, and `max_bytes` counts the whole encrypted container: Padmé
+  padding adds up to ~12 % to the file, plus a small fixed overhead (the
+  encrypted name and type, the IV and the authentication tag), so even a
+  1-byte `text/plain` file makes a container of several dozen bytes.
 - Behind a caching reverse proxy, honour `Vary: Sec-Fetch-Dest` on
   `/files/` (or don't cache it): the same URL serves the viewer to a
   browser tab and the ciphertext to everything else.
@@ -53,7 +57,9 @@ Push, so mentions and direct messages reach a closed tab.
   avatars, of the account profile, so message history and the
   persistence database do contain them. Images, voice messages and avatars are decrypted inline; other
   files are decrypted on download. A browser tab opening such a link (for
-  people on other IRC clients) gets a viewer page that decrypts locally.
+  people on other IRC clients) gets a viewer page that decrypts locally —
+  provided the server serves the web client with its matching bundle
+  (`view.html` included); otherwise the link downloads the ciphertext.
   New `[filehost] encryption = "required" | "optional"`, advertised as
   `ISUPPORT ferrix.chat/FILEHOST-E2EE` and in `/config.json`.
 - Decrypted content is only ever shown inline as a raster image, audio or
@@ -75,8 +81,12 @@ Push, so mentions and direct messages reach a closed tab.
   `ferrixd_webpush_total{outcome}`
   ([guide](https://josunlp.github.io/ferrixd/guide/web-push)).
 - The web client offers opt-in push notifications (Settings →
-  Notifications), per account; logging out turns them off, so a shared
-  browser never shows another account's messages. Its service worker
+  Notifications), per account; logging out turns them off (unregistering
+  at the server, then dropping the browser's subscription), so a shared
+  browser stops showing that account's messages. Should both fail (no
+  connection and no push service), the subscription stays until the next
+  login on that browser removes it — see
+  [Web Push → shared browsers](https://josunlp.github.io/ferrixd/guide/web-push). Its service worker
   shows them when no ferrix window is focused and opens the conversation
   on click.
 

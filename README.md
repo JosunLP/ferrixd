@@ -54,7 +54,9 @@ messages** with a waveform player, **screen sharing with sound** and a
 redesigned interface. New in 1.7: **zero-knowledge file uploads** —
 attachments, voice messages and avatars are end-to-end encrypted in the
 browser (AES-256-GCM, the key only in the link's `#fragment`), so the
-server only ever stores ciphertext. Optional features stay off by default;
+upload store only ever holds ciphertext (the links, keys included, travel
+in chat messages: hiding files from the server operator also needs
+end-to-end encrypted messages). Optional features stay off by default;
 post-quantum key exchange is preferred (with a classical fallback) and
 uploads, when enabled, must be encrypted unless the operator allows plain
 files. The
@@ -192,7 +194,7 @@ light/dark, EN/DE), **IRC over WebSocket** at `/irc`, and
 store with quotas and retention — **end-to-end encrypted by default**:
 files, voice messages and avatars are encrypted in the browser
 (AES-256-GCM, key only in the link's `#fragment`), so the server works on
-the zero-knowledge principle and only ever stores ciphertext. **Voice and video calls** — 1:1 across
+the zero-knowledge principle and its upload store only ever holds ciphertext. **Voice and video calls** — 1:1 across
 several devices and in channels, through a peer-to-peer mesh or a
 LiveKit-compatible SFU, with screen sharing (including the shared app's
 or window's sound), moderation and end-to-end

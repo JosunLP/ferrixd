@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fromBase64Url } from '../src/filecrypt';
 import { WANTED_CAPS } from '../src/irc/client';
 import type { IrcClient } from '../src/irc/client';
-import { PushOpener } from '../src/pushopen';
+import { PushOpener, validTarget } from '../src/pushopen';
 import { PUSH_CAPS, disablePush, enablePush, logoutPush, pushWanted, sameServerKey, serverVapidKey, subscriptionKeys, syncPush } from '../src/webpush';
 
 interface Note {
@@ -207,6 +207,65 @@ describe('push subscription lifecycle', () => {
     localStorage.removeItem('ferrix.push.ok');
   });
 
+  function pushClient(onSend: (command: string, params: string[], reply: (line: { command: string; params: string[] }) => void) => void) {
+    let handler: ((m: { command: string; params: string[] }) => void) | null = null;
+    return {
+      available: new Map([['draft/webpush', '']]),
+      isupport: new Map([['VAPID', toB64(new Uint8Array(65).fill(4))]]),
+      account: { peek: () => 'alice' },
+      onMessage: (h: typeof handler) => {
+        handler = h;
+        return () => (handler = null);
+      },
+      send: (command: string, params: string[]) => onSend(command, params, (m) => handler?.(m)),
+    } as unknown as IrcClient;
+  }
+
+  it('gives up on a service worker that never becomes ready', async () => {
+    vi.stubGlobal('Notification', { permission: 'granted', requestPermission: async () => 'granted' });
+    vi.stubGlobal('PushManager', function PushManager() {});
+    Object.defineProperty(navigator, 'serviceWorker', {
+      configurable: true,
+      value: { getRegistration: async () => ({}), ready: new Promise(() => undefined) },
+    });
+    vi.useFakeTimers();
+    const result = enablePush(pushClient(() => undefined));
+    // Subscribing gives up, and so does the clean-up after it.
+    await vi.advanceTimersByTimeAsync(25_000);
+    expect(await result).toBe(false);
+    expect(pushWanted('alice')).toBe(false);
+  });
+
+  it('keeps the opt-in for this page when storage refuses it', async () => {
+    const sub = {
+      endpoint: 'https://push.example/private',
+      options: { applicationServerKey: null },
+      getKey: (name: string) => new Uint8Array(name === 'auth' ? 16 : 65).buffer,
+      unsubscribe: async () => true,
+    };
+    const reg = { pushManager: { getSubscription: async () => null, subscribe: async () => sub } };
+    vi.stubGlobal('Notification', { permission: 'granted', requestPermission: async () => 'granted' });
+    vi.stubGlobal('PushManager', function PushManager() {});
+    Object.defineProperty(navigator, 'serviceWorker', {
+      configurable: true,
+      value: { getRegistration: async () => reg, ready: Promise.resolve(reg) },
+    });
+    const setItem = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('quota', 'QuotaExceededError');
+    });
+    try {
+      const client = pushClient((command, params, reply) => {
+        if (command === 'WEBPUSH') reply({ command: 'WEBPUSH', params: params.slice(0, 2) });
+      });
+      expect(await enablePush(client)).toBe(true);
+      expect(pushWanted('alice')).toBe(true);
+    } finally {
+      setItem.mockRestore();
+      await disablePush(pushClient(() => undefined)).catch(() => undefined);
+    }
+    expect(pushWanted('alice')).toBe(false);
+  });
+
   it('finishes a pending renewal before removing the subscription when switched off', async () => {
     const endpoint = 'https://push.example/phone';
     const vapidKey = new Uint8Array(65).fill(4);
@@ -280,6 +339,32 @@ describe('opening a clicked notification', () => {
     const opened: string[] = [];
     opener.ready((t) => opened.push(t));
     expect(opened).toEqual(['alice']);
+  });
+
+  it('holds a click made while disconnected until the next welcome', () => {
+    const opener = new PushOpener();
+    const first: string[] = [];
+    opener.ready((t) => first.push(t));
+    opener.unready();
+    opener.request('#lost');
+    expect(first).toEqual([]);
+    const second: string[] = [];
+    opener.ready((t) => second.push(t));
+    expect(second).toEqual(['#lost']);
+  });
+
+  it.each([
+    ['#room', '#room'],
+    ['bob', 'bob'],
+    ['', null],
+    ['#a\r\nQUIT', null],
+    ['a b', null],
+    ['#a,#b', null],
+    [':bob', null],
+    ['x'.repeat(201), null],
+    [42, null],
+  ])('accepts only conversation names (%j)', (value, expected) => {
+    expect(validTarget(value)).toBe(expected);
   });
 });
 

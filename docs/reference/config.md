@@ -351,7 +351,7 @@ Web Push notifications for direct messages and mentions
 | `enabled` | bool | `false` | offer the capability, `ISUPPORT VAPID` and the `WEBPUSH` command, and send pushes |
 | `subject` | string | `https://<server name>` | VAPID contact sent to push services: a `mailto:` or `https://` URL |
 | `max_subscriptions` | int | `10` | push subscriptions (browsers) per account |
-| `pushes_per_minute` | int | `30` | pushes per account per minute; further messages are not pushed |
+| `pushes_per_minute` | int | `30` | messages per account per minute that trigger a push (each is sent to every subscription of the account); further messages are not pushed |
 
 The VAPID key is generated on first use and stored with `[persistence]`
 (without it, key and subscriptions last until restart).

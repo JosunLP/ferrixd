@@ -17,7 +17,7 @@ import { Chat } from './state';
 import { appView, applyTheme, theme } from './ui/app';
 import { Scope, h } from './ui/dom';
 import { type LoginResult, type SavedLogin, loginView, verifyView } from './ui/login';
-import { PushOpener } from './pushopen';
+import { PushOpener, validTarget } from './pushopen';
 
 const root = document.getElementById('app') ?? document.body;
 let screen = new Scope();
@@ -65,7 +65,7 @@ function takeOpenTarget(): string | null {
   if (!match?.[1]) return null;
   history.replaceState(history.state, '', location.pathname + location.search);
   try {
-    return decodeURIComponent(match[1]);
+    return validTarget(decodeURIComponent(match[1]));
   } catch {
     return null;
   }
@@ -129,9 +129,9 @@ async function main(): Promise<void> {
     // A notification from the service worker was clicked: show its buffer,
     // after the welcome burst so channels and history are there. A login
     // that fails first never gets here, so the target waits for the retry.
-    const offOpen = client.onMessage((msg) => {
+    // Every welcome (a reconnect too) opens the target that waited.
+    client.onMessage((msg) => {
       if (msg.command === '376' || msg.command === '422') {
-        offOpen();
         pushOpener.ready((target) => {
           if (!client.isChannel(target)) chat.openQuery(target);
           // A channel left since: join it again (the JOIN focuses it).
@@ -177,6 +177,8 @@ async function main(): Promise<void> {
     // server) returns to the login screen with the reason.
     effect(() => {
       const state = client.state.value;
+      // Disconnected: a clicked target waits for the next welcome.
+      if (state !== 'connected') pushOpener.unready();
       const error = client.lastError.value;
       if (!welcomed && state === 'disconnected' && error) {
         client.disconnect();
@@ -231,7 +233,12 @@ if ('serviceWorker' in navigator && import.meta.env.PROD) {
   });
   navigator.serviceWorker.addEventListener('message', (event: MessageEvent<unknown>) => {
     const data = event.data as { type?: unknown; target?: unknown } | null;
-    if (data?.type === 'ferrix-open' && typeof data.target === 'string' && data.target) pushOpener.request(data.target);
+    if (data?.type !== 'ferrix-open') return;
+    const target = validTarget(data.target);
+    if (!target) return;
+    pushOpener.request(target);
+    // Confirm, so the service worker does not fall back to reloading.
+    event.ports[0]?.postMessage('ok');
   });
 }
 

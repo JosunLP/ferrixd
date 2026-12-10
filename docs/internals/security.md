@@ -57,13 +57,19 @@ plaintext never needs to touch a production config.
   (Padmé-padded), and a third-party client using the format is trusted
   to do the same.
 - The key lives in the link fragment, which browsers never transmit to
-  the file host, so the upload store, its index and their backups never
-  hold a key, a file name, a type or content. The link itself, key
+  the file host, so for encrypted uploads the upload store, its index and
+  their backups never hold a key, a file name, a type or content. With
+  `encryption = "optional"`, plain uploads have none of this protection:
+  their content is stored as is, and the index keeps a sanitized client
+  file name and the MIME type. The link itself, key
   included, is part of the chat message (and of message history) and,
   for avatars, of the persisted account profile (`METADATA`).
-- The server discards any client file name; encrypted files are served
-  as opaque `attachment` downloads with `nosniff` and a sandboxing CSP (a
-  browser tab navigating to one gets the static viewer page instead).
+- The server discards the client file name of an encrypted upload
+  (stored as `encrypted`); encrypted files are served as opaque
+  `attachment` downloads with `nosniff` and a sandboxing CSP. A browser
+  tab navigating to one gets the static viewer page instead — only while
+  the web client (`[web] client`) is served with its matching bundle,
+  `view.html` included; otherwise it downloads the ciphertext.
 - Decrypted content reaches the page only as `blob:` URLs of raster image,
   audio or video types; every other type (HTML, SVG, …) is a download, so
   a malicious encrypted file cannot run script in the server's origin.

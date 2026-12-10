@@ -1387,13 +1387,33 @@ impl Server {
     ///
     /// Returns the database error; the subscription stays then, so the
     /// client can retry.
-    pub fn unregister_push(&self, account: &str, endpoint: &str) -> rusqlite::Result<()> {
+    ///
+    /// Returns `Ok(false)`, changing nothing, when `entry` is not logged in
+    /// to the account of its name that exists now (the same check as
+    /// [`Self::register_push`]).
+    ///
+    /// # Errors
+    /// The database deletion failed; nothing changed then.
+    pub fn unregister_push(&self, entry: &ClientEntry, endpoint: &str) -> rusqlite::Result<bool> {
         let _guard = self.webpush.lock();
-        if let Some(store) = self.chanreg.get() {
-            store.delete_push(account, Some(endpoint), None)?;
+        let (account, login) = {
+            let data = entry.data.lock();
+            (data.account.clone(), data.account_created_ms.unwrap_or(0))
+        };
+        let Some(account) = account
+            .filter(|_| !entry.logout_pending())
+            .map(|a| self.fold(&a))
+        else {
+            return Ok(false);
+        };
+        if login != self.account_incarnation(&account) {
+            return Ok(false);
         }
-        self.webpush.remove(account, endpoint, None);
-        Ok(())
+        if let Some(store) = self.chanreg.get() {
+            store.delete_push(&account, Some(endpoint), None)?;
+        }
+        self.webpush.remove(&account, endpoint, None);
+        Ok(true)
     }
 
     /// Drop the registration of `endpoint` made at `generation` (expired,
@@ -1430,11 +1450,21 @@ impl Server {
         if !self.webpush.available() {
             return;
         }
-        let Some(account) = dest.data.lock().account.clone() else {
+        let (account, login) = {
+            let data = dest.data.lock();
+            (data.account.clone(), data.account_created_ms.unwrap_or(0))
+        };
+        let Some(account) = account else {
             return;
         };
         let folded = self.fold(&account);
         if sender_account.is_some_and(|s| self.fold(s) == folded) || !self.webpush.has(&folded) {
+            return;
+        }
+        let incarnation = self.account_incarnation(&account);
+        // A session left over from a replaced account of the same name
+        // does not wake its successor's devices; their subscriptions stay.
+        if login != incarnation {
             return;
         }
         let (mut targets, mut stale) = self.webpush.take_targets(&folded, now_millis());
@@ -1444,7 +1474,6 @@ impl Server {
         // While no self-managed account of the name is loaded (an account
         // from the configuration, or the moment a REHASH reloads accounts)
         // such a subscription is only skipped, not removed.
-        let incarnation = self.account_incarnation(&account);
         targets.retain(|sub| {
             let current = sub.account_created == incarnation;
             if !current && incarnation != 0 {
@@ -5111,7 +5140,18 @@ impl Server {
     // ------------------------------------------------------ channel registration ---
 
     /// Attach the persistence store and load existing registrations.
-    pub fn attach_chanreg(&self, store: ChanRegStore, records: Vec<RegisteredChannel>) {
+    ///
+    /// # Errors
+    /// The stored Web Push subscriptions could not be read: starting
+    /// without them would silently stop their notifications.
+    pub fn attach_chanreg(
+        &self,
+        store: ChanRegStore,
+        records: Vec<RegisteredChannel>,
+    ) -> anyhow::Result<()> {
+        let pushes = store
+            .load_pushes()
+            .map_err(|err| anyhow::anyhow!("loading Web Push subscriptions: {err}"))?;
         for (account, channels) in store.load_account_channels() {
             self.account_channels.insert(account, channels);
         }
@@ -5120,7 +5160,7 @@ impl Server {
         if let Err(err) = store.delete_expired_pushes(expired_before) {
             tracing::warn!(%err, "webpush: deleting expired push subscriptions failed");
         }
-        for (account, sub) in store.load_pushes() {
+        for (account, sub) in pushes {
             if now.saturating_sub(sub.updated_ms) < crate::webpush::SUBSCRIPTION_TTL_MS {
                 self.webpush.restore(&account, sub);
             }
@@ -5138,6 +5178,7 @@ impl Server {
         }
         let _ = self.chanreg.set(store);
         self.ensure_vapid();
+        Ok(())
     }
 
     /// Every registered channel's (display name, founder).

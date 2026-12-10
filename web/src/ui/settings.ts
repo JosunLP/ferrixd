@@ -208,8 +208,13 @@ function notificationsSection(options: SettingsOptions): HTMLElement {
         toggle.checked = ok;
         status.textContent = ok ? t('settings.pushOn') : Notification.permission === 'denied' ? t('settings.notifyBlocked') : t('settings.pushFailed');
       } else {
-        await disablePush(client).catch(() => undefined);
-        status.textContent = t('settings.pushOff');
+        const off = await disablePush(client).then(
+          () => true,
+          () => false,
+        );
+        // Unconfirmed: stays switched on, so switching off again retries.
+        toggle.checked = !off;
+        status.textContent = off ? t('settings.pushOff') : t('settings.pushOffFailed');
       }
       toggle.disabled = false;
       refresh();

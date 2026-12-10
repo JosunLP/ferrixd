@@ -30,6 +30,7 @@ export function serverVapidKey(client: Pick<IrcClient, 'available' | 'isupport'>
 /** Who turned push on in this browser: the account name (lowercased), or
  * null. The opt-in belongs to one account, as the subscription does. */
 function wantedBy(): string | null {
+  if (pageWanted !== undefined) return pageWanted;
   try {
     return localStorage.getItem(STORAGE_KEY);
   } catch {
@@ -37,17 +38,23 @@ function wantedBy(): string | null {
   }
 }
 
+/** The opt-in when storage refused it (private mode, a full quota): it
+ * then lasts for this page only, but the page still honours it. */
+let pageWanted: string | null | undefined;
+
 /** Whether `account` turned push on in this browser (opt-in, per account). */
 export function pushWanted(account: string | null | undefined): boolean {
   return Boolean(account) && wantedBy() === account!.toLowerCase();
 }
 
 function setWanted(account: string | null): void {
+  const value = account ? account.toLowerCase() : null;
   try {
-    if (account) localStorage.setItem(STORAGE_KEY, account.toLowerCase());
+    if (value) localStorage.setItem(STORAGE_KEY, value);
     else localStorage.removeItem(STORAGE_KEY);
+    pageWanted = undefined;
   } catch {
-    // Private mode: the choice lasts for this page only.
+    pageWanted = value;
   }
 }
 
@@ -64,11 +71,25 @@ export function sameServerKey(existing: ArrayBuffer | null | undefined, vapid: s
   return a.length === b.length && a.every((x, i) => x === b[i]);
 }
 
+/** How long to wait for the service worker to become active. */
+const READY_TIMEOUT_MS = 10_000;
+
 async function registration(): Promise<ServiceWorkerRegistration | null> {
   if (!pushSupported()) return null;
-  // The worker is registered on load in production builds; wait for it.
+  // The worker is registered on load in production builds; wait for it,
+  // but not for ever: `ready` never settles if activation fails, and a
+  // queued subscription change must still finish (as unavailable).
   const existing = await navigator.serviceWorker.getRegistration();
-  return existing ? navigator.serviceWorker.ready : null;
+  if (!existing) return null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), READY_TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([navigator.serviceWorker.ready, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** Wait for the server to confirm `WEBPUSH REGISTER <endpoint>`; false on

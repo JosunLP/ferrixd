@@ -36,7 +36,7 @@ fn renewal_survives_stale_cleanup_and_expiry_is_scoped_to_the_account() {
         .delete_push("alice", Some(&old.endpoint), Some(old.updated_ms))
         .unwrap();
 
-    let mut rows = store.load_pushes();
+    let mut rows = store.load_pushes().unwrap();
     rows.sort_by(|(a, x), (b, y)| (a, &x.endpoint).cmp(&(b, &y.endpoint)));
     assert_eq!(rows.len(), 3);
     let (account, got) = &rows[0];
@@ -54,7 +54,7 @@ fn renewal_survives_stale_cleanup_and_expiry_is_scoped_to_the_account() {
     store
         .delete_push("alice", Some(&renewed.endpoint), Some(renewed.updated_ms))
         .unwrap();
-    let remaining = store.load_pushes();
+    let remaining = store.load_pushes().unwrap();
     assert_eq!(remaining.len(), 2);
     assert!(
         remaining
@@ -63,7 +63,7 @@ fn renewal_survives_stale_cleanup_and_expiry_is_scoped_to_the_account() {
     );
 
     store.delete_push("alice", None, None).unwrap();
-    let remaining = store.load_pushes();
+    let remaining = store.load_pushes().unwrap();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].0, "bob");
 }
@@ -103,7 +103,7 @@ fn vapid_key_and_subscription_survive_reopening_the_database() {
         assert!(replacement.is_none());
         assert_eq!(key.public_key(), advertised_key);
 
-        let rows = store.load_pushes();
+        let rows = store.load_pushes().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].0, "alice");
         assert_eq!(rows[0].1.endpoint, sub.endpoint);
@@ -147,7 +147,7 @@ fn an_endpoint_belongs_to_the_account_that_registered_it_last() {
         .collect();
     assert_eq!(alice, vec![subscription("phone", 0).endpoint]);
     assert_eq!(push.subscriptions("bob").len(), 1);
-    let mut rows = store.load_pushes();
+    let mut rows = store.load_pushes().unwrap();
     rows.sort_by(|(a, x), (b, y)| (a, &x.endpoint).cmp(&(b, &y.endpoint)));
     assert_eq!(rows.len(), 2);
     assert_eq!(
@@ -168,7 +168,36 @@ fn expired_subscriptions_are_pruned_from_the_database() {
         .unwrap();
     store.save_push("bob", &subscription("new", 50), 0).unwrap();
     assert_eq!(store.delete_expired_pushes(10).unwrap(), 1);
-    let rows = store.load_pushes();
+    let rows = store.load_pushes().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].0, "bob");
+}
+
+#[test]
+fn a_pre_release_push_table_gains_the_account_incarnation_once() {
+    let path =
+        std::env::temp_dir().join(format!("ferrixd-webpush-migrate-{}.db", std::process::id()));
+    let path = path.to_str().unwrap();
+    let _ = std::fs::remove_file(path);
+    {
+        let connection = Connection::open(path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE webpush_subscriptions (
+                    account TEXT NOT NULL, endpoint TEXT NOT NULL,
+                    p256dh BLOB NOT NULL, auth BLOB NOT NULL,
+                    updated_ms INTEGER NOT NULL,
+                    PRIMARY KEY (account, endpoint));
+                 INSERT INTO webpush_subscriptions VALUES ('alice', 'https://push.example.test/old', x'04', x'05', 7);",
+            )
+            .unwrap();
+    }
+    // First open migrates; the second finds the column and reopens cleanly.
+    for _ in 0..2 {
+        let (store, _) = ChanRegStore::open(path).unwrap();
+        let rows = store.load_pushes().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1.account_created, 0);
+    }
+    let _ = std::fs::remove_file(path);
 }

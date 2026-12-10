@@ -526,11 +526,25 @@ impl WebPush {
         if live >= max {
             return Err(RegisterError::TooMany);
         }
+        // `updated_ms` is also the registration's generation (what a
+        // stale delivery or expiry checks before removing it): a renewal
+        // within the same millisecond still gets a later one. Prepared
+        // and committed under `lock()`, so this cannot race.
+        let previous = self
+            .subs
+            .get(account)
+            .and_then(|list| {
+                list.iter()
+                    .filter(|s| s.endpoint == endpoint)
+                    .map(|s| s.updated_ms)
+                    .max()
+            })
+            .unwrap_or(0);
         Ok(Subscription {
             endpoint: endpoint.to_owned(),
             p256dh,
             auth,
-            updated_ms: now_ms,
+            updated_ms: now_ms.max(previous.saturating_add(1)),
             account_created: 0,
         })
     }
@@ -884,6 +898,11 @@ mod tests {
         // A clean-up of an older registration leaves a renewal alone.
         assert!(!push.remove("alice", "https://a.example/1", Some(1)));
         assert!(push.is_current("alice", "https://a.example/1", 5));
+        // A renewal within the same millisecond is still a new generation.
+        register("https://a.example/1", 5).unwrap();
+        assert!(!push.is_current("alice", "https://a.example/1", 5));
+        assert!(push.is_current("alice", "https://a.example/1", 6));
+        assert!(!push.remove("alice", "https://a.example/1", Some(5)));
         assert!(push.remove("alice", "https://a.example/1", None));
         assert!(!push.remove("alice", "https://a.example/1", None));
         assert_eq!(

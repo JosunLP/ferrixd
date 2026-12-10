@@ -126,18 +126,46 @@ self.addEventListener('push', (event) => {
   );
 });
 
+/** How long an open chat has to confirm it took a clicked target. */
+const OPEN_ACK_MS = 1500;
+
+/** Send `target` to an open chat; resolves whether the page confirmed it
+ * (a page still loading, or of an older build, does not). */
+function sendTarget(app, target) {
+  return new Promise((resolve) => {
+    const channel = new MessageChannel();
+    const done = (ok) => {
+      clearTimeout(timer);
+      channel.port1.close();
+      resolve(ok);
+    };
+    const timer = setTimeout(() => done(false), OPEN_ACK_MS);
+    channel.port1.onmessage = () => done(true);
+    try {
+      app.postMessage({ type: 'ferrix-open', target }, [channel.port2]);
+    } catch {
+      done(false);
+    }
+  });
+}
+
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   const target = (event.notification.data && event.notification.data.target) || '';
+  // A new tab (or a reloaded one) learns the conversation from its address.
+  const url = target ? `/#open=${encodeURIComponent(target)}` : '/';
   event.waitUntil(
-    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((windows) => {
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async (windows) => {
       const app = windows.find(isChat);
-      if (app) {
-        app.postMessage({ type: 'ferrix-open', target });
-        return app.focus();
+      if (!app) return self.clients.openWindow(url);
+      const focused = app.focus().catch(() => undefined);
+      if (!target || (await sendTarget(app, target))) return focused;
+      // Unconfirmed: load the chat with the target in its address.
+      if (typeof app.navigate === 'function') {
+        const navigated = await app.navigate(url).catch(() => null);
+        if (navigated) return navigated;
       }
-      // A new tab learns the conversation from its address.
-      return self.clients.openWindow(target ? `/#open=${encodeURIComponent(target)}` : '/');
+      return self.clients.openWindow(url);
     }),
   );
 });

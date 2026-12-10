@@ -137,10 +137,7 @@ impl ChanRegStore {
             .context("initialising the Web Push tables")?;
         // Tables made by a pre-release build lack the account incarnation;
         // their rows read as 0 and no longer match a managed account.
-        let _ = connection.execute(
-            "ALTER TABLE webpush_subscriptions ADD COLUMN account_created INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
+        Self::migrate_pushes(&connection).context("migrating the Web Push table")?;
         let loaded = Self::load(&connection).context("loading channel registrations")?;
         Ok((
             ChanRegStore {
@@ -213,6 +210,23 @@ impl ChanRegStore {
     /// verification) to an older database. Purely additive: a 1.3 database
     /// keeps working, and rows written by 1.3 read back as verified accounts
     /// without e-mail or fingerprints.
+    fn migrate_pushes(connection: &Connection) -> rusqlite::Result<()> {
+        let mut present = false;
+        {
+            let mut stmt = connection.prepare("PRAGMA table_info(webpush_subscriptions)")?;
+            let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            for name in names {
+                present |= name? == "account_created";
+            }
+        }
+        if !present {
+            connection.execute_batch(
+                "ALTER TABLE webpush_subscriptions ADD COLUMN account_created INTEGER NOT NULL DEFAULT 0",
+            )?;
+        }
+        Ok(())
+    }
+
     fn migrate_accounts(connection: &Connection) -> rusqlite::Result<()> {
         let mut existing = Vec::new();
         {
@@ -456,14 +470,15 @@ impl ChanRegStore {
     }
 
     /// Every stored push subscription: (account, subscription).
-    #[must_use]
-    pub fn load_pushes(&self) -> Vec<(String, crate::webpush::Subscription)> {
+    ///
+    /// # Errors
+    /// A failed query or row read: the caller must not take a partial
+    /// result for the complete set.
+    pub fn load_pushes(&self) -> rusqlite::Result<Vec<(String, crate::webpush::Subscription)>> {
         let connection = self.connection.lock();
-        let Ok(mut stmt) = connection.prepare(
+        let mut stmt = connection.prepare(
             "SELECT account, endpoint, p256dh, auth, updated_ms, account_created FROM webpush_subscriptions",
-        ) else {
-            return Vec::new();
-        };
+        )?;
         let rows = stmt.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -475,11 +490,8 @@ impl ChanRegStore {
                     account_created: row.get::<_, i64>(5)? as u64,
                 },
             ))
-        });
-        match rows {
-            Ok(rows) => rows.flatten().collect(),
-            Err(_) => Vec::new(),
-        }
+        })?;
+        rows.collect()
     }
 
     /// Every stored E2EE device: (account, device, record JSON or `*` for a

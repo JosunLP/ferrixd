@@ -337,7 +337,9 @@ path = "/var/lib/ferrixd/uploads"
 
 Authenticated users can share files and voice messages
 (`soju.im/FILEHOST`). Uploads are end-to-end encrypted by the client by
-default, so the server only stores ciphertext (zero knowledge); set
+default, so the upload store only holds ciphertext (zero knowledge; the
+links with their keys travel in chat messages, so keeping files from the
+server operator also needs end-to-end encrypted messages); set
 `encryption = "optional"` to also accept plain files from IRC clients that
 do not encrypt. See [File Uploads](/guide/uploads).
 

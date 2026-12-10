@@ -250,6 +250,7 @@ const en = {
     pushOn: "Push notifications are on for this browser.",
     pushOff: "Push notifications are off for this browser.",
     pushFailed: "Could not subscribe to push notifications. The browser's push service may be unavailable.",
+    pushOffFailed: 'Push notifications could not be turned off for this browser. Try again.',
     notifyOn: "Notifications are on.",
     notifyBlocked: "Notifications are blocked in the browser settings.",
     notifyOff: "Notifications are off.",
@@ -264,7 +265,7 @@ const en = {
   },
   viewer: {
     title: 'Encrypted file',
-    encrypted: 'End-to-end encrypted — decrypted in your browser; the server cannot read it.',
+    encrypted: 'End-to-end encrypted — decrypted in your browser; the upload store only holds ciphertext.',
     decrypting: 'Decrypting…',
     save: 'Save file',
     noKey: 'This link has no key. Encrypted files can only be opened with the complete link, including the part after “#”.',
@@ -601,6 +602,7 @@ const de: typeof en = {
     pushOn: "Push-Benachrichtigungen sind für diesen Browser aktiv.",
     pushOff: "Push-Benachrichtigungen sind für diesen Browser aus.",
     pushFailed: "Push-Benachrichtigungen konnten nicht abonniert werden. Der Push-Dienst des Browsers ist evtl. nicht erreichbar.",
+    pushOffFailed: 'Push-Benachrichtigungen konnten für diesen Browser nicht ausgeschaltet werden. Versuche es erneut.',
     notifyOn: "Benachrichtigungen sind aktiv.",
     notifyBlocked: "Benachrichtigungen sind in den Browser-Einstellungen blockiert.",
     notifyOff: "Benachrichtigungen sind aus.",
@@ -615,7 +617,7 @@ const de: typeof en = {
   },
   viewer: {
     title: 'Verschlüsselte Datei',
-    encrypted: 'Ende-zu-Ende-verschlüsselt — in deinem Browser entschlüsselt; der Server kann sie nicht lesen.',
+    encrypted: 'Ende-zu-Ende-verschlüsselt — in deinem Browser entschlüsselt; der Upload-Speicher enthält nur Chiffretext.',
     decrypting: 'Entschlüssele…',
     save: 'Datei speichern',
     noKey: 'Diesem Link fehlt der Schlüssel. Verschlüsselte Dateien lassen sich nur mit dem vollständigen Link öffnen, einschließlich des Teils nach „#“.',

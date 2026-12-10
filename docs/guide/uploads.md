@@ -6,7 +6,7 @@ It implements [`soju.im/FILEHOST`](https://soju.im/filehost), which clients
 such as gamja, Goguma and senpai already understand.
 
 By default every upload is **end-to-end encrypted** in the uploader's
-browser and the server only ever stores ciphertext — see
+browser and the upload store only ever holds ciphertext — see
 [End-to-end encryption](#end-to-end-encryption). Clients that upload plain
 files, which includes most IRC clients today, need
 `encryption = "optional"`.
@@ -97,7 +97,8 @@ for attachments, voice messages and avatars):
    encrypts it with **AES-256-GCM**. The real file name, type and size are
    encrypted together with the content, and the plaintext is padded
    ([Padmé](https://petsymposium.org/popets/2019/popets-2019-0056.pdf), at
-   most ~12 %) so the stored size only reveals its order of magnitude.
+   most ~12 %): this hides the exact size, but the approximate size
+   stays visible to the server.
 2. It uploads the result as `Content-Type: application/vnd.ferrix.encrypted`
    — the container `"FXE1" ‖ IV (12 bytes) ‖ ciphertext ‖ GCM tag`, with
    the magic authenticated as additional data.

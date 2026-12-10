@@ -79,7 +79,7 @@ pub fn attach_persistence(server: &Arc<Server>, persistence: &PersistenceConfig)
     let (store, records) =
         crate::chanreg::ChanRegStore::open(&path).context("opening channel registrations")?;
     let registered = records.len();
-    server.attach_chanreg(store, records);
+    server.attach_chanreg(store, records)?;
     info!(path = %path, registered, "channel registration enabled");
 
     // Self-registered accounts share the same database.

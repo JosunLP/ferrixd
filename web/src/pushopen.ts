@@ -27,8 +27,24 @@ export class PushOpener {
     if (target) open(target);
   }
 
+  /** The client lost its connection: later targets wait for the next
+   * welcome (a channel JOIN sent now would be lost). */
+  unready(): void {
+    this.open = null;
+  }
+
   /** The waiting target, if any. */
   get waiting(): string | null {
     return this.pending;
   }
+}
+
+/** A conversation name from a notification or the address bar, or null
+ * when it cannot be one: empty, too long, or with spaces, commas, control
+ * characters (line breaks included) or a leading `:`. */
+export function validTarget(value: unknown): string | null {
+  if (typeof value !== 'string' || !value || value.length > 200) return null;
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u0020\u007f,]/.test(value) || value.startsWith(':')) return null;
+  return value;
 }

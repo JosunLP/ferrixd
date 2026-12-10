@@ -1246,14 +1246,18 @@ impl Session {
             }
             "LIST" => {
                 // The enabled set is never trimmed: 302 clients get
-                // continuation lines when it outgrows one line.
+                // continuation lines when it outgrows one line; older
+                // clients (which know no continuation marker) get several
+                // complete `CAP LIST` replies instead.
                 let line = cap::list_line(self.caps());
-                let lines = if self.cap_version >= 302 {
-                    cap::split_ls(&line, self.cap_line_budget(&target, "LIST"))
+                let lines = cap::split_ls(&line, self.cap_line_budget(&target, "LIST"));
+                if self.cap_version >= 302 {
+                    self.send_cap_lines(&target, "LIST", &lines);
                 } else {
-                    vec![line]
-                };
-                self.send_cap_lines(&target, "LIST", &lines);
+                    for chunk in lines {
+                        self.send_cap_lines(&target, "LIST", &[chunk]);
+                    }
+                }
             }
             "REQ" => {
                 self.cap_negotiating = true;

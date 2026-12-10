@@ -8,7 +8,7 @@
 import { type EncryptedLink, openEncrypted, parseEncryptedLink, saveFile } from '../filecrypt';
 import { t } from '../i18n';
 import type { VoiceMeta } from '../voice';
-import { h, icon } from './dom';
+import { type Scope, h, icon } from './dom';
 import { voicePlayer } from './voice';
 
 const URL_RE = /\bhttps?:\/\/[^\s<>"']+[^\s<>"'.,;:!?)\]}]/g;
@@ -137,8 +137,10 @@ export function mediaKind(url: string): MediaKind | null {
   return null;
 }
 
-/** Run `load` once `el` scrolls into view (at once without an observer). */
-function whenVisible(el: HTMLElement, load: () => void): void {
+/** Run `load` once `el` scrolls into view (at once without an observer).
+ * The observer goes with `scope` (the pane showing `el`) if it is disposed
+ * first. */
+function whenVisible(el: HTMLElement, load: () => void, scope?: Scope): void {
   if (typeof IntersectionObserver === 'undefined') {
     load();
     return;
@@ -150,10 +152,11 @@ function whenVisible(el: HTMLElement, load: () => void): void {
     }
   }, { rootMargin: '200px' });
   observer.observe(el);
+  scope?.onCleanup(() => observer.disconnect());
 }
 
 /** Decrypt an encrypted image into `img` when it becomes visible. */
-function encryptedImage(url: string, link: EncryptedLink): HTMLElement {
+function encryptedImage(url: string, link: EncryptedLink, scope?: Scope): HTMLElement {
   const img = h('img', { alt: t('media.encryptedImage'), decoding: 'async' });
   const anchor = h('a', { href: url, target: '_blank', rel: 'noopener noreferrer', class: 'preview encrypted loading', title: t('media.encrypted') }, img);
   whenVisible(anchor, () => {
@@ -165,7 +168,7 @@ function encryptedImage(url: string, link: EncryptedLink): HTMLElement {
         anchor.classList.remove('loading');
       })
       .catch(() => anchor.replaceWith(failed()));
-  });
+  }, scope);
   return anchor;
 }
 
@@ -207,14 +210,14 @@ function failed(): HTMLElement {
 
 /** Inline previews for the media links in `text` (https only). Audio
  * gets the voice player; `voice` is the sender's duration and waveform. */
-export function previews(text: string, voice: VoiceMeta | null = null): HTMLElement[] {
+export function previews(text: string, voice: VoiceMeta | null = null, scope?: Scope): HTMLElement[] {
   const out: HTMLElement[] = [];
   for (const match of text.matchAll(URL_RE)) {
     const url = match[0];
     if (!url.startsWith('https://') && !url.startsWith(location.origin)) continue;
     const encrypted = parseEncryptedLink(url);
     if (encrypted) {
-      if (encrypted.kind === 'image') out.push(encryptedImage(url, encrypted));
+      if (encrypted.kind === 'image') out.push(encryptedImage(url, encrypted, scope));
       else if (encrypted.kind === 'audio') out.push(voicePlayer(url, voice, () => openEncrypted(encrypted).then((f) => f.objectUrl)));
       else if (encrypted.kind === 'video') out.push(encryptedVideo(encrypted));
       else out.push(encryptedFile(encrypted));

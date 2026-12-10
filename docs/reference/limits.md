@@ -107,7 +107,7 @@ All of these are off by default; values are the defaults when enabled.
 
 | Limit | Default | Adjustable | Notes |
 | --- | --- | --- | --- |
-| Upload size | 25 MiB | `[filehost] max_bytes` | larger uploads are refused (413); for encrypted uploads this counts the padded ciphertext (up to ~12 % over the file) |
+| Upload size | 25 MiB | `[filehost] max_bytes` | larger uploads are refused (413); for encrypted uploads this counts the whole container: Padmé padding (up to ~12 % of the file) plus the encrypted name/type header, IV and tag |
 | Upload quota | 500 MiB per account | `[filehost] quota_bytes` | `0` = unlimited |
 | Upload rate | 60 per account per hour | `[filehost] uploads_per_hour` | |
 | Upload retention | 30 days | `[filehost] retention_days` | `0` = keep forever |
@@ -121,7 +121,7 @@ All of these are off by default; values are the defaults when enabled.
 | One-time prekeys | 100 per device | `[e2ee] max_prekeys` | `FAIL KEYS TOO_MANY_PREKEYS` |
 | Key-bundle fetches | 30 per user per minute | `[e2ee] fetches_per_minute` | `FAIL KEYS RATE_LIMITED` |
 | Push subscriptions | 10 per account | `[webpush] max_subscriptions` | `FAIL WEBPUSH MAX_REGISTRATIONS` |
-| Pushes | 30 per account per minute | `[webpush] pushes_per_minute` | further messages are not pushed |
+| Pushes | 30 triggering messages per account per minute | `[webpush] pushes_per_minute` | further messages are not pushed; each admitted message goes to every subscription of the account |
 | Push endpoint | 1024 bytes, `https://`, public addresses only | fixed | `FAIL WEBPUSH INVALID_PARAMS`; a non-public address is refused when pushing |
 | Push payload | one 4096-byte record | fixed | tags other than `msgid`, then the text's tail, are dropped |
 | Idle push subscription | 30 days | fixed | expires unless the client renews it |

@@ -9,6 +9,7 @@ import {
   openEncrypted,
   padme,
   parseEncryptedLink,
+  readLimited,
   safeType,
   sanitizeName,
 } from '../src/filecrypt';
@@ -129,6 +130,27 @@ describe('encrypted links', () => {
 
 describe('opening encrypted downloads', () => {
   afterEach(() => vi.unstubAllGlobals());
+
+  it('stops reading a body past the limit, whatever its length header says', async () => {
+    let pulled = 0;
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulled += 1;
+        controller.enqueue(new Uint8Array(64));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    await expect(readLimited(new Response(stream), 200)).rejects.toThrow('file too large');
+    expect(cancelled).toBe(true);
+    expect(pulled).toBeLessThan(10);
+    const declared = new Response('x', { headers: { 'content-length': '999999' } });
+    await expect(readLimited(declared, 200)).rejects.toThrow('file too large');
+    const small = await readLimited(new Response(new Uint8Array([1, 2, 3])), 200);
+    expect([...new Uint8Array(small)]).toEqual([1, 2, 3]);
+  });
 
   it('fetches once for concurrent opens and never sends the fragment or credentials', async () => {
     const url = 'https://chat.example.org/files/shared/encrypted?version=1';

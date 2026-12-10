@@ -172,11 +172,50 @@ export function sanitizeName(name: string): string {
   return clean.replace(/^\.+/, '') || 'file';
 }
 
+/** The most an encrypted link may download (a link in a chat message is
+ * fetched without a click, from any server the sender names). */
+export const MAX_FETCH_BYTES = 128 * 1024 * 1024;
+
+/** Read a response body, cancelling it once it passes `limit` bytes
+ * (whatever `Content-Length` claims). */
+export async function readLimited(response: Response, limit: number): Promise<ArrayBuffer> {
+  const declared = Number(response.headers.get('content-length') ?? '');
+  if (Number.isFinite(declared) && declared > limit) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new Error('file too large');
+  }
+  if (!response.body) {
+    const buffer = await response.arrayBuffer();
+    if (buffer.byteLength > limit) throw new Error('file too large');
+    return buffer;
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > limit) {
+      await reader.cancel().catch(() => undefined);
+      throw new Error('file too large');
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out.buffer;
+}
+
 /** Fetch and decrypt the file behind an encrypted link. */
-export async function fetchDecrypted(link: EncryptedLink): Promise<DecryptedFile> {
+export async function fetchDecrypted(link: EncryptedLink, limit = MAX_FETCH_BYTES): Promise<DecryptedFile> {
   const response = await fetch(link.url, { credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'force-cache' });
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
-  return decryptFile(await response.arrayBuffer(), link.key);
+  return decryptFile(await readLimited(response, limit), link.key);
 }
 
 /** A decrypted file with its object URL. */

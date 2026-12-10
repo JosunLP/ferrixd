@@ -6867,22 +6867,30 @@ async fn webpush_registers_and_pushes_dms_and_mentions_only() {
             .map(|o| ctx.server.metrics.labelled.get("webpush_total", o))
             .sum::<u64>()
     };
-    let settle = || tokio::time::sleep(Duration::from_millis(300));
+    // Deliveries run on their own tasks: wait (bounded) until the counter
+    // reaches the expected value, then make sure it stays there.
+    let settle = |ctx: ConnContext, expected: u64| async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while pushes(&ctx) < expected && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
 
     // Channel chatter without her nick: no push.
     bob.send("PRIVMSG #room :just talking").await;
     bob.send("PRIVMSG #room :\u{1}PING 1\u{1}").await;
     bob.send("NOTICE alice :a notice").await;
-    settle().await;
+    settle(ctx.clone(), 0).await;
     assert_eq!(pushes(&ctx), 0);
 
     // A mention and a direct message each push; the loopback endpoint is
     // refused at connect time (no SSRF), which counts as a failed push.
     bob.send("PRIVMSG #room :alice: are you there?").await;
-    settle().await;
+    settle(ctx.clone(), 1).await;
     assert_eq!(pushes(&ctx), 1);
     bob.send("PRIVMSG alice :ping").await;
-    settle().await;
+    settle(ctx.clone(), 2).await;
     assert_eq!(pushes(&ctx), 2);
     assert_eq!(
         ctx.server.metrics.labelled.get("webpush_total", "failed"),
@@ -6900,7 +6908,7 @@ async fn webpush_registers_and_pushes_dms_and_mentions_only() {
         .await;
     assert!(ctx.server.webpush.subscriptions("alice").is_empty());
     bob.send("PRIVMSG alice :again").await;
-    settle().await;
+    settle(ctx.clone(), 2).await;
     assert_eq!(pushes(&ctx), 2);
 
     // A fresh subscription made for another account of the same name (a
@@ -6916,7 +6924,7 @@ async fn webpush_registers_and_pushes_dms_and_mentions_only() {
         },
     );
     bob.send("PRIVMSG alice :stale?").await;
-    settle().await;
+    settle(ctx.clone(), 2).await;
     assert_eq!(pushes(&ctx), 2);
 
     // For a self-managed account, a subscription stamped with another
@@ -6939,7 +6947,7 @@ async fn webpush_registers_and_pushes_dms_and_mentions_only() {
     let mut dave = Conn::spawn(ctx.clone(), 9934);
     sasl_register_caps(&mut dave, "dave", "pw", "standard-replies").await;
     bob.send("PRIVMSG dave :hello").await;
-    settle().await;
+    settle(ctx.clone(), 2).await;
     assert_eq!(pushes(&ctx), 2);
     assert!(ctx.server.webpush.subscriptions("dave").is_empty());
     let dave_endpoint = "https://127.0.0.1:9/push/dave";
@@ -6960,7 +6968,7 @@ async fn webpush_registers_and_pushes_dms_and_mentions_only() {
     }
     erin.send("BATCH -ml").await;
     dave.expect("three").await;
-    settle().await;
+    settle(ctx.clone(), 3).await;
     assert_eq!(pushes(&ctx), 3);
 
     // In a channel, a batch's mentions are matched once, on the whole text:
@@ -6977,7 +6985,7 @@ async fn webpush_registers_and_pushes_dms_and_mentions_only() {
     erin.send("@batch=c1 PRIVMSG #ml :and dave again").await;
     erin.send("BATCH -c1").await;
     dave.expect("and dave again").await;
-    settle().await;
+    settle(ctx.clone(), 4).await;
     assert_eq!(pushes(&ctx), 4, "one push for the whole batch");
     erin.send("BATCH +c2 draft/multiline #ml").await;
     erin.send("@batch=c2 PRIVMSG #ml :dave").await;
@@ -6985,7 +6993,7 @@ async fn webpush_registers_and_pushes_dms_and_mentions_only() {
         .await;
     erin.send("BATCH -c2").await;
     dave.expect("x is a word").await;
-    settle().await;
+    settle(ctx.clone(), 4).await;
     assert_eq!(pushes(&ctx), 4, "davex is not dave");
     // A blank line between two fragments keeps them apart.
     erin.send("BATCH +c3 draft/multiline #ml").await;
@@ -6995,13 +7003,22 @@ async fn webpush_registers_and_pushes_dms_and_mentions_only() {
         .await;
     erin.send("BATCH -c3").await;
     dave.expect("ve split").await;
-    settle().await;
+    settle(ctx.clone(), 4).await;
     assert_eq!(pushes(&ctx), 4, "da / blank / ve is not dave");
 
     // An unknown subcommand is echoed only as one token.
     dave.send("WEBPUSH :foo bar").await;
     let fail = dave.expect("Unknown WEBPUSH subcommand").await;
     assert!(fail.contains("INVALID_PARAMS * *"), "{fail}");
+
+    // An endpoint too long to echo within a reply line is not echoed
+    // (nor accepted): every reply stays within 512 bytes.
+    let long = format!("https://push.example/{}", "e".repeat(460));
+    dave.send(&format!("WEBPUSH UNREGISTER {long}")).await;
+    let fail = dave
+        .expect("FAIL WEBPUSH INVALID_PARAMS UNREGISTER *")
+        .await;
+    assert!(fail.len() + 2 <= 512, "{fail}");
 
     // FAIL is structured even without standard-replies.
     let mut carol = Conn::spawn(ctx.clone(), 9933);

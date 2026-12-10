@@ -28,13 +28,17 @@ function loadWorker(windows: Array<{ url: string; focused?: boolean; visibilityS
   };
 }
 
-function windowClient(path: string, focused = true) {
+function windowClient(path: string, focused = true, acks = true) {
   return {
     url: new URL(path, origin).href,
     focused,
     visibilityState: 'visible',
-    postMessage: vi.fn(),
+    // A loaded chat confirms the target on the port it was sent.
+    postMessage: vi.fn((_: unknown, ports?: MessagePort[]) => {
+      if (acks) ports?.[0]?.postMessage('ok');
+    }),
     focus: vi.fn(async () => undefined),
+    navigate: vi.fn(async () => ({})),
   };
 }
 
@@ -69,9 +73,20 @@ describe('service worker notification routing', () => {
     await worker.dispatch('notificationclick', { notification: { close, data: { target: '#Room' } } });
 
     expect(close).toHaveBeenCalledTimes(1);
-    expect(chat.postMessage).toHaveBeenCalledExactlyOnceWith({ type: 'ferrix-open', target: '#Room' });
+    expect(chat.postMessage).toHaveBeenCalledExactlyOnceWith({ type: 'ferrix-open', target: '#Room' }, [expect.anything()]);
     expect(chat.focus).toHaveBeenCalledTimes(1);
+    expect(chat.navigate).not.toHaveBeenCalled();
     expect(viewer.postMessage).not.toHaveBeenCalled();
+    expect(worker.openWindow).not.toHaveBeenCalled();
+  });
+
+  it('reloads the chat with the target when the page does not confirm it', async () => {
+    const chat = windowClient('/', false, false);
+    const worker = loadWorker([chat]);
+
+    await worker.dispatch('notificationclick', { notification: { close: vi.fn(), data: { target: '#Room' } } });
+
+    expect(chat.navigate).toHaveBeenCalledExactlyOnceWith('/#open=%23Room');
     expect(worker.openWindow).not.toHaveBeenCalled();
   });
 
