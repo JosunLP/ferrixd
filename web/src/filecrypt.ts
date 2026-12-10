@@ -206,21 +206,44 @@ export function openEncrypted(link: EncryptedLink): Promise<OpenedFile> {
   while (opened.size > CACHE_SIZE) {
     const [oldest, entry] = opened.entries().next().value as [string, Promise<OpenedFile>];
     opened.delete(oldest);
-    void entry.then((f) => revokeUnlessShown(f.objectUrl)).catch(() => undefined);
+    void entry.then((f) => retire(f.objectUrl)).catch(() => undefined);
   }
   return promise;
 }
 
-/** Revoke an evicted object URL, unless a media element still shows it
- * (a playing voice message or video, an image still on screen): revoking
- * it would break seeking and replay there for good. */
-function revokeUnlessShown(url: string): void {
+/** Object URLs evicted from the cache, and when: revoked once no media
+ * element shows them (a playing voice message or video, an image still on
+ * screen) and at least {@link RETIRE_GRACE_MS} have passed, so a consumer
+ * still about to use one gets it intact. */
+const retired = new Map<string, number>();
+const RETIRE_GRACE_MS = 10_000;
+let sweeper: ReturnType<typeof setTimeout> | null = null;
+
+function retire(url: string): void {
+  retired.set(url, Date.now());
+  scheduleSweep();
+}
+
+function scheduleSweep(): void {
+  if (sweeper === null && retired.size > 0) sweeper = setTimeout(sweep, RETIRE_GRACE_MS);
+}
+
+function sweep(): void {
+  sweeper = null;
+  const shown = new Set<string>();
   if (typeof document !== 'undefined') {
-    for (const media of document.querySelectorAll<HTMLImageElement | HTMLMediaElement>('img, audio, video')) {
-      if (media.src === url) return;
+    for (const media of document.querySelectorAll<HTMLImageElement | HTMLMediaElement>('img, audio, video')) shown.add(media.src);
+  }
+  const now = Date.now();
+  for (const [url, at] of retired) {
+    if (!shown.has(url) && now - at >= RETIRE_GRACE_MS) {
+      URL.revokeObjectURL(url);
+      retired.delete(url);
     }
   }
-  URL.revokeObjectURL(url);
+  // Ones still shown are checked again later, and released once their
+  // element is gone.
+  scheduleSweep();
 }
 
 /** Save a decrypted file under its real name. */

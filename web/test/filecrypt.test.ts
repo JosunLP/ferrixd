@@ -149,8 +149,9 @@ describe('opening encrypted downloads', () => {
     expect(await first.blob.text()).toBe('hello');
   });
 
-  it('keeps an evicted object URL that a media element still plays', async () => {
+  it('revokes evicted object URLs only after a grace period and once nothing shows them', async () => {
     const revoke = vi.spyOn(URL, 'revokeObjectURL');
+    vi.useFakeTimers();
     const { body, key } = await encryptFile(new Blob(['voice']), 'voice.ogg', 'audio/ogg');
     vi.stubGlobal('fetch', vi.fn(async () => new Response(body)));
     const playing = await openEncrypted({ url: 'https://chat.example.org/files/playing/encrypted', key, kind: 'audio' });
@@ -161,11 +162,22 @@ describe('opening encrypted downloads', () => {
     for (let i = 0; i < 60; i++) {
       others.push(await openEncrypted({ url: `https://chat.example.org/files/other${i}/encrypted`, key, kind: 'file' }));
     }
-    await new Promise((r) => setTimeout(r, 0));
-    expect(revoke).not.toHaveBeenCalledWith(playing.objectUrl);
-    expect(revoke).toHaveBeenCalledWith(others[0]!.objectUrl);
-    audio.remove();
-    revoke.mockRestore();
+    try {
+      // Within the grace period nothing is revoked (a consumer may still be
+      // about to use an evicted URL).
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(revoke).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(revoke).toHaveBeenCalledWith(others[0]!.objectUrl);
+      expect(revoke).not.toHaveBeenCalledWith(playing.objectUrl);
+      // Once its element is gone, the preserved URL is released too.
+      audio.remove();
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(revoke).toHaveBeenCalledWith(playing.objectUrl);
+    } finally {
+      vi.useRealTimers();
+      revoke.mockRestore();
+    }
   });
 
   it('allows retrying after an HTTP failure', async () => {

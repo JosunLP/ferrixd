@@ -126,35 +126,44 @@ function serial<T>(task: () => Promise<T>): Promise<T> {
 /**
  * Re-register this browser's subscription after every (re)connect: the
  * server forgets subscriptions it has not heard of for 30 days, and push
- * services rotate endpoints. Does nothing unless the user opted in.
+ * services rotate endpoints. Does nothing unless this account opted in.
  */
 export function syncPush(client: IrcClient): Promise<void> {
   return serial(async () => {
-    const vapid = serverVapidKey(client);
-    const account = client.account.peek();
-    if (!vapid || !account) return;
-    const owner = wantedBy();
-    if (owner && owner !== account.toLowerCase()) {
-      // Another account turned push on in this (shared) browser and did not
-      // log out: drop the browser subscription, so its messages stop showing
-      // up here (its server forgets the endpoint at the next push).
-      setWanted(null);
-      try {
-        const sub = await (await registration())?.pushManager.getSubscription();
-        await sub?.unsubscribe();
-      } catch {
-        // Nothing subscribed, or no service worker.
+    const account = client.account.peek() ?? null;
+    if (!pushWanted(account)) {
+      // This account (or a guest) did not turn push on here: a subscription
+      // in this browser was left by another account, or by a logout that
+      // could not finish. Drop it, so those messages stop showing up here
+      // (their server forgets the endpoint at its next push). The other
+      // account's opt-in goes only once that worked; a failure is retried
+      // on the next connect.
+      if (await dropBrowserSubscription()) {
+        const owner = wantedBy();
+        if (owner && owner !== account?.toLowerCase()) setWanted(null);
       }
       return;
     }
-    if (!pushWanted(account) || Notification.permission !== 'granted') return;
+    const vapid = serverVapidKey(client);
+    if (!vapid || Notification.permission !== 'granted') return;
     try {
-      if (await subscribe(client, vapid)) markSuccess();
+      if (await subscribe(client, vapid)) markSuccess(account!);
     } catch {
       // The push service may be unreachable or blocked; local notifications
       // still work while the tab is open.
     }
   });
+}
+
+/** Unsubscribe this browser's push subscription, if any; whether none is
+ * left. */
+async function dropBrowserSubscription(): Promise<boolean> {
+  try {
+    const sub = await (await registration())?.pushManager.getSubscription();
+    return sub ? await sub.unsubscribe() : true;
+  } catch {
+    return false;
+  }
 }
 
 /** Turn push on for this browser (asks for notification permission). */
@@ -170,35 +179,39 @@ export async function enablePush(client: IrcClient): Promise<boolean> {
   return serial(async () => {
     const ok = await subscribe(client, vapid).catch(() => false);
     if (ok) {
-      markSuccess();
+      markSuccess(account);
       return true;
     }
-    // Another tab turned push on meanwhile: the browser subscription is
-    // shared and registered, so push is on here too.
-    if (lastSuccess() >= started) return true;
+    // Another tab of the same account turned push on meanwhile: the
+    // browser subscription is shared and registered, so push is on here too.
+    if (lastSuccess(account) >= started) return true;
     // Refused (limit reached), failed, or the answer was lost (the server
     // may still have stored it): stay opted out and undo both sides, so
-    // nothing keeps pushing while the switch reads "off".
-    setWanted(null);
-    await revoke(client).catch(() => undefined);
+    // nothing keeps pushing while the switch reads "off". Another account's
+    // success meanwhile is not this one's: its opt-in is left alone.
+    if (pushWanted(account)) setWanted(null);
+    if (wantedBy() === null) await revoke(client).catch(() => undefined);
     return false;
   });
 }
 
 const SUCCESS_KEY = 'ferrix.push.ok';
 
-/** Record a successful opt-in (shared by every tab of this origin). */
-function markSuccess(): void {
+/** Record a successful opt-in of `account` (shared by every tab of this
+ * origin). */
+function markSuccess(account: string): void {
   try {
-    localStorage.setItem(SUCCESS_KEY, String(Date.now()));
+    localStorage.setItem(SUCCESS_KEY, `${account.toLowerCase()} ${Date.now()}`);
   } catch {
     // Private mode: only this tab knows.
   }
 }
 
-function lastSuccess(): number {
+/** When `account` last opted in successfully (any tab), or 0. */
+function lastSuccess(account: string): number {
   try {
-    return Number(localStorage.getItem(SUCCESS_KEY)) || 0;
+    const [who, at] = (localStorage.getItem(SUCCESS_KEY) ?? '').split(' ');
+    return who === account.toLowerCase() ? Number(at) || 0 : 0;
   } catch {
     return 0;
   }
@@ -218,6 +231,20 @@ async function revoke(client: IrcClient): Promise<void> {
 export function disablePush(client: IrcClient): Promise<void> {
   setWanted(null);
   return serial(() => revoke(client));
+}
+
+/** Turn push off when logging out: unregister at the server while still
+ * logged in. If that does not finish within `timeoutMs` (a renewal still
+ * waiting for its answer), the browser subscription is dropped directly,
+ * so the server forgets the endpoint at its next push; should even that
+ * fail, the next login's {@link syncPush} drops it. */
+export async function logoutPush(client: IrcClient, timeoutMs = 5000): Promise<void> {
+  const done = disablePush(client).then(
+    () => true,
+    () => false,
+  );
+  const timeout = new Promise<boolean>((resolve) => setTimeout(() => resolve(false), timeoutMs));
+  if (!(await Promise.race([done, timeout]))) await dropBrowserSubscription();
 }
 
 /** Whether this browser currently holds a push subscription. */

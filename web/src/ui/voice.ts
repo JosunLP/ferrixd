@@ -17,11 +17,16 @@ let playing: HTMLAudioElement | null = null;
 export function voicePlayer(url: string, meta: VoiceMeta | null, source?: () => Promise<string>): HTMLElement {
   const audio = h('audio', source ? { preload: 'none' } : { src: url, preload: 'none' });
   let loading: Promise<boolean> | null = null;
+  /** A (re)load of the decrypted source is under way. */
+  let pending = false;
   /** Make sure the audio has its (decrypted) source; false if it failed. */
   const ready = (): Promise<boolean> => {
     if (!source) return Promise.resolve(true);
-    loading ??= source().then(
+    if (loading) return loading;
+    pending = true;
+    loading = source().then(
       (objectUrl) => {
+        pending = false;
         audio.src = objectUrl;
         root.classList.remove('failed');
         playButton.removeAttribute('title');
@@ -29,6 +34,7 @@ export function voicePlayer(url: string, meta: VoiceMeta | null, source?: () => 
       },
       () => {
         // Possibly temporary (offline): the next play or seek tries again.
+        pending = false;
         loading = null;
         root.classList.add('failed');
         playButton.title = t('media.decryptFailed');
@@ -38,8 +44,15 @@ export function voicePlayer(url: string, meta: VoiceMeta | null, source?: () => 
     return loading;
   };
   // The decrypted source went away (its object URL was revoked while this
-  // player was off screen): the next play or seek decrypts it again.
-  if (source) audio.addEventListener('error', () => { loading = null; });
+  // player was off screen): forget it, so the next play or seek decrypts it
+  // again. Not while a replacement is still being fetched.
+  if (source) {
+    audio.addEventListener('error', () => {
+      if (pending || !audio.src) return;
+      loading = null;
+      audio.removeAttribute('src');
+    });
+  }
   const peaks = meta?.peaks.length ? meta.peaks : placeholderPeaks(url);
   let duration = meta?.duration ? meta.duration / 1000 : 0;
 

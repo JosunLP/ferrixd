@@ -12,7 +12,7 @@ import { i18n, t } from './i18n';
 import { CallManager } from './calls/manager';
 import { IrcClient } from './irc/client';
 import { assertPasskey } from './passkey';
-import { disablePush, syncPush } from './webpush';
+import { logoutPush, syncPush } from './webpush';
 import { Chat } from './state';
 import { appView, applyTheme, theme } from './ui/app';
 import { Scope, h } from './ui/dom';
@@ -102,7 +102,7 @@ async function main(): Promise<void> {
       calls.hangup();
       // Push belongs to the account: unregister it while still logged in,
       // so a shared browser stops showing this account's messages.
-      await Promise.race([disablePush(client).catch(() => undefined), new Promise((r) => setTimeout(r, 2000))]);
+      await logoutPush(client);
       client.disconnect();
       saveLogin({ url: login.url, nick: login.nick });
       location.reload();

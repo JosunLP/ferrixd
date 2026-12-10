@@ -6963,6 +6963,31 @@ async fn webpush_registers_and_pushes_dms_and_mentions_only() {
     settle().await;
     assert_eq!(pushes(&ctx), 3);
 
+    // In a channel, a batch's mentions are matched once, on the whole text:
+    // a nick split over concatenated lines counts, a concatenation that
+    // makes a longer word does not.
+    dave.send("JOIN #ml").await;
+    dave.expect("366").await;
+    erin.send("JOIN #ml").await;
+    erin.expect("366").await;
+    erin.send("BATCH +c1 draft/multiline #ml").await;
+    erin.send("@batch=c1 PRIVMSG #ml :hey da").await;
+    erin.send("@batch=c1;draft/multiline-concat PRIVMSG #ml :ve, look")
+        .await;
+    erin.send("@batch=c1 PRIVMSG #ml :and dave again").await;
+    erin.send("BATCH -c1").await;
+    dave.expect("and dave again").await;
+    settle().await;
+    assert_eq!(pushes(&ctx), 4, "one push for the whole batch");
+    erin.send("BATCH +c2 draft/multiline #ml").await;
+    erin.send("@batch=c2 PRIVMSG #ml :dave").await;
+    erin.send("@batch=c2;draft/multiline-concat PRIVMSG #ml :x is a word")
+        .await;
+    erin.send("BATCH -c2").await;
+    dave.expect("x is a word").await;
+    settle().await;
+    assert_eq!(pushes(&ctx), 4, "davex is not dave");
+
     // An unknown subcommand is echoed only as one token.
     dave.send("WEBPUSH :foo bar").await;
     let fail = dave.expect("Unknown WEBPUSH subcommand").await;

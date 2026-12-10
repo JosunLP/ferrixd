@@ -6,7 +6,7 @@ import { fromBase64Url } from '../src/filecrypt';
 import { WANTED_CAPS } from '../src/irc/client';
 import type { IrcClient } from '../src/irc/client';
 import { PushOpener } from '../src/pushopen';
-import { PUSH_CAPS, disablePush, enablePush, pushWanted, sameServerKey, serverVapidKey, subscriptionKeys, syncPush } from '../src/webpush';
+import { PUSH_CAPS, disablePush, enablePush, logoutPush, pushWanted, sameServerKey, serverVapidKey, subscriptionKeys, syncPush } from '../src/webpush';
 
 interface Note {
   title: string;
@@ -186,7 +186,7 @@ describe('push opt-in failure', () => {
     const result = enablePush(client);
     // Meanwhile, another tab's opt-in succeeds.
     await vi.advanceTimersByTimeAsync(1_000);
-    localStorage.setItem('ferrix.push.ok', String(Date.now()));
+    localStorage.setItem('ferrix.push.ok', `alice ${Date.now()}`);
     await vi.advanceTimersByTimeAsync(15_000);
     // Push is on (the settings switch stays on), and nothing is revoked.
     expect(await result).toBe(true);
@@ -322,5 +322,95 @@ describe('push on a shared browser', () => {
     expect(send).not.toHaveBeenCalled();
     expect(pushWanted('alice')).toBe(false);
     expect(pushWanted('bob')).toBe(false);
+  });
+});
+
+describe('push ownership', () => {
+  const vapidKey = new Uint8Array(65).fill(4);
+  function setup(account: string | null, unsubscribeOk: () => Promise<boolean> = async () => true) {
+    const auth = new Uint8Array(16).fill(5);
+    const unsubscribe = vi.fn(unsubscribeOk);
+    let current: unknown = {
+      endpoint: 'https://push.example/shared',
+      options: { applicationServerKey: vapidKey.buffer },
+      getKey: (name: string) => (name === 'auth' ? auth.buffer : vapidKey.buffer),
+      unsubscribe,
+    };
+    const reg = { pushManager: { getSubscription: async () => current, subscribe: vi.fn(async () => current) } };
+    Object.defineProperty(navigator, 'serviceWorker', {
+      configurable: true,
+      value: { getRegistration: async () => reg, ready: Promise.resolve(reg) },
+    });
+    vi.stubGlobal('Notification', { permission: 'granted', requestPermission: async () => 'granted' });
+    vi.stubGlobal('PushManager', function PushManager() {});
+    const send = vi.fn();
+    const client = {
+      available: new Map([['draft/webpush', '']]),
+      isupport: new Map([['VAPID', toB64(vapidKey)]]),
+      account: { peek: () => account },
+      onMessage: () => () => undefined,
+      send,
+    } as unknown as IrcClient;
+    return { client, send, unsubscribe, clear: () => (current = null) };
+  }
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    Reflect.deleteProperty(navigator, 'serviceWorker');
+    localStorage.removeItem('ferrix.push');
+    localStorage.removeItem('ferrix.push.ok');
+  });
+
+  it("drops another account's subscription when a guest connects", async () => {
+    localStorage.setItem('ferrix.push', 'alice');
+    const { client, unsubscribe, send } = setup(null);
+    await syncPush(client);
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+    expect(send).not.toHaveBeenCalled();
+    expect(pushWanted('alice')).toBe(false);
+  });
+
+  it('keeps the owner when unsubscribing fails, so the next connect retries', async () => {
+    localStorage.setItem('ferrix.push', 'alice');
+    const { client, unsubscribe } = setup('bob', async () => {
+      throw new Error('push service unreachable');
+    });
+    await syncPush(client);
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+    expect(pushWanted('alice')).toBe(true);
+  });
+
+  it("does not count another account's success as this one's opt-in", async () => {
+    const { client, send, unsubscribe } = setup('alice');
+    vi.useFakeTimers();
+    const result = enablePush(client);
+    await vi.advanceTimersByTimeAsync(1_000);
+    // Meanwhile bob turns push on in another tab and takes the subscription.
+    localStorage.setItem('ferrix.push', 'bob');
+    localStorage.setItem('ferrix.push.ok', `bob ${Date.now()}`);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(await result).toBe(false);
+    expect(pushWanted('alice')).toBe(false);
+    // Bob's subscription is left alone.
+    expect(pushWanted('bob')).toBe(true);
+    expect(unsubscribe).not.toHaveBeenCalled();
+    expect(send.mock.calls.some(([, params]) => params[0] === 'UNREGISTER')).toBe(false);
+  });
+
+  it('drops the browser subscription on logout when unregistering cannot finish in time', async () => {
+    localStorage.setItem('ferrix.push', 'alice');
+    const { client, unsubscribe } = setup('alice');
+    vi.useFakeTimers();
+    // A renewal is waiting for an answer that never comes.
+    const renewal = syncPush(client);
+    await vi.advanceTimersByTimeAsync(0);
+    const loggedOut = logoutPush(client, 1_000);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await loggedOut;
+    expect(unsubscribe).toHaveBeenCalled();
+    expect(pushWanted('alice')).toBe(false);
+    await vi.advanceTimersByTimeAsync(15_000);
+    await renewal;
   });
 });

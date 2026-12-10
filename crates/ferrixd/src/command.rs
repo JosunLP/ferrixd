@@ -1646,6 +1646,8 @@ impl Session {
             msgid_pending: true,
             client_tags: batch.client_tags.clone(),
             pushed: std::collections::HashSet::new(),
+            concat: false,
+            channel_push: None,
         };
         self.multiline_send = Some(send.clone());
         self.multiline_frame(&batch.target, &send, true);
@@ -1654,6 +1656,9 @@ impl Session {
             // the line's tag string, so batch recipients and other servers
             // get it unchanged; fallback recipients never see it.
             let tags = concat.then(|| "draft/multiline-concat".to_owned());
+            if let Some(ml) = self.multiline_send.as_mut() {
+                ml.concat = *concat;
+            }
             self.cmd_message_inner(
                 &[batch.target.as_str(), line.as_str()],
                 batch.is_notice,
@@ -1662,6 +1667,18 @@ impl Session {
             );
         }
         self.multiline_frame(&batch.target, &send, false);
+        // Web Push for a channel batch: once, on the whole text.
+        if let Some(push) = self.multiline_send.take().and_then(|ml| ml.channel_push)
+            && let Some(channel) = self.server.find_channel(&push.channel)
+        {
+            self.server.push_mentions(
+                &channel,
+                &push.event,
+                &push.text,
+                Some(self.entry.id),
+                push.account.as_deref(),
+            );
+        }
         self.multiline_send = None;
         if batch.label.is_some() {
             self.end_label();
@@ -2773,20 +2790,33 @@ impl Session {
             // Web Push: members this message mentions (never STATUSMSG).
             if status.is_none() && !is_notice && !blank_batch_line && crate::webpush::pushable(text)
             {
-                // One push per multiline batch, not one per line.
-                let once = self
-                    .multiline_send
-                    .as_mut()
-                    .filter(|_| batch_ref.is_some())
-                    .map(|ml| &mut ml.pushed);
-                self.server.push_mentions(
-                    &channel,
-                    &event,
-                    text,
-                    Some(self.entry.id),
-                    push_account.as_deref(),
-                    once,
-                );
+                match self.multiline_send.as_mut().filter(|_| batch_ref.is_some()) {
+                    // A batch line: collected, and pushed once the batch is
+                    // complete (a mention may span concatenated lines).
+                    Some(ml) => match ml.channel_push.as_mut() {
+                        Some(push) => {
+                            if !ml.concat {
+                                push.text.push('\n');
+                            }
+                            push.text.push_str(text);
+                        }
+                        None => {
+                            ml.channel_push = Some(crate::session::ChannelPush {
+                                channel: folded.clone(),
+                                event: event.clone(),
+                                account: push_account.clone(),
+                                text: text.to_owned(),
+                            });
+                        }
+                    },
+                    None => self.server.push_mentions(
+                        &channel,
+                        &event,
+                        text,
+                        Some(self.entry.id),
+                        push_account.as_deref(),
+                    ),
+                }
             }
             // The sender's own copy goes through the session, so a labeled
             // PRIVMSG gets a labeled echo instead of a bare ACK. A multiclient

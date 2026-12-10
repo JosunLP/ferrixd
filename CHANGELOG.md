@@ -64,7 +64,7 @@ Push, so mentions and direct messages reach a closed tab.
 - **Web Push** (`[webpush]`): the `draft/webpush` capability (also
   advertised as `soju.im/webpush`, so goguma and gamja work unchanged),
   `ISUPPORT VAPID` and the `WEBPUSH REGISTER`/`UNREGISTER` command. Direct
-  messages and whole-word mentions (one push per multiline batch) are
+  messages and whole-word mentions (one push per multiline batch sent on this server) are
   pushed to every registered browser of the account (not notices, CTCP other than `ACTION`, or the account's
   own messages), encrypted for the browser per RFC 8291 and signed with a
   VAPID key (RFC 8292) the server generates and persists. Endpoints must be

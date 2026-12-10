@@ -138,9 +138,29 @@ pub struct MultilineSend {
     pub msgid_pending: bool,
     /// The batch's client-only tags, repeated on every fallback line.
     pub client_tags: Option<String>,
-    /// Clients already sent a Web Push for this batch: one per batch, not
-    /// one per line.
+    /// Clients already sent a Web Push for this batch's direct message:
+    /// one per batch, not one per line.
     pub pushed: std::collections::HashSet<u64>,
+    /// Whether the line being delivered continues the previous one
+    /// (`draft/multiline-concat`).
+    pub concat: bool,
+    /// A channel batch's mention push, made once when the batch ends, from
+    /// the reassembled text (a nick split over concatenated lines still
+    /// counts).
+    pub channel_push: Option<ChannelPush>,
+}
+
+/// The Web Push a multiline channel batch makes once it is complete.
+#[derive(Debug, Clone)]
+pub struct ChannelPush {
+    /// Folded channel name.
+    pub channel: String,
+    /// The first pushable line, as the payload.
+    pub event: crate::deliver::Event,
+    /// The sender's real account.
+    pub account: Option<String>,
+    /// The batch's text so far, lines joined as clients join them.
+    pub text: String,
 }
 
 impl Session {

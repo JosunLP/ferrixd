@@ -47,7 +47,8 @@ The feature is off by default. `REHASH` turns it on or off; clients with
 | `NOTICE`, CTCP requests other than `ACTION`, `STATUSMSG` (`@#chan`) | no |
 | Messages sent by the same account (from another device) | no |
 | Messages from federated users | yes — like local ones |
-| A `draft/multiline` batch | once per batch, not once per line |
+| A `draft/multiline` batch sent on this server | once per batch, not once per line; in a channel, mentions are matched on the whole reassembled text (concatenated lines joined) |
+| A multiline message relayed from a linked server | once per line (it arrives as separate lines), within `pushes_per_minute` |
 
 At most `pushes_per_minute` pushes per account are sent per minute; the
 rest are skipped (they are still in the history). At most 256 pushes wait
@@ -70,10 +71,12 @@ switch appears when the server offers Web Push, the browser supports it,
 and you are logged in. It is **opt-in per account and browser**; turning
 it off unregisters the subscription at the server and at the push service.
 The client renews its subscription on every connect. Logging out turns
-push off for that account in this browser, and when another account logs
-in on a browser where push was left on, the client drops the old
-subscription instead of handing it over, so a shared browser never shows
-another account's messages.
+push off for that account in this browser. When another account or a
+guest connects on a browser where push was left on, the client drops the
+old subscription instead of handing it over; if the browser refuses
+(the push service unreachable), it keeps trying on every connect, and
+until then the old account's notifications can still appear in this
+browser. On a shared computer, log out before leaving.
 
 ## Privacy and security
 
@@ -117,8 +120,9 @@ another account's messages.
   Push stays off unless the VAPID key is stored, since a key a restart
   would replace invalidates every subscription.
 - **Clean-up.** A subscription the push service reports gone (`404`/`410`)
-  is dropped; one not renewed for 30 days expires and is deleted from the
-  database at the next start. Dropping an account removes its
+  is dropped; one not renewed for 30 days expires (it is never used
+  again) and is deleted from the database at the next start — should
+  that deletion fail, it is logged and retried at the following start. Dropping an account removes its
   subscriptions. A browser subscription (endpoint) belongs to one account:
   registering it for another account moves it there.
 

@@ -1528,9 +1528,8 @@ impl Server {
     }
 
     /// Push a channel message to the local members it mentions (except the
-    /// sender `except`). Cheap when nobody has a push subscription. With
-    /// `once` (a multiline batch), a member already pushed for the batch is
-    /// skipped, and pushed members are added.
+    /// sender `except`): one push per account, however many of its nicks
+    /// are mentioned. Cheap when nobody has a push subscription.
     pub fn push_mentions(
         &self,
         channel: &ChannelEntry,
@@ -1538,7 +1537,6 @@ impl Server {
         text: &str,
         except: Option<u64>,
         sender_account: Option<&str>,
-        mut once: Option<&mut HashSet<u64>>,
     ) {
         if !self.webpush.available() || !self.webpush.any() {
             return;
@@ -1546,8 +1544,9 @@ impl Server {
         // Folded once, with the casemapping nicks are compared by.
         let hay = self.fold(crate::webpush::mention_text(text));
         let members: Vec<u64> = channel.data.lock().members.keys().copied().collect();
+        let mut pushed = HashSet::new();
         for id in members {
-            if Some(id) == except || once.as_ref().is_some_and(|seen| seen.contains(&id)) {
+            if Some(id) == except {
                 continue;
             }
             let Some(member) = self.client_by_id(id) else {
@@ -1557,14 +1556,13 @@ impl Server {
             let Some(account) = member.data.lock().account.clone() else {
                 continue;
             };
-            if !self.webpush.has(&self.fold(&account)) {
+            let folded = self.fold(&account);
+            if pushed.contains(&folded) || !self.webpush.has(&folded) {
                 continue;
             }
             if crate::webpush::mentions_folded(&hay, &self.fold(&member.nick())) {
-                if let Some(seen) = once.as_deref_mut() {
-                    seen.insert(id);
-                }
                 self.push_to(&member, event, sender_account);
+                pushed.insert(folded);
             }
         }
     }
@@ -6420,7 +6418,7 @@ impl Server {
             None => crate::deliver::to_channel(&channel, &event, None),
         }
         if status.is_none() && !notice && crate::webpush::pushable(text) {
-            self.push_mentions(&channel, &event, text, None, push_account.as_deref(), None);
+            self.push_mentions(&channel, &event, text, None, push_account.as_deref());
         }
         self.relay_channel_message(
             source,
