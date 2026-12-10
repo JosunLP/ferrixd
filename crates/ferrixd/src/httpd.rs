@@ -258,6 +258,13 @@ pub trait Service: Send + Sync + 'static {
     fn wants_upgrade(&self, _request: &Request) -> bool {
         false
     }
+    /// Open connections one source network may hold. A service whose
+    /// connections are long-lived sessions (WebSocket IRC) raises it with
+    /// its own per-source session limit, so one reverse proxy carrying many
+    /// users is not cut off below that limit.
+    fn max_connections_per_source(&self) -> usize {
+        MAX_CONNECTIONS_PER_SOURCE
+    }
     /// Take over the connection; the request head is replayed first.
     fn upgrade(
         self: Arc<Self>,
@@ -288,7 +295,8 @@ pub async fn serve<S: Service>(
                 continue;
             }
         };
-        let Some(slot) = ConnectionSlot::take(&slots, peer) else {
+        let per_source = service.max_connections_per_source();
+        let Some(slot) = ConnectionSlot::take(&slots, peer, per_source) else {
             debug!(%peer, "http connection refused: too many open connections");
             continue;
         };
@@ -314,8 +322,9 @@ pub async fn serve<S: Service>(
     }
 }
 
-/// Open connections one source network may hold (WebSocket clients count).
-const MAX_CONNECTIONS_PER_SOURCE: usize = 64;
+/// Open connections one source network may hold by default (see
+/// [`Service::max_connections_per_source`]).
+pub const MAX_CONNECTIONS_PER_SOURCE: usize = 64;
 /// Open connections the listener holds in total.
 const MAX_CONNECTIONS: usize = 8192;
 
@@ -334,12 +343,12 @@ struct ConnectionSlot {
 }
 
 impl ConnectionSlot {
-    fn take(slots: &Arc<Slots>, peer: SocketAddr) -> Option<Self> {
+    fn take(slots: &Arc<Slots>, peer: SocketAddr, per_source: usize) -> Option<Self> {
         use std::sync::atomic::Ordering;
         let source = crate::authlimit::source_key(peer.ip());
         {
             let mut count = slots.per_source.entry(source).or_insert(0);
-            if *count >= MAX_CONNECTIONS_PER_SOURCE {
+            if *count >= per_source {
                 return None;
             }
             if slots.total.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
@@ -783,12 +792,15 @@ mod tests {
         let a: SocketAddr = "[2001:db8::1]:1".parse().unwrap();
         let b: SocketAddr = "[2001:db8::2]:1".parse().unwrap();
         let held: Vec<_> = (0..MAX_CONNECTIONS_PER_SOURCE)
-            .map(|_| ConnectionSlot::take(&slots, a).unwrap())
+            .map(|_| ConnectionSlot::take(&slots, a, MAX_CONNECTIONS_PER_SOURCE).unwrap())
             .collect();
-        assert!(ConnectionSlot::take(&slots, b).is_none(), "same /64");
+        assert!(
+            ConnectionSlot::take(&slots, b, MAX_CONNECTIONS_PER_SOURCE).is_none(),
+            "same /64"
+        );
         drop(held);
         assert!(slots.per_source.is_empty());
-        assert!(ConnectionSlot::take(&slots, b).is_some());
+        assert!(ConnectionSlot::take(&slots, b, MAX_CONNECTIONS_PER_SOURCE).is_some());
     }
 
     #[tokio::test]

@@ -82,7 +82,8 @@ impl Session {
         let event = Event::new(format!(":{nick}!{user}@{host} TAGMSG {}", dest.nick()))
             .with_client_tags(tagstr)
             .with_time(state::format_server_time(state::now_millis()))
-            .with_account(self.account());
+            .with_account(self.account())
+            .with_oper(self.entry.data.lock().oper);
         let conns = crate::calls::call_connections(dest, true, only);
         for conn in &conns {
             conn.send_direct(event.render_for(conn.own_caps()));

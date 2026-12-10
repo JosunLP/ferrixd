@@ -84,7 +84,11 @@ recommended for every public server.
   (`ACCOUNT LOGINTOKEN REVOKE <token|*>`) and ended by a password change.
   Only its hash is stored; it syncs to linked servers with the account (a
   password change on a server without login tokens ends them too). A
-  password that happens to start like a token still logs in.
+  token is only handed out once it is saved, a revocation is confirmed only
+  once it is saved, and removing a passkey or certificate ends the tokens in
+  the same write. Accounts keep room for ten tokens in the link sync, so a
+  passkey that would leave less is refused. A password that happens to start
+  like a token still logs in.
 - **IRCv3: every ratified specification and the current drafts, checked
   against the specification repository.** New: `ACCOUNTEXTBAN=a` and
   `NAMELEN=150` in ISUPPORT; `908 RPL_SASLMECHS` for an unknown SASL
@@ -128,10 +132,13 @@ for every public server.
   cannot exhaust memory or threads.
 - **Uploads authenticate before their body is read.** The HTTP server only
   buffers a body once the route has accepted the credentials in the request
-  head, grows the buffer with the bytes that actually arrive, and limits open
-  HTTP connections (64 per source, 8,192 per listener).
+  head, grows the buffer with the bytes that actually arrive, checks the
+  credentials again once the body is in, and limits open HTTP connections
+  (8,192 per listener; per source 64, plus `max_clients_per_ip` on the web
+  listener with `irc = true`, so raising that limit behind a reverse proxy
+  covers its WebSocket sessions too).
 - **The admin dashboard enforces an operator's `hosts` restriction**, as
-  `OPER` does.
+  `OPER` does, for every spelling of the operator name.
 - **`ferrixd ctl` and the dashboard refuse arguments with CR, LF or NUL.**
   Notice and announcement texts, kill and ban reasons and modes go into
   protocol lines to users and linked servers, where a line break would have
@@ -145,7 +152,8 @@ for every public server.
   and the login throttle), so one subscriber's prefix cannot bypass them.
 - **Upload tokens:** at most 8 per account (a new one replaces the oldest),
   and they are revoked on a password change and when a passkey or
-  certificate is removed ([#88](https://github.com/josunlp/ferrixd/issues/88)).
+  certificate is removed, also on linked servers that receive the change
+  ([#88](https://github.com/josunlp/ferrixd/issues/88)).
 - **No account enumeration through SASL**
   ([#87](https://github.com/josunlp/ferrixd/issues/87)): `SCRAM-SHA-256`
   answers an unknown account with a plausible salt (the same for every
@@ -162,6 +170,7 @@ for every public server.
   keeps a login token instead, renewed at every login and revoked on logout;
   a password saved by an older version is used once more and then replaced.
 - Login-failure tables are bounded and pruned, and admin sessions are capped
+  (sessions a password change ended do not count)
   ([#90](https://github.com/josunlp/ferrixd/issues/90)).
 - CI runs with a read-only token ([#93](https://github.com/josunlp/ferrixd/issues/93)).
 - **A new channel does not inherit the history of an earlier one with the
@@ -169,9 +178,11 @@ for every public server.
   member had left (or after a restart) could read the earlier channel's
   messages with `SEARCH` and `CHATHISTORY`, a `+s`/`+k` channel's included.
   An unregistered channel now starts with an empty history; registered
-  channels keep theirs. `RENAME` onto a name clears what an earlier channel
-  left there, and is refused for a registered channel's name (it handed the
-  renamer that registration and its stored history).
+  channels keep theirs (and `SEARCH` skips the earlier channel's rows while
+  their deletion is pending). `RENAME` onto a name clears what an earlier
+  channel left there, and is refused for a registered channel's name, also
+  when the rename comes from a linked server (it handed the renamer that
+  registration and its stored history).
 - **Secret and private channels stay hidden from outsiders** in `TOPIC`,
   `MODE` (modes and ban lists), `METADATA GET|LIST` and `KNOCK`, which
   answered with the channel's data even though `NAMES`, `WHO` and `LIST`

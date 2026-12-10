@@ -229,18 +229,49 @@ const PROFILE_RESERVE: usize = 5120;
 /// synced: with room for the source prefix and the frame's other
 /// parameters, and for a profile filled to every limit (profile changes are
 /// not checked again, so the passkeys leave that room).
+///
+/// Login tokens get the same treatment: room for [`MAX_LOGIN_TOKENS`] of
+/// them is kept free, so issuing one never makes the record too big to sync.
 #[must_use]
 pub fn fits_sync_line(record: &AccountRecord) -> bool {
-    const FRAME_OVERHEAD: usize = 128;
-    let without_profile = AccountRecord {
+    let without_reserved = AccountRecord {
         profile: BTreeMap::new(),
+        login_tokens: Vec::new(),
         ..record.clone()
     };
-    without_profile.display.len()
-        + without_profile.encode_fields().len()
-        + FRAME_OVERHEAD
+    without_reserved.display.len()
+        + without_reserved.encode_fields().len()
+        + SYNC_FRAME_OVERHEAD
         + PROFILE_RESERVE
+        + LOGIN_TOKENS_RESERVE
         <= crate::state::LINK_LINE_LIMIT
+}
+
+/// Room for the `SACCT` source prefix and the frame's other parameters.
+const SYNC_FRAME_OVERHEAD: usize = 128;
+
+/// Room [`MAX_LOGIN_TOKENS`] login tokens take in a `SACCT` line: per token
+/// a 64-digit hash, two `u64` times and three separators, plus the key and
+/// the marker field.
+const LOGIN_TOKENS_RESERVE: usize = MAX_LOGIN_TOKENS * (64 + 20 + 20 + 3) + 16;
+
+/// Whether `record` as it is now fits in one `SACCT` link line.
+fn fits_sync_line_now(record: &AccountRecord) -> bool {
+    record.display.len() + record.encode_fields().len() + SYNC_FRAME_OVERHEAD
+        <= crate::state::LINK_LINE_LIMIT
+}
+
+/// A login token just issued by [`AccountStore::issue_login_token`].
+#[derive(Debug)]
+pub struct IssuedLoginToken {
+    /// The token itself (only its hash is stored).
+    pub token: String,
+    /// Expiry (epoch ms).
+    pub expires_ms: u64,
+    /// The stored entry.
+    pub entry: LoginToken,
+    /// Older tokens that gave way to it, to restore if it is withdrawn.
+    pub evicted: Vec<LoginToken>,
 }
 
 /// The `SACCT` field that marks a record carrying the 1.6 fields.
@@ -773,6 +804,20 @@ impl AccountStore {
     /// Apply `change` to a self-managed account and bump its sync clock.
     /// Returns `false` for unknown or config-seeded accounts.
     pub fn update_managed(&self, name: &str, change: impl FnOnce(&mut AccountRecord)) -> bool {
+        self.try_update_managed(name, |r| {
+            change(r);
+            true
+        })
+    }
+
+    /// Like [`AccountStore::update_managed`], but `change` decides, under the
+    /// account's lock, whether its edit is kept (`true`) or dropped. Returns
+    /// whether the account changed.
+    pub fn try_update_managed(
+        &self,
+        name: &str,
+        change: impl FnOnce(&mut AccountRecord) -> bool,
+    ) -> bool {
         let Some(mut entry) = self.accounts.get_mut(&self.casemapping.fold(name)) else {
             return false;
         };
@@ -780,7 +825,9 @@ impl AccountStore {
             return false;
         }
         let mut record = entry.to_record();
-        change(&mut record);
+        if !change(&mut record) {
+            return false;
+        }
         record.updated_ms = crate::state::now_millis().max(entry.updated_ms + 1);
         *entry = Account::from_record(record);
         true
@@ -807,14 +854,21 @@ impl AccountStore {
         }
     }
 
-    /// Issue a login token for the self-managed account `name`: `(token,
-    /// expires_ms)`. The oldest tokens give way beyond [`MAX_LOGIN_TOKENS`].
+    /// Issue a login token for the verified, self-managed account `name`
+    /// whose creation time is `created_ms` (checked under the account's lock,
+    /// so a replacement registered under the same name never gets it). The
+    /// oldest tokens give way beyond [`MAX_LOGIN_TOKENS`].
     ///
     /// # Errors
     ///
-    /// Returns an error string without entropy or for an account that is not
-    /// self-managed.
-    pub fn issue_login_token(&self, name: &str, now_ms: u64) -> Result<(String, u64), String> {
+    /// Returns an error string without entropy, for another (or no)
+    /// account, or when the record would no longer fit a `SACCT` line.
+    pub fn issue_login_token(
+        &self,
+        name: &str,
+        created_ms: u64,
+        now_ms: u64,
+    ) -> Result<IssuedLoginToken, String> {
         use base64::Engine as _;
         let mut bytes = [0u8; 32];
         getrandom::fill(&mut bytes).map_err(|e| format!("gathering entropy: {e}"))?;
@@ -828,18 +882,47 @@ impl AccountStore {
             created_ms: now_ms,
             expires_ms,
         };
-        if self.update_managed(name, |r| {
+        let mut evicted = Vec::new();
+        let mut too_big = false;
+        let issued = self.try_update_managed(name, |r| {
+            if !r.verified || r.created_ms != created_ms {
+                return false;
+            }
             r.login_tokens.retain(|t| t.expires_ms > now_ms);
             r.login_tokens.sort_by_key(|t| t.created_ms);
             while r.login_tokens.len() >= MAX_LOGIN_TOKENS {
-                r.login_tokens.remove(0);
+                evicted.push(r.login_tokens.remove(0));
             }
-            r.login_tokens.push(entry);
-        }) {
-            Ok((token, expires_ms))
+            r.login_tokens.push(entry.clone());
+            too_big = !fits_sync_line_now(r);
+            !too_big
+        });
+        if issued {
+            Ok(IssuedLoginToken {
+                token,
+                expires_ms,
+                entry,
+                evicted,
+            })
+        } else if too_big {
+            Err("no room for another login token on this account".to_owned())
         } else {
-            Err("not a self-managed account".to_owned())
+            Err("not the current self-managed account".to_owned())
         }
+    }
+
+    /// Take back a token [`AccountStore::issue_login_token`] issued (it was
+    /// not saved) and restore the tokens that gave way to it.
+    pub fn withdraw_login_token(&self, name: &str, issued: &IssuedLoginToken) {
+        self.update_managed(name, |r| {
+            r.login_tokens.retain(|t| t.hash != issued.entry.hash);
+            for old in &issued.evicted {
+                if r.login_tokens.len() < MAX_LOGIN_TOKENS && !r.login_tokens.contains(old) {
+                    r.login_tokens.push(old.clone());
+                }
+            }
+            r.login_tokens.sort_by_key(|t| t.created_ms);
+        });
     }
 
     /// Revoke one login token of `name` (`Some`) or all of them (`None`).
@@ -1265,12 +1348,39 @@ mod tests {
     }
 
     #[test]
+    fn a_login_token_is_only_issued_to_the_account_it_was_asked_for() {
+        let store = AccountStore::new(CaseMapping::Ascii);
+        store.register("dave", "pw", None, None).unwrap();
+        let created = store.info("dave").unwrap().created_ms;
+        let now = crate::state::now_millis();
+        assert!(store.issue_login_token("dave", created + 1, now).is_err());
+        assert!(store.record("dave").unwrap().login_tokens.is_empty());
+
+        // A withdrawn token takes back its place and restores what it evicted.
+        let mut first = Vec::new();
+        for i in 0..MAX_LOGIN_TOKENS as u64 {
+            first.push(store.issue_login_token("dave", created, now + i).unwrap());
+        }
+        let extra = store.issue_login_token("dave", created, now + 100).unwrap();
+        assert_eq!(extra.evicted, vec![first[0].entry.clone()]);
+        store.withdraw_login_token("dave", &extra);
+        assert!(store.verify_login("dave", &extra.token).is_err());
+        assert!(store.verify_login("dave", &first[0].token).is_ok());
+        assert_eq!(
+            store.record("dave").unwrap().login_tokens.len(),
+            MAX_LOGIN_TOKENS
+        );
+    }
+
+    #[test]
     fn login_tokens_sync_and_survive_peers_that_do_not_know_them() {
         let store = AccountStore::new(CaseMapping::Ascii);
         store.register("bob", "pw", None, None).unwrap();
-        let (token, _) = store
-            .issue_login_token("bob", crate::state::now_millis())
-            .unwrap();
+        let created = store.info("bob").unwrap().created_ms;
+        let token = store
+            .issue_login_token("bob", created, crate::state::now_millis())
+            .unwrap()
+            .token;
         assert!(store.verify_login("bob", &token).is_ok());
         assert!(store.verify_login("bob", "fxlt1.forged").is_err());
         assert!(

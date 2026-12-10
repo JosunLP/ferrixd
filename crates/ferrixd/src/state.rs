@@ -298,6 +298,34 @@ pub struct LinkHandle {
     send_hook: SendHook,
 }
 
+/// The credentials of an account that upload tokens were issued against.
+struct Credentials {
+    password: Option<String>,
+    fingerprints: Vec<String>,
+    passkeys: Vec<Vec<u8>>,
+}
+
+impl Credentials {
+    fn of(record: &crate::account::AccountRecord) -> Self {
+        Self {
+            password: record.password_hash.clone(),
+            fingerprints: record.fingerprints.clone(),
+            passkeys: record.passkeys.iter().map(|p| p.id.clone()).collect(),
+        }
+    }
+
+    /// Whether `after` lost or replaced a credential of `self` (added ones
+    /// and renamed passkeys do not count).
+    fn lost_any(&self, after: &Self) -> bool {
+        (self.password.is_some() && self.password != after.password)
+            || self
+                .fingerprints
+                .iter()
+                .any(|f| !after.fingerprints.contains(f))
+            || self.passkeys.iter().any(|p| !after.passkeys.contains(p))
+    }
+}
+
 #[cfg(test)]
 type SendHookFn = Box<dyn FnMut(&str) + Send>;
 
@@ -775,7 +803,10 @@ pub struct Server {
     whowas: Mutex<VecDeque<WhowasEntry>>,
     /// Per-operator hostmask allowlists (`OPER` → `ERR_NOOPERHOST`); an empty
     /// list means any host may use that operator block.
-    oper_hosts: RwLock<HashMap<String, Vec<String>>>,
+    /// Operator host masks by folded block name: `(display name, masks)`.
+    /// Folded like the operator password store, so `OPER` and the dashboard
+    /// find the same restriction for every spelling of a name.
+    oper_hosts: RwLock<HashMap<String, (String, Vec<String>)>>,
     /// Signalled by `DIE` to request a graceful process shutdown.
     shutdown: Notify,
     /// Optional connection password (`PASS`), swappable by `REHASH`.
@@ -1830,7 +1861,7 @@ impl Server {
     #[must_use]
     pub fn oper_host_allowed(&self, name: &str, hostmask: &str, ip: &str) -> bool {
         let hosts = self.oper_hosts.read();
-        let Some(masks) = hosts.get(name) else {
+        let Some((_, masks)) = hosts.get(&self.fold(name)) else {
             return true;
         };
         masks.is_empty()
@@ -1871,7 +1902,11 @@ impl Server {
     /// Configured operator block names, for `STATS o`.
     #[must_use]
     pub fn oper_names(&self) -> Vec<String> {
-        self.oper_hosts.read().keys().cloned().collect()
+        self.oper_hosts
+            .read()
+            .values()
+            .map(|(display, _)| display.clone())
+            .collect()
     }
 
     /// Request a graceful process shutdown (`DIE`). Stores a permit, so the
@@ -4475,7 +4510,10 @@ impl Server {
                     (None, None) => return Err(format!("operator {} has no password", oper.name)),
                 };
                 self.opers.upsert_password(&oper.name, hash);
-                hosts.insert(oper.name.clone(), oper.hosts.clone());
+                hosts.insert(
+                    self.fold(&oper.name),
+                    (oper.name.clone(), oper.hosts.clone()),
+                );
             }
         }
 
@@ -4594,6 +4632,7 @@ impl Server {
         };
         let extensions = crate::account::AccountRecord::carries_extensions(fields);
         let login_tokens = crate::account::AccountRecord::carries_login_tokens(fields);
+        let before = self.accounts.record(account).map(|r| Credentials::of(&r));
         if !self
             .accounts
             .apply_record_with(record, extensions, login_tokens)
@@ -4601,6 +4640,15 @@ impl Server {
             return false;
         }
         self.persist_account(account);
+        // A credential the peer removed or replaced takes the upload tokens
+        // this server issued with it along, as it does on the server where
+        // the change was made (a passkey rename keeps them).
+        let after = self.accounts.record(account).map(|r| Credentials::of(&r));
+        if let (Some(before), Some(after)) = (before, after)
+            && before.lost_any(&after)
+        {
+            self.revoke_web_tokens(account);
+        }
         // Sessions logged in to an account that is no longer usable (e.g. it
         // was replaced by an unverified registration) are logged out.
         if !self.accounts.info(account).is_some_and(|i| i.verified) {
@@ -4617,13 +4665,16 @@ impl Server {
     }
 
     /// Revoke one login token of `account` (or all of them with `None`), on
-    /// every server. Returns whether one was removed.
+    /// every server. Returns whether the account's stored state agrees: the
+    /// record is written even when nothing was removed in memory, so a retry
+    /// after a failed write still makes the revocation durable.
     pub fn revoke_login_tokens(&self, account: &str, token: Option<&str>) -> bool {
         let removed = self.accounts.revoke_login_tokens(account, token);
+        let persisted = !self.accounts.is_managed(account) || self.persist_account(account);
         if removed {
-            self.sync_account(account);
+            self.announce_account(account);
         }
-        removed
+        persisted
     }
 
     /// Delete a self-managed account and everything tied to it: channel
@@ -5213,17 +5264,36 @@ impl Server {
             return Err(RenameError::NoSuchChannel);
         };
         if new_folded != old_folded {
-            // Claim the new key atomically; refuse if any channel holds it.
+            // Claim the new key atomically; refuse if any channel holds it,
+            // or if it is registered to another channel (live or not: the
+            // registered name keeps its history), on every path including
+            // a rename from a linked server.
             match self.channels.entry(new_folded.clone()) {
                 Entry::Occupied(_) => return Err(RenameError::NameInUse),
+                Entry::Vacant(_) if self.is_channel_registered(&new_folded) => {
+                    return Err(RenameError::NameInUse);
+                }
                 Entry::Vacant(slot) => {
                     slot.insert(channel.clone());
                 }
             }
-            self.channels.remove(old_folded);
             // History an earlier channel left under the new name is not this
-            // channel's (the rename below moves this channel's own rows).
+            // channel's; this channel's own history then moves over. Both
+            // happen while the old name still points at this channel, so a
+            // JOIN that re-creates the old name cannot erase the history on
+            // its way to the new one.
             self.history.erase_target(&new_folded);
+            self.history.rename_target(old_folded, &new_folded);
+            if let Some((_, mut record)) = self.registered_channels.remove(old_folded) {
+                record.folded = new_folded.clone();
+                record.name = new_name.to_owned();
+                self.registered_channels.insert(new_folded.clone(), record);
+                if let Some(store) = self.chanreg.get() {
+                    store.delete(old_folded);
+                }
+                self.persist_registered(&new_folded);
+            }
+            self.channels.remove(old_folded);
         }
         let (local_ids, remote_uids) = {
             let mut d = channel.data.lock();
@@ -5250,19 +5320,9 @@ impl Server {
                     set.insert(new_folded.clone());
                 }
             }
-            // History, registration and read markers follow the new name.
-            self.history.rename_target(old_folded, &new_folded);
-            // A running channel call moves with its channel.
+            // A running channel call moves with its channel, and so do read
+            // markers (history and registration moved above).
             self.calls.rename_channel(old_folded, &new_folded, new_name);
-            if let Some((_, mut record)) = self.registered_channels.remove(old_folded) {
-                record.folded = new_folded.clone();
-                record.name = new_name.to_owned();
-                self.registered_channels.insert(new_folded.clone(), record);
-                if let Some(store) = self.chanreg.get() {
-                    store.delete(old_folded);
-                }
-                self.persist_registered(&new_folded);
-            }
             let suffix = format!("\0{old_folded}");
             let moved: Vec<(String, u64)> = self
                 .read_markers
@@ -7541,6 +7601,7 @@ impl ChannelEntry {
                 invited: HashSet::new(),
                 metadata: HashMap::new(),
                 created_at: now_unix(),
+                lifetime_ms: now_millis(),
                 last_knock_ms: 0,
             }),
             joining: AtomicU32::new(0),
@@ -7603,6 +7664,10 @@ pub struct ChannelData {
     pub metadata: HashMap<String, String>,
     /// Creation time (Unix seconds).
     pub created_at: u64,
+    /// When this server created the entry (epoch ms; unlike `created_at`
+    /// never moved by a link merge). Stored history of an unregistered
+    /// channel from before this belongs to an earlier channel of the name.
+    pub lifetime_ms: u64,
     /// When the last `KNOCK` on this channel was delivered (epoch ms).
     pub last_knock_ms: u64,
 }
@@ -9564,6 +9629,51 @@ mod tests {
         // The safety net does nothing once the batch is closed.
         server.end_netjoin_ref("2BB", reference);
         assert!(drain_mailbox(&mut alice_rx).is_empty());
+    }
+
+    #[test]
+    fn a_rename_never_lands_on_a_registered_name() {
+        let server = test_server();
+        server.get_or_create_channel("#a", "#a");
+        assert!(server.register_channel("#b", "founder"));
+        // The linked-server path calls this directly, without the command's
+        // own check: the registered name (and its history) stays untouched.
+        assert!(matches!(
+            server.rename_channel("#a", "#b"),
+            Err(RenameError::NameInUse)
+        ));
+        assert!(server.find_channel("#a").is_some());
+        assert!(server.find_channel("#b").is_none());
+        // A case change of the channel itself is still fine.
+        assert!(server.rename_channel("#a", "#A").is_ok());
+    }
+
+    #[test]
+    fn a_peers_credential_removal_revokes_upload_tokens_here() {
+        let server = test_server();
+        server.accounts.register("alice", "pw", None, None).unwrap();
+        let created = server.accounts.info("alice").unwrap().created_ms;
+        let (token, _) = server
+            .web_tokens
+            .issue("alice", created, now_millis())
+            .unwrap();
+        let sync = |change: &dyn Fn(&mut crate::account::AccountRecord)| {
+            let mut record = server.accounts.record("alice").unwrap();
+            change(&mut record);
+            record.updated_ms += 1;
+            assert!(server.apply_remote_account(
+                "alice",
+                record.updated_ms,
+                &record.encode_fields()
+            ));
+        };
+        // Other changes leave the token alone...
+        sync(&|r| r.email = Some("a@example.org".to_owned()));
+        assert!(server.web_tokens.check(&token).is_some());
+        // ...a new password from a linked server ends it.
+        let other = crate::account::AccountStore::hash_password_random("other").unwrap();
+        sync(&|r| r.password_hash = Some(other.clone()));
+        assert!(server.web_tokens.check(&token).is_none());
     }
 
     #[test]

@@ -446,6 +446,7 @@ pub fn filter_tags(line: &Bytes, caps: CapSet) -> Bytes {
             b"account" => caps.has(Cap::AccountTag),
             b"batch" => caps.has(Cap::Batch),
             b"label" => caps.has(Cap::LabeledResponse),
+            b"draft/oper" => caps.has(Cap::OperTag),
             _ => caps.has(Cap::MessageTags),
         }
     };
@@ -472,6 +473,23 @@ pub fn filter_tags(line: &Bytes, caps: CapSet) -> Bytes {
 #[cfg(test)]
 mod filter_tests {
     use super::*;
+
+    #[test]
+    fn the_oper_tag_follows_its_own_cap() {
+        let line = Bytes::from_static(b"@draft/oper;msgid=1 :n!u@h PRIVMSG #c :hi\r\n");
+        let mut oper_only = CapSet::default();
+        oper_only.insert(Cap::OperTag);
+        assert_eq!(
+            filter_tags(&line, oper_only),
+            Bytes::from_static(b"@draft/oper :n!u@h PRIVMSG #c :hi\r\n")
+        );
+        let mut tags_only = CapSet::default();
+        tags_only.insert(Cap::MessageTags);
+        assert_eq!(
+            filter_tags(&line, tags_only),
+            Bytes::from_static(b"@msgid=1 :n!u@h PRIVMSG #c :hi\r\n")
+        );
+    }
 
     #[test]
     fn tags_are_trimmed_to_the_connection_caps() {

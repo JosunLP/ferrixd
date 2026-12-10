@@ -47,6 +47,9 @@ pub struct AuthThrottle {
     /// When a full table was last swept on demand (epoch ms): a refused
     /// source must not make every request scan the whole table.
     last_full_purge: std::sync::atomic::AtomicU64,
+    /// Serialises the admission of new sources, so two of them cannot both
+    /// take the table's last free place.
+    admit: parking_lot::Mutex<()>,
 }
 
 impl AuthThrottle {
@@ -94,14 +97,8 @@ impl AuthThrottle {
 
     fn reserve_at(&self, ip: IpAddr, now: u64) -> Option<Reservation> {
         let key = source_key(ip);
-        if self.failures.len() >= MAX_SOURCES && !self.failures.contains_key(&key) {
-            self.purge_full_at(now);
-            if self.failures.len() >= MAX_SOURCES {
-                // The table is full: refuse rather than check untracked.
-                return None;
-            }
-        }
-        let mut window = self.failures.entry(key).or_default();
+        // The table is full: refuse rather than check untracked.
+        let mut window = self.window(key, now)?;
         prune(&mut window, now);
         if window.len() >= MAX_FAILURES {
             return None;
@@ -128,18 +125,33 @@ impl AuthThrottle {
     }
 
     fn record_failure_at(&self, ip: IpAddr, now: u64) {
-        let key = source_key(ip);
-        if self.failures.len() >= MAX_SOURCES && !self.failures.contains_key(&key) {
-            self.purge_full_at(now);
-            if self.failures.len() >= MAX_SOURCES {
-                return;
-            }
-        }
-        let mut window = self.failures.entry(key).or_default();
+        let Some(mut window) = self.window(source_key(ip), now) else {
+            return;
+        };
         prune(&mut window, now);
         if window.len() < MAX_FAILURES {
             window.push_back(now);
         }
+    }
+
+    /// The window of `key`, admitting it as a new source if the table has
+    /// room. `None` when the table is full of live windows.
+    fn window(
+        &self,
+        key: IpAddr,
+        now: u64,
+    ) -> Option<dashmap::mapref::one::RefMut<'_, IpAddr, VecDeque<u64>>> {
+        if let Some(window) = self.failures.get_mut(&key) {
+            return Some(window);
+        }
+        let _admit = self.admit.lock();
+        if self.failures.len() >= MAX_SOURCES && !self.failures.contains_key(&key) {
+            self.purge_full_at(now);
+            if self.failures.len() >= MAX_SOURCES {
+                return None;
+            }
+        }
+        Some(self.failures.entry(key).or_default())
     }
 
     /// [`AuthThrottle::purge_at`] for a full table, at most once a minute.

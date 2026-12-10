@@ -71,6 +71,9 @@ caveats:
   to come from the proxy's address. Per-IP limits (`max_clients_per_ip`,
   registration and login limits), D-lines and host cloaks all see that one
   address, so raise `max_clients_per_ip` and moderate by account instead.
+  The web listener lets one source hold 64 HTTP connections plus
+  `max_clients_per_ip` (with `irc = true`), so that setting also makes room
+  for the proxy's WebSocket sessions.
 - Uploads are capped by the proxy as well (nginx: `client_max_body_size`).
 - `/files/…` answers a browser tab (`Sec-Fetch-Dest: document`) with the
   decrypting viewer and everything else with the ciphertext, marked
@@ -180,12 +183,15 @@ credential.
   set password, delete, and who is online with each account.
 - **Bans**: all K/G/D-lines in one table with who set them and when, how many
   local users each matches now, bulk removal, and purging everything a
-  plugin set.
+  plugin set. D-lines match the IP address with wildcards (`203.0.113.*`);
+  CIDR ranges are refused because the server does not evaluate them.
 - **Links**: the server tree, connect, SQUIT. **Plugins**: counters, revoke
   grants, jump to a plugin's bans.
 - **Server**: rehash, certificate reload, log filter, announcements to every
   user, a console for `ferrixd ctl` commands (all but `drain` and `backup`,
-  which need the local control socket) and the command reference.
+  which need the local control socket; passwords given to `account create`
+  and `account set-password` are not kept in its history or in Activity)
+  and the command reference.
 - **Activity**: what this browser did through the dashboard (kept locally,
   exportable as CSV).
 

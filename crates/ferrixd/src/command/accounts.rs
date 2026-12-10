@@ -506,13 +506,14 @@ impl Session {
             None => {
                 // Only for the account this connection logged in to (not a
                 // later one registered under the same name).
-                let current = self.account_created_ms.is_some_and(|c| {
+                // (Checked again under the account's lock when issuing.)
+                let current = self.account_created_ms.filter(|&c| {
                     self.server
                         .accounts
                         .info(account)
                         .is_some_and(|i| i.verified && i.created_ms == c)
                 });
-                if !current {
+                let Some(created_ms) = current else {
                     self.fail(
                         "ACCOUNT",
                         "ACCOUNT_REQUIRED",
@@ -520,7 +521,7 @@ impl Session {
                         "You must be logged in",
                     );
                     return;
-                }
+                };
                 if !self.server.accounts.is_managed(account) {
                     self.fail(
                         "ACCOUNT",
@@ -530,13 +531,26 @@ impl Session {
                     );
                     return;
                 }
-                match self
-                    .server
-                    .accounts
-                    .issue_login_token(account, state::now_millis())
-                {
-                    Ok((token, expires)) => {
-                        self.server.sync_account(account);
+                match self.server.accounts.issue_login_token(
+                    account,
+                    created_ms,
+                    state::now_millis(),
+                ) {
+                    Ok(issued) => {
+                        // A token is only handed out once it is stored: an
+                        // isolated server that restarts must still know it.
+                        if !self.server.persist_account(account) {
+                            self.server.accounts.withdraw_login_token(account, &issued);
+                            self.fail(
+                                "ACCOUNT",
+                                "TEMPORARILY_UNAVAILABLE",
+                                &[account],
+                                "The login token could not be saved; try again later",
+                            );
+                            return;
+                        }
+                        self.server.announce_account(account);
+                        let (token, expires) = (issued.token, issued.expires_ms);
                         // Without standard-replies the NOTE becomes a NOTICE
                         // that carries only its text: put the token there.
                         let text = if self.caps().has(Cap::StandardReplies) {
@@ -572,7 +586,16 @@ impl Session {
                     return;
                 };
                 let token = (which != "*").then_some(which);
-                self.server.revoke_login_tokens(account, token);
+                if !self.server.revoke_login_tokens(account, token) {
+                    // Revoked in memory, but not on disk: a retry saves it.
+                    self.fail(
+                        "ACCOUNT",
+                        "TEMPORARILY_UNAVAILABLE",
+                        &[account],
+                        "The revocation could not be saved; try again later",
+                    );
+                    return;
+                }
                 // The same answer whether or not the token existed.
                 self.note(
                     "ACCOUNT",
@@ -1033,6 +1056,7 @@ impl Session {
                 let (mut found, mut other_account, mut too_big) = (false, false, false);
                 let mut old_name: Option<String> = None;
                 let mut removed: Option<passkey::Credential> = None;
+                let mut cleared_tokens: Vec<crate::account::LoginToken> = Vec::new();
                 self.server.accounts.update_managed(account, |r| {
                     if login != Some(r.created_ms) {
                         other_account = true;
@@ -1053,6 +1077,9 @@ impl Session {
                         }
                     } else if let Some(at) = r.passkeys.iter().position(|c| c.id == id) {
                         removed = Some(r.passkeys.remove(at));
+                        // Removing a credential ends every "stay logged in"
+                        // session, saved in the same write.
+                        cleared_tokens = std::mem::take(&mut r.login_tokens);
                         found = true;
                     }
                 });
@@ -1089,6 +1116,7 @@ impl Session {
                             && !r.passkeys.iter().any(|p| p.id == c.id)
                         {
                             r.passkeys.push(c);
+                            restore_tokens(r, cleared_tokens);
                         }
                     });
                     self.fail(
@@ -1104,7 +1132,6 @@ impl Session {
                     self.note("ACCOUNT", "PASSKEY_RENAMED", &[account, shown], "Passkey renamed");
                 } else {
                     self.server.revoke_web_tokens(account);
-                    self.server.revoke_login_tokens(account, None);
                     self.note("ACCOUNT", "PASSKEY_REMOVED", &[account, shown], "Passkey removed");
                 }
             }
@@ -1211,10 +1238,15 @@ impl Session {
                     return;
                 };
                 let mut found = false;
+                let mut cleared_tokens: Vec<crate::account::LoginToken> = Vec::new();
                 self.server.accounts.update_managed(account, |r| {
                     let before = r.fingerprints.len();
                     r.fingerprints.retain(|f| *f != fp);
                     found = r.fingerprints.len() != before;
+                    if found {
+                        // Saved in the same write as the removal.
+                        cleared_tokens = std::mem::take(&mut r.login_tokens);
+                    }
                 });
                 if !found {
                     self.fail(
@@ -1225,9 +1257,23 @@ impl Session {
                     );
                     return;
                 }
-                self.server.sync_account(account);
+                if !self.server.persist_account(account) {
+                    self.server.accounts.update_managed(account, |r| {
+                        if !r.fingerprints.contains(&fp) {
+                            r.fingerprints.push(fp.clone());
+                            restore_tokens(r, cleared_tokens);
+                        }
+                    });
+                    self.fail(
+                        "ACCOUNT",
+                        "TEMPORARILY_UNAVAILABLE",
+                        &[account],
+                        "The change could not be saved; try again later",
+                    );
+                    return;
+                }
+                self.server.announce_account(account);
                 self.server.revoke_web_tokens(account);
-                self.server.revoke_login_tokens(account, None);
                 self.note(
                     "ACCOUNT",
                     "CERT_REMOVED",
@@ -1329,5 +1375,22 @@ impl Session {
             &[account],
             "Account deleted, with its channel registrations, read markers and direct messages",
         );
+    }
+}
+
+/// Put back login tokens a failed save took away with a credential (only
+/// those still valid, and not beyond the limit).
+fn restore_tokens(
+    record: &mut crate::account::AccountRecord,
+    tokens: Vec<crate::account::LoginToken>,
+) {
+    let now = state::now_millis();
+    for token in tokens {
+        if token.expires_ms > now
+            && record.login_tokens.len() < crate::account::MAX_LOGIN_TOKENS
+            && !record.login_tokens.contains(&token)
+        {
+            record.login_tokens.push(token);
+        }
     }
 }

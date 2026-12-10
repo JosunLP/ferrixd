@@ -53,6 +53,8 @@ pub struct AdminService {
     secure: bool,
     session_ms: u64,
     sessions: DashMap<String, AdminSession>,
+    /// Serialises the session cap check with the insertion it admits.
+    admission: parking_lot::Mutex<()>,
 }
 
 impl AdminService {
@@ -65,7 +67,16 @@ impl AdminService {
             secure,
             session_ms: session_secs.max(60).saturating_mul(1000),
             sessions: DashMap::new(),
+            admission: parking_lot::Mutex::new(()),
         })
+    }
+
+    /// Whether `session` still stands: unexpired, and its operator still
+    /// exists with the password it logged in with.
+    fn still_valid(&self, session: &AdminSession, now: u64) -> bool {
+        session.expires_ms > now
+            && self.server.opers.exists(&session.name)
+            && self.server.opers.password_hash(&session.name) == session.password_hash
     }
 
     /// The session behind the request's cookie.
@@ -73,10 +84,7 @@ impl AdminService {
         let token = request.cookie(COOKIE)?;
         let now = crate::state::now_millis();
         let session = self.sessions.get(token)?.clone();
-        if session.expires_ms <= now
-            || !self.server.opers.exists(&session.name)
-            || self.server.opers.password_hash(&session.name) != session.password_hash
-        {
+        if !self.still_valid(&session, now) {
             self.sessions.remove(token);
             return None;
         }
@@ -165,14 +173,18 @@ impl AdminService {
             return Response::json(401, &json!({"error": "invalid credentials"}));
         }
         attempt.passed();
-        let now = crate::state::now_millis();
-        self.sessions.retain(|_, s| s.expires_ms > now);
-        if self.sessions.len() >= MAX_SESSIONS {
-            return Response::json(503, &json!({"error": "too many open sessions, try later"}));
-        }
         let Some(token) = random_token() else {
             return Response::json(503, &json!({"error": "no entropy for a session token"}));
         };
+        // Pruning, the cap check and the insertion happen under one lock, so
+        // parallel logins cannot overrun the cap; sessions a password change
+        // or a removed operator invalidated do not hold a place.
+        let _admission = self.admission.lock();
+        let now = crate::state::now_millis();
+        self.sessions.retain(|_, s| self.still_valid(s, now));
+        if self.sessions.len() >= MAX_SESSIONS {
+            return Response::json(503, &json!({"error": "too many open sessions, try later"}));
+        }
         self.sessions.insert(
             token.clone(),
             AdminSession {

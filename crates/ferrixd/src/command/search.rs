@@ -100,6 +100,17 @@ impl Session {
             }
         }
 
+        // Rows an earlier, unregistered channel of the same name left behind
+        // are being deleted; until that commits, they are not this one's.
+        for folded in query.targets.clone() {
+            if self.server.is_channel(&folded)
+                && !self.server.is_channel_registered(&folded)
+                && let Some(channel) = self.server.find_channel(&folded)
+            {
+                let since = channel.data.lock().lifetime_ms;
+                query.not_before.push((folded, since));
+            }
+        }
         let results = match index.search(&query) {
             Ok(results) => results,
             Err(err) => {

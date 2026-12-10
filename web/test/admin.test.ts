@@ -20,6 +20,7 @@ import {
   matchesQuery,
   parseHash,
   ratesOf,
+  redactConsole,
   sortRows,
   splitModes,
   toCsv,
@@ -64,13 +65,20 @@ describe('admin helpers', () => {
     expect(toCsv(['A', 'B'], [[1, 'x']])).toBe('A,B\r\n1,x\r\n');
   });
 
+  it('keeps console passwords out of history', () => {
+    expect(redactConsole('account', ['set-password', 'alice', 'hunter2'])).toBe('account set-password alice <redacted>');
+    expect(redactConsole('account', ['create', 'bob', 'pw', 'b@example.org'])).toBe('account create bob <redacted> b@example.org');
+    expect(redactConsole('clients', [])).toBe('clients');
+  });
+
   it('matches ban masks like the server', () => {
     expect(globMatch('*@*.example.org', 'u@host.example.org')).toBe(true);
     expect(globMatch('a?c', 'ABC')).toBe(true);
     expect(globMatch('a*', 'b')).toBe(false);
-    expect(ipMatches('203.0.113.0/24', '203.0.113.77')).toBe(true);
-    expect(ipMatches('203.0.113.0/24', '203.0.114.1')).toBe(false);
-    expect(ipMatches('0.0.0.0/0', '8.8.8.8')).toBe(true);
+    // The server matches D-lines as globs, so CIDR ranges hit nobody.
+    expect(ipMatches('203.0.113.0/24', '203.0.113.77')).toBe(false);
+    expect(ipMatches('203.0.113.*', '203.0.113.77')).toBe(true);
+    expect(ipMatches('0.0.0.0/0', '8.8.8.8')).toBe(false);
     expect(ipMatches('2001:db8::/32', '2001:db8::1')).toBe(false);
     const target = { nick: 'eve', user: '~eve', host: 'evil.example', ip: '198.51.100.9' };
     // As the server: the full real hostmask nick!user@ip, never the shown host.
@@ -84,7 +92,7 @@ describe('admin helpers', () => {
     expect(banHits('kline', 'eve!*@198.51.100.9', sibling)).toBe(false);
     expect(banHits('kline', 'eve', target)).toBe(true);
     expect(banHits('kline', 'eve', sibling)).toBe(false);
-    expect(banHits('dline', '198.51.100.0/24', target)).toBe(true);
+    expect(banHits('dline', '198.51.100.*', target)).toBe(true);
     expect(banHits('dline', '', target)).toBe(false);
   });
 
@@ -389,7 +397,7 @@ describe('admin sections', () => {
     mask.value = '*@*.example';
     mask.dispatchEvent(new Event('input', { bubbles: true }));
     expect(document.querySelector('.dialog-preview')?.textContent).toContain('Matches no local user');
-    mask.value = '198.51.100.0/24';
+    mask.value = '198.51.100.*';
     const kind = document.querySelector<HTMLSelectElement>('dialog select[name=kind]');
     if (!kind) throw new Error('no kind');
     kind.value = 'dline';

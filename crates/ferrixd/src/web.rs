@@ -117,9 +117,10 @@ impl WebService {
         }
     }
 
-    /// Authenticate HTTP Basic credentials. `Ok(folded account)`, or the
-    /// error response to send.
-    fn authenticate(&self, request: &Request) -> Result<String, Response> {
+    /// Authenticate HTTP Basic credentials or a bearer upload token.
+    /// `Ok((folded account, its creation time))`, or the error response to
+    /// send.
+    fn authenticate(&self, request: &Request) -> Result<(String, u64), Response> {
         let ip = request.peer.ip();
         let unauthorized = || {
             cors(Response::text(401, "authentication required")).with(
@@ -157,9 +158,9 @@ impl WebService {
                             .is_some_and(|i| i.verified && i.created_ms == *created_ms)
                     });
             return match live {
-                Some((account, _)) => {
+                Some((account, created_ms)) => {
                     attempt.passed();
-                    Ok(self.server.fold(&account))
+                    Ok((self.server.fold(&account), created_ms))
                 }
                 None => Err(unauthorized()),
             };
@@ -181,7 +182,8 @@ impl WebService {
         match crate::authlimit::blocking(|| accounts.verify_login(user, password)) {
             Ok(account) => {
                 attempt.passed();
-                Ok(self.server.fold(&account))
+                let created_ms = accounts.info(&account).map_or(0, |i| i.created_ms);
+                Ok((self.server.fold(&account), created_ms))
             }
             Err(_) => {
                 drop(attempt);
@@ -189,6 +191,28 @@ impl WebService {
                 Err(unauthorized())
             }
         }
+    }
+
+    /// Whether credentials checked earlier for `account` (created at
+    /// `created_ms`) still hold: the same account is still there and
+    /// verified, and a bearer token has not been revoked.
+    fn still_authorized(&self, request: &Request, account: &str, created_ms: u64) -> bool {
+        let same_account = self
+            .server
+            .accounts
+            .info(account)
+            .is_some_and(|i| i.verified && i.created_ms == created_ms);
+        let token = request.header("authorization").and_then(|v| {
+            v.strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))
+        });
+        same_account
+            && token.is_none_or(|token| {
+                self.server
+                    .web_tokens
+                    .check(token.trim())
+                    .is_some_and(|(a, c)| self.server.fold(&a) == account && c == created_ms)
+            })
     }
 
     async fn route(self: Arc<Self>, request: Request) -> Response {
@@ -215,14 +239,20 @@ impl WebService {
             "OPTIONS" => preflight("POST, HEAD, OPTIONS").with("Accept-Post", &accept_post),
             "HEAD" => cors(Response::empty(200)).with("Accept-Post", &accept_post),
             "POST" => {
-                let authenticated = match request.principal.clone() {
-                    Some(account) => Ok(account),
+                let authenticated = match request.principal.as_deref().and_then(parse_principal) {
+                    Some(principal) => Ok(principal),
                     None => self.authenticate(&request),
                 };
-                let account = match authenticated {
-                    Ok(account) => account,
+                let (account, created_ms) = match authenticated {
+                    Ok(principal) => principal,
                     Err(response) => return response,
                 };
+                // The body can arrive long after the credentials were checked:
+                // the token or the account may have ended meanwhile (and its
+                // files been purged), so check again before storing.
+                if !self.still_authorized(&request, &account, created_ms) {
+                    return cors(Response::text(401, "authentication required"));
+                }
                 let Some(mime) = request.header("content-type").map(str::to_owned) else {
                     return cors(Response::text(415, "Content-Type required"));
                 };
@@ -310,7 +340,7 @@ impl WebService {
             return Response::text(404, "not found");
         };
         let account = match self.authenticate(request) {
-            Ok(account) => account,
+            Ok((account, _)) => account,
             Err(response) => return response,
         };
         if host.delete(id, &account, false).await {
@@ -339,13 +369,27 @@ impl Service for WebService {
             if self.server.filehost.get().is_none() {
                 return Err(Response::text(404, "not found"));
             }
-            return self.authenticate(request).map(Some);
+            return self
+                .authenticate(request)
+                .map(|(account, created_ms)| Some(format!("{created_ms}:{account}")));
         }
         Ok(None)
     }
 
     fn handle(self: Arc<Self>, request: Request) -> BoxFuture {
         Box::pin(self.route(request))
+    }
+
+    fn max_connections_per_source(&self) -> usize {
+        // WebSocket sessions hold their connection: room for as many as one
+        // source may keep (`max_clients_per_ip`, raised behind a reverse
+        // proxy) plus the default for page loads and uploads beside them.
+        let sessions = usize::try_from(self.ctx.max_clients_per_ip).unwrap_or(usize::MAX);
+        if self.config.irc {
+            sessions.saturating_add(crate::httpd::MAX_CONNECTIONS_PER_SOURCE)
+        } else {
+            crate::httpd::MAX_CONNECTIONS_PER_SOURCE
+        }
     }
 
     fn wants_upgrade(&self, request: &Request) -> bool {
@@ -431,4 +475,11 @@ fn encrypted_download(body: Vec<u8>) -> Response {
         .with("Cache-Control", "public, max-age=31536000, immutable")
         .with("Vary", "Sec-Fetch-Dest")
         .with("Cross-Origin-Resource-Policy", "cross-origin")
+}
+
+/// Split the principal [`WebService::authorize_body`] recorded:
+/// `<created_ms>:<folded account>`.
+fn parse_principal(principal: &str) -> Option<(String, u64)> {
+    let (created_ms, account) = principal.split_once(':')?;
+    Some((account.to_owned(), created_ms.parse().ok()?))
 }

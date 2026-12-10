@@ -39,6 +39,7 @@ import {
   fmtDuration,
   fmtNumber,
   fmtRate,
+  redactConsole,
   splitModes,
   suggestBanMask,
 } from './util';
@@ -102,7 +103,7 @@ type BanKind = 'kline' | 'gline' | 'dline';
 const BAN_KINDS: [string, string][] = [
   ['kline', 'K-line: this server, user@host'],
   ['gline', 'G-line: network-wide, user@host'],
-  ['dline', 'D-line: IP address or CIDR'],
+  ['dline', 'D-line: IP address (wildcards allowed)'],
 ];
 
 /** Ask for a ban (optionally aimed at one user) and add it. */
@@ -113,7 +114,7 @@ export async function banDialog(clients: BanTarget[] | null, preset: BanTarget |
     description: 'Matching local users are disconnected at once.',
     fields: [
       { name: 'kind', label: 'Type', type: 'select', options: BAN_KINDS, value: initialKind },
-      { name: 'mask', label: 'Mask', required: true, value: preset ? suggestBanMask(initialKind, preset) : '', placeholder: '*@203.0.113.* or 203.0.113.0/24', hint: 'Wildcards * and ? work; D-lines also take IPv4/IPv6 CIDR ranges.' },
+      { name: 'mask', label: 'Mask', required: true, value: preset ? suggestBanMask(initialKind, preset) : '', placeholder: '*@203.0.113.* or 203.0.113.*', hint: 'Wildcards * and ? work. D-lines match the IP address as text; CIDR ranges are not supported, use 203.0.113.* instead.' },
       { name: 'reason', label: 'Reason', placeholder: 'Banned', maxlength: 300 },
     ],
     confirmLabel: 'Add ban',
@@ -131,7 +132,12 @@ export async function banDialog(clients: BanTarget[] | null, preset: BanTarget |
         ? `Would disconnect ${hits.length} local user(s): ${hits.slice(0, 8).map((c) => c.nick ?? c.ip).join(', ')}${hits.length > 8 ? '…' : ''}`
         : 'Matches no local user right now.';
     },
-    validate: (v) => (/^[*?!@.]*$/.test((v.mask ?? '').trim()) ? 'That mask would ban everyone; be more specific.' : null),
+    validate: (v) => {
+      const mask = (v.mask ?? '').trim();
+      if (/^[*?!@.]*$/.test(mask)) return 'That mask would ban everyone; be more specific.';
+      if (v.kind === 'dline' && mask.includes('/')) return 'CIDR ranges are not supported; use wildcards such as 203.0.113.* instead.';
+      return null;
+    },
   });
   if (!values) return;
   const reason = values.reason?.trim() ?? '';
@@ -901,12 +907,15 @@ export async function serverSection(ctx: SectionContext): Promise<HTMLElement> {
     const parts = input.value.trim().split(/\s+/).filter(Boolean);
     const [cmd, ...args] = parts;
     if (!cmd) return;
+    // Only the request itself sees the arguments unredacted.
+    const shown = redactConsole(cmd, args);
+    const shownArgs = shown.slice(cmd.length + 1);
     try {
       const result = await control(cmd, ...args);
-      rememberConsole({ cmd: parts.join(' '), ok: true, output: result, time: Date.now() });
-      record(`console: ${cmd}`, true, args.join(' ') || 'ok');
+      rememberConsole({ cmd: shown, ok: true, output: result, time: Date.now() });
+      record(`console: ${cmd}`, true, shownArgs || 'ok');
     } catch (err) {
-      rememberConsole({ cmd: parts.join(' '), ok: false, output: errorText(err), time: Date.now() });
+      rememberConsole({ cmd: shown, ok: false, output: errorText(err), time: Date.now() });
       record(`console: ${cmd}`, false, errorText(err));
     }
     input.value = '';

@@ -125,31 +125,10 @@ export function globMatch(pattern: string, text: string): boolean {
   return pi === p.length;
 }
 
-function ipv4(text: string): number | null {
-  const parts = text.split('.');
-  if (parts.length !== 4) return null;
-  let n = 0;
-  for (const part of parts) {
-    if (!/^\d{1,3}$/.test(part)) return null;
-    const v = Number(part);
-    if (v > 255) return null;
-    n = n * 256 + v;
-  }
-  return n;
-}
-
-/** Whether an IP matches a D-line mask: exact, glob, or IPv4 CIDR. */
+/** Whether an IP matches a D-line mask. The server compares D-lines as
+ * globs against the IP text, so a CIDR range matches nothing. */
 export function ipMatches(mask: string, ip: string): boolean {
-  const slash = mask.indexOf('/');
-  if (slash !== -1) {
-    const base = ipv4(mask.slice(0, slash));
-    const bits = Number(mask.slice(slash + 1));
-    const addr = ipv4(ip);
-    if (base === null || addr === null || !Number.isInteger(bits) || bits < 0 || bits > 32) return false;
-    if (bits === 0) return true;
-    const shift = 32 - bits;
-    return Math.floor(base / 2 ** shift) === Math.floor(addr / 2 ** shift);
-  }
+  if (mask.includes('/')) return false;
   return globMatch(mask, ip);
 }
 
@@ -170,7 +149,7 @@ export function normalizeBanMask(mask: string): string {
 
 /** Whether a K/G-line or D-line hits a user, as the server judges it: a
  * K/G-line against the full real hostmask `nick!user@ip` (never the shown,
- * possibly cloaked host), a D-line against the IP (CIDR allowed). */
+ * possibly cloaked host), a D-line against the IP. */
 export function banHits(kind: 'kline' | 'gline' | 'dline', mask: string, target: BanTarget): boolean {
   const m = mask.trim();
   if (!m) return false;
@@ -283,4 +262,13 @@ export function splitModes(input: string): { flags: string; args: string[] } | n
   const flags = parts.shift() ?? '';
   if (!/^[+-][A-Za-z+-]*$/.test(flags) || !/[A-Za-z]/.test(flags)) return null;
   return { flags, args: parts };
+}
+
+/** A console command line safe to keep in history and the Activity log:
+ * the password argument of `account create` / `account set-password` is
+ * replaced, mirroring the server's own log redaction. */
+export function redactConsole(cmd: string, args: string[]): string {
+  const sub = args[0];
+  const secret = cmd === 'account' && (sub === 'create' || sub === 'set-password') ? 2 : -1;
+  return [cmd, ...args.map((a, i) => (i === secret ? '<redacted>' : a))].join(' ');
 }
