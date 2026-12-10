@@ -326,7 +326,10 @@ a bearer token instead:
 ```
 
 The token is valid for 12 hours; an account holds at most 8 (a new one
-replaces the oldest). `ACCOUNT TOKEN REVOKE` ends all of them (the web
+replaces the oldest). Upload tokens are kept per server: `ACCOUNT TOKEN
+REVOKE` ends all of them that this server issued (a linked server keeps
+accepting those it issued; unlike `ACCOUNT LOGINTOKEN REVOKE *`, this does
+not reach the network) (the web
 client sends it on logout when it is still connected, without waiting for
 the answer, so an offline logout leaves them to expire), and so does a
 password change or removing a

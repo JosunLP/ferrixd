@@ -157,7 +157,8 @@ export async function banDialog(clients: BanTarget[] | null, preset: BanTarget |
   );
 }
 
-async function killDialog(nicks: string[], after: () => void): Promise<void> {
+async function killDialog(users: Pick<Client, 'id' | 'nick'>[], after: () => void): Promise<void> {
+  const nicks = users.map((u) => u.nick);
   const values = await formDialog({
     title: nicks.length === 1 ? `Disconnect ${nicks[0]}` : `Disconnect ${nicks.length} users`,
     description: nicks.length > 1 ? nicks.join(', ') : 'The user can reconnect unless you also ban them.',
@@ -167,8 +168,12 @@ async function killDialog(nicks: string[], after: () => void): Promise<void> {
   });
   if (!values) return;
   const reason = values.reason?.trim() || 'Killed by admin';
-  if (nicks.length === 1) await act(`kill ${nicks[0]}`, () => control('kill', nicks[0] ?? '', reason), after, () => 'disconnected');
-  else await bulk('kill', nicks, (n) => n, (n) => control('kill', n, reason), after);
+  // By connection id: a nick may have passed to someone else since the
+  // table was loaded, and that connection must not be the one that ends.
+  const kill = (u: Pick<Client, 'id' | 'nick'>) => control('kill-id', String(u.id), reason);
+  const [only] = users;
+  if (users.length === 1 && only) await act(`kill ${only.nick}`, () => kill(only), after, () => 'disconnected');
+  else await bulk('kill', users, (u) => u.nick, kill, after);
 }
 
 async function noticeDialog(nicks: string[], after: () => void): Promise<void> {
@@ -185,10 +190,12 @@ async function noticeDialog(nicks: string[], after: () => void): Promise<void> {
   else await bulk('notice', nicks, (n) => n, (n) => control('notice', n, text), after);
 }
 
-async function announceDialog(users: number): Promise<void> {
+async function announceDialog(): Promise<void> {
   const values = await formDialog({
     title: 'Announce to everyone',
-    description: `A server NOTICE to every local user (${users} connected now). Use it for maintenance windows and incidents.`,
+    // Not a count of connections: users still registering and services get
+    // nothing. The server reports how many it reached.
+    description: 'A server NOTICE to every local user who has finished connecting (services excluded); you see how many it reached once it is sent. Use it for maintenance windows and incidents.',
     fields: [{ name: 'text', label: 'Announcement', type: 'textarea', required: true, maxlength: 400, placeholder: 'The server restarts at 22:00 UTC for an upgrade.' }],
     confirmLabel: 'Send to all',
     preview: (v) => `${(v.text ?? '').length} / 400 characters`,
@@ -338,7 +345,7 @@ export async function overviewSection(ctx: SectionContext): Promise<HTMLElement>
       h(
         'div',
         { class: 'quick-actions' },
-        h('button', { type: 'button', onclick: () => void announceDialog(num((ctx.overview.peek()?.status as Json | undefined)?.clients)) }, icon('bell'), 'Announce to everyone'),
+        h('button', { type: 'button', onclick: () => void announceDialog() }, icon('bell'), 'Announce to everyone'),
         h('button', { type: 'button', onclick: () => void confirmDialog('Reload the configuration?', 'Re-reads the config file (REHASH). Listener and storage settings need a restart.', { confirmLabel: 'Rehash' }).then((ok) => ok && act('rehash', () => control('rehash'), () => ctx.pollNow(), () => 'configuration reloaded')) }, icon('upload'), 'Rehash config'),
         h('button', { type: 'button', onclick: () => void act('reload certificates', () => control<Json>('reload-certs'), () => ctx.pollNow(), (r) => `valid until ${fmtDate(num(r.not_after))}`) }, icon('lock'), 'Reload TLS certificate'),
         h('button', { type: 'button', onclick: () => void logLevelDialog(str((ctx.overview.peek()?.status as Json | undefined)?.log_filter), () => ctx.pollNow()) }, icon('sliders'), 'Log filter'),
@@ -354,6 +361,8 @@ export async function overviewSection(ctx: SectionContext): Promise<HTMLElement>
 // ----- users -------------------------------------------------------------------------
 
 interface Client extends BanTarget {
+  /** The connection's id: stable while it lasts, unlike its nick. */
+  id: number;
   nick: string;
   realname: string;
   account: string | null;
@@ -369,6 +378,7 @@ interface Client extends BanTarget {
 
 function toClient(u: Json): Client {
   return {
+    id: typeof u.id === 'number' ? u.id : -1,
     nick: str(u.nick),
     user: str(u.user),
     host: str(u.host),
@@ -405,7 +415,7 @@ export async function usersSection(ctx: SectionContext): Promise<HTMLElement> {
       ]),
       h('div', { class: 'row' },
         h('button', { type: 'button', onclick: () => void noticeDialog([u.nick], ctx.refresh) }, 'Send notice'),
-        h('button', { type: 'button', class: 'danger', onclick: () => void killDialog([u.nick], ctx.refresh) }, 'Disconnect'),
+        h('button', { type: 'button', class: 'danger', onclick: () => void killDialog([u], ctx.refresh) }, 'Disconnect'),
         h('button', { type: 'button', class: 'danger', onclick: () => void banDialog(clients, u, ctx.refresh) }, 'Ban'),
         u.account ? h('button', { type: 'button', onclick: (e: Event) => { (e.currentTarget as HTMLElement).closest('dialog')?.close(); ctx.go('accounts', u.account ?? ''); } }, 'Open account') : null),
     );
@@ -462,14 +472,14 @@ export async function usersSection(ctx: SectionContext): Promise<HTMLElement> {
       },
       actions: (u) => [
         h('button', { type: 'button', class: 'ghost', title: `Send ${u.nick} a notice`, onclick: () => void noticeDialog([u.nick], ctx.refresh) }, 'Notice'),
-        h('button', { type: 'button', class: 'danger', onclick: () => void killDialog([u.nick], ctx.refresh) }, 'Kill'),
+        h('button', { type: 'button', class: 'danger', onclick: () => void killDialog([u], ctx.refresh) }, 'Kill'),
         h('button', { type: 'button', class: 'danger ghost', title: `Ban ${u.nick}`, onclick: () => void banDialog(clients, u, ctx.refresh) }, 'Ban'),
       ],
       bulk: [
         { label: 'Send notice', run: (rows) => noticeDialog(rows.map((u) => u.nick), ctx.refresh) },
-        { label: 'Disconnect', danger: true, run: (rows) => killDialog(rows.map((u) => u.nick), ctx.refresh) },
+        { label: 'Disconnect', danger: true, run: (rows) => killDialog(rows, ctx.refresh) },
       ],
-      toolbar: [h('button', { type: 'button', class: 'ghost', onclick: () => void announceDialog(clients.length) }, icon('bell'), 'Announce')],
+      toolbar: [h('button', { type: 'button', class: 'ghost', onclick: () => void announceDialog() }, icon('bell'), 'Announce')],
     }),
   );
 }
@@ -515,16 +525,23 @@ export async function channelsSection(ctx: SectionContext): Promise<HTMLElement>
   // Joined on the server's case-folded key (its case mapping, e.g.
   // rfc1459's `[` = `{`); older servers send none, so fall back to lowercase.
   const keyOf = (c: Json) => (c.key ? str(c.key) : str(c.name).toLowerCase());
-  const liveNames = new Set((live ?? []).map(keyOf));
+  const liveRows = new Map((live ?? []).map((c, i) => [keyOf(c), rows[i]]));
   for (const r of registered ?? []) {
-    if (liveNames.has(keyOf(r))) continue;
+    // The two lists are read one after the other: a channel registered in
+    // between is live in one and registered in the other.
+    const row = liveRows.get(keyOf(r));
+    if (row) {
+      row.registered = true;
+      row.founder = str(r.founder);
+      continue;
+    }
     rows.push({ name: str(r.name), members: 0, remote: 0, modes: '', topic: '', bans: 0, created: 0, registered: true, founder: str(r.founder), live: false });
   }
 
   const registerDialog = async (name = '') => {
     const values = await formDialog({
       title: 'Register a channel',
-      description: 'The founder account gets full control; the channel keeps its topic and modes across restarts.',
+      description: 'The founder account gets full control. With persistence enabled, the channel keeps its topic and modes across restarts.',
       fields: [
         { name: 'channel', label: 'Channel', value: name, required: true, placeholder: '#channel' },
         { name: 'founder', label: 'Founder account', required: true, placeholder: 'account name' },
@@ -964,7 +981,16 @@ function rememberConsole(entry: (typeof consoleHistory)[number]): void {
 }
 
 export async function serverSection(ctx: SectionContext): Promise<HTMLElement> {
-  const [status, help, drain] = await Promise.all([control<Json>('status'), control<Json[]>('help').catch(() => [] as Json[]), control<Json>('drain-status').catch(() => null)]);
+  // A failed `help` is not an empty catalog: the reference says so.
+  let helpError: string | null = null;
+  const [status, help, drain] = await Promise.all([
+    control<Json>('status'),
+    control<Json[]>('help').catch((err: unknown) => {
+      helpError = errorText(err);
+      return [] as Json[];
+    }),
+    control<Json>('drain-status').catch(() => null),
+  ]);
   const cert = certStatus(num(status.tls_cert_not_after));
 
   const input = h('input', { id: 'console-input', placeholder: 'e.g. clients, bans list, channel list', list: 'console-commands', spellcheck: 'false', autocomplete: 'off', 'aria-describedby': 'console-hint' });
@@ -991,8 +1017,11 @@ export async function serverSection(ctx: SectionContext): Promise<HTMLElement> {
     input.value = '';
     // `account create <name> <password> [email]`: more words than that is a
     // password with spaces, which the console cannot pass as one argument.
-    if (cmd.toLowerCase() === 'account' && args[0]?.toLowerCase() === 'create' && args.length > 4) {
-      const why = 'A password with spaces cannot be given in the console; use `ferrixd ctl` with the password quoted.';
+    // With four words the last may be a second password word or the e-mail
+    // address: the server would take it as the address. The Accounts form
+    // keeps the two apart.
+    if (cmd.toLowerCase() === 'account' && args[0]?.toLowerCase() === 'create' && args.length > 3) {
+      const why = 'The console takes `account create <name> <password>` only (a password without spaces). To set an e-mail address, use the Accounts form; for a password with spaces, use `ferrixd ctl` with the password quoted.';
       rememberConsole({ cmd: shown, ok: false, output: why, time: Date.now() });
       record(`console: ${cmd}`, false, why);
       return;
@@ -1032,18 +1061,21 @@ export async function serverSection(ctx: SectionContext): Promise<HTMLElement> {
       h('div', { class: 'action-grid' },
         h('div', { class: 'card action' }, h('h3', {}, icon('upload'), 'Reload configuration'), h('p', { class: 'muted small' }, 'Re-reads the config file (REHASH): accounts, operators, bans, links, MOTD and more. Listener and storage changes need a restart.'), h('button', { type: 'button', onclick: () => void confirmDialog('Reload the configuration?', 'Equivalent to REHASH.', { confirmLabel: 'Rehash' }).then((ok) => ok && act('rehash', () => control('rehash'), ctx.refresh, () => 'configuration reloaded')) }, 'Rehash')),
         h('div', { class: 'card action' }, h('h3', {}, icon('lock'), 'Reload TLS certificate'), h('p', { class: 'muted small' }, 'Picks up a renewed certificate and key without dropping connections.'), h('button', { type: 'button', onclick: () => void act('reload certificates', () => control<Json>('reload-certs'), ctx.refresh, (r) => `valid until ${fmtDate(num(r.not_after))}`) }, 'Reload certificate')),
-        h('div', { class: 'card action' }, h('h3', {}, icon('bell'), 'Announcement'), h('p', { class: 'muted small' }, 'Send a server notice to every local user, e.g. before maintenance.'), h('button', { type: 'button', onclick: () => void announceDialog(num(status.clients)) }, 'Write announcement')),
+        h('div', { class: 'card action' }, h('h3', {}, icon('bell'), 'Announcement'), h('p', { class: 'muted small' }, 'Send a server notice to every local user, e.g. before maintenance.'), h('button', { type: 'button', onclick: () => void announceDialog() }, 'Write announcement')),
         h('div', { class: 'card action' }, h('h3', {}, icon('alert'), 'Drain and backup'), h('p', { class: 'muted small' }, 'Shutting down and database backups stay on the local control socket for safety:'), h('code', { class: 'block' }, 'ferrixd ctl drain --wait'), h('code', { class: 'block' }, 'ferrixd ctl backup <file>')),
       ),
     ),
     section(
       'Control console',
-      h('p', { class: 'muted small section-hint', id: 'console-hint' }, 'Runs ferrixd ctl commands through the admin API, except drain and backup, which need the local control socket. Arguments are split on spaces; every command is logged on the server.'),
+      h('p', { class: 'muted small section-hint', id: 'console-hint' }, 'Runs ferrixd ctl commands through the admin API, except drain and backup, which need the local control socket. Arguments are split on spaces; every command the server runs is logged there (drain and backup are refused before that).'),
       h('form', { class: 'row console-form', onsubmit: (e: Event) => { e.preventDefault(); void run(); } }, h('label', { for: 'console-input', class: 'sr-only' }, 'Command'), input, datalist, h('button', { type: 'submit', class: 'primary' }, 'Run')),
       output,
     ),
     section(
       'Command reference',
+      helpError === null
+        ? null
+        : h('div', { class: 'banner warn', role: 'alert' }, icon('alert'), h('span', {}, h('strong', {}, 'Command reference unavailable. '), `The list of commands could not be loaded (${helpError}); the console still works.`), h('button', { type: 'button', onclick: ctx.refresh }, 'Try again')),
       dataTable({
         id: 'help',
         rows: (help ?? []).map((c) => ({ command: str(c.command), description: str(c.description) })),

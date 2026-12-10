@@ -231,7 +231,12 @@ impl AdminService {
             .cookie(COOKIE)
             .filter(|old| self.sessions.get(*old).is_some_and(|s| s.name == name))
             .map(str::to_owned);
-        if self.sessions.len() - usize::from(replaced.is_some()) >= MAX_SESSIONS {
+        if self
+            .sessions
+            .len()
+            .saturating_sub(usize::from(replaced.is_some()))
+            >= MAX_SESSIONS
+        {
             return Response::json(503, &json!({"error": "too many open sessions, try later"}));
         }
         let session = AdminSession {

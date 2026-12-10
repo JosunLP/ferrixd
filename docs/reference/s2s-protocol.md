@@ -93,7 +93,7 @@ channel-membership and mode arguments always use UIDs, never nicks.
 | --- | --- |
 | `SMSG <source> <target> <P\|N> <msgid\|*> <time_ms\|*> <tags\|*> :<text>` | direct message relay (`P`RIVMSG / `N`OTICE); carries the origin's msgid, send time and client-only tags so every server shows the same message identity (`*` = absent → the receiver mints; the 4- and 6-param legacy forms are still parsed) |
 | `SCMSG <source> <channel> <P\|N> <msgid\|*> <time_ms\|*> <tags\|*> :<text>` | channel message relay; a STATUSMSG target keeps its `@`/`+` sigil |
-| `STAGMSG <source> <target> :<tags>`, or `STAGMSG <source> <target> <tags> :<msgid> <time_ms>` (1.8+) | tags-only message (`TAGMSG`) — typing/react/reply reach members on other servers; the second form carries the origin's msgid and time, so a persistent one is kept under the same id everywhere (older servers read the tags and ignore the rest) |
+| `STAGMSG <source> <target> :<tags>`, or `STAGMSG <source> <target> <tags> :<msgid> <time_ms>` (1.8+) | tags-only message (`TAGMSG`) — typing/react/reply reach members on other servers; the second form carries the origin's msgid and time, so a persistent one is kept under the same id on every server it reaches through 1.8+ servers only (an older server reads the tags and drops the rest, so a server behind it mints its own id) |
 | `SREDACT <source> <target> <msgid> :<reason>` | message redaction (draft/message-redaction): flooded; every server deletes the message from its history and tells capable local clients |
 
 ### Services

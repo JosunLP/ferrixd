@@ -103,6 +103,11 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     cache.clear();
   });
   const byMsgid = (msgid: string) => buffer.lines.peek().find((l) => l.msgid === msgid);
+  // External previews a reader asked to load, by message (or row) and URL,
+  // for the pane's lifetime: a row rebuilt for a reaction keeps them.
+  const loadedExternal = new Set<string>();
+  // The message the open reaction picker reacts to.
+  let pickerTarget: { msgid: string; close: () => void } | null = null;
 
   const renderLine = (line: Line, continuation: boolean, markdown: boolean, rowScope: Scope): HTMLElement => {
     if (!isMessage(line.kind)) {
@@ -173,7 +178,11 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     }
     content.append(body);
     if (!line.redacted) {
-      const media = previews(line.text, line.voice ?? null, rowScope);
+      const consentKey = (url: string) => `${line.msgid ?? line.key}\0${url}`;
+      const media = previews(line.text, line.voice ?? null, rowScope, {
+        has: (url) => loadedExternal.has(consentKey(url)),
+        add: (url) => loadedExternal.add(consentKey(url)),
+      });
       if (media.length) content.append(h('div', { class: 'media' }, ...media));
       // A voice message's URL is shown by its player.
       if (line.voice && media.some((m) => m.classList.contains('voice-player'))) body.hidden = true;
@@ -221,13 +230,17 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
         const more = h('button', { type: 'button', title: t('chat.moreReactions'), 'aria-label': t('chat.moreReactions'), 'aria-haspopup': 'dialog', 'aria-expanded': 'false' }, icon('plus'));
         more.addEventListener('click', () => {
           if (more.getAttribute('aria-expanded') === 'true') closeEmojiPicker();
-          else
-            openEmojiPicker(more, (emoji, keepOpen) => {
+          else {
+            const close = openEmojiPicker(more, (emoji, keepOpen) => {
               chat.react(buffer, msgid, emoji);
               // Shift picks several: the palette (and the picker's anchor)
               // stays until the last one.
               if (!keepOpen) done();
             }, scope, () => focusReactToggle(line.key));
+            // Bound to the message, not to this row (a reaction echo
+            // rebuilds the row): it closes once the message is gone.
+            pickerTarget = { msgid, close };
+          }
         });
         palette.append(more);
         actions.append(toggle, palette);
@@ -258,6 +271,16 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
 
   scope.effect(() => {
     const lines = buffer.lines.value;
+    // The reaction picker's message was redacted or left the buffer: a
+    // pick would react to something no longer shown.
+    if (pickerTarget) {
+      const { msgid, close } = pickerTarget;
+      const target = lines.find((l) => l.msgid === msgid);
+      if (!target || target.redacted) {
+        pickerTarget = null;
+        close();
+      }
+    }
     const showEvents = ctx.showEvents();
     const markdown = ctx.markdown();
     const marker = buffer.readMarker.peek();
@@ -453,11 +476,15 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
     // Remember the caret: the picker's search field takes the focus.
     let start = input.selectionStart ?? input.value.length;
     let end = input.selectionEnd ?? start;
+    // The draft those offsets belong to: once it is edited (keyboard focus
+    // can return to it with the picker still open), they mean nothing.
+    let draft = input.value;
     openEmojiPicker(emojiButton, (emoji, keepOpen) => {
-      input.setSelectionRange(start, end);
+      if (input.value === draft) input.setSelectionRange(start, end);
       insertAtCaret(input, emoji);
       // Shift+click keeps the picker open: the next emoji goes after this one.
       start = end = input.selectionStart ?? input.value.length;
+      draft = input.value;
       if (!keepOpen) input.focus();
     }, scope);
   });

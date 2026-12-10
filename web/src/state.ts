@@ -403,6 +403,9 @@ export class Chat {
         const from = msg.source?.name ?? '';
         const to = p[0] ?? '';
         const folded = this.client.fold(from);
+        // (The client may have taken the new nick already.)
+        const me = this.client.fold(this.client.nick.peek());
+        const selfRename = folded === me || this.client.fold(to) === me;
         for (const buffer of this.buffers.peek()) {
           const member = buffer.members.peek().get(folded);
           if (member) {
@@ -417,7 +420,8 @@ export class Chat {
           // Only where that user is known to be (a channel they are in,
           // their query): an old reaction elsewhere may be of someone who
           // held the nick before.
-          const theirs = !!member || (buffer.kind === 'query' && this.client.fold(buffer.name.peek()) === folded);
+          // Oneself reacts in every query (whose name is the peer's).
+          const theirs = !!member || (buffer.kind === 'query' && (this.client.fold(buffer.name.peek()) === folded || selfRename));
           const reactedBy = (l: Line) => Object.values(l.reactions).some((nicks) => nicks.some((n) => this.client.fold(n) === folded));
           const lines = buffer.lines.peek();
           if (theirs && lines.some(reactedBy)) {

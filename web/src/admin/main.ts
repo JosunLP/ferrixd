@@ -29,7 +29,7 @@ import {
   usersSection,
 } from './sections';
 import { closeAllDialogs, dismissToast, infoDialog, resetTableState, setTableQuery, toasts } from './ui';
-import { type Json, POLL_MS, type Rate, type Sample, type Tab, TAB_IDS, fmtAgo, formatHash, parseHash, ratesOf } from './util';
+import { type Json, POLL_MS, POLL_TIMEOUT_MS, type Rate, type Sample, type Tab, TAB_IDS, fmtAgo, formatHash, parseHash, ratesOf } from './util';
 
 const root = document.getElementById('app') ?? document.body;
 let screen = new Scope();
@@ -143,15 +143,30 @@ function dashboard(scope: Scope, admin: string, webClient: string | null): HTMLE
   let closed = false;
   let inflight: Promise<boolean> | null = null;
   const poll = (): Promise<boolean> => {
-    inflight ??= pollOnce().finally(() => (inflight = null));
-    return inflight;
+    if (inflight) return inflight;
+    const current: Promise<boolean> = pollOnce().finally(() => {
+      if (inflight === current) inflight = null;
+    });
+    inflight = current;
+    return current;
+  };
+  // After an action: a GET already on its way may have read the state
+  // before the action, so a new one follows it.
+  const pollAfterAction = (): void => {
+    const pending = inflight;
+    if (pending) void pending.finally(() => void poll());
+    else void poll();
   };
   const pollOnce = async (): Promise<boolean> => {
     try {
-      const data = await api('GET', '/api/overview');
+      // Bounded (body included): a stalled response frees the slot for the
+      // next poll or a Refresh.
+      const data = await api('GET', '/api/overview', undefined, { timeoutMs: POLL_TIMEOUT_MS });
       if (closed) return false;
       overview.value = data;
       online.value = true;
+      // The overview shows this sample now: "Updated" says so.
+      if (tab.peek() === 'overview') updated.value = Date.now();
       const s = data.status as Json;
       const sample: Sample = { time: Number(data.time_ms), messages: Number(s.messages_total), commands: Number(s.commands_total), connections: Number(s.connections_total) };
       samples.value = [...samples.peek(), sample].slice(-(SLOTS + 1));
@@ -210,7 +225,7 @@ function dashboard(scope: Scope, admin: string, webClient: string | null): HTMLE
       overview,
       rates,
       slots: SLOTS,
-      pollNow: () => void poll(),
+      pollNow: pollAfterAction,
       onCleanup: (fn) => nextScope.onCleanup(fn),
       effect: (fn) => nextScope.effect(fn),
     };
@@ -244,6 +259,9 @@ function dashboard(scope: Scope, admin: string, webClient: string | null): HTMLE
       nextScope.dispose();
       if (seq !== renderSeq) return;
       if (err instanceof ApiError && err.unauthorised) return;
+      // The banner replaces the old view: its effects end with it.
+      sectionScope.dispose();
+      sectionScope = new Scope();
       content.replaceChildren(
         h('div', { class: 'banner danger', role: 'alert' }, icon('alert'), h('span', {}, `Could not load ${TABS[which].label.toLowerCase()}: ${errorText(err)}`), h('button', { type: 'button', onclick: () => void renderTab() }, 'Try again')),
       );
@@ -379,7 +397,7 @@ function dashboard(scope: Scope, admin: string, webClient: string | null): HTMLE
     return s ? `${String(s.name)} · ${String(s.network)} · logged in as ${admin}` : `Logged in as ${admin}`;
   });
 
-  return h(
+  const root = h(
     'div',
     { class: 'admin' },
     h('a', { class: 'skip', href: '#content', onclick: (e: Event) => { e.preventDefault(); content.focus(); } }, 'Skip to content'),
@@ -431,6 +449,15 @@ function dashboard(scope: Scope, admin: string, webClient: string | null): HTMLE
     ),
     toastBox,
   );
+  // The sticky navigation sits right below the top bar, whose height grows
+  // with larger text or a wrapped title: follow its rendered height.
+  const header = root.querySelector<HTMLElement>('header.topbar');
+  if (header && typeof ResizeObserver !== 'undefined') {
+    const observer = new ResizeObserver(() => root.style.setProperty('--admin-top', `${header.getBoundingClientRect().height}px`));
+    observer.observe(header);
+    scope.onCleanup(() => observer.disconnect());
+  }
+  return root;
 }
 
 /** Keep a table's remembered search in step with the address bar. */

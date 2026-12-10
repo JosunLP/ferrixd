@@ -130,6 +130,14 @@ describe('chat model', () => {
     expect(line.reactions['👍']).toEqual(['newme']);
   });
 
+  it('keeps my reaction mine in a query across a nick change', () => {
+    const { chat, feed } = fakeChat();
+    feed('@msgid=q1 :bob!u@h PRIVMSG me :hi', '@+draft/react=👍;+draft/reply=q1 :me!u@h TAGMSG bob', ':me!u@h NICK newme');
+    const q = chat.find('bob')!;
+    const line = q.lines.peek().find((l) => l.msgid === 'q1')!;
+    expect(line.reactions['👍']).toEqual(['newme']);
+  });
+
   it('applies a KICK inside a netjoin span after the JOIN, not before', () => {
     const { chat, feed } = fakeChat();
     feed(':me!u@h JOIN #c', ':srv 353 me = #c :@me', ':srv 366 me #c :End');

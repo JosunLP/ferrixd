@@ -236,6 +236,8 @@ export function ratesOf(samples: readonly Sample[]): Rate[] {
 
 /** How often the dashboard samples the server's counters. */
 export const POLL_MS = 3000;
+/** How long one overview poll may take, body included. */
+export const POLL_TIMEOUT_MS = 15_000;
 
 /** An SVG path through `values` scaled into a `width`×`height` box.
  *
@@ -298,8 +300,8 @@ export function splitModes(input: string): { flags: string; args: string[] } | n
 }
 
 /** A console command line safe to keep in history and the Activity log:
- * the password (and anything after it) of `account create` /
- * `account set-password` and the
+ * everything after the account name of `account create` /
+ * `account set-password` (or a mistyped `account` subcommand) and the
  * arguments of a `channel set-modes` with `k` are replaced, mirroring the
  * server's own log redaction. */
 export function redactConsole(cmd: string, args: string[]): string {
@@ -307,11 +309,13 @@ export function redactConsole(cmd: string, args: string[]): string {
   // the server, but its password must not be kept in the history either.
   const command = cmd.toLowerCase();
   const sub = args[0]?.toLowerCase();
-  const secret = command === 'account' && (sub === 'create' || sub === 'set-password') ? 2 : -1;
   // A password with spaces arrives split into several words, and for
   // `account create` a word after it may still be part of it rather than
-  // the e-mail: redact everything after the account name.
-  const secretRest = command === 'account' && (sub === 'set-password' || sub === 'create');
+  // the e-mail: redact everything after the account name. A mistyped
+  // subcommand (`set-pasword`) may carry a password too, so only `delete`
+  // keeps its arguments.
+  const secretRest = command === 'account' && sub !== undefined && sub !== 'delete';
+  const secret = secretRest ? 2 : -1;
   // `channel set-modes <#chan> <modes> [args…]`: with k (any case) in the modes, the arguments may include a channel key.
   const keyed = command === 'channel' && sub === 'set-modes' && /k/i.test(args[2] ?? '');
   return [cmd, ...args.map((a, i) => (i === secret || (secretRest && i > secret) || (keyed && i >= 3) ? '<redacted>' : a))].join(' ');

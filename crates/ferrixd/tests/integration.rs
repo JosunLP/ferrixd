@@ -7380,11 +7380,17 @@ async fn a_guests_dms_do_not_pass_to_the_next_holder_of_its_nick() {
     let mut alice = Conn::spawn(ctx.clone(), 9911);
     let mut bob = Conn::spawn(ctx.clone(), 9912);
     alice.register("alice").await;
-    bob.register("bob").await;
+    bob.register_caps("bob", "batch draft/chathistory message-tags server-time")
+        .await;
     bob.send("PRIVMSG alice :my secret is 1234").await;
     alice.expect("my secret").await;
     alice.send("PRIVMSG bob :got it, bob").await;
     bob.expect("got it").await;
+    // The guest's own history holds both messages (so their absence for
+    // the next holder of the nick below means something).
+    bob.send("CHATHISTORY LATEST alice * 10").await;
+    let own = bob.expect("BATCH -").await;
+    assert!(own.contains("my secret") && own.contains("got it"), "{own}");
     bob.send("QUIT").await;
     bob.expect("ERROR").await;
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -8108,7 +8114,9 @@ async fn a_metadata_sync_larger_than_the_sendq_room_is_streamed_whole() {
     // No ACK for the label: the batch answered it.
     a.send("PING :after").await;
     let rest = a.expect("PONG").await;
-    assert!(!rest.contains("ACK"), "{rest}");
+    for read in [&sync, &rest] {
+        assert!(!read.contains(" ACK"), "{read}");
+    }
 }
 
 #[tokio::test]

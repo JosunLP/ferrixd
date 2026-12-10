@@ -218,6 +218,13 @@ async function main(): Promise<void> {
             // Reconnects use the new token from now on.
             if (usingToken) client.setCredentials({ account, password: token, token: true });
             if (previous && previous !== token) client.send('ACCOUNT', ['LOGINTOKEN', 'REVOKE', previous]);
+          } else if (usingToken) {
+            // Issuing it may have evicted the token this session logs in
+            // with: keep the new one for reconnects (in memory only) rather
+            // than revoke the one credential known to work.
+            tokenReceived = true;
+            client.setCredentials({ account, password: token, token: true });
+            chat.toast(t('login.tokenNotSaved'));
           } else {
             client.send('ACCOUNT', ['LOGINTOKEN', 'REVOKE', token]);
             chat.toast(t('login.tokenNotSaved'));

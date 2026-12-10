@@ -91,6 +91,9 @@ recommended for every public server.
   auto-refresh, a theme switch and a card layout on phones.
 - **`ferrixd ctl notice <nick> <text>` and `announce <text>`**: a server
   NOTICE to one local user or to every local user, also in the dashboard.
+- **`ferrixd ctl kill-id <id> [reason]`** disconnects one local connection
+  by the `id` that `clients` now reports; the dashboard's Disconnect uses
+  it, so a nick that moved on to someone else is not the one that ends.
 - `ferrixd ctl channels` reports each registered channel's `founder`;
   `channel list` is listed in `ferrixd ctl help`.
 - `ACCOUNT TOKEN REVOKE` ends every upload token of the account; the web
@@ -211,7 +214,9 @@ for every public server.
   names one (`host:port`) ([#92](https://github.com/josunlp/ferrixd/issues/92)).
 - **The web client no longer stores the password**
   ([#89](https://github.com/josunlp/ferrixd/issues/89)). "Remember me"
-  keeps a login token instead, renewed at every login and revoked on logout;
+  keeps a login token instead, renewed at every login. Logging out forgets
+  it and asks the server to revoke it (while offline, the server-side token
+  stays valid until it expires or is revoked with `ACCOUNT LOGINTOKEN REVOKE`);
   a password saved by an older version is used once more and then replaced
   (it is removed first: if that login fails, enter the password again).
 - Login-failure tables are bounded and pruned, and admin sessions are capped
@@ -229,9 +234,10 @@ for every public server.
   when the rename comes from a linked server (it handed the renamer that
   registration and its stored history).
 - **Secret and private channels stay hidden from outsiders** in `TOPIC`,
-  `MODE` (modes and ban lists), `METADATA GET|LIST` and `KNOCK`, which
-  answered with the channel's data even though `NAMES`, `WHO` and `LIST`
-  hide it.
+  `MODE` (modes and ban lists) and `METADATA GET|LIST`, which answered with
+  the channel's data even though `NAMES` and `WHO` hide it. `KNOCK` refuses
+  secret channels; a private one, which `LIST` still shows, can still be
+  knocked on.
 - **A ban silences a member.** A user matching a `+b` mask (and no `+e`)
   can no longer send `PRIVMSG`, `NOTICE` or `TAGMSG` to the channel unless
   voiced or opped; before, a ban only stopped the next `JOIN`.

@@ -63,7 +63,26 @@ export function hasMarkdown(text: string): boolean {
 
 const FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
 const QUOTE = /^ {0,3}> ?(.*)$/;
-const HEADING = /^ {0,3}(#{1,3}) +(.*?)(?: +#+)? *$/;
+// Only the prefix: the closing hashes are cut by `heading` with linear
+// scans (a lazy `(.*?)( +#+)? *$` backtracks quadratically on long runs
+// of spaces).
+const HEADING = /^ {0,3}(#{1,3}) +/;
+
+/** A heading line's level and text, or null. */
+function heading(line: string): { level: number; text: string } | null {
+  const m = HEADING.exec(line);
+  if (!m) return null;
+  let end = line.length;
+  while (end > m[0].length && line[end - 1] === ' ') end--;
+  // Optional closing hashes, after a space.
+  let hashes = end;
+  while (hashes > m[0].length && line[hashes - 1] === '#') hashes--;
+  if (hashes < end && hashes > m[0].length && line[hashes - 1] === ' ') {
+    end = hashes;
+    while (end > m[0].length && line[end - 1] === ' ') end--;
+  }
+  return { level: m[1]?.length ?? 1, text: line.slice(m[0].length, end) };
+}
 const BULLET = /^ {0,3}[-*+] +(.*)$/;
 const ORDERED = /^ {0,3}(\d{1,9})[.)] +(.*)$/;
 
@@ -108,9 +127,9 @@ export function parseMarkdown(text: string, depth = 0): Block[] {
       blocks.push({ t: 'quote', c: parseMarkdown(inner.join('\n'), depth + 1) });
       continue;
     }
-    const heading = HEADING.exec(line);
-    if (heading && heading[2]) {
-      blocks.push({ t: 'heading', level: heading[1]?.length ?? 1, c: parseInline(heading[2], depth) });
+    const head = heading(line);
+    if (head && head.text) {
+      blocks.push({ t: 'heading', level: head.level, c: parseInline(head.text, depth) });
       i++;
       continue;
     }

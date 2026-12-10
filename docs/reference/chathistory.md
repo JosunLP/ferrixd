@@ -82,10 +82,12 @@ live counterpart.
   (including multiline batch parts); channel events (`JOIN`, `PART`,
   `QUIT`, `NICK`, `KICK`, `TOPIC`, `MODE`) for `draft/event-playback`; and
   `TAGMSG`s meant to last — those carrying `+draft/persist` or a
-  `+draft/react` reaction. Other `TAGMSG`s (typing notifications, call
-  signalling) are never recorded, and neither are plugin-vetoed messages.
-  Kept `TAGMSG`s are recorded only on the sender's server; those relayed
-  from a linked server are delivered but not stored.
+  `+draft/react` reaction (or its `+draft/unreact` withdrawal). Other
+  `TAGMSG`s (typing notifications, call signalling) are never recorded,
+  and neither are plugin-vetoed messages. Kept `TAGMSG`s relayed from a
+  linked server are stored too (for channels and DMs whose history is
+  kept), under the origin's msgid and time when the link carries them, and
+  replay like local ones.
 - **Redaction** — `REDACT` removes a message from memory and from the
   database (and so from the search index).
 - **DM identity** — a direct conversation is filed under its participants'

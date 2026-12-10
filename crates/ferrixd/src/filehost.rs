@@ -208,7 +208,10 @@ impl FileHost {
                     created_ms INTEGER NOT NULL
                  );
                  CREATE INDEX IF NOT EXISTS uploads_account ON uploads(account);
-                 CREATE INDEX IF NOT EXISTS uploads_created ON uploads(created_ms);",
+                 CREATE INDEX IF NOT EXISTS uploads_created ON uploads(created_ms);
+                 -- Stored objects of refused uploads whose deletion failed:
+                 -- never served, retried until the storage lets them go.
+                 CREATE TABLE IF NOT EXISTS pending_deletes (id TEXT PRIMARY KEY);",
             )
             .context("initialising the upload index")?;
         Ok(Arc::new(Self {
@@ -433,7 +436,7 @@ impl FileHost {
             }
         };
         if let Err(err) = inserted {
-            let _ = self.storage.delete(&upload.id).await;
+            self.discard(&upload.id).await;
             return Err(err);
         }
         info!(
@@ -527,6 +530,48 @@ impl FileHost {
             .unwrap_or_default()
     }
 
+    /// Delete the stored object of a refused upload (never indexed, so
+    /// never served). If the storage refuses, it is noted and retried by
+    /// [`FileHost::retry_pending_deletes`].
+    async fn discard(&self, id: &str) {
+        if let Err(err) = self.storage.delete(id).await {
+            warn!(event = "filehost.discard_failed", id = %id, error = %err, "could not delete a refused upload; will retry");
+            let noted = self.index.lock().execute(
+                "INSERT OR IGNORE INTO pending_deletes (id) VALUES (?1)",
+                params![id],
+            );
+            if let Err(err) = noted {
+                warn!(event = "filehost.discard_unrecorded", id = %id, error = %err, "could not record a refused upload for deletion");
+            }
+        }
+    }
+
+    /// Retry the deletions [`FileHost::discard`] could not finish. Returns
+    /// how many went through.
+    pub async fn retry_pending_deletes(&self) -> usize {
+        let ids: Vec<String> = {
+            let index = self.index.lock();
+            index
+                .prepare("SELECT id FROM pending_deletes")
+                .and_then(|mut stmt| {
+                    stmt.query_map([], |row| row.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .unwrap_or_default()
+        };
+        let mut done = 0;
+        for id in ids {
+            if self.storage.delete(&id).await.is_ok() {
+                let _ = self
+                    .index
+                    .lock()
+                    .execute("DELETE FROM pending_deletes WHERE id = ?1", params![id]);
+                done += 1;
+            }
+        }
+        done
+    }
+
     /// Delete uploads past `retention_days`. Returns how many.
     pub async fn purge_expired(&self) -> usize {
         let days = self.config.read().retention_days;
@@ -570,12 +615,13 @@ fn row_to_upload(row: &rusqlite::Row<'_>) -> rusqlite::Result<Upload> {
     })
 }
 
-/// Purge expired uploads hourly, forever.
+/// Purge expired uploads (and retry failed deletions) hourly, forever.
 pub fn spawn_retention(host: Arc<FileHost>) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
         loop {
             tick.tick().await;
+            host.retry_pending_deletes().await;
             let purged = host.purge_expired().await;
             if purged > 0 {
                 info!(event = "filehost.purge", purged, "expired uploads deleted");

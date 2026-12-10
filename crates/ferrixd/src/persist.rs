@@ -312,6 +312,7 @@ fn settle_renames(batch: &[PersistItem], committed: bool, unmoved: &mut HashMap<
             }
             PersistOp::EraseTarget { folded, .. } if committed => {
                 unmoved.remove(folded);
+                unmoved.retain(|_, new| new != folded);
             }
             _ => {}
         }
@@ -412,6 +413,13 @@ fn write_batch(
                     }
                     tx.prepare_cached("DELETE FROM history WHERE folded = ?1")?
                         .execute(params![folded])?;
+                    // Rows a failed rename left for this name belong to the
+                    // channel being erased, not to a later one of the name:
+                    // they go too.
+                    for (old, _) in unmoved.iter().filter(|(_, new)| *new == folded) {
+                        tx.prepare_cached("DELETE FROM history WHERE folded = ?1")?
+                            .execute(params![old])?;
+                    }
                 }
                 PersistOp::EraseAccountDms { account } => {
                     tx.prepare_cached(
@@ -514,5 +522,44 @@ mod tests {
             "the renamed channel keeps its backlog"
         );
         assert!(unmoved.is_empty());
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn erasing_a_rename_target_drops_the_rows_the_rename_left_behind() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE history (id INTEGER PRIMARY KEY, folded TEXT, msgid TEXT,
+                 time_ms INTEGER, source TEXT, account TEXT, kind INTEGER, target TEXT, body TEXT);
+                 INSERT INTO history (folded, msgid, time_ms, source, kind, target, body)
+                 VALUES ('#a', 'm1', 1, 'x', 0, '#a', 'hi');",
+            )
+            .unwrap();
+        let mut unmoved = HashMap::new();
+        let rename = PersistOp::Rename {
+            old: "#a".to_owned(),
+            new: "#b".to_owned(),
+            fence: None,
+        };
+        settle_renames(&[rename], false, &mut unmoved);
+        // The renamed channel ends; a new #b must not inherit its rows when
+        // #a is erased later.
+        let erase_b = PersistOp::EraseTarget {
+            folded: "#b".to_owned(),
+            pending: None,
+        };
+        write_batch(&connection, std::slice::from_ref(&erase_b), &unmoved).unwrap();
+        settle_renames(&[erase_b], true, &mut unmoved);
+        assert!(unmoved.is_empty());
+        let erase_a = PersistOp::EraseTarget {
+            folded: "#a".to_owned(),
+            pending: None,
+        };
+        write_batch(&connection, std::slice::from_ref(&erase_a), &unmoved).unwrap();
+        let total: i64 = connection
+            .query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(total, 0);
     }
 }

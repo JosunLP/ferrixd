@@ -3,6 +3,7 @@ import { signal } from '@bquery/bquery/reactive';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { type SectionContext, accountsSection, bansSection, channelsSection, overviewSection, serverSection, topology, usersSection } from '../src/admin/sections';
+import { Scope } from '../src/ui/dom';
 import { activity, confirmDialog, dataTable, formDialog, resetTableState, setTableQuery, toasts } from '../src/admin/ui';
 import {
   type Rate,
@@ -72,6 +73,8 @@ describe('admin helpers', () => {
     expect(redactConsole('account', ['create', 'bob', 'pw', 'b@example.org'])).toBe('account create bob <redacted> <redacted>');
     expect(redactConsole('account', ['create', 'bob', 'correct', 'horse@example.com'])).toBe('account create bob <redacted> <redacted>');
     expect(redactConsole('clients', [])).toBe('clients');
+    expect(redactConsole('account', ['set-pasword', 'bob', 's3cret'])).toBe('account set-pasword bob <redacted>');
+    expect(redactConsole('account', ['delete', 'bob'])).toBe('account delete bob');
     expect(redactConsole('channel', ['set-modes', '#c', '+k', 'hunter2'])).toBe('channel set-modes #c +k <redacted>');
     expect(redactConsole('channel', ['set-modes', '#c', '+o', 'bob'])).toBe('channel set-modes #c +o bob');
     // Whatever the casing (the server refuses it, the history still hides it).
@@ -365,7 +368,7 @@ function context(extra: Partial<SectionContext> = {}): SectionContext {
 
 const CLIENTS = [
   { nick: 'alice', user: '~a', host: 'home.example', ip: '192.0.2.1', realname: 'Alice', account: 'alice', oper: true, secure: true, service: false, registered: true, away: false, channels: 2, connected_secs: 4000, idle_secs: 5 },
-  { nick: 'eve', user: '~e', host: 'evil.example', ip: '198.51.100.9', realname: '', account: null, oper: false, secure: false, service: false, registered: true, away: true, channels: 0, connected_secs: 30, idle_secs: 30 },
+  { id: 7, nick: 'eve', user: '~e', host: 'evil.example', ip: '198.51.100.9', realname: '', account: null, oper: false, secure: false, service: false, registered: true, away: true, channels: 0, connected_secs: 30, idle_secs: 30 },
 ];
 
 describe('admin sections', () => {
@@ -393,8 +396,9 @@ describe('admin sections', () => {
     const dialog = document.querySelector('dialog');
     expect(dialog?.querySelector('h2')?.textContent).toBe('Disconnect eve');
     dialog?.querySelector('form')?.dispatchEvent(new Event('submit', { cancelable: true }));
-    await vi.waitFor(() => expect(calls.some(([c]) => c === 'kill')).toBe(true));
-    expect(calls.find(([c]) => c === 'kill')?.[1]).toEqual(['eve', 'Killed by admin']);
+    await vi.waitFor(() => expect(calls.some(([c]) => c === 'kill-id')).toBe(true));
+    // By connection id, not by nick (which may have moved on).
+    expect(calls.find(([c]) => c === 'kill-id')?.[1]).toEqual(['7', 'Killed by admin']);
     await vi.waitFor(() => expect(ctx.refresh).toHaveBeenCalled());
     expect(activity.peek()[0]).toMatchObject({ action: 'kill eve', ok: true });
   });
@@ -478,13 +482,23 @@ describe('admin sections', () => {
       settings: [{ key: 'registration', description: 'Account registration', value: true, overridden: true }],
       commands: [{ command: 'PRIVMSG', count: 10, mean_us: 30 }],
     });
-    const el = await overviewSection(context({ overview }));
-    document.body.replaceChildren(el);
-    expect(el.querySelector('.stats')?.textContent).toContain('Users network-wide6');
-    expect(el.querySelector('.banner.danger')?.textContent).toContain('Draining');
-    expect(el.textContent).toContain('expires in');
-    expect(el.querySelector('.setting')?.textContent).toContain('overridden');
-    expect(auditErrors(el)).toEqual([]);
+    // A real scope: the section must follow later polls, not only the
+    // first snapshot.
+    const scope = new Scope();
+    try {
+      const el = await overviewSection(context({ overview, effect: (fn) => scope.effect(fn), onCleanup: (fn) => scope.onCleanup(fn) }));
+      document.body.replaceChildren(el);
+      expect(el.querySelector('.stats')?.textContent).toContain('Users network-wide6');
+      expect(el.querySelector('.banner.danger')?.textContent).toContain('Draining');
+      expect(el.textContent).toContain('expires in');
+      expect(el.querySelector('.setting')?.textContent).toContain('overridden');
+      expect(auditErrors(el)).toEqual([]);
+      const status = { ...(overview.peek()?.status as Record<string, unknown>), clients: 10, remote_users: 5 };
+      overview.value = { ...overview.peek(), status };
+      await vi.waitFor(() => expect(el.querySelector('.stats')?.textContent).toContain('Users network-wide15'));
+    } finally {
+      scope.dispose();
+    }
   });
 
   it('runs console commands and shows their output', async () => {

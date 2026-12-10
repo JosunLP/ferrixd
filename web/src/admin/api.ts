@@ -36,21 +36,32 @@ export function sessionGeneration(): number {
   return generation;
 }
 
-export async function api(method: 'GET' | 'POST', path: string, body?: unknown): Promise<Json> {
+export async function api(method: 'GET' | 'POST', path: string, body?: unknown, options: { timeoutMs?: number } = {}): Promise<Json> {
   const started = generation;
+  // A deadline covers the body too: a response that stalls half-way must
+  // not hold its caller (a single-flight poll) for good.
+  const abort = options.timeoutMs ? new AbortController() : null;
+  const timer = abort ? setTimeout(() => abort.abort(), options.timeoutMs) : undefined;
   let response: Response;
+  let data: Json;
   try {
-    response = await fetch(path, {
-      method,
-      headers: { 'X-Ferrixd-Admin': '1', ...(body ? { 'Content-Type': 'application/json' } : {}) },
-      credentials: 'same-origin',
-      cache: 'no-store',
-      ...(body ? { body: JSON.stringify(body) } : {}),
-    });
-  } catch {
-    throw new ApiError('the server is unreachable', 0);
+    try {
+      response = await fetch(path, {
+        method,
+        headers: { 'X-Ferrixd-Admin': '1', ...(body ? { 'Content-Type': 'application/json' } : {}) },
+        credentials: 'same-origin',
+        cache: 'no-store',
+        ...(body ? { body: JSON.stringify(body) } : {}),
+        ...(abort ? { signal: abort.signal } : {}),
+      });
+    } catch {
+      throw new ApiError(abort?.signal.aborted ? 'the server did not answer in time' : 'the server is unreachable', 0);
+    }
+    data = (await response.json().catch(() => ({}))) as Json;
+    if (abort?.signal.aborted) throw new ApiError('the server did not answer in time', 0);
+  } finally {
+    clearTimeout(timer);
   }
-  const data = (await response.json().catch(() => ({}))) as Json;
   // The session that made the request has ended meanwhile (a logout, or an
   // expiry another request noticed): its reply must not reach the next one.
   if (started !== generation && path !== '/api/login' && path !== '/api/session') {

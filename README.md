@@ -306,11 +306,12 @@ reload when they change, or come from the built-in **ACME** client.
 `draft/multiline` · `draft/account-registration` · `draft/read-marker` ·
 `draft/event-playback` · `draft/message-redaction` ·
 `draft/channel-rename` · `draft/pre-away` · `draft/extended-isupport` ·
+`draft/oper-tag` ·
 `soju.im/search` · `draft/webpush` (also as `soju.im/webpush`) ·
 `ferrix.chat/calls` · `ferrix.chat/e2ee`
 
 Plus `sts` (strict transport security): advertised per connection when a policy
-is configured, but never `REQ`able — so it is not counted among the 33. The
+is configured, but never `REQ`able — so it is not counted among the 34. The
 last four are offered only when their feature is enabled.
 
 Beyond the negotiable set, ferrixd also implements the IRCv3 server features that

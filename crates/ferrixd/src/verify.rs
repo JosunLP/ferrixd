@@ -107,16 +107,21 @@ impl Registration {
         }
         // A new source is checked and added in one step (a known one takes
         // the indexed path below).
-        let _admission = if self.recent.contains_key(&key) {
-            None
-        } else {
-            let guard = self.admission.lock();
-            if self.recent.len() >= MAX_SOURCES && !self.recent.contains_key(&key) {
-                return None;
+        // (A known source is updated in place, never re-inserted: a refund
+        // may remove it meanwhile, and a re-insert outside the admission
+        // lock could then pass the cap.)
+        let _admission;
+        let mut recent = match self.recent.get_mut(&key) {
+            Some(known) => known,
+            None => {
+                let guard = self.admission.lock();
+                if self.recent.len() >= MAX_SOURCES && !self.recent.contains_key(&key) {
+                    return None;
+                }
+                _admission = guard;
+                self.recent.entry(key).or_default()
             }
-            Some(guard)
         };
-        let mut recent = self.recent.entry(key).or_default();
         // By time, not position: two addresses of one /64 may append out
         // of order.
         recent.retain(|&(t, _)| now.saturating_sub(t) < 3600);

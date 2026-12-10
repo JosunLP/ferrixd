@@ -11,7 +11,8 @@
 //!
 //! The table is bounded ([`MAX_SOURCES`]) and pruned by [`AuthThrottle::purge`]
 //! (housekeeping, every minute), so it cannot grow from unauthenticated
-//! input. Windows are measured on a monotonic clock, so a wall-clock step
+//! input. While it is full of live windows, new sources share one window
+//! with a larger limit instead of being refused. Windows are measured on a monotonic clock, so a wall-clock step
 //! neither extends nor shortens a lockout.
 
 use std::collections::VecDeque;
@@ -25,6 +26,14 @@ pub const MAX_FAILURES: usize = 10;
 pub const WINDOW_MS: u64 = 10 * 60 * 1000;
 /// Most sources tracked at once.
 const MAX_SOURCES: usize = 100_000;
+/// Failed attempts per window shared by every source that arrives while the
+/// table is full of live windows (see [`OVERFLOW_KEY`]).
+const MAX_OVERFLOW_FAILURES: usize = 1_000;
+/// The window that sources share while the table is full: a full table
+/// does not refuse a source that never failed, and the shared window keeps
+/// those sources from checking secrets without bound. (`::` is never a
+/// peer address.)
+const OVERFLOW_KEY: IpAddr = IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED);
 
 /// Milliseconds on a monotonic clock (since the first call), for window
 /// expiry. Starts at one window, so "elapsed" arithmetic never underflows.
@@ -108,11 +117,9 @@ impl AuthThrottle {
     }
 
     fn reserve_at(&self, ip: IpAddr, now: u64) -> Option<Reservation> {
-        let key = source_key(ip);
-        // The table is full: refuse rather than check untracked.
-        let mut window = self.window(key, now)?;
+        let (key, mut window) = self.window(source_key(ip), now);
         prune(&mut window, now);
-        if window.len() >= MAX_FAILURES {
+        if window.len() >= limit(key) {
             return None;
         }
         window.push_back(now);
@@ -137,33 +144,36 @@ impl AuthThrottle {
     }
 
     fn record_failure_at(&self, ip: IpAddr, now: u64) {
-        let Some(mut window) = self.window(source_key(ip), now) else {
-            return;
-        };
+        let (key, mut window) = self.window(source_key(ip), now);
         prune(&mut window, now);
-        if window.len() < MAX_FAILURES {
+        if window.len() < limit(key) {
             window.push_back(now);
         }
     }
 
-    /// The window of `key`, admitting it as a new source if the table has
-    /// room. `None` when the table is full of live windows.
+    /// The window of `key` (with the key it is kept under), admitting it as
+    /// a new source if the table has room. While the table is full of live
+    /// windows, a new source shares the [`OVERFLOW_KEY`] window.
     fn window(
         &self,
         key: IpAddr,
         now: u64,
-    ) -> Option<dashmap::mapref::one::RefMut<'_, IpAddr, VecDeque<u64>>> {
+    ) -> (
+        IpAddr,
+        dashmap::mapref::one::RefMut<'_, IpAddr, VecDeque<u64>>,
+    ) {
         if let Some(window) = self.failures.get_mut(&key) {
-            return Some(window);
+            return (key, window);
         }
         let _admit = self.admit.lock();
         if self.failures.len() >= MAX_SOURCES && !self.failures.contains_key(&key) {
             self.purge_full_at(now);
             if self.failures.len() >= MAX_SOURCES {
-                return None;
+                // (The one entry past the cap the overflow window may add.)
+                return (OVERFLOW_KEY, self.failures.entry(OVERFLOW_KEY).or_default());
             }
         }
-        Some(self.failures.entry(key).or_default())
+        (key, self.failures.entry(key).or_default())
     }
 
     /// [`AuthThrottle::purge_at`] for a full table, at most once a minute.
@@ -227,6 +237,15 @@ impl Attempt<'_> {
     /// attempt back out of the failure window.
     pub fn passed(self) {
         self.throttle.release(self.reservation);
+    }
+}
+
+/// The failures a window of `key` may hold.
+fn limit(key: IpAddr) -> usize {
+    if key == OVERFLOW_KEY {
+        MAX_OVERFLOW_FAILURES
+    } else {
+        MAX_FAILURES
     }
 }
 
@@ -405,6 +424,28 @@ mod tests {
         assert!(t.allowed_at(ip, 1000 + WINDOW_MS));
         t.purge_at(1000 + WINDOW_MS);
         assert!(t.is_empty());
+    }
+
+    #[test]
+    fn a_full_table_shares_one_window_instead_of_refusing_new_sources() {
+        let t = AuthThrottle::default();
+        for i in 0..MAX_SOURCES as u32 {
+            t.failures.insert(
+                IpAddr::V4(std::net::Ipv4Addr::from(i)),
+                VecDeque::from([1000]),
+            );
+        }
+        let fresh: IpAddr = "2001:db8::1".parse().unwrap();
+        let reservation = t.reserve_at(fresh, 1000).unwrap();
+        assert_eq!(reservation.key, OVERFLOW_KEY);
+        t.release(reservation);
+        for _ in 0..MAX_OVERFLOW_FAILURES {
+            t.record_failure_at(fresh, 1000);
+        }
+        assert!(
+            t.reserve_at(fresh, 1000).is_none(),
+            "the shared window has a limit"
+        );
     }
 
     #[test]

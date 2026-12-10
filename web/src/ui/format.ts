@@ -312,9 +312,17 @@ function failed(): HTMLElement {
   return h('span', { class: 'muted small encrypted-failed' }, icon('lock'), t('media.decryptFailed'));
 }
 
+/** External URLs whose preview the reader already asked to load. */
+export interface PreviewConsent {
+  has(url: string): boolean;
+  add(url: string): void;
+}
+
 /** Inline previews for the media links in `text` (https only). Audio
- * gets the voice player; `voice` is the sender's duration and waveform. */
-export function previews(text: string, voice: VoiceMeta | null = null, scope?: Scope): HTMLElement[] {
+ * gets the voice player; `voice` is the sender's duration and waveform.
+ * `consent` remembers external previews the reader loaded (for this
+ * message), so a rebuilt row shows them again without another click. */
+export function previews(text: string, voice: VoiceMeta | null = null, scope?: Scope, consent?: PreviewConsent): HTMLElement[] {
   const out: HTMLElement[] = [];
   for (const match of text.matchAll(URL_RE)) {
     const url = match[0];
@@ -324,16 +332,19 @@ export function previews(text: string, voice: VoiceMeta | null = null, scope?: S
     if (!preview) continue;
     // Media on another site would learn every reader's IP address: those
     // load only on request.
-    out.push(isTrustedUrl(encrypted ? encrypted.url : url) ? preview() : external(url, preview));
+    out.push(isTrustedUrl(encrypted ? encrypted.url : url) || consent?.has(url) ? preview() : external(url, preview, consent));
     if (out.length >= 3) break;
   }
   return out;
 }
 
 /** A button that loads an external preview when clicked. */
-function external(url: string, preview: () => HTMLElement): HTMLElement {
+function external(url: string, preview: () => HTMLElement, consent?: PreviewConsent): HTMLElement {
   const button = h('button', { type: 'button', class: 'encrypted-file external-media', title: url }, icon('download'), t('media.loadExternal', { host: hostOf(url) }));
-  button.addEventListener('click', () => button.replaceWith(preview()));
+  button.addEventListener('click', () => {
+    consent?.add(url);
+    button.replaceWith(preview());
+  });
   return button;
 }
 

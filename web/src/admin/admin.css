@@ -20,7 +20,8 @@
 /* Layout: side navigation on wide screens, a scrolling strip on narrow ones. */
 .admin-body { display: grid; grid-template-columns: 220px minmax(0, 1fr); flex: 1; width: 100%; max-width: 1480px; margin: 0 auto; }
 /* The top bar is 58px plus whatever the safe area adds beyond its 6px top
-   padding (styles.css): the sticky navigation sits right below it. */
+   padding (styles.css): the sticky navigation sits right below it. A
+   fallback: the dashboard sets the measured height (larger text grows it). */
 .admin { --admin-top: calc(58px + max(0px, env(safe-area-inset-top) - 6px)); }
 .admin-nav { position: sticky; top: var(--admin-top); align-self: start; display: flex; flex-direction: column; gap: 2px; padding: 16px 10px; max-height: calc(100dvh - var(--admin-top)); overflow-y: auto; }
 .admin-nav button { justify-content: flex-start; background: none; border: none; color: var(--text-2); font-weight: 560; padding: 8px 12px; min-height: 38px; gap: 10px; width: 100%; }

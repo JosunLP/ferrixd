@@ -5299,7 +5299,7 @@ impl Session {
             return;
         };
         let mask = normalize_ban_mask(raw_mask);
-        let removed = self.server.remove_kline(&mask);
+        let removed = self.server.remove_gline(&mask, None);
         self.server
             .propagate_gline(false, &mask, &self.entry.nick(), "");
         if removed {
@@ -6842,8 +6842,11 @@ impl Session {
             self.numeric(ERR_NOSUCHCHANNEL, &[chan], Some("No such channel"));
             return;
         };
-        // A secret or private channel does not exist for outsiders.
-        if !self.may_list_channel(&channel) {
+        // A secret channel does not exist for outsiders. A private (+p)
+        // one is still listed (without its topic), as in LIST, so an
+        // outsider can ask to be invited to it.
+        let secret = channel.data.lock().modes.secret;
+        if secret && !self.may_list_channel(&channel) {
             self.numeric(ERR_NOSUCHCHANNEL, &[chan], Some("No such channel"));
             return;
         }

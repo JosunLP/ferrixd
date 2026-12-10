@@ -195,20 +195,23 @@ impl WebService {
                 TOKEN_STAMP.to_owned(),
             ));
         }
-        // The stamp is of the hash the password is checked against: a
-        // change during the check fails it rather than stamping the new one.
-        let checked_hash = accounts.password_hash(user);
-        let Ok(checked) = crate::authlimit::blocking(|| accounts.verify_password(user, password))
+        // The stamp is of the hash the password was checked against (as the
+        // verifier returns it): a change during the check fails it rather
+        // than stamping the new one.
+        let Ok(checked) =
+            crate::authlimit::blocking(|| accounts.verify_password_hash(user, password))
         else {
             // Too many password checks at once: not a failed login.
             attempt.passed();
             return Err(busy());
         };
         match checked {
-            Ok(account) if accounts.password_hash(&account) == checked_hash => {
+            Ok((account, checked_hash))
+                if accounts.password_hash(&account).as_deref() == Some(checked_hash.as_str()) =>
+            {
                 attempt.passed();
                 let created_ms = accounts.info(&account).map_or(0, |i| i.created_ms);
-                let stamp = password_stamp(checked_hash.as_deref().unwrap_or_default());
+                let stamp = password_stamp(&checked_hash);
                 Ok((self.server.fold(&account), created_ms, stamp))
             }
             Ok(_) => {

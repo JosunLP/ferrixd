@@ -51,6 +51,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "disconnect a user (local or remote)",
     ),
     (
+        "kill-id <id> [reason]",
+        "disconnect the local connection with that id (from clients)",
+    ),
+    (
         "notice <nick> <text>",
         "send a server notice to one local user",
     ),
@@ -149,8 +153,9 @@ fn rest(args: &[String], from: usize, default: &str) -> String {
 ///
 /// Matched without regard to case, so a mistyped `Account SET-PASSWORD`
 /// (which dispatch then refuses) still keeps its password out of the log;
-/// for `create` and `set-password` everything from the secret on is
-/// redacted (a password with spaces arrives split into several arguments).
+/// for `create`, `set-password` and any unknown `account` subcommand
+/// everything after the account name is redacted (a password with spaces
+/// arrives split into several arguments).
 fn loggable(cmd: &str, args: &[String]) -> String {
     let cmd = cmd.to_ascii_lowercase();
     let sub = args.first().map(|a| a.to_ascii_lowercase());
@@ -160,6 +165,9 @@ fn loggable(cmd: &str, args: &[String]) -> String {
         // second word there.
         ("account", Some("create")) => Some((2, true)),
         ("account", Some("set-password")) => Some((2, true)),
+        ("account", Some("delete")) => None,
+        // A mistyped subcommand (`set-pasword`) may carry a password too.
+        ("account", _) => Some((2, true)),
         _ => None,
     };
     // `channel set-modes <#chan> <modes> [args…]`: with `k` in the modes,
@@ -231,6 +239,18 @@ pub async fn execute(
                 return Err(format!("no such nick: {nick}"));
             }
             Ok(json!({"killed": nick}))
+        }
+        "kill-id" => {
+            let usage = "kill-id <id> [reason]";
+            let id: u64 = arg(args, 0, usage)?
+                .parse()
+                .map_err(|_| format!("usage: {usage}"))?;
+            let reason = format!("Killed (server administrator: {})", rest(args, 1, "Killed"));
+            let Some(client) = server.client_by_id(id) else {
+                return Err(format!("no such connection: {id}"));
+            };
+            client.request_kill(&reason);
+            Ok(json!({"killed": client.nick()}))
         }
         "notice" => {
             let usage = "notice <nick> <text>";
@@ -352,6 +372,9 @@ fn clients(server: &Server) -> Value {
         .map(|entry| {
             let d = entry.data.lock();
             json!({
+                // Stable for the connection's lifetime (a nick is not): a
+                // `kill-id` reaches this connection or none.
+                "id": entry.id,
                 "nick": d.nick,
                 "user": d.user,
                 "host": d.host,
@@ -546,13 +569,15 @@ fn channel(server: &Server, args: &[String]) -> Result<Value, String> {
             if !server.is_channel(name) {
                 return Err(format!("{name} is not a channel name"));
             }
-            if !server.accounts.exists(founder) {
+            let Some(created_ms) = server.accounts.info(founder).map(|i| i.created_ms) else {
                 return Err(format!("no account named {founder}"));
-            }
-            if server.register_channel(&server.fold(name), founder) {
-                Ok(json!({"registered": name, "founder": founder}))
-            } else {
-                Err(format!("{name} is already registered"))
+            };
+            // Checked again as the registration commits: an account dropped
+            // (or re-created) meanwhile does not become the founder.
+            match server.register_channel_for(&server.fold(name), (founder, created_ms)) {
+                Some(true) => Ok(json!({"registered": name, "founder": founder})),
+                Some(false) => Err(format!("{name} is already registered")),
+                None => Err(format!("no account named {founder}")),
             }
         }
         "drop" => {
@@ -785,7 +810,12 @@ fn bind_unix(path: &Path) -> Result<tokio::net::UnixListener> {
 #[cfg(unix)]
 fn bind_staged(staging: &Path, staged: &Path) -> Result<tokio::net::UnixListener> {
     /// Longest socket path (`sun_path` without its NUL).
-    const MAX_SOCKET_PATH: usize = if cfg!(target_os = "linux") { 107 } else { 103 };
+    /// (The same limit `ferrixd check` applies, see `config.rs`.)
+    const MAX_SOCKET_PATH: usize = if cfg!(any(target_os = "linux", target_os = "android")) {
+        107
+    } else {
+        103
+    };
     if staged.as_os_str().len() > MAX_SOCKET_PATH {
         #[cfg(target_os = "linux")]
         {
@@ -1161,6 +1191,11 @@ mod tests {
             "set-password bob <redacted>"
         );
         assert_eq!(loggable("kill", &args(&["eve", "spam"])), "eve spam");
+        assert_eq!(
+            loggable("account", &args(&["set-pasword", "bob", "s3cret"])),
+            "set-pasword bob <redacted>"
+        );
+        assert_eq!(loggable("account", &args(&["delete", "bob"])), "delete bob");
         // Any capitalization, and every word of a password with spaces.
         assert_eq!(
             loggable(

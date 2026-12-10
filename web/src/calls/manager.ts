@@ -224,6 +224,10 @@ export class CallManager {
   private mediaKey: { raw: Uint8Array<ArrayBuffer>; idx: number } | null = null;
   /** Key messages handed to us before we knew their sender. */
   private readonly pendingKeys = new Map<string, { nick: string; payload: unknown }[]>();
+  /** The media keys installed for each participant (the last few indices):
+   * a replacement SFU session gets them again, as nobody resends a key to a
+   * seat whose id and public key did not change. */
+  private readonly remoteKeys = new Map<string, { raw: Uint8Array<ArrayBuffer>; idx: number }[]>();
   /** The ML-KEM reply that rides along in our 1:1 answer (by call id). */
   private readonly kemReplies = new Map<string, KemMessage>();
   private rotateTimer: ReturnType<typeof setTimeout> | undefined;
@@ -627,6 +631,7 @@ export class CallManager {
 
   /** Forget a participant of the channel call; `true` if it had a key. */
   private dropParticipant(sid: string): boolean {
+    this.remoteKeys.delete(sid);
     this.peers.get(sid)?.close();
     this.peers.delete(sid);
     this.cryptoPeers.delete(sid);
@@ -873,7 +878,8 @@ export class CallManager {
         return;
       }
       this.sfuMuted = info.self.muted;
-      this.sfu?.disconnect();
+      // Replaced, not hung up: the local tracks are published again below.
+      this.sfu?.disconnect({ keepTracks: true });
       const sfu = this.deps.sfu({
         onStream: (sid, stream) => this.remoteStream(sid, stream),
         onScreen: (sid, stream) => this.setTile(sid, (t) => (t ? { ...t, screen: stream } : t)),
@@ -894,6 +900,12 @@ export class CallManager {
         // Our media key, handed to everyone (and to whoever joins later).
         this.mediaKey = { raw: newMediaKey(), idx: 0 };
         void sfu.setKey(this.selfSid, this.mediaKey.raw, 0);
+        // The others' keys, which they will not send again to this seat.
+        if (!sidChanged) {
+          for (const [sid, keys] of this.remoteKeys) for (const { raw, idx } of keys) void sfu.setKey(sid, raw, idx);
+        } else {
+          this.remoteKeys.clear();
+        }
         for (const p of info.participants) void this.sendMediaKey(p.sid, p.nick);
       }
       try {
@@ -1285,8 +1297,11 @@ export class CallManager {
     const sfu = this.sfu;
     const raw = await this.keys.unwrap(pub, payload);
     if (epoch !== this.epoch || sfu !== this.sfu || this.pubkeys.get(payload.from) !== pub || !this.tiles.peek().has(payload.from)) return;
-    if (raw) await sfu?.setKey(payload.from, raw, payload.idx);
-    else this.problem.value = 'e2eeFailed';
+    if (raw) {
+      const kept = (this.remoteKeys.get(payload.from) ?? []).filter((k) => k.idx !== payload.idx);
+      this.remoteKeys.set(payload.from, [...kept, { raw, idx: payload.idx }].slice(-4));
+      await sfu?.setKey(payload.from, raw, payload.idx);
+    } else this.problem.value = 'e2eeFailed';
   }
 
   /** Participant `sid`'s ML-KEM message: answer it, if anything is due. */
@@ -1792,6 +1807,7 @@ export class CallManager {
     this.localDetector = null;
     this.sfu?.disconnect();
     this.sfu = null;
+    this.remoteKeys.clear();
     stopStream(this.local.peek().stream);
     if (call) this.frames.forget(call.id);
     this.selfSid = '';

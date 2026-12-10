@@ -62,6 +62,15 @@ describe('Markdown parsing', () => {
     expect(parseMarkdown('```\nx\n``` \t \nafter').map((b) => b.t)).toEqual(['code', 'para']);
   });
 
+  it('parses headings with closing hashes in linear time', () => {
+    expect(parseMarkdown('## Title ##')).toEqual([{ t: 'heading', level: 2, c: [{ t: 'text', v: 'Title' }] }]);
+    expect(parseMarkdown('# a#')).toEqual([{ t: 'heading', level: 1, c: [{ t: 'text', v: 'a#' }] }]);
+    const long = '# a' + ' '.repeat(3990) + 'x';
+    const start = performance.now();
+    for (let i = 0; i < 50; i++) parseMarkdown(long);
+    expect(performance.now() - start).toBeLessThan(500);
+  });
+
   it('treats #channel and inline triple backticks as text', () => {
     expect(parseMarkdown('#rust is nice')).toEqual([{ t: 'para', c: [{ t: 'text', v: '#rust is nice' }] }]);
     expect(parseMarkdown('```x``` y')).toEqual([{ t: 'para', c: [{ t: 'code', v: 'x' }, { t: 'text', v: ' y' }] }]);

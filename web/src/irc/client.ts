@@ -305,6 +305,11 @@ export class IrcClient {
     };
   }
 
+  /** The folded metadata target, with `*` (oneself) as one's own nick. */
+  private metadataTarget(target: string): string {
+    return this.fold(target === '*' ? this.nick.value : target);
+  }
+
   private keepalive(): void {
     if (Date.now() - this.lastSeen > 90_000) {
       this.ws?.close();
@@ -336,7 +341,7 @@ export class IrcClient {
     // A live metadata change that arrives while a metadata reply is still
     // open is newer than that reply's snapshot of the same key.
     if (!open && msg.command === 'METADATA' && msg.params.length >= 2) {
-      const key = `${this.fold(msg.params[0] ?? '')}\0${msg.params[1]}`;
+      const key = `${this.metadataTarget(msg.params[0] ?? '')}\0${msg.params[1]}`;
       for (const b of this.openBatches.values()) if (b.type === 'metadata') (b.live ??= new Set()).add(key);
     }
     if (open) {
@@ -390,6 +395,13 @@ export class IrcClient {
         // many password checks at once) with a 904 that says to try again:
         // the secret was not rejected.
         this.authRejected = !/try again/i.test(msg.params.at(-1) ?? '');
+        if (!this.authRejected && this.welcomedOnce) {
+          // A reconnect of a session that was logged in: the credential
+          // still stands, so back off and reconnect as usual.
+          this.lastError.value = msg.params.at(-1) ?? 'SASL authentication failed';
+          this.ws?.close();
+          return;
+        }
         throw new FatalError(msg.params.at(-1) ?? 'SASL authentication failed');
       case '902':
       case '905':
@@ -478,7 +490,8 @@ export class IrcClient {
         // Not over a newer live value of the same key.
         // (METADATA <target> <key> …, and the numerics 761/766 <me> <target> <key> …)
         const at = m.command === 'METADATA' ? 0 : m.command === '761' || m.command === '766' ? 1 : -1;
-        if (live && at >= 0 && live.has(`${this.fold(m.params[at] ?? '')}\0${m.params[at + 1]}`)) continue;
+        // (`*` is oneself, whom a live update names by nick.)
+        if (live && at >= 0 && live.has(`${this.metadataTarget(m.params[at] ?? '')}\0${m.params[at + 1]}`)) continue;
         const { batch: _ref, ...tags } = m.tags;
         this.handle({ ...m, tags });
       }

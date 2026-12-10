@@ -5556,6 +5556,14 @@ impl Server {
         // Until the old name is gone (below), no message is recorded under
         // it: its history is on the way to the new name.
         let moving = self.history_move.write();
+        // A concurrent rename may have moved this channel since the lookup.
+        if !self
+            .channels
+            .get(old_folded)
+            .is_some_and(|c| Arc::ptr_eq(c.value(), &channel))
+        {
+            return Err(RenameError::NoSuchChannel);
+        }
         if new_folded != old_folded {
             // Claim the new key atomically; refuse if any channel holds it,
             // or if it is registered to another channel (live or not: the
