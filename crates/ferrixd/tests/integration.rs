@@ -7139,3 +7139,62 @@ async fn repeated_sasl_failures_close_the_connection_and_lock_the_source_out() {
     let refused = again.expect("904").await;
     assert!(refused.contains("Too many failed"), "{refused}");
 }
+
+#[tokio::test]
+async fn login_tokens_log_in_until_revoked_and_never_change_the_password() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 9960);
+    a.register_caps("alice", "standard-replies").await;
+    a.send("REGISTER * * pw1").await;
+    a.expect("REGISTER SUCCESS alice").await;
+
+    let issue = |line: &str| -> String {
+        line.lines()
+            .find(|l| l.contains("NOTE ACCOUNT LOGINTOKEN alice"))
+            .and_then(|l| l.split_whitespace().nth(5))
+            .unwrap()
+            .to_owned()
+    };
+    a.send("ACCOUNT LOGINTOKEN").await;
+    let token = issue(&a.expect("LOGINTOKEN").await);
+    assert!(token.starts_with("fxlt1."), "{token}");
+    // Only the hash is kept.
+    let record = ctx.server.accounts.record("alice").unwrap();
+    assert_eq!(record.login_tokens.len(), 1);
+    assert_ne!(record.login_tokens[0].hash, token);
+
+    // The token logs in as the SASL PLAIN password.
+    let mut b = Conn::spawn_from(ctx.clone(), "192.0.2.61:1", false);
+    sasl_register(&mut b, "alice", &token, "alice2").await;
+    // …but is not the current password for self-service changes.
+    b.send("CAP REQ :standard-replies").await;
+    b.expect("ACK").await;
+    b.send(&format!("ACCOUNT PASSWORD {token} hijacked")).await;
+    b.expect("INVALID_PASSWORD").await;
+
+    // Revoked: it no longer logs in.
+    a.send(&format!("ACCOUNT LOGINTOKEN REVOKE {token}")).await;
+    a.expect("LOGINTOKEN_REVOKED").await;
+    let mut c = Conn::spawn_from(ctx.clone(), "192.0.2.62:1", false);
+    c.send("CAP REQ :sasl").await;
+    c.expect("ACK").await;
+    c.send("AUTHENTICATE PLAIN").await;
+    c.expect("AUTHENTICATE +").await;
+    c.send(&format!("AUTHENTICATE {}", plain_payload("alice", &token)))
+        .await;
+    c.expect("904").await;
+
+    // A password change ends every token.
+    a.send("ACCOUNT LOGINTOKEN").await;
+    issue(&a.expect("LOGINTOKEN").await);
+    a.send("ACCOUNT PASSWORD pw1 pw2").await;
+    a.expect("PASSWORD_CHANGED").await;
+    assert!(
+        ctx.server
+            .accounts
+            .record("alice")
+            .unwrap()
+            .login_tokens
+            .is_empty()
+    );
+}

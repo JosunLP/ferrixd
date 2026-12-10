@@ -58,6 +58,8 @@ struct Account {
     user_handle: Option<String>,
     /// Profile fields (`draft/metadata-2` keys bound to the account).
     profile: BTreeMap<String, String>,
+    /// "Stay logged in" tokens (hashes only), see [`LoginToken`].
+    login_tokens: Vec<LoginToken>,
 }
 
 impl Account {
@@ -76,6 +78,7 @@ impl Account {
             passkeys: Vec::new(),
             user_handle: None,
             profile: BTreeMap::new(),
+            login_tokens: Vec::new(),
         }
     }
 
@@ -93,6 +96,7 @@ impl Account {
             passkeys: self.passkeys.clone(),
             user_handle: self.user_handle.clone(),
             profile: self.profile.clone(),
+            login_tokens: self.login_tokens.clone(),
         }
     }
 
@@ -111,6 +115,7 @@ impl Account {
             passkeys: record.passkeys,
             user_handle: record.user_handle,
             profile: record.profile,
+            login_tokens: record.login_tokens,
         }
     }
 }
@@ -155,6 +160,64 @@ pub struct AccountRecord {
     pub user_handle: Option<String>,
     /// Profile fields.
     pub profile: BTreeMap<String, String>,
+    /// "Stay logged in" tokens.
+    pub login_tokens: Vec<LoginToken>,
+}
+
+/// A long-lived login token ("stay logged in"): a client keeps the token
+/// instead of the password and presents it as the SASL `PLAIN` (or HTTP
+/// Basic) password. Only its SHA-256 is stored; it is revoked on its own,
+/// with every other one on a password change, and with the account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginToken {
+    /// SHA-256 of the token, lowercase hex.
+    pub hash: String,
+    /// Issue time (epoch ms).
+    pub created_ms: u64,
+    /// Expiry (epoch ms).
+    pub expires_ms: u64,
+}
+
+/// The prefix that marks a login token where a password is expected.
+pub const LOGIN_TOKEN_PREFIX: &str = "fxlt1.";
+/// How long a login token is valid.
+pub const LOGIN_TOKEN_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+/// Most login tokens one account keeps; a new one replaces the oldest.
+pub const MAX_LOGIN_TOKENS: usize = 10;
+
+fn token_hash(token: &str) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(token.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn encode_login_tokens(tokens: &[LoginToken]) -> String {
+    tokens
+        .iter()
+        .map(|t| format!("{}:{}:{}", t.hash, t.created_ms, t.expires_ms))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn decode_login_tokens(value: &str) -> Vec<LoginToken> {
+    value
+        .split(',')
+        .filter_map(|entry| {
+            let mut parts = entry.split(':');
+            let hash = parts.next()?;
+            if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            Some(LoginToken {
+                hash: hash.to_ascii_lowercase(),
+                created_ms: parts.next()?.parse().ok()?,
+                expires_ms: parts.next()?.parse().ok()?,
+            })
+        })
+        .take(MAX_LOGIN_TOKENS)
+        .collect()
 }
 
 /// Room an account's profile can take in a `SACCT` line once JSON-encoded
@@ -182,6 +245,8 @@ pub fn fits_sync_line(record: &AccountRecord) -> bool {
 
 /// The `SACCT` field that marks a record carrying the 1.6 fields.
 const EXTENSIONS_MARKER: &str = "x";
+/// The `SACCT` field that marks a record carrying login tokens (`lt`).
+const LOGIN_TOKENS_MARKER: &str = "x2";
 
 impl AccountRecord {
     /// Serialise everything but the name and clock as an IRCv3-tag-style
@@ -226,9 +291,14 @@ impl AccountRecord {
         {
             push("pf", &json);
         }
+        if !self.login_tokens.is_empty() {
+            push("lt", &encode_login_tokens(&self.login_tokens));
+        }
         // Marks a record that carries the 1.6 fields, so an empty `pk`/`pf`
         // means "none" — not "sent by a 1.5 server that does not know them".
         push(EXTENSIONS_MARKER, "1");
+        // The same for login tokens (1.8): an empty `lt` means "none".
+        push(LOGIN_TOKENS_MARKER, "1");
         parts.join(";")
     }
 
@@ -242,6 +312,15 @@ impl AccountRecord {
             .any(|p| p.split_once('=').map_or(p, |(k, _)| k) == EXTENSIONS_MARKER)
     }
 
+    /// Whether an encoded record comes from a server that knows login
+    /// tokens; one without the marker says nothing about them.
+    #[must_use]
+    pub fn carries_login_tokens(fields: &str) -> bool {
+        fields
+            .split(';')
+            .any(|p| p.split_once('=').map_or(p, |(k, _)| k) == LOGIN_TOKENS_MARKER)
+    }
+
     /// The 1.6 additions alone (passkeys, user handle, profile), in the
     /// same `key=value;…` form — the `extra` column of the accounts table.
     /// (The extensions marker is left out: the column holds only these.)
@@ -249,7 +328,12 @@ impl AccountRecord {
     pub fn encode_extra(&self) -> String {
         self.encode_fields()
             .split(';')
-            .filter(|p| p.starts_with("pk=") || p.starts_with("uh=") || p.starts_with("pf="))
+            .filter(|p| {
+                p.starts_with("pk=")
+                    || p.starts_with("uh=")
+                    || p.starts_with("pf=")
+                    || p.starts_with("lt=")
+            })
             .collect::<Vec<_>>()
             .join(";")
     }
@@ -260,6 +344,7 @@ impl AccountRecord {
             self.passkeys = parsed.passkeys;
             self.user_handle = parsed.user_handle;
             self.profile = parsed.profile;
+            self.login_tokens = parsed.login_tokens;
         }
     }
 
@@ -280,6 +365,7 @@ impl AccountRecord {
             passkeys: Vec::new(),
             user_handle: None,
             profile: BTreeMap::new(),
+            login_tokens: Vec::new(),
         };
         let (mut code, mut expires, mut new_email) = (None, None, None);
         for part in fields.split(';').filter(|p| !p.is_empty()) {
@@ -304,6 +390,7 @@ impl AccountRecord {
                 "pk" => record.passkeys = crate::passkey::decode_list(&value),
                 "uh" => record.user_handle = Some(value),
                 "pf" => record.profile = serde_json::from_str(&value).unwrap_or_default(),
+                "lt" => record.login_tokens = decode_login_tokens(&value),
                 _ => {}
             }
         }
@@ -579,7 +666,19 @@ impl AccountStore {
     /// record from a 1.5 server) the stored passkeys, user handle and
     /// profile are kept, since such a record cannot carry them. Returns
     /// whether the store changed.
-    pub fn apply_record(&self, mut record: AccountRecord, extensions: bool) -> bool {
+    pub fn apply_record(&self, record: AccountRecord, extensions: bool) -> bool {
+        self.apply_record_with(record, extensions, extensions)
+    }
+
+    /// [`AccountStore::apply_record`], saying separately whether the record
+    /// carries login tokens (without them, a peer of the same account keeps
+    /// ours).
+    pub fn apply_record_with(
+        &self,
+        mut record: AccountRecord,
+        extensions: bool,
+        login_tokens: bool,
+    ) -> bool {
         let key = self.casemapping.fold(&record.display);
         match self.accounts.entry(key) {
             dashmap::mapref::entry::Entry::Occupied(mut o) => {
@@ -591,6 +690,9 @@ impl AccountStore {
                 // keep ours, but only for the same account (not one that was
                 // dropped and registered again meanwhile).
                 let keeps_profile = !extensions && current.created_ms == record.created_ms;
+                if !login_tokens && current.created_ms == record.created_ms {
+                    record.login_tokens = current.login_tokens.clone();
+                }
                 if keeps_profile {
                     record.passkeys = current.passkeys.clone();
                     record.user_handle = current.user_handle.clone();
@@ -691,10 +793,100 @@ impl AccountStore {
         if self.update_managed(name, |r| {
             r.password_hash = Some(hash);
             r.scram = Some(creds);
+            // A new password ends every "stay logged in" session.
+            r.login_tokens.clear();
         }) {
             Ok(())
         } else {
             Err("not a self-managed account".to_owned())
+        }
+    }
+
+    /// Issue a login token for the self-managed account `name`: `(token,
+    /// expires_ms)`. The oldest tokens give way beyond [`MAX_LOGIN_TOKENS`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string without entropy or for an account that is not
+    /// self-managed.
+    pub fn issue_login_token(&self, name: &str, now_ms: u64) -> Result<(String, u64), String> {
+        use base64::Engine as _;
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes).map_err(|e| format!("gathering entropy: {e}"))?;
+        let token = format!(
+            "{LOGIN_TOKEN_PREFIX}{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+        );
+        let expires_ms = now_ms + LOGIN_TOKEN_TTL_MS;
+        let entry = LoginToken {
+            hash: token_hash(&token),
+            created_ms: now_ms,
+            expires_ms,
+        };
+        if self.update_managed(name, |r| {
+            r.login_tokens.retain(|t| t.expires_ms > now_ms);
+            r.login_tokens.sort_by_key(|t| t.created_ms);
+            while r.login_tokens.len() >= MAX_LOGIN_TOKENS {
+                r.login_tokens.remove(0);
+            }
+            r.login_tokens.push(entry);
+        }) {
+            Ok((token, expires_ms))
+        } else {
+            Err("not a self-managed account".to_owned())
+        }
+    }
+
+    /// Revoke one login token of `name` (`Some`) or all of them (`None`).
+    /// Returns whether anything was removed.
+    pub fn revoke_login_tokens(&self, name: &str, token: Option<&str>) -> bool {
+        let has_any =
+            self.accounts
+                .get(&self.casemapping.fold(name))
+                .is_some_and(|a| match token {
+                    Some(token) => {
+                        let hash = token_hash(token);
+                        a.login_tokens.iter().any(|t| t.hash == hash)
+                    }
+                    None => !a.login_tokens.is_empty(),
+                });
+        if !has_any {
+            return false;
+        }
+        let hash = token.map(token_hash);
+        self.update_managed(name, |r| match &hash {
+            Some(hash) => r.login_tokens.retain(|t| t.hash != *hash),
+            None => r.login_tokens.clear(),
+        })
+    }
+
+    /// Verify a login secret: a login token ([`LOGIN_TOKEN_PREFIX`]) or the
+    /// password. For SASL `PLAIN` and HTTP Basic; self-service changes that
+    /// ask for the current password use [`AccountStore::verify_password`],
+    /// which a token does not satisfy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthError::InvalidCredentials`] if neither verifies.
+    pub fn verify_login(&self, name: &str, secret: &str) -> Result<String, AuthError> {
+        if !secret.starts_with(LOGIN_TOKEN_PREFIX) {
+            return self.verify_password(name, secret);
+        }
+        let hash = token_hash(secret);
+        let now = crate::state::now_millis();
+        let account = self
+            .accounts
+            .get(&self.casemapping.fold(name))
+            .filter(|a| a.verified && a.managed)
+            .ok_or(AuthError::InvalidCredentials)?;
+        let valid = account
+            .login_tokens
+            .iter()
+            .any(|t| t.expires_ms > now && bool::from(t.hash.as_bytes().ct_eq(hash.as_bytes())));
+        if valid {
+            Ok(account.display.clone())
+        } else {
+            Err(AuthError::InvalidCredentials)
         }
     }
 
@@ -1055,6 +1247,40 @@ mod tests {
         }
     }
     use super::*;
+
+    #[test]
+    fn login_tokens_sync_and_survive_peers_that_do_not_know_them() {
+        let store = AccountStore::new(CaseMapping::Ascii);
+        store.register("bob", "pw", None, None).unwrap();
+        let (token, _) = store
+            .issue_login_token("bob", crate::state::now_millis())
+            .unwrap();
+        assert!(store.verify_login("bob", &token).is_ok());
+        assert!(store.verify_login("bob", "fxlt1.forged").is_err());
+        assert!(
+            store.verify_password("bob", &token).is_err(),
+            "not a password"
+        );
+
+        let record = store.record("bob").unwrap();
+        let fields = record.encode_fields();
+        assert!(AccountRecord::carries_login_tokens(&fields));
+        let decoded = AccountRecord::decode_fields("bob", record.updated_ms, &fields).unwrap();
+        assert_eq!(decoded.login_tokens, record.login_tokens);
+
+        // A newer record from a peer without login tokens keeps ours.
+        let mut older_peer = record.clone();
+        older_peer.login_tokens.clear();
+        older_peer.updated_ms += 1;
+        assert!(store.apply_record_with(older_peer, true, false));
+        assert!(store.verify_login("bob", &token).is_ok());
+        // One that knows them and has none removes them.
+        let mut cleared = store.record("bob").unwrap();
+        cleared.login_tokens.clear();
+        cleared.updated_ms += 1;
+        assert!(store.apply_record_with(cleared, true, true));
+        assert!(store.verify_login("bob", &token).is_err());
+    }
 
     fn store() -> AccountStore {
         let store = AccountStore::new(CaseMapping::Ascii);

@@ -11,7 +11,7 @@ import { loadConfig } from './config';
 import { setTrustedOrigins } from './trust';
 import { i18n, t } from './i18n';
 import { CallManager } from './calls/manager';
-import { IrcClient } from './irc/client';
+import { IrcClient, LOGIN_TOKEN_PREFIX } from './irc/client';
 import { assertPasskey } from './passkey';
 import { logoutPush, syncPush } from './webpush';
 import { Chat } from './state';
@@ -94,11 +94,17 @@ async function main(): Promise<void> {
     let pendingRegister = login.register ? { ...login.register } : null;
     client.passkeyAsserter = (request) => assertPasskey(request);
     const passkey = login.passkey ? { passkey: true } : {};
-    if (login.remember) {
-      saveLogin({ url: login.url, nick: login.nick, ...(login.account ? { account: login.account } : {}), ...(login.password && !login.register ? { password: login.password } : {}), ...passkey });
-    } else {
-      saveLogin({ url: login.url, nick: login.nick, ...(login.account ? { account: login.account } : {}), ...passkey });
-    }
+    // "Stay logged in" keeps a login token, never the password: the token is
+    // fetched once logged in (see below) and can be revoked on its own. Until
+    // then a token we logged in with stays; a password is never written.
+    const remembered = login.remember && login.password?.startsWith(LOGIN_TOKEN_PREFIX) ? { token: login.password } : {};
+    saveLogin({ url: login.url, nick: login.nick, ...(login.account ? { account: login.account } : {}), ...remembered, ...passkey });
+    let tokenRequested = false;
+    const requestLoginToken = () => {
+      if (!login.remember || tokenRequested || !client.account.peek()) return;
+      tokenRequested = true;
+      client.send('ACCOUNT', ['LOGINTOKEN']);
+    };
 
     const logout = async () => {
       calls.hangup();
@@ -106,7 +112,11 @@ async function main(): Promise<void> {
       // so a shared browser stops showing this account's messages.
       await logoutPush(client);
       // End this account's upload tokens too: a logout is a logout everywhere.
-      if (client.account.peek()) client.send('ACCOUNT', ['TOKEN', 'REVOKE']);
+      if (client.account.peek()) {
+        client.send('ACCOUNT', ['TOKEN', 'REVOKE']);
+        const token = savedLogin().token;
+        if (token) client.send('ACCOUNT', ['LOGINTOKEN', 'REVOKE', token]);
+      }
       client.disconnect();
       saveLogin({ url: login.url, nick: login.nick });
       location.reload();
@@ -147,7 +157,21 @@ async function main(): Promise<void> {
 
     client.onMessage((msg) => {
       // The burst (ISUPPORT, account) is complete: renew the push subscription.
-      if (msg.command === '376' || msg.command === '422') void syncPush(client);
+      if (msg.command === '376' || msg.command === '422') {
+        void syncPush(client);
+        requestLoginToken();
+      }
+      if (msg.command === 'NOTE' && msg.params[0] === 'ACCOUNT' && msg.params[1] === 'LOGINTOKEN' && msg.params[3]) {
+        const token = msg.params[3];
+        const account = msg.params[2] ?? login.account ?? '';
+        const previous = savedLogin().token;
+        // Reconnects use the new token from now on; the old one ends.
+        if (client.credentials?.password?.startsWith(LOGIN_TOKEN_PREFIX)) {
+          client.setCredentials({ account, password: token });
+        }
+        if (previous && previous !== token) client.send('ACCOUNT', ['LOGINTOKEN', 'REVOKE', previous]);
+        saveLogin({ url: login.url, nick: login.nick, account, token, ...passkey });
+      }
       if (msg.command === '001') {
         welcomed = true;
         if (pendingRegister && login.account && login.password) {
@@ -158,7 +182,7 @@ async function main(): Promise<void> {
         pendingRegister = null;
         client.setCredentials({ account: login.account, password: login.password });
         client.account.value = msg.params[1] ?? login.account;
-        if (login.remember) saveLogin({ url: login.url, nick: login.nick, account: login.account, password: login.password });
+        requestLoginToken();
         chat.toast(msg.params.at(-1) ?? 'Registered');
       }
       if (msg.command === 'REGISTER' && msg.params[0] === 'VERIFICATION_REQUIRED' && login.account) {
@@ -172,7 +196,7 @@ async function main(): Promise<void> {
       }
       if (msg.command === 'VERIFY' && msg.params[0] === 'SUCCESS' && login.account && login.password) {
         client.setCredentials({ account: login.account, password: login.password });
-        if (login.remember) saveLogin({ url: login.url, nick: login.nick, account: login.account, password: login.password });
+        requestLoginToken();
         chat.toast(msg.params.at(-1) ?? 'Verified');
       }
     });
@@ -186,6 +210,8 @@ async function main(): Promise<void> {
       const error = client.lastError.value;
       if (!welcomed && state === 'disconnected' && error) {
         client.disconnect();
+        // A token that no longer works (revoked, expired) is forgotten.
+        if (login.password?.startsWith(LOGIN_TOKEN_PREFIX)) saveLogin({ url: login.url, nick: login.nick, ...(login.account ? { account: login.account } : {}) });
         loginError = error;
         showLogin();
       }
@@ -224,8 +250,11 @@ async function main(): Promise<void> {
   };
 
   const saved = savedLogin();
-  if (saved.url && saved.nick && saved.password && saved.account) {
-    start({ url: saved.url, nick: saved.nick, account: saved.account, password: saved.password, remember: true });
+  // A password stored by an older version logs in once more and is then
+  // replaced by a token (it is not written back).
+  const secret = saved.token ?? saved.password;
+  if (saved.url && saved.nick && secret && saved.account) {
+    start({ url: saved.url, nick: saved.nick, account: saved.account, password: secret, remember: true });
   } else {
     showLogin();
   }

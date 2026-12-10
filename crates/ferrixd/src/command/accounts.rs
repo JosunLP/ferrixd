@@ -342,6 +342,9 @@ impl Session {
             );
             return;
         };
+        if sub == "LOGINTOKEN" {
+            return self.account_login_token(&account, params.get(1..).unwrap_or_default());
+        }
         if sub == "TOKEN"
             && params
                 .get(1)
@@ -467,7 +470,99 @@ impl Session {
                 "ACCOUNT",
                 "UNKNOWN_SUBCOMMAND",
                 &[&sub],
-                "Unknown subcommand (INFO, PASSWORD, CERT, PASSKEY, TOKEN, EMAIL, DROP, SET)",
+                "Unknown subcommand (INFO, PASSWORD, CERT, PASSKEY, TOKEN, LOGINTOKEN, EMAIL, DROP, SET)",
+            ),
+        }
+    }
+
+    /// `ACCOUNT LOGINTOKEN` issues a "stay logged in" token (valid 30 days,
+    /// usable as the SASL `PLAIN` password); `ACCOUNT LOGINTOKEN REVOKE
+    /// <token>` ends one, `ACCOUNT LOGINTOKEN REVOKE *` all of them.
+    fn account_login_token(&mut self, account: &str, args: &[&str]) {
+        match args.first().map(|a| a.to_ascii_uppercase()).as_deref() {
+            None => {
+                // Only for the account this connection logged in to (not a
+                // later one registered under the same name).
+                let current = self.account_created_ms.is_some_and(|c| {
+                    self.server
+                        .accounts
+                        .info(account)
+                        .is_some_and(|i| i.verified && i.created_ms == c)
+                });
+                if !current {
+                    self.fail(
+                        "ACCOUNT",
+                        "ACCOUNT_REQUIRED",
+                        &["LOGINTOKEN"],
+                        "You must be logged in",
+                    );
+                    return;
+                }
+                if !self.server.accounts.is_managed(account) {
+                    self.fail(
+                        "ACCOUNT",
+                        "ACCOUNT_READONLY",
+                        &[account],
+                        "This account is defined in the server configuration",
+                    );
+                    return;
+                }
+                match self
+                    .server
+                    .accounts
+                    .issue_login_token(account, state::now_millis())
+                {
+                    Ok((token, expires)) => {
+                        self.server.sync_account(account);
+                        // Without standard-replies the NOTE becomes a NOTICE
+                        // that carries only its text: put the token there.
+                        let text = if self.caps().has(Cap::StandardReplies) {
+                            "Login token (use it as the SASL PLAIN password)".to_owned()
+                        } else {
+                            format!(
+                                "Login token for {account}: {token} (use it as the SASL PLAIN password)"
+                            )
+                        };
+                        self.note(
+                            "ACCOUNT",
+                            "LOGINTOKEN",
+                            &[account, &token, &(expires / 1000).to_string()],
+                            &text,
+                        );
+                    }
+                    Err(_) => self.fail(
+                        "ACCOUNT",
+                        "TEMPORARILY_UNAVAILABLE",
+                        &[account],
+                        "Try again later",
+                    ),
+                }
+            }
+            Some("REVOKE") => {
+                let Some(&which) = args.get(1) else {
+                    self.fail(
+                        "ACCOUNT",
+                        "NEED_MORE_PARAMS",
+                        &["LOGINTOKEN"],
+                        "Usage: ACCOUNT LOGINTOKEN REVOKE <token|*>",
+                    );
+                    return;
+                };
+                let token = (which != "*").then_some(which);
+                self.server.revoke_login_tokens(account, token);
+                // The same answer whether or not the token existed.
+                self.note(
+                    "ACCOUNT",
+                    "LOGINTOKEN_REVOKED",
+                    &[account],
+                    "Login token revoked",
+                );
+            }
+            Some(_) => self.fail(
+                "ACCOUNT",
+                "INVALID_PARAMS",
+                &["LOGINTOKEN"],
+                "Usage: ACCOUNT LOGINTOKEN [REVOKE <token|*>]",
             ),
         }
     }
@@ -967,6 +1062,7 @@ impl Session {
                     self.note("ACCOUNT", "PASSKEY_RENAMED", &[account, shown], "Passkey renamed");
                 } else {
                     self.server.revoke_web_tokens(account);
+                    self.server.revoke_login_tokens(account, None);
                     self.note("ACCOUNT", "PASSKEY_REMOVED", &[account, shown], "Passkey removed");
                 }
             }
@@ -1089,6 +1185,7 @@ impl Session {
                 }
                 self.server.sync_account(account);
                 self.server.revoke_web_tokens(account);
+                self.server.revoke_login_tokens(account, None);
                 self.note(
                     "ACCOUNT",
                     "CERT_REMOVED",

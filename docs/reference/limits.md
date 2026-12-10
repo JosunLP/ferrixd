@@ -78,6 +78,7 @@ refuse control characters (`FAIL METADATA VALUE_INVALID`); see
 | Passkey name | 64 characters | longer names are truncated; `RENAME` fails with `FAIL ACCOUNT PASSKEY_TOO_LONG` when the account record with the new name would not fit one 16 KiB `SACCT` link line |
 | Passkey challenge | 5 minutes, single use | enrolment (`ACCOUNT PASSKEY CHALLENGE`) and SASL `WEBAUTHN` |
 | Passkey enrolment data | 16,384 B | sum of `ACCOUNT PASSKEY DATA` chunks; `FAIL ACCOUNT PASSKEY_TOO_LONG` beyond |
+| Login tokens (`ACCOUNT LOGINTOKEN`) | 30 days; 10 per account | stored as SHA-256 hashes on the account, synced to linked servers |
 | Upload tokens (`ACCOUNT TOKEN`) | 12 hours; 8 live per account, 100,000 per server | kept in memory as SHA-256 hashes; a restart revokes them |
 
 ## History

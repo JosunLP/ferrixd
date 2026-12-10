@@ -1402,7 +1402,7 @@ impl Session {
         let result = match mechanism {
             Mechanism::Plain => sasl::decode_plain(data).and_then(|(_authz, authcid, password)| {
                 let accounts = &self.server.accounts;
-                crate::authlimit::blocking(|| accounts.verify_password(&authcid, &password)).ok()
+                crate::authlimit::blocking(|| accounts.verify_login(&authcid, &password)).ok()
             }),
             Mechanism::External => {
                 let requested = String::from_utf8_lossy(data);

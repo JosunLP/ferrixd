@@ -21,6 +21,9 @@ export interface Credentials {
   passkey?: boolean;
 }
 
+/** How a login token from `ACCOUNT LOGINTOKEN` starts. */
+export const LOGIN_TOKEN_PREFIX = 'fxlt1.';
+
 /** Answers a `WEBAUTHN` challenge with an assertion (JSON). */
 export type PasskeyAsserter = (request: import('../passkey').PasskeyRequest) => Promise<string>;
 
@@ -490,7 +493,9 @@ export class IrcClient {
         this.send('AUTHENTICATE', ['WEBAUTHN']);
         return;
       }
-      if (mechs.includes('SCRAM-SHA-256') && typeof crypto !== 'undefined' && crypto.subtle) {
+      // A login token ("stay logged in") is checked as a PLAIN password.
+      const loginToken = (creds.password ?? '').startsWith(LOGIN_TOKEN_PREFIX);
+      if (!loginToken && mechs.includes('SCRAM-SHA-256') && typeof crypto !== 'undefined' && crypto.subtle) {
         this.scram = new ScramSha256(creds.account, creds.password ?? '');
         this.send('AUTHENTICATE', ['SCRAM-SHA-256']);
       } else {

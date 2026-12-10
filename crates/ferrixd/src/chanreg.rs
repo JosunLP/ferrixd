@@ -614,6 +614,7 @@ impl ChanRegStore {
                 passkeys: Vec::new(),
                 user_handle: None,
                 profile: std::collections::BTreeMap::new(),
+                login_tokens: Vec::new(),
             };
             record.apply_extra(&extra);
             Ok(record)
@@ -732,6 +733,11 @@ mod tests {
             }],
             user_handle: Some("aGFuZGxl".to_owned()),
             profile: [("pronouns".to_owned(), "they/them; ok".to_owned())].into(),
+            login_tokens: vec![crate::account::LoginToken {
+                hash: "ab".repeat(32),
+                created_ms: 7,
+                expires_ms: 8,
+            }],
         };
 
         {
@@ -748,6 +754,7 @@ mod tests {
         assert_eq!(got.passkeys, record.passkeys);
         assert_eq!(got.user_handle, record.user_handle);
         assert_eq!(got.profile, record.profile);
+        assert_eq!(got.login_tokens, record.login_tokens);
         assert_eq!(got.password_hash.as_deref(), Some("$argon2id$fake"));
         let got_scram = got.scram.as_ref().unwrap();
         assert_eq!(got_scram.salt, creds.salt);

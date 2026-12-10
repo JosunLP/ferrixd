@@ -23,6 +23,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `channel list` is listed in `ferrixd ctl help`.
 - `ACCOUNT TOKEN REVOKE` ends every upload token of the account; the web
   client sends it on logout.
+- **Login tokens: `ACCOUNT LOGINTOKEN`.** A 30-day "stay logged in" token,
+  used as the SASL `PLAIN` password, revocable one by one
+  (`ACCOUNT LOGINTOKEN REVOKE <token|*>`) and ended by a password change.
+  Only its hash is stored; it syncs to linked servers with the account.
 
 ### Security
 
@@ -67,6 +71,10 @@ for every public server.
 - **Outbound HTTP refuses URLs with spaces or control characters**, and a
   plugin's `[plugins.http]` entry allows the default port only unless it
   names one (`host:port`) ([#92](https://github.com/josunlp/ferrixd/issues/92)).
+- **The web client no longer stores the password**
+  ([#89](https://github.com/josunlp/ferrixd/issues/89)). "Remember me"
+  keeps a login token instead, renewed at every login and revoked on logout;
+  a password saved by an older version is used once more and then replaced.
 - Login-failure tables are bounded and pruned, and admin sessions are capped
   ([#90](https://github.com/josunlp/ferrixd/issues/90)).
 - CI runs with a read-only token ([#93](https://github.com/josunlp/ferrixd/issues/93)).

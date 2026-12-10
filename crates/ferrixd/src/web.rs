@@ -180,7 +180,7 @@ impl WebService {
             return Err(unauthorized());
         };
         let accounts = &self.server.accounts;
-        match crate::authlimit::blocking(|| accounts.verify_password(user, password)) {
+        match crate::authlimit::blocking(|| accounts.verify_login(user, password)) {
             Ok(account) => Ok(self.server.fold(&account)),
             Err(_) => {
                 self.record_failure(ip);

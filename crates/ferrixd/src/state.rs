@@ -4440,7 +4440,11 @@ impl Server {
             return false;
         };
         let extensions = crate::account::AccountRecord::carries_extensions(fields);
-        if !self.accounts.apply_record(record, extensions) {
+        let login_tokens = crate::account::AccountRecord::carries_login_tokens(fields);
+        if !self
+            .accounts
+            .apply_record_with(record, extensions, login_tokens)
+        {
             return false;
         }
         self.persist_account(account);
@@ -4457,6 +4461,16 @@ impl Server {
     pub fn revoke_web_tokens(&self, account: &str) {
         self.web_tokens
             .revoke_account(&self.fold(account), |a| self.fold(a));
+    }
+
+    /// Revoke one login token of `account` (or all of them with `None`), on
+    /// every server. Returns whether one was removed.
+    pub fn revoke_login_tokens(&self, account: &str, token: Option<&str>) -> bool {
+        let removed = self.accounts.revoke_login_tokens(account, token);
+        if removed {
+            self.sync_account(account);
+        }
+        removed
     }
 
     /// Delete a self-managed account and everything tied to it: channel

@@ -334,6 +334,28 @@ a token of a dropped account never works for a later account of the same
 name. A client without `standard-replies` gets the token in the notice text
 instead. The web client renews it automatically.
 
+### Staying logged in: `ACCOUNT LOGINTOKEN`
+
+A client that wants to log in again later without asking for the password
+keeps a **login token** instead of the password:
+
+```
+→ ACCOUNT LOGINTOKEN
+← NOTE ACCOUNT LOGINTOKEN alice fxlt1.<token> <expires-unix> :Login token (use it as the SASL PLAIN password)
+```
+
+The token is sent as the SASL `PLAIN` password (or the HTTP Basic password
+for uploads). It is valid for 30 days; an account keeps at most 10 (a new
+one replaces the oldest). Only its SHA-256 is stored, and it is synced to
+linked servers with the account. It is *not* the password: `ACCOUNT
+PASSWORD` and `ACCOUNT DROP` still ask for the real one.
+
+`ACCOUNT LOGINTOKEN REVOKE <token>` ends one token, `ACCOUNT LOGINTOKEN
+REVOKE *` all of them; a password change, removing a passkey or a
+certificate, and dropping the account end them too. The web client's
+"Remember me" uses this: it stores the token, never the password, fetches a
+fresh one at every login and revokes it on logout.
+
 ## Profiles
 
 Users describe themselves with `draft/metadata-2` keys. For a logged-in

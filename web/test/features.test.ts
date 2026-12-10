@@ -28,6 +28,24 @@ function wiredClient() {
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
 
+describe('login tokens ("stay logged in")', () => {
+  it('are sent as PLAIN passwords, never through SCRAM', () => {
+    const { raw, client, sent } = wiredClient();
+    raw.options = { url: 'wss://x/irc', nick: 'alice', credentials: { account: 'alice', password: 'fxlt1.abc' } };
+    raw.caps.add('sasl');
+    client.available.set('sasl', 'PLAIN,SCRAM-SHA-256');
+    raw.finishCap();
+    expect(sent.at(-1)).toBe('AUTHENTICATE PLAIN');
+
+    const password = wiredClient();
+    password.raw.options = { url: 'wss://x/irc', nick: 'alice', credentials: { account: 'alice', password: 'hunter2' } };
+    password.raw.caps.add('sasl');
+    password.client.available.set('sasl', 'PLAIN,SCRAM-SHA-256');
+    password.raw.finishCap();
+    expect(password.sent.at(-1)).toBe('AUTHENTICATE SCRAM-SHA-256');
+  });
+});
+
 describe('passkey login (SASL WEBAUTHN)', () => {
   it('names the account, answers the challenge and chunks the assertion', async () => {
     const { client, raw, sent, feed } = wiredClient();
