@@ -159,10 +159,19 @@ fn decode_saslname(name: &str) -> Option<String> {
     Some(out)
 }
 
-/// A per-process secret that derives stable fake salts for unknown accounts.
+static FAKE_SECRET: std::sync::OnceLock<[u8; LEN]> = std::sync::OnceLock::new();
+
+/// Derive the fake salts of unknown accounts from a long-lived server secret
+/// (the cloak key), so they stay the same across restarts like the salts of
+/// real accounts. Call once at startup, before the first exchange; without
+/// it the secret is random per process.
+pub fn seed_fake_salts(secret: &str) {
+    let _ = FAKE_SECRET.set(hmac(secret.as_bytes(), b"ferrixd scram fake salt"));
+}
+
+/// The secret that derives stable fake salts for unknown accounts.
 fn fake_secret() -> &'static [u8; LEN] {
-    static SECRET: std::sync::OnceLock<[u8; LEN]> = std::sync::OnceLock::new();
-    SECRET.get_or_init(|| {
+    FAKE_SECRET.get_or_init(|| {
         let mut bytes = [0u8; LEN];
         // Without entropy the salts are merely predictable, never wrong.
         let _ = getrandom::fill(&mut bytes);

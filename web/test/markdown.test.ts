@@ -44,7 +44,9 @@ describe('Markdown parsing', () => {
   });
 
   it('does not break bare URLs that contain delimiters', () => {
-    expect(parseInline('see https://example.org/a_b_c/*x*')).toEqual([{ t: 'text', v: 'see ' }, { t: 'url', href: 'https://example.org/a_b_c/*x' }, { t: 'text', v: '*' }]);
+    expect(parseInline('see https://example.org/a_b_c/*x*')).toEqual([{ t: 'text', v: 'see ' }, { t: 'url', href: 'https://example.org/a_b_c/*x*' }]);
+    expect(parseInline('https://example.org/build_')).toEqual([{ t: 'url', href: 'https://example.org/build_' }]);
+    expect(parseInline('_https://example.org/x_')).toEqual([{ t: 'em', c: [{ t: 'url', href: 'https://example.org/x' }] }]);
     expect(parseInline('<https://example.org/x>')).toEqual([{ t: 'url', href: 'https://example.org/x' }]);
   });
 
@@ -117,6 +119,7 @@ describe('Markdown safety', () => {
     const start = performance.now();
     md('*a '.repeat(3000));
     md('['.repeat(5000) + '](');
+    md('['.repeat(4090));
     md('`'.repeat(5000));
     md('> '.repeat(2000) + 'x');
     expect(performance.now() - start).toBeLessThan(2000);

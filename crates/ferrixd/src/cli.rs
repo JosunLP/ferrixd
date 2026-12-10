@@ -420,6 +420,9 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
         cloak_key: config.server.cloak_key.clone(),
         sts: config.server.sts.clone(),
     });
+    if let Some(key) = &config.server.cloak_key {
+        crate::scram::seed_fake_salts(key);
+    }
     server.set_config_path(config_path);
     server
         .apply_config(&config)

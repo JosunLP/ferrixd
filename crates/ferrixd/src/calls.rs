@@ -154,6 +154,10 @@ pub struct Participant {
     pub screen: bool,
     /// Audio withheld by a moderator (or a moderated channel).
     pub muted: bool,
+    /// Muted by a call moderator: kept across a resume. A channel's own
+    /// restriction (no voice in a moderated channel, a ban) is worked out
+    /// afresh at every join, so it ends once the user may speak again.
+    pub mod_muted: bool,
     /// Connection quality the client reports (`ok`, `poor`,
     /// `reconnecting`), or `lost` while its connection is gone.
     pub conn: String,
@@ -250,6 +254,8 @@ impl Participant {
             video: flag("video"),
             screen: flag("screen"),
             muted: flag("muted"),
+            // Another server decides; treat its mute as one that lasts.
+            mod_muted: flag("muted"),
             conn,
             lost_since: None,
             pubkey: text("key").filter(|k| valid_pubkey(k)),
@@ -1227,7 +1233,8 @@ impl Calls {
             .position(|p| p.remote && p.key == participant.key)
         {
             let old = call.participants.remove(idx);
-            participant.muted |= old.muted;
+            participant.muted |= old.mod_muted;
+            participant.mod_muted |= old.mod_muted;
             previous = Some(old);
         }
         if let Some(existing) = call
@@ -1236,8 +1243,10 @@ impl Calls {
             .find(|p| p.key == participant.key)
         {
             let replaced = (existing.at.conn != participant.at.conn).then_some(existing.at);
-            // A resume keeps the media state and, above all, a mute.
-            participant.muted |= existing.muted;
+            // A resume keeps the media state and, above all, a moderator's
+            // mute; the channel's restriction is the one just worked out.
+            participant.muted |= existing.mod_muted;
+            participant.mod_muted |= existing.mod_muted;
             participant.audio &= !participant.muted;
             participant.sid = if replaced.is_some() {
                 participant.sid
@@ -2382,6 +2391,7 @@ pub fn apply_mute(server: &Server, call: &GroupCall, p: &Participant, mute: bool
                 .find(|q| q.uid == p.uid && !q.remote)
                 .map(|q| {
                     q.muted = mute;
+                    q.mod_muted = mute;
                     if mute {
                         q.audio = false;
                     }
@@ -3183,6 +3193,7 @@ mod tests {
             video: false,
             screen: false,
             muted: false,
+            mod_muted: false,
             conn: "ok".to_owned(),
             lost_since: None,
             pubkey: None,
@@ -3315,6 +3326,30 @@ mod tests {
     }
 
     #[test]
+    fn a_channel_restriction_is_worked_out_afresh_at_each_join() {
+        let calls = Calls::default();
+        calls.set_config(CallsConfig {
+            enabled: true,
+            group_calls: true,
+            group_media: GroupMedia::Mesh,
+            mesh_max_participants: 4,
+            ..CallsConfig::default()
+        });
+        let id = calls
+            .start_group("#q", "#q", true, false, "carol", "1AA")
+            .unwrap()
+            .id;
+        let mut listener = participant("a:carol", 4);
+        listener.muted = true;
+        calls.join_group(&id, listener).unwrap();
+        let back = calls.join_group(&id, participant("a:carol", 5)).unwrap();
+        assert!(
+            !back.participant.muted,
+            "may speak again after the restriction ended"
+        );
+    }
+
+    #[test]
     fn channel_calls_track_participants() {
         let calls = Calls::default();
         calls.set_config(CallsConfig {
@@ -3344,7 +3379,10 @@ mod tests {
                 .resumed
         );
         // Moving to another device keeps a moderator's mute.
-        calls.with_group(&id, |g| g.participants[0].muted = true);
+        calls.with_group(&id, |g| {
+            g.participants[0].muted = true;
+            g.participants[0].mod_muted = true;
+        });
         let moved = calls.join_group(&id, participant("a:alice", 3)).unwrap();
         assert!(moved.resumed);
         assert_eq!(moved.replaced, Some(Binding { user: 1, conn: 1 }));

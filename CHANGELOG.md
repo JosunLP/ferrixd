@@ -16,6 +16,9 @@ recommended for every public server.
 
 ### Upgrading from 1.7
 
+- **Run `ferrixd check` before restarting.** An empty `[[services]]
+  password` is now refused at load, so a configuration that started 1.7
+  can stop 1.8 from starting.
 - **Deploy the new web client together with the server** and reload open
   tabs: the 1.7 web client does not understand the new `draft/metadata-2`
   replies and cannot use login tokens.
@@ -27,8 +30,12 @@ recommended for every public server.
   created again, also after a restart. Only registered channels keep their
   history across an empty period.
 - **Channel names with invisible or bidi characters** (zero-width, bidi
-  overrides and other format characters) are refused; uploaded file names
-  lose them.
+  overrides and other format characters) are refused for new channels;
+  uploaded file names lose them. A channel already registered under such a
+  name stays joinable and can be renamed.
+- **`max-password-length` is now 256** in the `draft/account-registration`
+  value, so a `REGISTER` line with a long account name and address still
+  fits 512 bytes.
 - **`RENAME` can no longer change a channel's prefix** (a `&` channel stays
   local, a `#` channel stays a network channel; `FAIL RENAME CANNOT_RENAME`),
   and it is refused onto a registered channel's name.
@@ -98,7 +105,7 @@ recommended for every public server.
   with `batch`); the `draft/oper-tag` capability (a `draft/oper` tag on what
   IRC operators send, visible to every client that asks for it);
   `draft/chathistory-end` on the last history page; `METADATA … SYNC`; the
-  `draft/metadata-2` value `max-subs=20` and `max-password-length=512` in the `draft/account-registration` value;
+  `draft/metadata-2` value `max-subs=20` and `max-password-length=256` in the `draft/account-registration` value;
   the client-batch errors `FAIL BATCH INVALID_REFTAG`, `UNKNOWN_TYPE` and
   `TIMEOUT`.
 - **Web client:** `+draft/unreact` (a second click on your own reaction
@@ -133,12 +140,21 @@ for every public server.
 - **Uploads authenticate before their body is read.** The HTTP server only
   buffers a body once the route has accepted the credentials in the request
   head, grows the buffer with the bytes that actually arrive, checks the
-  credentials again once the body is in, and limits open HTTP connections
+  account, bearer token or Basic login token again once the body is in (a
+  Basic password is checked once, before the body), and limits open HTTP connections
   (8,192 per listener; per source 64, plus `max_clients_per_ip` on the web
   listener with `irc = true`, so raising that limit behind a reverse proxy
   covers its WebSocket sessions too).
 - **The admin dashboard enforces an operator's `hosts` restriction**, as
-  `OPER` does, for every spelling of the operator name.
+  `OPER` does, for every spelling of the operator name, and checks it again
+  on every request, so a session follows a changed `hosts` list.
+- **WEBIRC clients are throttled by their real address**, not by the
+  gateway's, so one abusive user behind a gateway does not lock out the
+  others.
+- **Login-token revocations sync between servers**, so a token revoked on
+  one server cannot come back from a linked server's older copy.
+- **`SEARCH` hides a conversation whose erasure is still pending**, until
+  the deletion is committed.
 - **`ferrixd ctl` and the dashboard refuse arguments with CR, LF or NUL.**
   Notice and announcement texts, kill and ban reasons and modes go into
   protocol lines to users and linked servers, where a line break would have
@@ -157,7 +173,9 @@ for every public server.
 - **No account enumeration through SASL**
   ([#87](https://github.com/josunlp/ferrixd/issues/87)): `SCRAM-SHA-256`
   answers an unknown account with a plausible salt (the same for every
-  spelling of the name) and fails at the end, and
+  spelling of the name; stable across restarts only with `cloak_key` set,
+  and shaped like an account with the default SCRAM parameters) and fails
+  at the end, and
   `PLAIN`/HTTP Basic spend the same hashing time on unknown accounts.
 - **The control socket never exists with loose permissions**
   ([#91](https://github.com/josunlp/ferrixd/issues/91)): it is bound in a

@@ -21,6 +21,7 @@ import {
   activitySection,
   bansSection,
   channelsSection,
+  clearConsoleHistory,
   networkSection,
   overviewSection,
   pluginsSection,
@@ -350,6 +351,8 @@ function dashboard(scope: Scope, admin: string): HTMLElement {
         onclick: async () => {
           await api('POST', '/api/logout').catch(() => undefined);
           resetTableState();
+          clearConsoleHistory();
+          toasts.value = [];
           show(() => loginScreen());
         },
       }, icon('logout'), h('span', { class: 'nav-label' }, 'Log out')),
@@ -391,6 +394,8 @@ async function boot(): Promise<void> {
   setUnauthorisedHandler(() => {
     if (!root.querySelector('.login-screen')) {
       resetTableState();
+      clearConsoleHistory();
+      toasts.value = [];
       show(() => loginScreen('Your session has ended. Please log in again.'));
     }
   });

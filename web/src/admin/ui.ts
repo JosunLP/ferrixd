@@ -316,6 +316,8 @@ interface TableState {
   sort?: { key: string; desc: boolean };
   query: string;
   filter: string;
+  /** Ticked rows, kept across re-renders (auto-refresh). */
+  selected: Set<string>;
 }
 
 const tableStates = new Map<string, TableState>();
@@ -345,11 +347,15 @@ export function dataTable<T>(options: TableOptions<T>): HTMLElement {
   const state = tableStates.get(options.id) ?? {
     query: '',
     filter: options.filter?.options[0]?.[0] ?? '',
+    selected: new Set<string>(),
     ...(options.defaultSort ? { sort: { key: options.defaultSort.key, desc: options.defaultSort.desc ?? false } } : {}),
   };
   if (options.query !== undefined && options.query !== '') state.query = options.query;
   tableStates.set(options.id, state);
-  const selected = new Set<string>();
+  // A refresh keeps the selection, minus rows that are gone.
+  const selected = state.selected;
+  const present = new Set(options.rows.map(options.rowKey));
+  for (const key of [...selected]) if (!present.has(key)) selected.delete(key);
 
   const search = h('input', { type: 'search', class: 'table-search', placeholder: 'Search…', 'aria-label': 'Search table', 'data-admin-search': '', spellcheck: 'false' });
   search.value = state.query;

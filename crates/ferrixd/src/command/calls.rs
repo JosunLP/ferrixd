@@ -934,6 +934,7 @@ impl Session {
             video,
             screen: false,
             muted: !may_speak,
+            mod_muted: false,
             conn: "ok".to_owned(),
             lost_since: None,
             pubkey,

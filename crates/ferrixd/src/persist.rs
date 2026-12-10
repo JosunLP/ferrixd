@@ -228,7 +228,21 @@ fn writer_loop(
             .iter()
             .filter(|op| !matches!(op, PersistOp::Flush(_)))
             .count() as u64;
-        match write_with_retry(&connection, &batch, progress) {
+        let committed = write_with_retry(&connection, &batch, progress);
+        if committed.is_ok() {
+            // Erasures are done: the rows are gone, SEARCH may read the
+            // target again. A failed one stays pending (fail closed).
+            for op in &batch {
+                if let PersistOp::EraseTarget {
+                    folded,
+                    pending: Some(pending),
+                } = op
+                {
+                    crate::history::erase_committed(pending, folded);
+                }
+            }
+        }
+        match committed {
             Ok(last_row) => {
                 if let Some(row) = last_row {
                     progress.last_row.fetch_max(row, Ordering::SeqCst);
@@ -330,7 +344,7 @@ fn write_batch(connection: &Connection, batch: &[PersistItem]) -> rusqlite::Resu
                     tx.prepare_cached("UPDATE history SET folded = ?2 WHERE folded = ?1")?
                         .execute(params![old, new])?;
                 }
-                PersistOp::EraseTarget { folded } => {
+                PersistOp::EraseTarget { folded, .. } => {
                     tx.prepare_cached("DELETE FROM history WHERE folded = ?1")?
                         .execute(params![folded])?;
                 }

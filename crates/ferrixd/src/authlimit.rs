@@ -10,7 +10,9 @@
 //! unauthenticated peer can make the server do.
 //!
 //! The table is bounded ([`MAX_SOURCES`]) and pruned by [`AuthThrottle::purge`]
-//! (hourly housekeeping), so it cannot grow from unauthenticated input.
+//! (housekeeping, every minute), so it cannot grow from unauthenticated
+//! input. Windows are measured on a monotonic clock, so a wall-clock step
+//! neither extends nor shortens a lockout.
 
 use std::collections::VecDeque;
 use std::net::IpAddr;
@@ -23,6 +25,16 @@ pub const MAX_FAILURES: usize = 10;
 pub const WINDOW_MS: u64 = 10 * 60 * 1000;
 /// Most sources tracked at once.
 const MAX_SOURCES: usize = 100_000;
+
+/// Milliseconds on a monotonic clock (since the first call), for window
+/// expiry. Starts at one window, so "elapsed" arithmetic never underflows.
+fn monotonic_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
+    u64::try_from(elapsed.as_millis())
+        .unwrap_or(u64::MAX)
+        .saturating_add(WINDOW_MS)
+}
 
 /// The network an address is counted under: an IPv4 address (or an
 /// IPv4-mapped IPv6 address) as itself, any other IPv6 address as its /64.
@@ -56,7 +68,7 @@ impl AuthThrottle {
     /// Whether `ip` may try a secret now (it has not used up its failures).
     #[must_use]
     pub fn allowed(&self, ip: IpAddr) -> bool {
-        self.allowed_at(ip, crate::state::now_millis())
+        self.allowed_at(ip, monotonic_ms())
     }
 
     fn allowed_at(&self, ip: IpAddr, now: u64) -> bool {
@@ -76,7 +88,7 @@ impl AuthThrottle {
     /// failure is recorded: each one takes its place in the window up front.
     #[must_use]
     pub fn begin(&self, ip: IpAddr) -> Option<Attempt<'_>> {
-        self.begin_at(ip, crate::state::now_millis())
+        self.begin_at(ip, monotonic_ms())
     }
 
     fn begin_at(&self, ip: IpAddr, now: u64) -> Option<Attempt<'_>> {
@@ -92,7 +104,7 @@ impl AuthThrottle {
     /// as a failure.
     #[must_use]
     pub fn reserve(&self, ip: IpAddr) -> Option<Reservation> {
-        self.reserve_at(ip, crate::state::now_millis())
+        self.reserve_at(ip, monotonic_ms())
     }
 
     fn reserve_at(&self, ip: IpAddr, now: u64) -> Option<Reservation> {
@@ -121,7 +133,7 @@ impl AuthThrottle {
 
     /// Record a failed attempt from `ip`.
     pub fn record_failure(&self, ip: IpAddr) {
-        self.record_failure_at(ip, crate::state::now_millis());
+        self.record_failure_at(ip, monotonic_ms());
     }
 
     fn record_failure_at(&self, ip: IpAddr, now: u64) {
@@ -170,7 +182,7 @@ impl AuthThrottle {
 
     /// Drop windows that have fully elapsed (housekeeping).
     pub fn purge(&self) {
-        self.purge_at(crate::state::now_millis());
+        self.purge_at(monotonic_ms());
     }
 
     fn purge_at(&self, now: u64) {

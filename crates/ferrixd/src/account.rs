@@ -60,6 +60,8 @@ struct Account {
     profile: BTreeMap<String, String>,
     /// "Stay logged in" tokens (hashes only), see [`LoginToken`].
     login_tokens: Vec<LoginToken>,
+    /// Login tokens revoked while they were still valid, see [`RevokedToken`].
+    revoked_tokens: Vec<RevokedToken>,
 }
 
 impl Account {
@@ -79,6 +81,7 @@ impl Account {
             user_handle: None,
             profile: BTreeMap::new(),
             login_tokens: Vec::new(),
+            revoked_tokens: Vec::new(),
         }
     }
 
@@ -97,6 +100,7 @@ impl Account {
             user_handle: self.user_handle.clone(),
             profile: self.profile.clone(),
             login_tokens: self.login_tokens.clone(),
+            revoked_tokens: self.revoked_tokens.clone(),
         }
     }
 
@@ -116,6 +120,7 @@ impl Account {
             user_handle: record.user_handle,
             profile: record.profile,
             login_tokens: record.login_tokens,
+            revoked_tokens: record.revoked_tokens,
         }
     }
 }
@@ -162,6 +167,19 @@ pub struct AccountRecord {
     pub profile: BTreeMap<String, String>,
     /// "Stay logged in" tokens.
     pub login_tokens: Vec<LoginToken>,
+    /// Login tokens revoked before they expired (synced, so a linked server
+    /// that saved an unrelated change meanwhile cannot bring one back).
+    pub revoked_tokens: Vec<RevokedToken>,
+}
+
+/// A login token revoked before its expiry: the first 16 hex digits of its
+/// hash, kept (and synced) until the token would have expired.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevokedToken {
+    /// The first 16 hex digits of the token's hash.
+    pub id: String,
+    /// When the token would have expired (epoch ms).
+    pub expires_ms: u64,
 }
 
 /// A long-lived login token ("stay logged in"): a client keeps the token
@@ -220,6 +238,67 @@ fn decode_login_tokens(value: &str) -> Vec<LoginToken> {
         .collect()
 }
 
+/// Most revocations an account remembers (the ones expiring last are kept).
+pub const MAX_REVOKED_TOKENS: usize = 32;
+
+fn token_id(hash: &str) -> &str {
+    hash.get(..16).unwrap_or(hash)
+}
+
+fn encode_revoked(list: &[RevokedToken]) -> String {
+    list.iter()
+        .map(|r| format!("{}:{}", r.id, r.expires_ms))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn decode_revoked(value: &str) -> Vec<RevokedToken> {
+    value
+        .split(',')
+        .filter_map(|entry| {
+            let (id, expires) = entry.split_once(':')?;
+            if id.len() != 16 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            Some(RevokedToken {
+                id: id.to_ascii_lowercase(),
+                expires_ms: expires.parse().ok()?,
+            })
+        })
+        .take(MAX_REVOKED_TOKENS)
+        .collect()
+}
+
+/// Drop elapsed and duplicate revocations and keep at most
+/// [`MAX_REVOKED_TOKENS`] (those that stay relevant longest).
+fn prune_revoked(list: &mut Vec<RevokedToken>, now_ms: u64) {
+    list.retain(|r| r.expires_ms > now_ms);
+    list.sort_by(|a, b| b.expires_ms.cmp(&a.expires_ms).then(a.id.cmp(&b.id)));
+    list.dedup_by(|a, b| a.id == b.id);
+    list.truncate(MAX_REVOKED_TOKENS);
+}
+
+/// Remember the still-valid tokens of `before` that `record` no longer has
+/// as revoked, and drop tokens a revocation names.
+fn note_revocations(before: &[LoginToken], record: &mut AccountRecord, now_ms: u64) {
+    for token in before {
+        if token.expires_ms > now_ms && !record.login_tokens.iter().any(|t| t.hash == token.hash) {
+            record.revoked_tokens.push(RevokedToken {
+                id: token_id(&token.hash).to_owned(),
+                expires_ms: token.expires_ms,
+            });
+        }
+    }
+    prune_revoked(&mut record.revoked_tokens, now_ms);
+    let revoked = &record.revoked_tokens;
+    record
+        .login_tokens
+        .retain(|t| !revoked.iter().any(|r| r.id == token_id(&t.hash)));
+}
+
+/// Room [`MAX_REVOKED_TOKENS`] revocations take in a `SACCT` line.
+const REVOKED_TOKENS_RESERVE: usize = MAX_REVOKED_TOKENS * (16 + 20 + 2) + 8;
+
 /// Room an account's profile can take in a `SACCT` line once JSON-encoded
 /// and tag-escaped, with every key at its limit and every character the
 /// costliest (4 bytes: a backslash, or a 4-byte UTF-8 character).
@@ -237,6 +316,7 @@ pub fn fits_sync_line(record: &AccountRecord) -> bool {
     let without_reserved = AccountRecord {
         profile: BTreeMap::new(),
         login_tokens: Vec::new(),
+        revoked_tokens: Vec::new(),
         ..record.clone()
     };
     without_reserved.display.len()
@@ -244,6 +324,7 @@ pub fn fits_sync_line(record: &AccountRecord) -> bool {
         + SYNC_FRAME_OVERHEAD
         + PROFILE_RESERVE
         + LOGIN_TOKENS_RESERVE
+        + REVOKED_TOKENS_RESERVE
         <= crate::state::LINK_LINE_LIMIT
 }
 
@@ -272,6 +353,8 @@ pub struct IssuedLoginToken {
     pub entry: LoginToken,
     /// Older tokens that gave way to it, to restore if it is withdrawn.
     pub evicted: Vec<LoginToken>,
+    /// The account's revision right after issuing.
+    pub revision: u64,
 }
 
 /// The `SACCT` field that marks a record carrying the 1.6 fields.
@@ -325,6 +408,9 @@ impl AccountRecord {
         if !self.login_tokens.is_empty() {
             push("lt", &encode_login_tokens(&self.login_tokens));
         }
+        if !self.revoked_tokens.is_empty() {
+            push("ltr", &encode_revoked(&self.revoked_tokens));
+        }
         // Marks a record that carries the 1.6 fields, so an empty `pk`/`pf`
         // means "none" — not "sent by a 1.5 server that does not know them".
         push(EXTENSIONS_MARKER, "1");
@@ -364,6 +450,7 @@ impl AccountRecord {
                     || p.starts_with("uh=")
                     || p.starts_with("pf=")
                     || p.starts_with("lt=")
+                    || p.starts_with("ltr=")
             })
             .collect::<Vec<_>>()
             .join(";")
@@ -376,6 +463,7 @@ impl AccountRecord {
             self.user_handle = parsed.user_handle;
             self.profile = parsed.profile;
             self.login_tokens = parsed.login_tokens;
+            self.revoked_tokens = parsed.revoked_tokens;
         }
     }
 
@@ -397,6 +485,7 @@ impl AccountRecord {
             user_handle: None,
             profile: BTreeMap::new(),
             login_tokens: Vec::new(),
+            revoked_tokens: Vec::new(),
         };
         let (mut code, mut expires, mut new_email) = (None, None, None);
         for part in fields.split(';').filter(|p| !p.is_empty()) {
@@ -422,6 +511,7 @@ impl AccountRecord {
                 "uh" => record.user_handle = Some(value),
                 "pf" => record.profile = serde_json::from_str(&value).unwrap_or_default(),
                 "lt" => record.login_tokens = decode_login_tokens(&value),
+                "ltr" => record.revoked_tokens = decode_revoked(&value),
                 _ => {}
             }
         }
@@ -713,21 +803,61 @@ impl AccountStore {
         let key = self.casemapping.fold(&record.display);
         match self.accounts.entry(key) {
             dashmap::mapref::entry::Entry::Occupied(mut o) => {
+                let now = crate::state::now_millis();
                 let current = o.get();
-                if !current.managed || current.updated_ms >= record.updated_ms {
+                if !current.managed {
                     return false;
+                }
+                let same_account = current.created_ms == record.created_ms;
+                if current.updated_ms >= record.updated_ms {
+                    // An older record still carries revocations this server
+                    // may not have seen: they apply whatever the clocks say.
+                    if !(login_tokens && same_account) {
+                        return false;
+                    }
+                    let mut merged = current.to_record();
+                    let before = merged.login_tokens.clone();
+                    merged.revoked_tokens.extend(record.revoked_tokens);
+                    note_revocations(&before, &mut merged, now);
+                    if merged.login_tokens == current.login_tokens
+                        && merged.revoked_tokens == current.revoked_tokens
+                    {
+                        return false;
+                    }
+                    o.insert(Account::from_record(merged));
+                    return true;
                 }
                 // A record from an older peer lacks the extension fields:
                 // keep ours, but only for the same account (not one that was
                 // dropped and registered again meanwhile).
-                let keeps_profile = !extensions && current.created_ms == record.created_ms;
-                // ...unless the password changed there: that ends every
-                // "stay logged in" token, on every server.
-                if !login_tokens
-                    && current.created_ms == record.created_ms
-                    && current.password_hash == record.password_hash
-                {
+                let keeps_profile = !extensions && same_account;
+                let same_password = current.password_hash == record.password_hash;
+                if login_tokens && same_account {
+                    // Tokens issued here that the peer had not seen yet
+                    // survive its newer record, unless its password changed;
+                    // revocations from either side win.
+                    if same_password {
+                        for token in &current.login_tokens {
+                            if !record.login_tokens.iter().any(|t| t.hash == token.hash) {
+                                record.login_tokens.push(token.clone());
+                            }
+                        }
+                    }
+                    record
+                        .revoked_tokens
+                        .extend(current.revoked_tokens.iter().cloned());
+                    record.login_tokens.retain(|t| t.expires_ms > now);
+                    record.login_tokens.sort_by_key(|t| t.created_ms);
+                    note_revocations(&[], &mut record, now);
+                    while record.login_tokens.len() > MAX_LOGIN_TOKENS {
+                        record.login_tokens.remove(0);
+                    }
+                } else if !login_tokens && same_account && same_password {
+                    // ...a peer without login tokens keeps ours, unless the
+                    // password changed there: that ends every "stay logged
+                    // in" token, on every server.
                     record.login_tokens = current.login_tokens.clone();
+                    record.revoked_tokens = current.revoked_tokens.clone();
                 }
                 if keeps_profile {
                     record.passkeys = current.passkeys.clone();
@@ -818,19 +948,52 @@ impl AccountStore {
         name: &str,
         change: impl FnOnce(&mut AccountRecord) -> bool,
     ) -> bool {
-        let Some(mut entry) = self.accounts.get_mut(&self.casemapping.fold(name)) else {
-            return false;
-        };
+        self.update_inner(name, change).is_some()
+    }
+
+    /// Like [`AccountStore::update_managed`], returning the account's new
+    /// revision (`updated_ms`), so a later rollback can tell whether anything
+    /// else changed the account in between.
+    pub fn update_managed_rev(
+        &self,
+        name: &str,
+        change: impl FnOnce(&mut AccountRecord),
+    ) -> Option<u64> {
+        self.update_inner(name, |r| {
+            change(r);
+            true
+        })
+    }
+
+    /// The account's current revision (`updated_ms`).
+    #[must_use]
+    pub fn revision(&self, name: &str) -> Option<u64> {
+        self.accounts
+            .get(&self.casemapping.fold(name))
+            .map(|a| a.updated_ms)
+    }
+
+    fn update_inner(
+        &self,
+        name: &str,
+        change: impl FnOnce(&mut AccountRecord) -> bool,
+    ) -> Option<u64> {
+        let mut entry = self.accounts.get_mut(&self.casemapping.fold(name))?;
         if !entry.managed {
-            return false;
+            return None;
         }
         let mut record = entry.to_record();
+        let before = record.login_tokens.clone();
         if !change(&mut record) {
-            return false;
+            return None;
         }
-        record.updated_ms = crate::state::now_millis().max(entry.updated_ms + 1);
+        let now = crate::state::now_millis();
+        // Tokens the change took away stay revoked on every server.
+        note_revocations(&before, &mut record, now);
+        record.updated_ms = now.max(entry.updated_ms + 1);
+        let revision = record.updated_ms;
         *entry = Account::from_record(record);
-        true
+        Some(revision)
     }
 
     /// Set a self-managed account's password (Argon2id + fresh SCRAM).
@@ -884,7 +1047,7 @@ impl AccountStore {
         };
         let mut evicted = Vec::new();
         let mut too_big = false;
-        let issued = self.try_update_managed(name, |r| {
+        let issued = self.update_inner(name, |r| {
             if !r.verified || r.created_ms != created_ms {
                 return false;
             }
@@ -897,12 +1060,13 @@ impl AccountStore {
             too_big = !fits_sync_line_now(r);
             !too_big
         });
-        if issued {
+        if let Some(revision) = issued {
             Ok(IssuedLoginToken {
                 token,
                 expires_ms,
                 entry,
                 evicted,
+                revision,
             })
         } else if too_big {
             Err("no room for another login token on this account".to_owned())
@@ -912,10 +1076,17 @@ impl AccountStore {
     }
 
     /// Take back a token [`AccountStore::issue_login_token`] issued (it was
-    /// not saved) and restore the tokens that gave way to it.
+    /// not saved) and restore the tokens that gave way to it, unless the
+    /// account changed in between (a password change or revocation that
+    /// followed must not be undone).
     pub fn withdraw_login_token(&self, name: &str, issued: &IssuedLoginToken) {
         self.update_managed(name, |r| {
             r.login_tokens.retain(|t| t.hash != issued.entry.hash);
+            if r.updated_ms != issued.revision {
+                return;
+            }
+            r.revoked_tokens
+                .retain(|rv| !issued.evicted.iter().any(|t| token_id(&t.hash) == rv.id));
             for old in &issued.evicted {
                 if r.login_tokens.len() < MAX_LOGIN_TOKENS && !r.login_tokens.contains(old) {
                     r.login_tokens.push(old.clone());
@@ -925,27 +1096,33 @@ impl AccountStore {
         });
     }
 
-    /// Revoke one login token of `name` (`Some`) or all of them (`None`).
-    /// Returns whether anything was removed.
-    pub fn revoke_login_tokens(&self, name: &str, token: Option<&str>) -> bool {
-        let has_any =
-            self.accounts
-                .get(&self.casemapping.fold(name))
-                .is_some_and(|a| match token {
-                    Some(token) => {
-                        let hash = token_hash(token);
-                        a.login_tokens.iter().any(|t| t.hash == hash)
-                    }
-                    None => !a.login_tokens.is_empty(),
-                });
-        if !has_any {
-            return false;
-        }
+    /// Revoke one login token of `name` (`Some`) or all of them (`None`),
+    /// for the registration created at `created_ms` only (checked under the
+    /// account's lock). `Ok(removed)`, or `Err(())` when the account is
+    /// another registration (or gone).
+    #[allow(clippy::result_unit_err)]
+    pub fn revoke_login_tokens(
+        &self,
+        name: &str,
+        token: Option<&str>,
+        created_ms: u64,
+    ) -> Result<bool, ()> {
         let hash = token.map(token_hash);
-        self.update_managed(name, |r| match &hash {
-            Some(hash) => r.login_tokens.retain(|t| t.hash != *hash),
-            None => r.login_tokens.clear(),
-        })
+        let (mut current, mut removed) = (false, false);
+        self.try_update_managed(name, |r| {
+            current = r.created_ms == created_ms;
+            if !current {
+                return false;
+            }
+            let before = r.login_tokens.len();
+            match &hash {
+                Some(hash) => r.login_tokens.retain(|t| t.hash != *hash),
+                None => r.login_tokens.clear(),
+            }
+            removed = r.login_tokens.len() != before;
+            removed
+        });
+        if current { Ok(removed) } else { Err(()) }
     }
 
     /// Verify a login secret: a login token ([`LOGIN_TOKEN_PREFIX`]) or the
@@ -960,10 +1137,21 @@ impl AccountStore {
         if !secret.starts_with(LOGIN_TOKEN_PREFIX) {
             return self.verify_password(name, secret);
         }
+        let by_token = self.login_token_holder(name, secret);
+        match by_token {
+            Some(display) => Ok(display),
+            // A password may happen to start like a token: it still works.
+            None => self.verify_password(name, secret),
+        }
+    }
+
+    /// The display name of `name` if `secret` is one of its live login
+    /// tokens (a hash comparison only, no password check).
+    #[must_use]
+    pub fn login_token_holder(&self, name: &str, secret: &str) -> Option<String> {
         let hash = token_hash(secret);
         let now = crate::state::now_millis();
-        let by_token = self
-            .accounts
+        self.accounts
             .get(&self.casemapping.fold(name))
             .filter(|a| a.verified && a.managed)
             .filter(|a| {
@@ -971,12 +1159,7 @@ impl AccountStore {
                     t.expires_ms > now && bool::from(t.hash.as_bytes().ct_eq(hash.as_bytes()))
                 })
             })
-            .map(|a| a.display.clone());
-        match by_token {
-            Some(display) => Ok(display),
-            // A password may happen to start like a token: it still works.
-            None => self.verify_password(name, secret),
-        }
+            .map(|a| a.display.clone())
     }
 
     /// An account's passkeys and WebAuthn user handle.
@@ -1419,12 +1602,50 @@ mod tests {
             true,
             true
         ));
-        // One that knows them and has none removes them.
-        let mut cleared = store.record("bob").unwrap();
-        cleared.login_tokens.clear();
-        cleared.updated_ms += 1;
-        assert!(store.apply_record_with(cleared, true, true));
+        // A newer record that merely has not seen the token keeps it...
+        let mut unaware = store.record("bob").unwrap();
+        unaware.login_tokens.clear();
+        unaware.updated_ms += 1;
+        assert!(store.apply_record_with(unaware, true, true));
+        assert!(store.verify_login("bob", &token).is_ok());
+        // ...one that revoked it removes it, even when it is older than an
+        // unrelated change made here meanwhile.
+        let hash = token_hash(&token);
+        let mut revoked = store.record("bob").unwrap();
+        revoked.login_tokens.clear();
+        revoked.revoked_tokens.push(RevokedToken {
+            id: token_id(&hash).to_owned(),
+            expires_ms: u64::MAX,
+        });
+        revoked.updated_ms -= 1;
+        assert!(store.update_managed("bob", |r| r.email = Some("b@example.org".into())));
+        assert!(store.apply_record_with(revoked, true, true));
         assert!(store.verify_login("bob", &token).is_err());
+        // The revocation then travels on with every newer record.
+        assert!(!store.record("bob").unwrap().revoked_tokens.is_empty());
+    }
+
+    #[test]
+    fn a_local_revocation_is_remembered_for_the_sync() {
+        let store = AccountStore::new(CaseMapping::Ascii);
+        store.register("erin", "pw", None, None).unwrap();
+        let created = store.info("erin").unwrap().created_ms;
+        let now = crate::state::now_millis();
+        let issued = store.issue_login_token("erin", created, now).unwrap();
+        assert_eq!(store.revoke_login_tokens("erin", None, created), Ok(true));
+        assert_eq!(
+            store.revoke_login_tokens("erin", None, created + 1),
+            Err(())
+        );
+        let record = store.record("erin").unwrap();
+        assert!(record.login_tokens.is_empty());
+        assert_eq!(record.revoked_tokens.len(), 1);
+        assert!(issued.entry.hash.starts_with(&record.revoked_tokens[0].id));
+        // A withdrawn issuance after a later change restores nothing.
+        let second = store.issue_login_token("erin", created, now).unwrap();
+        store.update_managed("erin", |r| r.email = Some("e@example.org".into()));
+        store.withdraw_login_token("erin", &second);
+        assert!(store.record("erin").unwrap().login_tokens.is_empty());
     }
 
     fn store() -> AccountStore {

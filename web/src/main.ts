@@ -108,6 +108,8 @@ async function main(): Promise<void> {
       const saved = savedLogin();
       if (
         saved.token &&
+        // Only a token for this server: another tab may use another one.
+        saved.url === login.url &&
         creds?.password?.startsWith(LOGIN_TOKEN_PREFIX) &&
         creds.password !== saved.token &&
         saved.account?.toLowerCase() === creds.account.toLowerCase()
@@ -115,7 +117,10 @@ async function main(): Promise<void> {
         client.setCredentials({ account: creds.account, password: saved.token });
       }
     });
+    // Requested on this connection / received at all: a request whose
+    // answer a disconnect swallowed is sent again after the next welcome.
     let tokenRequested = false;
+    let tokenReceived = false;
     const requestLoginToken = () => {
       if (!login.remember || tokenRequested || !client.account.peek()) return;
       tokenRequested = true;
@@ -179,6 +184,7 @@ async function main(): Promise<void> {
       }
       if (msg.command === 'NOTE' && msg.params[0] === 'ACCOUNT' && msg.params[1] === 'LOGINTOKEN' && msg.params[3]) {
         const token = msg.params[3];
+        tokenReceived = true;
         const account = msg.params[2] ?? login.account ?? '';
         const previous = savedLogin().token;
         // Reconnects use the new token from now on; the old one ends.
@@ -190,6 +196,7 @@ async function main(): Promise<void> {
       }
       if (msg.command === '001') {
         welcomed = true;
+        tokenRequested = tokenReceived;
         if (pendingRegister && login.account && login.password) {
           client.send('REGISTER', [login.account, pendingRegister.email || '*', login.password]);
         }

@@ -265,10 +265,13 @@ export function splitModes(input: string): { flags: string; args: string[] } | n
 }
 
 /** A console command line safe to keep in history and the Activity log:
- * the password argument of `account create` / `account set-password` is
- * replaced, mirroring the server's own log redaction. */
+ * the password argument of `account create` / `account set-password` and the
+ * arguments of a `channel set-modes` with `k` are replaced, mirroring the
+ * server's own log redaction. */
 export function redactConsole(cmd: string, args: string[]): string {
   const sub = args[0];
   const secret = cmd === 'account' && (sub === 'create' || sub === 'set-password') ? 2 : -1;
-  return [cmd, ...args.map((a, i) => (i === secret ? '<redacted>' : a))].join(' ');
+  // `channel set-modes <#chan> <modes> [args…]`: with k in the modes, the arguments include a channel key.
+  const keyed = cmd === 'channel' && sub === 'set-modes' && (args[2] ?? '').includes('k');
+  return [cmd, ...args.map((a, i) => (i === secret || (keyed && i >= 3) ? '<redacted>' : a))].join(' ');
 }

@@ -34,8 +34,10 @@ export const MAX_MARKDOWN = 16_000;
 const MAX_DEPTH = 6;
 
 /** A bare URL. Unlike the preview scanner it stops at control characters,
- * so a mIRC code right after a link is not swallowed into it. */
-const BARE_URL = /https?:\/\/[^\s<>"'\x00-\x1f\x7f]+[^\s<>"'.,;:!?)\]}*_~\x00-\x1f\x7f]/y;
+ * so a mIRC code right after a link is not swallowed into it. A trailing
+ * `_`, `~` or `*` stays part of it: emphasis around a URL is matched before
+ * the URL is looked at, so such a character never closes one here. */
+const BARE_URL = /https?:\/\/[^\s<>"'\x00-\x1f\x7f]+[^\s<>"'.,;:!?)\]}\x00-\x1f\x7f]/y;
 const ESCAPABLE = new Set('\\`*_~[]()#+-.!>|<'.split(''));
 
 /** An http(s) URL that is safe as a link target, or null. */
@@ -188,10 +190,13 @@ function findCloser(s: string, from: number, ch: string, len: number): number {
 }
 
 /** `[label](url)` starting at `i` (the `[`): the label and URL, or null. */
-function linkAt(s: string, i: number): { label: string; url: string; end: number } | null {
+function linkAt(s: string, i: number, budget: { left: number }): { label: string; url: string; end: number } | null {
   let depth = 0;
   let j = i;
   for (; j < s.length; j++) {
+    // A bounded amount of scanning per message: many unclosed brackets
+    // would otherwise rescan the rest of the text from each one.
+    if (--budget.left < 0) return null;
     const c = s[j];
     if (c === '\\') j++;
     else if (c === '[') depth++;
@@ -220,6 +225,7 @@ export function parseInline(s: string, depth = 0, inLink = false): Inline[] {
     buf = '';
   };
   const nested = depth < MAX_DEPTH;
+  const linkBudget = { left: s.length * 4 + 4096 };
   let i = 0;
   while (i < s.length) {
     const c = s[i] ?? '';
@@ -265,7 +271,7 @@ export function parseInline(s: string, depth = 0, inLink = false): Inline[] {
     }
     if (!inLink && nested && (c === '[' || (c === '!' && s[i + 1] === '['))) {
       const image = c === '!';
-      const link = linkAt(s, image ? i + 1 : i);
+      const link = linkAt(s, image ? i + 1 : i, linkBudget);
       const href = link ? safeHref(link.url) : null;
       if (link && href) {
         flush();

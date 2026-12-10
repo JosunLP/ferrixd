@@ -298,6 +298,23 @@ pub struct LinkHandle {
     send_hook: SendHook,
 }
 
+/// `text` in pieces of at most `max` bytes, cut between characters.
+fn split_utf8(text: &str, max: usize) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while rest.len() > max {
+        let mut cut = max;
+        while !rest.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let (head, tail) = rest.split_at(cut);
+        out.push(head);
+        rest = tail;
+    }
+    out.push(rest);
+    out
+}
+
 /// The credentials of an account that upload tokens were issued against.
 struct Credentials {
     password: Option<String>,
@@ -1828,8 +1845,9 @@ impl Server {
         } else {
             source_mask
         };
-        self.history.record(
+        self.record_channel_history(
             folded,
+            None,
             Arc::new(crate::history::StoredMessage {
                 msgid,
                 time_ms,
@@ -1840,6 +1858,31 @@ impl Server {
                 text,
             }),
         );
+    }
+
+    /// Record a channel message or event, but only for the channel it was
+    /// checked against (`channel`; for events without one, whichever is
+    /// live): a message that passed its checks before the channel was reaped
+    /// and its name re-created must not land in the new channel's history.
+    /// The registry's read lock is held while recording, so the re-creation
+    /// (which erases the old history under the write lock) cannot interleave.
+    pub fn record_channel_history(
+        &self,
+        folded: &str,
+        channel: Option<&Arc<ChannelEntry>>,
+        message: Arc<crate::history::StoredMessage>,
+    ) {
+        let live = self.channels.get(folded);
+        let current = match (&live, channel) {
+            (Some(live), Some(expected)) => Arc::ptr_eq(live.value(), expected),
+            (Some(_), None) => true,
+            // Gone: only a registered channel keeps history between lives.
+            (None, _) => self.is_channel_registered(folded),
+        };
+        if current {
+            self.history.record(folded, message);
+        }
+        drop(live);
     }
 
     /// The most recent `WHOWAS` entries for a (folded) nick, newest first.
@@ -2300,12 +2343,19 @@ impl Server {
             if !registered || service || entry.live_connections() == 0 {
                 continue;
             }
-            entry.send_line(
-                Line::server(&self.info.name)
-                    .command("NOTICE")
-                    .param(&nick)
-                    .trailing(text),
-            );
+            // `:<server> NOTICE <nick> :<text>\r\n` within 512 bytes: a
+            // long text goes out as several lines, split between characters.
+            let budget = 512usize
+                .saturating_sub(self.info.name.len() + nick.len() + 14)
+                .max(64);
+            for chunk in split_utf8(text, budget) {
+                entry.send_line(
+                    Line::server(&self.info.name)
+                        .command("NOTICE")
+                        .param(&nick)
+                        .trailing(chunk),
+                );
+            }
             sent += 1;
         }
         sent
@@ -2411,8 +2461,9 @@ impl Server {
                 .with_time(format_server_time(now_ms))
                 .with_msgid(msgid.clone());
             crate::deliver::to_channel(&channel, &event, None);
-            self.history.record(
+            self.record_channel_history(
                 &folded,
+                Some(&channel),
                 Arc::new(crate::history::StoredMessage {
                     msgid: msgid.clone(),
                     time_ms: now_ms,
@@ -4250,15 +4301,44 @@ impl Server {
             let Some(channel) = self.find_channel(&folded) else {
                 return;
             };
-            let display = channel.data.lock().name.clone();
+            let (display, hides_members) = {
+                let d = channel.data.lock();
+                (d.name.clone(), d.modes.quiet || d.modes.anonymous)
+            };
+            let msgid = self.history.next_msgid();
+            let now_ms = now_millis();
             let event = crate::deliver::Event::new(format!(":{source} TAGMSG {display}"))
                 .with_client_tags(tags.to_owned())
-                .with_time(format_server_time(now_millis()))
-                .with_msgid(self.history.next_msgid())
-                .with_account(account)
+                .with_time(format_server_time(now_ms))
+                .with_msgid(msgid.clone())
+                .with_account(account.clone())
                 .with_bot(bot)
                 .with_oper(oper);
             crate::deliver::to_channel_capped(&channel, &event, crate::cap::Cap::MessageTags, None);
+            // Kept like on the sender's server: reactions, their withdrawal
+            // and `+draft/persist` replay to event-playback clients here too
+            // (typing and other ephemeral tags do not).
+            let persist = tags.split(';').any(|t| {
+                matches!(
+                    t.split('=').next(),
+                    Some("+draft/persist" | "+draft/react" | "+draft/unreact")
+                )
+            });
+            if persist && !hides_members {
+                self.record_channel_history(
+                    &folded,
+                    Some(&channel),
+                    Arc::new(crate::history::StoredMessage {
+                        msgid,
+                        time_ms: now_ms,
+                        source: source.to_owned(),
+                        account,
+                        kind: crate::history::MessageKind::Tagmsg,
+                        target: display.clone(),
+                        text: tags.to_owned(),
+                    }),
+                );
+            }
             self.relay_tagmsg(source, &display, tags, Some(origin_sid));
         } else if let Some(client) = self.find_client(&self.fold(target)) {
             if client.caps().has(crate::cap::Cap::MessageTags) {
@@ -4665,16 +4745,25 @@ impl Server {
     }
 
     /// Revoke one login token of `account` (or all of them with `None`), on
-    /// every server. Returns whether the account's stored state agrees: the
-    /// record is written even when nothing was removed in memory, so a retry
-    /// after a failed write still makes the revocation durable.
-    pub fn revoke_login_tokens(&self, account: &str, token: Option<&str>) -> bool {
-        let removed = self.accounts.revoke_login_tokens(account, token);
-        let persisted = !self.accounts.is_managed(account) || self.persist_account(account);
+    /// every server, for the registration created at `created_ms`. `None`
+    /// when the account is another registration; else whether its stored
+    /// state agrees: the record is written even when nothing was removed in
+    /// memory, so a retry after a failed write still makes it durable.
+    pub fn revoke_login_tokens(
+        &self,
+        account: &str,
+        token: Option<&str>,
+        created_ms: u64,
+    ) -> Option<bool> {
+        let removed = self
+            .accounts
+            .revoke_login_tokens(account, token, created_ms)
+            .ok()?;
+        let persisted = self.persist_account(account);
         if removed {
             self.announce_account(account);
         }
-        persisted
+        Some(persisted)
     }
 
     /// Delete a self-managed account and everything tied to it: channel
@@ -4856,6 +4945,10 @@ impl Server {
     #[must_use]
     pub fn is_channel(&self, name: &str) -> bool {
         crate::casemap::is_valid_channel_with(name, &self.info.chantypes)
+            // Registered before 1.8 refused invisible characters in names:
+            // still reachable, so its founder can join and RENAME it.
+            || (crate::casemap::is_valid_legacy_channel_with(name, &self.info.chantypes)
+                && self.registered_channels.contains_key(&self.fold(name)))
     }
 
     /// Fold a name to its registry key form.
@@ -5263,6 +5356,7 @@ impl Server {
         let Some(channel) = self.find_channel(old_folded) else {
             return Err(RenameError::NoSuchChannel);
         };
+        let mut moved_registration = false;
         if new_folded != old_folded {
             // Claim the new key atomically; refuse if any channel holds it,
             // or if it is registered to another channel (live or not: the
@@ -5291,7 +5385,7 @@ impl Server {
                 if let Some(store) = self.chanreg.get() {
                     store.delete(old_folded);
                 }
-                self.persist_registered(&new_folded);
+                moved_registration = true;
             }
             self.channels.remove(old_folded);
         }
@@ -5303,6 +5397,10 @@ impl Server {
                 d.remote_members.keys().cloned().collect::<Vec<_>>(),
             )
         };
+        // Saved from the live channel, so only once it carries its new name.
+        if moved_registration {
+            self.persist_registered(&new_folded);
+        }
         if new_folded == old_folded {
             self.calls.rename_channel(old_folded, &new_folded, new_name);
         }
@@ -6805,8 +6903,9 @@ impl Server {
         // Record for chathistory so replay works for S2S traffic too. STATUSMSG
         // stays out of the shared history (it would replay to non-holders).
         if status.is_none() {
-            self.history.record(
+            self.record_channel_history(
                 &folded,
+                Some(&channel),
                 Arc::new(crate::history::StoredMessage {
                     msgid: msgid.clone(),
                     time_ms: now_ms,
@@ -7286,13 +7385,21 @@ impl ClientEntry {
     /// classic SendQ guard, §4.1). A multiclient user's attached connections
     /// each receive a copy, reduced to the tags they negotiated.
     pub fn send(&self, bytes: Bytes) {
-        if self.has_attached.load(Ordering::Relaxed) {
+        // With attached connections the line was rendered for the union of
+        // their caps: every connection, the primary too, gets only the tags
+        // it negotiated itself.
+        let attached = self.has_attached.load(Ordering::Relaxed);
+        if attached {
             for conn in self.attached.lock().iter() {
                 conn.send_direct(crate::deliver::filter_tags(&bytes, conn.own_caps()));
             }
         }
         if self.primary_alive.load(Ordering::Relaxed) {
-            self.send_direct(bytes);
+            if attached {
+                self.send_direct(crate::deliver::filter_tags(&bytes, self.own_caps()));
+            } else {
+                self.send_direct(bytes);
+            }
         }
     }
 
@@ -7601,7 +7708,6 @@ impl ChannelEntry {
                 invited: HashSet::new(),
                 metadata: HashMap::new(),
                 created_at: now_unix(),
-                lifetime_ms: now_millis(),
                 last_knock_ms: 0,
             }),
             joining: AtomicU32::new(0),
@@ -7664,10 +7770,6 @@ pub struct ChannelData {
     pub metadata: HashMap<String, String>,
     /// Creation time (Unix seconds).
     pub created_at: u64,
-    /// When this server created the entry (epoch ms; unlike `created_at`
-    /// never moved by a link merge). Stored history of an unregistered
-    /// channel from before this belongs to an earlier channel of the name.
-    pub lifetime_ms: u64,
     /// When the last `KNOCK` on this channel was delivered (epoch ms).
     pub last_knock_ms: u64,
 }
@@ -9632,6 +9734,25 @@ mod tests {
     }
 
     #[test]
+    fn a_channel_registered_under_an_invisible_name_stays_reachable() {
+        let server = test_server();
+        let old = "#help\u{200B}";
+        assert!(!server.is_channel(old));
+        assert!(server.register_channel(&server.fold(old), "founder"));
+        assert!(server.is_channel(old));
+        assert!(!server.is_channel("#new\u{200B}"));
+    }
+
+    #[test]
+    fn long_text_is_split_between_characters() {
+        let text = "é".repeat(300);
+        let parts = split_utf8(&text, 101);
+        assert!(parts.iter().all(|p| p.len() <= 101));
+        assert_eq!(parts.concat(), text);
+        assert_eq!(split_utf8("short", 10), ["short"]);
+    }
+
+    #[test]
     fn a_rename_never_lands_on_a_registered_name() {
         let server = test_server();
         server.get_or_create_channel("#a", "#a");
@@ -9646,6 +9767,12 @@ mod tests {
         assert!(server.find_channel("#b").is_none());
         // A case change of the channel itself is still fine.
         assert!(server.rename_channel("#a", "#A").is_ok());
+        // A registered channel's record follows it under its new name.
+        assert!(server.register_channel("#a", "founder"));
+        assert!(server.rename_channel("#a", "#c").is_ok());
+        let record = server.registered_channels.get("#c").unwrap();
+        assert_eq!(record.name, "#c");
+        assert!(!server.is_channel_registered("#a"));
     }
 
     #[test]

@@ -13,8 +13,10 @@ pub const SASL_MECHANISMS: &[&str] = &["PLAIN", "EXTERNAL", "SCRAM-SHA-256"];
 pub const SASL_PASSKEY: &str = "WEBAUTHN";
 
 /// The longest password `REGISTER` accepts, in bytes (advertised as the
-/// `draft/account-registration` key `max-password-length`).
-pub const MAX_PASSWORD_LEN: usize = 512;
+/// `draft/account-registration` key `max-password-length`). Small enough
+/// that `REGISTER <account> <email> <password>` with a long account name and
+/// address still fits the default 512-byte line.
+pub const MAX_PASSWORD_LEN: usize = 256;
 
 /// `draft/multiline` limits, advertised as the capability's value and enforced
 /// when a batch is assembled (a client cannot honour a limit it is not told).
@@ -501,7 +503,7 @@ mod tests {
     fn ls_line_flags_email_required_when_verifying() {
         assert!(!ls_line(None, false, |_| true).contains("email-required"));
         assert!(ls_line(None, true, |_| true).contains(
-            "draft/account-registration=before-connect,custom-account-name,max-password-length=512,email-required"
+            "draft/account-registration=before-connect,custom-account-name,max-password-length=256,email-required"
         ));
     }
 

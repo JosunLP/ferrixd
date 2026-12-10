@@ -23,7 +23,7 @@ in `[limits]` (see the [configuration reference](/reference/config));
 | Idle ping interval | 120 s | `ping_interval_secs` | server PINGs; second miss disconnects (`Ping timeout`) |
 | Connections per source | 10 | `max_clients_per_ip` | further connections refused; an IPv6 /64 counts as one source |
 | Failed logins | 3 per connection, 10 per source per 10 min | fixed | the connection is closed; the source (IPv4 address, IPv6 /64) is refused for the rest of the window — shared by SASL, `OPER`, `VERIFY`, `ACCOUNT PASSWORD`, web uploads and the admin dashboard |
-| HTTP connections (web, admin) | 64 per source, 8,192 per listener | fixed | further connections are closed at once |
+| HTTP connections (web, admin) | 64 per source (64 + `max_clients_per_ip` on a web listener with `irc = true`), 8,192 per listener | fixed | further connections are closed at once |
 
 ## Flood & queue controls
 

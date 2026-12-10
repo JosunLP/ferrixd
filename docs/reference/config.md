@@ -380,7 +380,7 @@ The local administration endpoint for [`ferrixd ctl`](/reference/cli#ferrixd-ctl
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `socket` | path | *unset* | Unix domain socket, created mode `0600` — anyone who can open it can administer the server, so keep it in a directory only the service user can reach. Unix only |
+| `socket` | path | *unset* | Unix domain socket, created mode `0600` — anyone who can open it can administer the server, so keep it in a directory only the service user can reach. It is created in a private directory next to it (`.fxNNNN/s`) and then moved into place, so on macOS and BSD the directory part of the path must stay under 94 bytes (Linux has no such limit). Unix only |
 | `bind` | socket address | *unset* | loopback-only TCP endpoint (Windows, containers); requires `token_env` |
 | `token_env` | string | *unset* | name of the environment variable holding the TCP token (≥ 16 characters), compared in constant time |
 | `shutdown_grace_secs` | int | `30` | how long `drain` waits for clients to leave |

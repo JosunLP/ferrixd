@@ -61,7 +61,7 @@ post-quantum key exchange is preferred (with a classical fallback) and
 uploads, when enabled, must be encrypted unless the operator allows plain
 files. New in 1.8: the results of a full **security audit** (login
 throttling, "stay logged in" with revocable **login tokens** instead of a
-stored password, channel history that does not outlive its channel), a
+stored password, unregistered-channel history that does not outlive its channel), a
 rebuilt **admin dashboard** for daily operations, **Markdown** and an
 **emoji picker** in the web client, and **IRCv3** brought up to the current
 specifications. The

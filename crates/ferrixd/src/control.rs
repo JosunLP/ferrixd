@@ -152,10 +152,15 @@ fn loggable(cmd: &str, args: &[String]) -> String {
         ("account", Some("set-password")) => Some(2),
         _ => None,
     };
+    // `channel set-modes <#chan> <modes> [args…]`: with `k` in the modes,
+    // the arguments include a channel key.
+    let keyed = cmd == "channel"
+        && args.first().map(String::as_str) == Some("set-modes")
+        && args.get(2).is_some_and(|m| m.contains('k'));
     args.iter()
         .enumerate()
         .map(|(i, a)| {
-            if secret_from == Some(i) {
+            if secret_from == Some(i) || (keyed && i >= 3) {
                 "<redacted>"
             } else {
                 a.as_str()
@@ -491,8 +496,13 @@ fn account(server: &Arc<Server>, args: &[String]) -> Result<Value, String> {
                 .accounts
                 .change_password(name, password)
                 .map_err(|_| format!("{name} is not a self-managed account"))?;
-            server.sync_account(name);
+            let saved = server.sync_account(name);
             server.revoke_web_tokens(name);
+            if !saved {
+                return Err(format!(
+                    "the new password of {name} is active but could not be saved; set it again"
+                ));
+            }
             Ok(json!({"password_changed": name}))
         }
         other => Err(format!("unknown account subcommand {other:?}")),
@@ -738,7 +748,13 @@ fn bind_staged(staging: &Path, staged: &Path) -> Result<tokio::net::UnixListener
         }
         #[cfg(not(target_os = "linux"))]
         bail!(
-            "the control socket path {} is too long for a Unix socket ({} bytes at most)",
+            "the control socket directory {} is too long: the socket is created as {} \
+             first, which must fit a Unix socket address ({} bytes); use a shorter path",
+            staged
+                .parent()
+                .and_then(Path::parent)
+                .unwrap_or(staged)
+                .display(),
             staged.display(),
             MAX_SOCKET_PATH
         );
@@ -748,7 +764,7 @@ fn bind_staged(staging: &Path, staged: &Path) -> Result<tokio::net::UnixListener
 }
 
 /// A fresh `0700` directory next to `path` (same file system, so the
-/// socket can be renamed out of it). Its name is short (`.fx` and six hex
+/// socket can be renamed out of it). Its name is short (`.fx` and four hex
 /// digits) so the staged socket path stays about as long as `path` itself.
 #[cfg(unix)]
 fn staging_dir(path: &Path) -> Result<PathBuf> {
@@ -758,7 +774,7 @@ fn staging_dir(path: &Path) -> Result<PathBuf> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     for _ in 0..32 {
-        let mut suffix = [0u8; 3];
+        let mut suffix = [0u8; 2];
         getrandom::fill(&mut suffix).map_err(|e| anyhow::anyhow!("gathering entropy: {e}"))?;
         let name: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
         let dir = parent.join(format!(".fx{name}"));

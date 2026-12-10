@@ -121,6 +121,14 @@ pub fn is_modeless_channel(name: &str) -> bool {
 /// Validate a channel name whose prefix must be one of `chantypes`.
 #[must_use]
 pub fn is_valid_channel_with(name: &str, chantypes: &str) -> bool {
+    is_valid_legacy_channel_with(name, chantypes) && !name.chars().any(is_invisible)
+}
+
+/// [`is_valid_channel_with`] as it was before 1.8, which allowed invisible
+/// and bidi characters: channels registered under such a name stay usable
+/// (to join and `RENAME` them to a clean name), new ones are refused.
+#[must_use]
+pub fn is_valid_legacy_channel_with(name: &str, chantypes: &str) -> bool {
     let mut chars = name.chars();
     match chars.next() {
         Some(prefix) if chantypes.contains(prefix) => {}
@@ -129,10 +137,11 @@ pub fn is_valid_channel_with(name: &str, chantypes: &str) -> bool {
     if name.len() < 2 || name.chars().count() > MAX_CHANNEL_LEN {
         return false;
     }
-    // No space, comma, control characters, or the BEL used as a mask separator;
-    // no invisible or bidi-control characters either (`#help` and
-    // `#help\u{200B}` must not be two channels that look the same).
-    chars.all(|c| !matches!(c, ' ' | ',' | '\u{7}') && !c.is_control() && !is_invisible(c))
+    // No space, comma, control characters, or the BEL used as a mask
+    // separator. (The strict check also refuses invisible and bidi-control
+    // characters: `#help` and `#help\u{200B}` must not be two channels that
+    // look the same.)
+    chars.all(|c| !matches!(c, ' ' | ',' | '\u{7}') && !c.is_control())
 }
 
 /// Characters that render as nothing or reorder the text around them:

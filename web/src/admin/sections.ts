@@ -316,8 +316,6 @@ export async function overviewSection(ctx: SectionContext): Promise<HTMLElement>
     );
   });
 
-  const s = (ctx.overview.peek()?.status as Json | undefined) ?? {};
-
   return h(
     'div',
     {},
@@ -332,7 +330,7 @@ export async function overviewSection(ctx: SectionContext): Promise<HTMLElement>
         h('button', { type: 'button', onclick: () => void announceDialog(num((ctx.overview.peek()?.status as Json | undefined)?.clients)) }, icon('bell'), 'Announce to everyone'),
         h('button', { type: 'button', onclick: () => void confirmDialog('Reload the configuration?', 'Re-reads the config file (REHASH). Listener and storage settings need a restart.', { confirmLabel: 'Rehash' }).then((ok) => ok && act('rehash', () => control('rehash'), () => ctx.pollNow(), () => 'configuration reloaded')) }, icon('upload'), 'Rehash config'),
         h('button', { type: 'button', onclick: () => void act('reload certificates', () => control<Json>('reload-certs'), () => ctx.pollNow(), (r) => `valid until ${fmtDate(num(r.not_after))}`) }, icon('lock'), 'Reload TLS certificate'),
-        h('button', { type: 'button', onclick: () => void logLevelDialog(str(s.log_filter), () => ctx.pollNow()) }, icon('sliders'), 'Log filter'),
+        h('button', { type: 'button', onclick: () => void logLevelDialog(str((ctx.overview.peek()?.status as Json | undefined)?.log_filter), () => ctx.pollNow()) }, icon('sliders'), 'Log filter'),
         h('button', { type: 'button', onclick: () => ctx.go('bans') }, icon('shield'), 'Add a ban'),
       ),
     ),
@@ -398,7 +396,7 @@ export async function usersSection(ctx: SectionContext): Promise<HTMLElement> {
         h('button', { type: 'button', onclick: () => void noticeDialog([u.nick], ctx.refresh) }, 'Send notice'),
         h('button', { type: 'button', class: 'danger', onclick: () => void killDialog([u.nick], ctx.refresh) }, 'Disconnect'),
         h('button', { type: 'button', class: 'danger', onclick: () => void banDialog(clients, u, ctx.refresh) }, 'Ban'),
-        u.account ? h('button', { type: 'button', onclick: () => { ctx.go('accounts', u.account ?? ''); } }, 'Open account') : null),
+        u.account ? h('button', { type: 'button', onclick: (e: Event) => { (e.currentTarget as HTMLElement).closest('dialog')?.close(); ctx.go('accounts', u.account ?? ''); } }, 'Open account') : null),
     );
   const columns: Column<Client>[] = [
     {
@@ -524,7 +522,7 @@ export async function channelsSection(ctx: SectionContext): Promise<HTMLElement>
       validate: (v) => (splitModes(v.modes ?? '') ? null : 'Start with + or - followed by mode letters.'),
     });
     const parsed = values && splitModes(values.modes ?? '');
-    if (parsed) await act(`mode ${c.name} ${parsed.flags}`, () => control('channel', 'set-modes', c.name, parsed.flags, ...parsed.args), ctx.refresh, () => 'applied');
+    if (parsed) await act(`mode ${c.name} ${parsed.flags}`, () => control('channel', 'set-modes', c.name, parsed.flags, ...parsed.args), ctx.refresh, () => 'requested (check the modes column)');
   };
   const drop = async (c: Channel) => {
     if (await confirmDialog(`Drop the registration of ${c.name}?`, `Founder ${c.founder ?? 'unknown'} loses control and stored settings are removed. The channel itself stays open while it has members.`, { confirmLabel: 'Drop registration', danger: true, typeToConfirm: c.name })) {
@@ -883,6 +881,11 @@ export async function pluginsSection(ctx: SectionContext): Promise<HTMLElement> 
 // ----- server -----------------------------------------------------------------------
 
 const consoleHistory: { cmd: string; ok: boolean; output: unknown; time: number }[] = [];
+/** Forget the console's commands and replies (logout, session end): the next
+ * operator in this tab must not see them. */
+export function clearConsoleHistory(): void {
+  consoleHistory.length = 0;
+}
 /** Console entries kept (and shown): older replies are dropped from memory. */
 const CONSOLE_KEEP = 10;
 function rememberConsole(entry: (typeof consoleHistory)[number]): void {

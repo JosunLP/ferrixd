@@ -53,7 +53,7 @@ export function closeEmojiPicker(): void {
 }
 
 /** Open the picker next to `anchor`. Returns a function that closes it. */
-export function openEmojiPicker(anchor: HTMLElement, onPick: (emoji: string, keepOpen: boolean) => void, scope?: Scope): () => void {
+export function openEmojiPicker(anchor: HTMLElement, onPick: (emoji: string, keepOpen: boolean) => void, scope?: Scope, restoreFocus?: () => void): () => void {
   closeOpen?.();
 
   const search = h('input', { type: 'search', class: 'emoji-search', placeholder: t('emoji.search'), 'aria-label': t('emoji.search'), autocomplete: 'off', spellcheck: 'false' });
@@ -177,9 +177,11 @@ export function openEmojiPicker(anchor: HTMLElement, onPick: (emoji: string, kee
     if (closeOpen === close) closeOpen = null;
     // The pane no longer needs to close it (nor keep its tree alive).
     release?.();
-    // Focus goes back to the button that opened it, if that can still take
-    // it; otherwise the caller moves it (see `onPick`).
-    if (hadFocus && anchor.isConnected && !anchor.closest('[hidden]')) anchor.focus();
+    // Focus goes back where the caller says (a control that is current and
+    // visible), else to the button that opened it if that can still take it.
+    if (!hadFocus) return;
+    if (restoreFocus) restoreFocus();
+    else if (anchor.isConnected && !anchor.closest('[hidden]')) anchor.focus();
   }
 
   document.body.append(picker);

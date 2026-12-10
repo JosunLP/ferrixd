@@ -193,12 +193,12 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
       );
       if (chat.client.has('message-tags')) {
         const palette = h('div', { class: 'palette', hidden: true });
-        const toggle = h('button', { type: 'button', title: t('chat.react'), 'aria-label': t('chat.react'), onclick: () => (palette.hidden = !palette.hidden) }, icon('smile'));
+        const toggle = h('button', { type: 'button', class: 'react-toggle', title: t('chat.react'), 'aria-label': t('chat.react'), onclick: () => (palette.hidden = !palette.hidden) }, icon('smile'));
         // Done reacting: close the palette and leave focus on a control that
         // is still visible.
         const done = () => {
           palette.hidden = true;
-          if (toggle.isConnected) toggle.focus();
+          focusReactToggle(line.key);
         };
         for (const emoji of QUICK_REACTIONS) {
           palette.append(h('button', { type: 'button', onclick: () => { chat.react(buffer, msgid, emoji); done(); } }, emoji));
@@ -212,7 +212,7 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
               // Shift picks several: the palette (and the picker's anchor)
               // stays until the last one.
               if (!keepOpen) done();
-            }, scope);
+            }, scope, () => focusReactToggle(line.key));
         });
         palette.append(more);
         actions.append(toggle, palette);
@@ -224,6 +224,20 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     }
     return li;
   };
+
+  /** Focus the react button of the row now showing the line `key` (an echo
+   * may have replaced the row the picker was opened from), showing its
+   * toolbar while it has focus. */
+  function focusReactToggle(key: string): void {
+    const row = [...list.children].find((el): el is HTMLElement => el instanceof HTMLElement && el.dataset.key === key);
+    const target = row?.querySelector<HTMLElement>('.actions .react-toggle');
+    if (!row || !target) return;
+    row.classList.add('show-actions');
+    target.focus();
+    row.addEventListener('focusout', (e) => {
+      if (!row.contains(e.relatedTarget as Node | null)) row.classList.remove('show-actions');
+    });
+  }
 
   const atBottom = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 40;
 

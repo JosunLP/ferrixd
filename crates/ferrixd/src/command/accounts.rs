@@ -373,8 +373,14 @@ impl Session {
                 .get(1)
                 .is_some_and(|a| a.eq_ignore_ascii_case("REVOKE"))
         {
-            // Log out of the web endpoints: every token of this account ends.
-            self.server.revoke_web_tokens(&account);
+            // Log out of the web endpoints: every token this registration of
+            // the account holds ends (not those of a later one of the name).
+            if let Some(created_ms) = self.account_created_ms {
+                let server = &self.server;
+                server
+                    .web_tokens
+                    .revoke_registration(&server.fold(&account), created_ms, |a| server.fold(a));
+            }
             self.note(
                 "ACCOUNT",
                 "TOKEN_REVOKED",
@@ -586,7 +592,29 @@ impl Session {
                     return;
                 };
                 let token = (which != "*").then_some(which);
-                if !self.server.revoke_login_tokens(account, token) {
+                if !self.server.accounts.is_managed(account) {
+                    self.fail(
+                        "ACCOUNT",
+                        "ACCOUNT_READONLY",
+                        &[account],
+                        "This account is defined in the server configuration",
+                    );
+                    return;
+                }
+                // Only for the registration this connection logged in to.
+                let revoked = self.account_created_ms.and_then(|created_ms| {
+                    self.server.revoke_login_tokens(account, token, created_ms)
+                });
+                let Some(persisted) = revoked else {
+                    self.fail(
+                        "ACCOUNT",
+                        "ACCOUNT_REQUIRED",
+                        &["LOGINTOKEN"],
+                        "You must be logged in",
+                    );
+                    return;
+                };
+                if !persisted {
                     // Revoked in memory, but not on disk: a retry saves it.
                     self.fail(
                         "ACCOUNT",
@@ -789,8 +817,19 @@ impl Session {
             );
             return;
         }
-        self.server.sync_account(account);
+        let saved = self.server.sync_account(account);
         self.server.revoke_web_tokens(account);
+        if !saved {
+            // In effect here (old tokens stay revoked), but not on disk: a
+            // restart would bring back the old password and its tokens.
+            self.fail(
+                "ACCOUNT",
+                "TEMPORARILY_UNAVAILABLE",
+                &[account],
+                "The new password is active but could not be saved; set it again later",
+            );
+            return;
+        }
         self.note(
             "ACCOUNT",
             "PASSWORD_CHANGED",
@@ -1057,7 +1096,7 @@ impl Session {
                 let mut old_name: Option<String> = None;
                 let mut removed: Option<passkey::Credential> = None;
                 let mut cleared_tokens: Vec<crate::account::LoginToken> = Vec::new();
-                self.server.accounts.update_managed(account, |r| {
+                let revision = self.server.accounts.update_managed_rev(account, |r| {
                     if login != Some(r.created_ms) {
                         other_account = true;
                         return;
@@ -1116,7 +1155,7 @@ impl Session {
                             && !r.passkeys.iter().any(|p| p.id == c.id)
                         {
                             r.passkeys.push(c);
-                            restore_tokens(r, cleared_tokens);
+                            restore_tokens(r, cleared_tokens, revision);
                         }
                     });
                     self.fail(
@@ -1239,7 +1278,7 @@ impl Session {
                 };
                 let mut found = false;
                 let mut cleared_tokens: Vec<crate::account::LoginToken> = Vec::new();
-                self.server.accounts.update_managed(account, |r| {
+                let revision = self.server.accounts.update_managed_rev(account, |r| {
                     let before = r.fingerprints.len();
                     r.fingerprints.retain(|f| *f != fp);
                     found = r.fingerprints.len() != before;
@@ -1261,7 +1300,7 @@ impl Session {
                     self.server.accounts.update_managed(account, |r| {
                         if !r.fingerprints.contains(&fp) {
                             r.fingerprints.push(fp.clone());
-                            restore_tokens(r, cleared_tokens);
+                            restore_tokens(r, cleared_tokens, revision);
                         }
                     });
                     self.fail(
@@ -1379,17 +1418,26 @@ impl Session {
 }
 
 /// Put back login tokens a failed save took away with a credential (only
-/// those still valid, and not beyond the limit).
+/// those still valid, and not beyond the limit), unless the account changed
+/// after the removal (`revision`): a revocation or password change made in
+/// between must not be undone.
 fn restore_tokens(
     record: &mut crate::account::AccountRecord,
     tokens: Vec<crate::account::LoginToken>,
+    revision: Option<u64>,
 ) {
+    if revision != Some(record.updated_ms) {
+        return;
+    }
     let now = state::now_millis();
     for token in tokens {
         if token.expires_ms > now
             && record.login_tokens.len() < crate::account::MAX_LOGIN_TOKENS
             && !record.login_tokens.contains(&token)
         {
+            record
+                .revoked_tokens
+                .retain(|r| !token.hash.starts_with(&r.id));
             record.login_tokens.push(token);
         }
     }

@@ -271,21 +271,18 @@ impl Session {
         let Some(batch) = msg.tag("batch").flatten() else {
             return false;
         };
-        // A batch the server refused (bad reference, unknown type): every
-        // message in it is ignored (IRCv3 client-batch).
-        let active = self
+        // A message tagged for a batch that is not the open one (refused,
+        // already closed, never opened) belongs to no batch the server
+        // accepted: it is ignored, never delivered on its own (IRCv3
+        // client-batch). This holds however many refusals the bounded
+        // `ignored_batches` list has forgotten.
+        let Some(multiline) = self
             .multiline
-            .as_ref()
-            .is_some_and(|m| m.reference == batch.as_ref());
-        if !active && self.ignored_batches.iter().any(|r| r == batch.as_ref()) {
+            .as_mut()
+            .filter(|m| m.reference == batch.as_ref())
+        else {
             return true;
-        }
-        let Some(multiline) = self.multiline.as_mut() else {
-            return false;
         };
-        if multiline.reference != batch.as_ref() {
-            return false;
-        }
         if !multiline.failed && multiline.opened.elapsed() > CLIENT_BATCH_TIMEOUT {
             multiline.failed = true;
             let reference = multiline.reference.clone();
@@ -649,7 +646,10 @@ impl Session {
                 | "SEARCH"
                 | "WEBPUSH"
         );
-        if caps.has(Cap::StandardReplies) || spec_mandated {
+        // The setname spec defines `FAIL SETNAME` itself: a client that
+        // negotiated `setname` handles it without `standard-replies`.
+        let setname = command == "SETNAME" && caps.has(Cap::SetName);
+        if caps.has(Cap::StandardReplies) || spec_mandated || setname {
             let mut line = Line::server(self.server_name())
                 .command(kind)
                 .param(command)

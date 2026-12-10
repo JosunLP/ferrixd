@@ -284,13 +284,15 @@ impl WebTokens {
                 return Err(PasskeyError::Rejected("too many tokens"));
             }
         }
+        // The new token exists before an old one gives way to it, so a
+        // failing random source leaves the account's tokens as they were.
+        let token = URL_SAFE_NO_PAD.encode(random_bytes::<32>()?);
         if replaces {
             mine.sort_by_key(|&(_, expires)| expires);
             for (key, _) in &mine[..=mine.len() - MAX_TOKENS_PER_ACCOUNT] {
                 self.tokens.remove(key);
             }
         }
-        let token = URL_SAFE_NO_PAD.encode(random_bytes::<32>()?);
         let expires = now_ms + WEB_TOKEN_TTL_MS;
         self.tokens.insert(
             Sha256::digest(token.as_bytes()).into(),
@@ -314,6 +316,18 @@ impl WebTokens {
     /// Revoke every token of `account` (logout everywhere, account drop).
     pub fn revoke_account(&self, account_folded: &str, fold: impl Fn(&str) -> String) {
         self.tokens.retain(|_, (a, _, _)| fold(a) != account_folded);
+    }
+
+    /// Revoke the tokens of one registration of an account: those issued
+    /// to the account named `account_folded` created at `created_ms`.
+    pub fn revoke_registration(
+        &self,
+        account_folded: &str,
+        created_ms: u64,
+        fold: impl Fn(&str) -> String,
+    ) {
+        self.tokens
+            .retain(|_, (a, c, _)| *c != created_ms || fold(a) != account_folded);
     }
 }
 

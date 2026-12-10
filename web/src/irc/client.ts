@@ -75,6 +75,8 @@ export const WANTED_CAPS = [
 
 /** Batch types whose lines are processed individually when the batch ends. */
 const TRANSPARENT_BATCHES = new Set(['netsplit', 'netjoin', 'metadata', 'metadata-subs', 'draft/isupport']);
+/** Transparent batches whose lines are handled on arrival, not at the end. */
+const MEMBERSHIP_BATCHES = new Set(['netsplit', 'netjoin']);
 
 type Listener<T> = (value: T) => void;
 
@@ -319,8 +321,17 @@ export class IrcClient {
       this.handleBatch(msg);
       return;
     }
-    if (batchRef && this.openBatches.has(batchRef)) {
-      this.openBatches.get(batchRef)?.messages.push(msg);
+    const open = batchRef ? this.openBatches.get(batchRef) : undefined;
+    if (open) {
+      // Netjoin/netsplit lines take effect as they arrive, in order with
+      // unbatched lines around them (a KICK inside a netjoin's span must
+      // not be undone by replaying the JOIN at the batch's end).
+      if (MEMBERSHIP_BATCHES.has(open.type) && !open.parent && !open.tags.label) {
+        const { batch: _ref, ...tags } = msg.tags;
+        this.handle({ ...msg, tags });
+        return;
+      }
+      open.messages.push(msg);
       return;
     }
     const label = msg.tags.label;

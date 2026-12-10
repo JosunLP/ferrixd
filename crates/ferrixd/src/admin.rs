@@ -84,6 +84,15 @@ impl AdminService {
         let token = request.cookie(COOKIE)?;
         let now = crate::state::now_millis();
         let session = self.sessions.get(token)?.clone();
+        // The operator's `hosts` as configured now (a REHASH may have
+        // narrowed them since the login).
+        let peer_ip = request.peer.ip().to_string();
+        let host_ok =
+            self.server
+                .oper_host_allowed(&session.name, &format!("*!*@{peer_ip}"), &peer_ip);
+        if !host_ok {
+            return None;
+        }
         if !self.still_valid(&session, now) {
             self.sessions.remove(token);
             return None;

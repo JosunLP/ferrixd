@@ -206,7 +206,33 @@ impl WebService {
             v.strip_prefix("Bearer ")
                 .or_else(|| v.strip_prefix("bearer "))
         });
+        // A login token given as the Basic password may have been revoked or
+        // expired meanwhile (checking one is a hash, not a password check).
+        let basic_token_ok = || {
+            let Some(encoded) = request.header("authorization").and_then(|v| {
+                v.strip_prefix("Basic ")
+                    .or_else(|| v.strip_prefix("basic "))
+            }) else {
+                return true;
+            };
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(encoded.trim())
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok());
+            match decoded.as_deref().and_then(|d| d.split_once(':')) {
+                Some((user, secret)) if secret.starts_with(crate::account::LOGIN_TOKEN_PREFIX) => {
+                    let accounts = &self.server.accounts;
+                    // Not a live token: it may still be a password that
+                    // merely looks like one (checked as at login).
+                    accounts.login_token_holder(user, secret).is_some()
+                        || crate::authlimit::blocking(|| accounts.verify_password(user, secret))
+                            .is_ok()
+                }
+                _ => true,
+            }
+        };
         same_account
+            && basic_token_ok()
             && token.is_none_or(|token| {
                 self.server
                     .web_tokens

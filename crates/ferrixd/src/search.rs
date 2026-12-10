@@ -34,9 +34,6 @@ pub struct Query {
     pub text: Option<String>,
     /// Maximum results.
     pub limit: usize,
-    /// Per target: rows older than this (epoch ms) belong to an earlier
-    /// channel of the same name, whose deletion may not be committed yet.
-    pub not_before: Vec<(String, u64)>,
 }
 
 /// The read side of the search index.
@@ -139,11 +136,6 @@ impl SearchIndex {
         if let Some(before) = query.before_ms {
             sql.push_str(" AND h.time_ms < ?");
             args.push(Value::Integer(i64::try_from(before).unwrap_or(i64::MAX)));
-        }
-        for (folded, since) in &query.not_before {
-            sql.push_str(" AND NOT (h.folded = ? AND h.time_ms < ?)");
-            args.push(Value::Text(folded.clone()));
-            args.push(Value::Integer(i64::try_from(*since).unwrap_or(i64::MAX)));
         }
         sql.push_str(" ORDER BY h.id DESC LIMIT ?");
         let limit = query.limit.clamp(1, self.max_results);
@@ -290,10 +282,7 @@ mod tests {
             .collect();
         assert_eq!(hits, ["m2"]);
 
-        let limited = Query {
-            limit: 1,
-            ..alice.clone()
-        };
+        let limited = Query { limit: 1, ..alice };
         let hits: Vec<String> = index
             .search(&limited)
             .unwrap()
@@ -301,20 +290,22 @@ mod tests {
             .map(|m| m.msgid)
             .collect();
         assert_eq!(hits, ["m4"], "the newest match wins the limit");
+        let _ = std::fs::remove_file(&path);
+    }
 
-        // An earlier channel's rows stay hidden while their deletion is queued.
-        let current = Query {
-            not_before: vec![("#rust".to_owned(), 2)],
-            limit: 10,
-            ..alice
-        };
-        let hits: Vec<String> = index
-            .search(&current)
-            .unwrap()
-            .into_iter()
-            .map(|m| m.msgid)
-            .collect();
-        assert_eq!(hits, ["m2", "m4"]);
+    #[tokio::test]
+    async fn an_erased_target_stays_pending_until_the_deletion_commits() {
+        let path = std::env::temp_dir().join(format!("ferrixd-erase-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let (_, sink) = crate::persist::open(&path.display().to_string(), 10).unwrap();
+        let history = crate::history::History::new(10, 10);
+        history.attach_persistence(sink.clone());
+        history.erase_target("#old");
+        assert!(history.erase_pending("#old"));
+        let (ack, done) = tokio::sync::oneshot::channel();
+        assert!(sink.send(crate::history::PersistOp::Flush(ack)));
+        done.await.unwrap();
+        assert!(!history.erase_pending("#old"));
         let _ = std::fs::remove_file(&path);
     }
 }

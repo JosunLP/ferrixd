@@ -69,6 +69,8 @@ describe('admin helpers', () => {
     expect(redactConsole('account', ['set-password', 'alice', 'hunter2'])).toBe('account set-password alice <redacted>');
     expect(redactConsole('account', ['create', 'bob', 'pw', 'b@example.org'])).toBe('account create bob <redacted> b@example.org');
     expect(redactConsole('clients', [])).toBe('clients');
+    expect(redactConsole('channel', ['set-modes', '#c', '+k', 'hunter2'])).toBe('channel set-modes #c +k <redacted>');
+    expect(redactConsole('channel', ['set-modes', '#c', '+o', 'bob'])).toBe('channel set-modes #c +o bob');
   });
 
   it('matches ban masks like the server', () => {

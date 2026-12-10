@@ -1457,7 +1457,7 @@ impl Session {
             return;
         }
 
-        if self.sasl.mechanism.is_none() && !self.server.auth_throttle.allowed(self.peer.ip()) {
+        if self.sasl.mechanism.is_none() && !self.server.auth_throttle.allowed(self.auth_source()) {
             self.numeric(
                 ERR_SASLFAIL,
                 &[],
@@ -1556,8 +1556,20 @@ impl Session {
     /// first failure is recorded. A failure reported with
     /// [`Session::note_auth_failure`] keeps the place; otherwise it is given
     /// back. Returns `false` (and runs nothing) when the source is locked out.
+    /// The address failed secrets are counted under: the client's own, which
+    /// behind a trusted WEBIRC gateway is the address the gateway reported
+    /// (so one client's failures do not lock out everyone behind it).
+    pub(crate) fn auth_source(&self) -> std::net::IpAddr {
+        self.entry
+            .data
+            .lock()
+            .real_ip
+            .parse()
+            .unwrap_or_else(|_| self.peer.ip())
+    }
+
     pub(crate) fn with_auth_slot(&mut self, check: impl FnOnce(&mut Self)) -> bool {
-        let Some(slot) = self.server.auth_throttle.reserve(self.peer.ip()) else {
+        let Some(slot) = self.server.auth_throttle.reserve(self.auth_source()) else {
             return false;
         };
         if let Some(previous) = self.auth_slot.replace(slot) {
@@ -1575,7 +1587,7 @@ impl Session {
     /// place is the failure.
     pub(crate) fn count_source_failure(&mut self) {
         if self.auth_slot.take().is_none() {
-            self.server.auth_throttle.record_failure(self.peer.ip());
+            self.server.auth_throttle.record_failure(self.auth_source());
         }
     }
 
@@ -3049,8 +3061,9 @@ impl Session {
             // what recipients see live. STATUSMSG stays out of the shared
             // history: replaying it to the whole channel would leak it.
             if status.is_none() {
-                self.server.history.record(
+                self.server.record_channel_history(
                     &folded,
+                    Some(&channel),
                     Arc::new(StoredMessage {
                         msgid: msgid.clone(),
                         time_ms: now_ms,
@@ -3440,8 +3453,9 @@ impl Session {
                 self.deliver_self(&event);
             }
             if persist && !channel_hides_members(&channel) {
-                self.server.history.record(
+                self.server.record_channel_history(
                     &folded,
+                    Some(&channel),
                     Arc::new(StoredMessage {
                         msgid: msgid.clone(),
                         time_ms: now_ms,

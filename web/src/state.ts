@@ -418,6 +418,20 @@ export class Chat {
             });
             buffer.add([this.line(msg, 'nick', to)], false);
           }
+          // Reactions follow the nick, so the renamed user can still take
+          // theirs back (and is not counted twice).
+          for (const line of buffer.lines.peek()) {
+            if (!line.msgid || !Object.values(line.reactions).some((nicks) => nicks.some((n) => this.client.fold(n) === folded))) continue;
+            buffer.update(line.msgid, (l) => {
+              const reactions = Object.fromEntries(
+                Object.entries(l.reactions).map(([emoji, nicks]) => {
+                  const renamed = nicks.map((n) => (this.client.fold(n) === folded ? to : n));
+                  return [emoji, renamed.filter((n, i) => renamed.findIndex((m) => this.client.fold(m) === this.client.fold(n)) === i)];
+                }),
+              );
+              return { ...l, reactions };
+            });
+          }
         }
         const query = this.byKey.get(folded);
         if (query && query.kind === 'query') {

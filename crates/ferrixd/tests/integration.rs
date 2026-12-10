@@ -1230,6 +1230,17 @@ async fn account_notify_announces_login_to_capable_members() {
 }
 
 #[tokio::test]
+async fn a_password_at_the_advertised_limit_fits_register() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 12203);
+    a.register("alicepw").await;
+    let password = "p".repeat(ferrixd::cap::MAX_PASSWORD_LEN);
+    a.send(&format!("REGISTER alicepw * {password}")).await;
+    let reply = a.expect("REGISTER").await;
+    assert!(reply.contains("SUCCESS"), "{reply}");
+}
+
+#[tokio::test]
 async fn secret_channel_membership_hidden_from_nonmembers() {
     let ctx = test_context();
     let mut alice = Conn::spawn(ctx.clone(), 9701);
@@ -8013,7 +8024,7 @@ async fn account_registration_advertises_the_password_limit() {
     let mut a = Conn::spawn(test_context(), 12017);
     a.send("CAP LS 302").await;
     let ls = a.expect("LS :").await;
-    assert!(ls.contains("max-password-length=512"), "{ls}");
+    assert!(ls.contains("max-password-length=256"), "{ls}");
 }
 
 #[tokio::test]

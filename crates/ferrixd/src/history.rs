@@ -45,11 +45,25 @@ pub enum PersistOp {
     EraseTarget {
         /// The folded target.
         folded: String,
+        /// Counted down once the deletion is committed (see
+        /// [`History::erase_pending`]).
+        pending: Option<ErasePending>,
     },
     /// A shutdown barrier: the writer acknowledges it once every operation
     /// queued *before* it has been committed. The queue is FIFO, so this is a
     /// complete drain of everything accepted so far.
     Flush(oneshot::Sender<()>),
+}
+
+/// Queued, not yet committed target erasures, by folded target.
+pub type ErasePending = Arc<dashmap::DashMap<String, usize>>;
+
+/// Count one committed erasure of `folded` off `pending`.
+pub fn erase_committed(pending: &ErasePending, folded: &str) {
+    if let Some(mut n) = pending.get_mut(folded) {
+        *n = n.saturating_sub(1);
+    }
+    pending.remove_if(folded, |_, n| *n == 0);
 }
 
 /// A `(folded_target, message)` pair queued for durable storage.
@@ -247,6 +261,9 @@ pub struct History {
     /// (replies, reactions, redaction). Empty until [`History::set_msgid_prefix`].
     msgid_prefix: OnceLock<String>,
     persist: OnceLock<PersistSink>,
+    /// Targets whose stored rows are being erased: until the writer has
+    /// committed that, their rows belong to an earlier channel of the name.
+    erasing: ErasePending,
 }
 
 impl History {
@@ -261,6 +278,7 @@ impl History {
             next_id: AtomicU64::new(1),
             msgid_prefix: OnceLock::new(),
             persist: OnceLock::new(),
+            erasing: ErasePending::default(),
         }
     }
 
@@ -436,10 +454,21 @@ impl History {
     pub fn erase_target(&self, folded_target: &str) {
         self.log.remove(folded_target);
         if let Some(sink) = self.persist.get() {
+            *self.erasing.entry(folded_target.to_owned()).or_insert(0) += 1;
+            // A deletion the writer never gets stays pending: fail closed.
             sink.send(PersistOp::EraseTarget {
                 folded: folded_target.to_owned(),
+                pending: Some(self.erasing.clone()),
             });
         }
+    }
+
+    /// Whether stored rows of `folded_target` are still being erased (the
+    /// deletion is queued, or failed): `SEARCH` must not read them as the
+    /// current channel's. A failed deletion keeps the target hidden.
+    #[must_use]
+    pub fn erase_pending(&self, folded_target: &str) -> bool {
+        self.erasing.contains_key(folded_target)
     }
 
     /// Drop a target's ring entirely (e.g. a channel that has been reaped and

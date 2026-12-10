@@ -302,6 +302,7 @@ Restore = stop, put everything back, start.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/josunlp/ferrixd/main/scripts/install.sh | sh -s -- update
+sudo -u ferrixd ferrixd -c /etc/ferrixd/ferrixd.toml check   # stop here if the new version rejects the config
 systemctl restart ferrixd
 ```
 

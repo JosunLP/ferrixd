@@ -107,6 +107,23 @@ describe('chat model', () => {
     expect(c.members.peek().has('bob')).toBe(true);
   });
 
+  it('keeps my reaction mine across a nick change', () => {
+    const { chat, feed } = fakeChat();
+    feed(':me!u@h JOIN #c', ':srv 353 me = #c :me', ':srv 366 me #c :End');
+    const c = chat.find('#c')!;
+    feed('@msgid=m9 :bob!u@h PRIVMSG #c :hi', '@+draft/react=👍;+draft/reply=m9 :me!u@h TAGMSG #c', ':me!u@h NICK newme');
+    const line = c.lines.peek().find((l) => l.msgid === 'm9')!;
+    expect(line.reactions['👍']).toEqual(['newme']);
+  });
+
+  it('applies a KICK inside a netjoin span after the JOIN, not before', () => {
+    const { chat, feed } = fakeChat();
+    feed(':me!u@h JOIN #c', ':srv 353 me = #c :@me', ':srv 366 me #c :End');
+    const c = chat.find('#c')!;
+    feed(':srv BATCH +j2 netjoin *.net *.join', '@batch=j2 :bob!u@h JOIN #c', ':me!u@h KICK #c bob :bye', ':srv BATCH -j2');
+    expect(c.members.peek().has('bob')).toBe(false);
+  });
+
   it('reads ISUPPORT from a draft/isupport batch', () => {
     const { chat, feed } = fakeChat();
     feed(':srv BATCH +i1 draft/isupport', '@batch=i1 :srv 005 me NETWORK=Example NICKLEN=30 :are supported', ':srv BATCH -i1');
