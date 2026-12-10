@@ -1370,9 +1370,14 @@ impl AccountStore {
                         // marker and the new revision keep it from coming
                         // back. (A held one gets its marker, with its real
                         // expiry, from the update itself.)
+                        // Its issue time is unknown here: taken as now, but
+                        // never at or below the floor (set by a server whose
+                        // clock may run ahead, which can have issued it
+                        // after), so pruning does not read the marker as
+                        // already covered by the floor and drop it.
                         r.revoked_tokens.push(RevokedToken {
                             id: token_id(hash).to_owned(),
-                            expires_ms: now + LOGIN_TOKEN_TTL_MS,
+                            expires_ms: now.max(r.tokens_floor_ms + 1) + LOGIN_TOKEN_TTL_MS,
                         });
                     }
                 }

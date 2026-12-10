@@ -260,13 +260,17 @@ async function main(): Promise<void> {
     });
 
     // A failure before the first welcome (bad password, unreachable
-    // server) returns to the login screen with the reason.
+    // server) returns to the login screen with the reason. So does a login
+    // token rejected on a later reconnect (expired, revoked): the client
+    // stops reconnecting then, and only a new login can go on. Ordinary
+    // network failures after the welcome keep reconnecting.
     effect(() => {
       const state = client.state.value;
       // Disconnected: a clicked target waits for the next welcome.
       if (state !== 'connected') pushOpener.unready();
       const error = client.lastError.value;
-      if (!welcomed && state === 'disconnected' && error) {
+      const terminal = !welcomed || (usingToken && client.authRejected);
+      if (terminal && state === 'disconnected' && error) {
         client.disconnect();
         // A token that no longer works (revoked, expired) is forgotten; a
         // connection that failed before the server checked it (or was told
