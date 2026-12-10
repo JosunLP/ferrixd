@@ -125,20 +125,20 @@ function fieldControl(field: Field, id: string): HTMLElement {
       input.value = field.value ?? '';
       if (field.type !== 'password') return input;
       const reveal = h('button', { type: 'button', class: 'ghost', 'aria-pressed': 'false', title: 'Show password' }, 'Show');
-      reveal.addEventListener('click', () => {
-        const shown = input.type === 'text';
-        input.type = shown ? 'password' : 'text';
-        reveal.textContent = shown ? 'Show' : 'Hide';
-        reveal.setAttribute('aria-pressed', String(!shown));
-      });
+      // One place sets the field, the label and `aria-pressed` together.
+      const setShown = (shown: boolean) => {
+        input.type = shown ? 'text' : 'password';
+        reveal.textContent = shown ? 'Hide' : 'Show';
+        reveal.setAttribute('aria-pressed', String(shown));
+      };
+      reveal.addEventListener('click', () => setShown(input.type !== 'text'));
       const generate = field.generate
         ? h('button', {
             type: 'button',
             class: 'ghost',
             onclick: () => {
               input.value = generatePassword();
-              input.type = 'text';
-              reveal.textContent = 'Hide';
+              setShown(true);
               input.dispatchEvent(new Event('input', { bubbles: true }));
               input.select();
             },
@@ -362,6 +362,23 @@ export function dataTable<T>(options: TableOptions<T>): HTMLElement {
   const body = h('tbody', {});
   const hasBulk = !!options.bulk?.length;
   const selectAll = hasBulk ? h('input', { type: 'checkbox', 'aria-label': 'Select all visible rows' }) : null;
+  // On phones the header row is hidden (rows become cards): the toolbar
+  // carries the sort order and select-all there instead.
+  const selectAllMobile = hasBulk ? h('input', { type: 'checkbox' }) : null;
+  const sortable = options.columns.filter((c) => c.sortable !== false);
+  const sortSelect = sortable.length
+    ? h(
+        'select',
+        { class: 'table-sort mobile-only', 'aria-label': 'Sort by' },
+        ...sortable.flatMap((c) => [
+          h('option', { value: `${c.key}:asc` }, `${c.label} ↑`),
+          h('option', { value: `${c.key}:desc` }, `${c.label} ↓`),
+        ]),
+      )
+    : null;
+  const syncSortSelect = () => {
+    if (sortSelect && state.sort) sortSelect.value = `${state.sort.key}:${state.sort.desc ? 'desc' : 'asc'}`;
+  };
 
   const visible = (): T[] => {
     const filterFn = options.filter?.options.find(([value]) => value === state.filter)?.[2];
@@ -383,6 +400,7 @@ export function dataTable<T>(options: TableOptions<T>): HTMLElement {
   };
 
   const renderHead = () => {
+    syncSortSelect();
     headRow.replaceChildren();
     if (selectAll) headRow.append(h('th', { class: 'select' }, selectAll));
     for (const col of options.columns) {
@@ -394,10 +412,14 @@ export function dataTable<T>(options: TableOptions<T>): HTMLElement {
           h('button', {
             type: 'button',
             class: 'sort',
+            'data-key': col.key,
             onclick: () => {
               state.sort = state.sort?.key === col.key ? { key: col.key, desc: !state.sort.desc } : { key: col.key, desc: !!col.numeric };
               renderHead();
               render();
+              // The header was rebuilt: keep focus on this column's button,
+              // so Space reverses the order again.
+              [...headRow.querySelectorAll<HTMLButtonElement>('button.sort')].find((b) => b.dataset.key === col.key)?.focus();
             },
           }, col.label, h('span', { class: 'sort-mark', 'aria-hidden': 'true' }, sorted ? (state.sort?.desc ? '▼' : '▲') : '↕')),
         );
@@ -442,19 +464,30 @@ export function dataTable<T>(options: TableOptions<T>): HTMLElement {
   };
 
   const syncSelectAll = (rows: T[]) => {
-    if (!selectAll) return;
     const keys = rows.map(options.rowKey);
     const chosen = keys.filter((k) => selected.has(k)).length;
-    selectAll.checked = keys.length > 0 && chosen === keys.length;
-    selectAll.indeterminate = chosen > 0 && chosen < keys.length;
+    for (const box of [selectAll, selectAllMobile]) {
+      if (!box) continue;
+      box.checked = keys.length > 0 && chosen === keys.length;
+      box.indeterminate = chosen > 0 && chosen < keys.length;
+    }
   };
 
-  selectAll?.addEventListener('change', () => {
-    for (const row of visible()) {
-      const key = options.rowKey(row);
-      if (selectAll.checked) selected.add(key);
-      else selected.delete(key);
-    }
+  for (const box of [selectAll, selectAllMobile]) {
+    box?.addEventListener('change', () => {
+      for (const row of visible()) {
+        const key = options.rowKey(row);
+        if (box.checked) selected.add(key);
+        else selected.delete(key);
+      }
+      render();
+    });
+  }
+  sortSelect?.addEventListener('change', () => {
+    const [key, dir] = sortSelect.value.split(':');
+    if (!key) return;
+    state.sort = { key, desc: dir === 'desc' };
+    renderHead();
     render();
   });
   search.addEventListener('input', () => {
@@ -488,10 +521,11 @@ export function dataTable<T>(options: TableOptions<T>): HTMLElement {
 
   renderHead();
   render();
+  const mobileSelect = selectAllMobile ? h('label', { class: 'mobile-only table-select-all' }, selectAllMobile, 'Select all') : null;
   return h(
     'div',
     { class: 'data-table' },
-    h('div', { class: 'table-toolbar' }, h('div', { class: 'search-box' }, icon('search'), search), filterSelect, count, h('span', { class: 'spacer' }), ...(options.toolbar ?? []), exportButton),
+    h('div', { class: 'table-toolbar' }, h('div', { class: 'search-box' }, icon('search'), search), filterSelect, sortSelect, mobileSelect, count, h('span', { class: 'spacer' }), ...(options.toolbar ?? []), exportButton),
     bulkBar,
     h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, headRow), body)),
   );

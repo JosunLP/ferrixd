@@ -845,6 +845,11 @@ async fn metadata_on_channel_requires_op() {
         denied.contains("KEY_NO_PERMISSION"),
         "non-op should be denied: {denied}"
     );
+    // Also when removing a key that is not set: the permission check comes
+    // first, so a non-op cannot probe which keys exist.
+    b.send("METADATA #r SET topicurl").await;
+    let denied = b.expect("FAIL").await;
+    assert!(denied.contains("KEY_NO_PERMISSION"), "{denied}");
 
     // A secret channel's metadata is not shown to outsiders, who must not
     // even learn that it exists.
@@ -1780,6 +1785,34 @@ async fn event_playback_gates_join_part_replay() {
         !replay.contains("PART #hist"),
         "events leaked without the cap: {replay}"
     );
+}
+
+#[tokio::test]
+async fn a_registered_channel_replays_history_after_an_empty_period() {
+    let ctx = test_context();
+    let mut alice = Conn::spawn(ctx.clone(), 12202);
+    alice
+        .register_caps("alice", "batch draft/chathistory")
+        .await;
+    for chan in ["#keep", "#gone"] {
+        alice.send(&format!("JOIN {chan}")).await;
+        alice.expect("End of /NAMES").await;
+    }
+    assert!(ctx.server.register_channel("#keep", "alice"));
+    for chan in ["#keep", "#gone"] {
+        alice.send(&format!("PRIVMSG {chan} :said in {chan}")).await;
+        alice.send(&format!("PART {chan}")).await;
+        alice.expect("PART").await;
+        alice.send(&format!("JOIN {chan}")).await;
+        alice.expect("End of /NAMES").await;
+        alice.send(&format!("CHATHISTORY LATEST {chan} * 50")).await;
+        let replay = alice.expect("BATCH -").await;
+        assert_eq!(
+            replay.contains(&format!("said in {chan}")),
+            chan == "#keep",
+            "{chan}: {replay}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -7510,6 +7543,20 @@ async fn redact_does_not_trust_a_reused_nick() {
         .unwrap();
     mallory.send(&format!("REDACT #r {own}")).await;
     op.expect(&format!("REDACT #r {own}")).await;
+
+    // Also after a case-only nick change on the same session.
+    mallory.send("PRIVMSG #r :again").await;
+    let seen = op.expect("again").await;
+    let again = seen
+        .split(';')
+        .flat_map(|part| part.split('@'))
+        .find_map(|part| part.strip_prefix("msgid="))
+        .map(|rest| rest.split_whitespace().next().unwrap().to_owned())
+        .unwrap();
+    mallory.send("NICK ALICE").await;
+    op.expect("NICK").await;
+    mallory.send(&format!("REDACT #r {again}")).await;
+    op.expect(&format!("REDACT #r {again}")).await;
 }
 
 #[tokio::test]
@@ -7725,6 +7772,43 @@ async fn client_batches_with_a_bad_reference_or_type_are_refused() {
 }
 
 #[tokio::test]
+async fn refused_batches_stay_suppressed_and_cannot_steal_a_close() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 12200);
+    let mut b = Conn::spawn(ctx.clone(), 12201);
+    a.register_caps(
+        "alice",
+        "batch draft/multiline message-tags standard-replies",
+    )
+    .await;
+    b.register("bob").await;
+
+    // Two refused batches: the first one's lines stay dropped although a
+    // second refusal came after it.
+    a.send("BATCH +badone example.org/unknown bob").await;
+    a.expect("UNKNOWN_TYPE").await;
+    a.send("BATCH +badtwo example.org/unknown bob").await;
+    a.expect("UNKNOWN_TYPE").await;
+    a.send("@batch=badone PRIVMSG bob :dropped one").await;
+
+    // A nested open is refused and its lines do not escape.
+    a.send("BATCH +m1 draft/multiline bob").await;
+    a.send("BATCH +m2 draft/multiline bob").await;
+    a.expect("Another batch is still open").await;
+    a.send("@batch=m2 PRIVMSG bob :dropped two").await;
+    // A refused duplicate of the open reference does not take over its close.
+    a.send("BATCH +m1 example.org/unknown bob").await;
+    a.expect("UNKNOWN_TYPE").await;
+    a.send("@batch=m1 PRIVMSG bob :kept").await;
+    a.send("BATCH -m1").await;
+    let seen = b.expect("kept").await;
+    assert!(!seen.contains("dropped"), "{seen}");
+    a.send("PRIVMSG bob :after").await;
+    let seen = b.expect("after").await;
+    assert!(!seen.contains("dropped"), "{seen}");
+}
+
+#[tokio::test]
 async fn multiline_without_the_cap_is_an_unknown_batch_type() {
     let mut a = Conn::spawn(test_context(), 12009);
     a.register_caps("alice", "batch standard-replies").await;
@@ -7828,7 +7912,8 @@ async fn metadata_replies_follow_the_spec() {
     a.send("CAP LS 302").await;
     let ls = a.expect("LS :").await;
     assert!(
-        ls.contains("draft/metadata-2=max-subs=20,max-keys=20,max-value-bytes=300"),
+        ls.split([' ', ':', '\r', '\n'])
+            .any(|cap| cap == "draft/metadata-2=max-subs=20"),
         "{ls}"
     );
     a.send("CAP REQ :draft/metadata-2 batch standard-replies")

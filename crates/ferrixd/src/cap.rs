@@ -186,12 +186,13 @@ impl Cap {
                     "draft/account-registration=before-connect,custom-account-name,max-password-length={MAX_PASSWORD_LEN}"
                 )
             }
-            // The limits a client must respect (draft/metadata-2).
+            // The limits a client must respect (draft/metadata-2). Only
+            // `max-subs`: `max-keys` and `max-value-bytes` would be global
+            // limits, but profile keys (`display-name`, `bio`, …) have their
+            // own (outside the key count, and in characters, not bytes).
             Cap::Metadata => format!(
-                "draft/metadata-2=max-subs={},max-keys={},max-value-bytes={}",
-                crate::command::MAX_METADATA_SUBS,
-                crate::command::MAX_METADATA_KEYS,
-                crate::command::MAX_METADATA_VALUE_LEN
+                "draft/metadata-2=max-subs={}",
+                crate::command::MAX_METADATA_SUBS
             ),
             // The signalling protocol version (features: `CALL INFO`).
             Cap::Calls => format!(

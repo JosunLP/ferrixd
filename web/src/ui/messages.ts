@@ -193,19 +193,29 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
       );
       if (chat.client.has('message-tags')) {
         const palette = h('div', { class: 'palette', hidden: true });
+        const toggle = h('button', { type: 'button', title: t('chat.react'), 'aria-label': t('chat.react'), onclick: () => (palette.hidden = !palette.hidden) }, icon('smile'));
+        // Done reacting: close the palette and leave focus on a control that
+        // is still visible.
+        const done = () => {
+          palette.hidden = true;
+          if (toggle.isConnected) toggle.focus();
+        };
         for (const emoji of QUICK_REACTIONS) {
-          palette.append(h('button', { type: 'button', onclick: () => { chat.react(buffer, msgid, emoji); palette.hidden = true; } }, emoji));
+          palette.append(h('button', { type: 'button', onclick: () => { chat.react(buffer, msgid, emoji); done(); } }, emoji));
         }
         const more = h('button', { type: 'button', title: t('chat.moreReactions'), 'aria-label': t('chat.moreReactions'), 'aria-haspopup': 'dialog', 'aria-expanded': 'false' }, icon('plus'));
         more.addEventListener('click', () => {
           if (more.getAttribute('aria-expanded') === 'true') closeEmojiPicker();
-          else openEmojiPicker(more, (emoji) => { chat.react(buffer, msgid, emoji); palette.hidden = true; }, scope);
+          else
+            openEmojiPicker(more, (emoji, keepOpen) => {
+              chat.react(buffer, msgid, emoji);
+              // Shift picks several: the palette (and the picker's anchor)
+              // stays until the last one.
+              if (!keepOpen) done();
+            }, scope);
         });
         palette.append(more);
-        actions.append(
-          h('button', { type: 'button', title: t('chat.react'), 'aria-label': t('chat.react'), onclick: () => (palette.hidden = !palette.hidden) }, icon('smile')),
-          palette,
-        );
+        actions.append(toggle, palette);
       }
       if (line.self && chat.client.has('draft/message-redaction')) {
         actions.append(h('button', { type: 'button', title: t('chat.delete'), 'aria-label': t('chat.delete'), onclick: () => chat.redact(buffer, msgid) }, icon('trash')));

@@ -2385,10 +2385,13 @@ fn host_allowed(allow: &[String], url: &crate::netclient::Url) -> bool {
         let entry = entry.to_ascii_lowercase();
         let (entry_host, entry_port) = match entry.strip_prefix('[') {
             Some(v6) => match v6.split_once(']') {
-                Some((h, rest)) => (
-                    h.to_owned(),
-                    rest.strip_prefix(':').and_then(|p| p.parse::<u16>().ok()),
-                ),
+                // Nothing after the bracket, or `:` and a valid port; any
+                // other suffix makes the entry invalid, never a default port.
+                Some((h, "")) => (h.to_owned(), None),
+                Some((h, rest)) => match rest.strip_prefix(':').map(str::parse::<u16>) {
+                    Some(Ok(port)) => (h.to_owned(), Some(port)),
+                    _ => return false,
+                },
                 None => return false,
             },
             None => match entry.rsplit_once(':') {
@@ -3281,6 +3284,19 @@ mod tests {
         assert!(parse_http_request(r#"{"url":"https://a.test:6379/"}"#, &allow).is_none());
         assert!(parse_http_request(r#"{"url":"http://b.test:8080/"}"#, &allow).is_some());
         assert!(parse_http_request(r#"{"url":"http://b.test/"}"#, &allow).is_none());
+        // Bracketed IPv6 entries: a malformed port never falls back to the
+        // default port.
+        for (entry, url, ok) in [
+            ("[::1]", "http://[::1]/", true),
+            ("[::1]:8080", "http://[::1]:8080/", true),
+            ("[::1]:8080", "http://[::1]/", false),
+            ("[::1]:80x", "http://[::1]/", false),
+            ("[::1]x", "http://[::1]/", false),
+            ("[::1]:", "http://[::1]/", false),
+        ] {
+            let url = crate::netclient::Url::parse(url).unwrap();
+            assert_eq!(host_allowed(&[entry.to_owned()], &url), ok, "{entry}");
+        }
         assert!(
             parse_http_request("{\"url\":\"https://a.test/x HTTP/1.1\\r\\nX: 1\"}", &allow)
                 .is_none(),

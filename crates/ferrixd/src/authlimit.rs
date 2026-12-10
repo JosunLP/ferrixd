@@ -44,6 +44,9 @@ pub fn source_key(ip: IpAddr) -> IpAddr {
 #[derive(Debug, Default)]
 pub struct AuthThrottle {
     failures: DashMap<IpAddr, VecDeque<u64>>,
+    /// When a full table was last swept on demand (epoch ms): a refused
+    /// source must not make every request scan the whole table.
+    last_full_purge: std::sync::atomic::AtomicU64,
 }
 
 impl AuthThrottle {
@@ -74,9 +77,25 @@ impl AuthThrottle {
     }
 
     fn begin_at(&self, ip: IpAddr, now: u64) -> Option<Attempt<'_>> {
+        self.reserve_at(ip, now).map(|reservation| Attempt {
+            throttle: self,
+            reservation,
+        })
+    }
+
+    /// Like [`AuthThrottle::begin`], but the place is a plain value that does
+    /// not borrow the throttle: hand it back with [`AuthThrottle::release`]
+    /// when the secret was right. A reservation that is never released counts
+    /// as a failure.
+    #[must_use]
+    pub fn reserve(&self, ip: IpAddr) -> Option<Reservation> {
+        self.reserve_at(ip, crate::state::now_millis())
+    }
+
+    fn reserve_at(&self, ip: IpAddr, now: u64) -> Option<Reservation> {
         let key = source_key(ip);
         if self.failures.len() >= MAX_SOURCES && !self.failures.contains_key(&key) {
-            self.purge_at(now);
+            self.purge_full_at(now);
             if self.failures.len() >= MAX_SOURCES {
                 // The table is full: refuse rather than check untracked.
                 return None;
@@ -88,11 +107,19 @@ impl AuthThrottle {
             return None;
         }
         window.push_back(now);
-        Some(Attempt {
-            throttle: self,
-            key,
-            at: now,
-        })
+        Some(Reservation { key, at: now })
+    }
+
+    /// Take a [`Reservation`] back out of the failure window: the secret was
+    /// right, or no secret was checked after all.
+    pub fn release(&self, reservation: Reservation) {
+        if let Some(mut window) = self.failures.get_mut(&reservation.key)
+            && let Some(pos) = window.iter().rposition(|&t| t == reservation.at)
+        {
+            window.remove(pos);
+        }
+        self.failures
+            .remove_if(&reservation.key, |_, window| window.is_empty());
     }
 
     /// Record a failed attempt from `ip`.
@@ -103,7 +130,7 @@ impl AuthThrottle {
     fn record_failure_at(&self, ip: IpAddr, now: u64) {
         let key = source_key(ip);
         if self.failures.len() >= MAX_SOURCES && !self.failures.contains_key(&key) {
-            self.purge_at(now);
+            self.purge_full_at(now);
             if self.failures.len() >= MAX_SOURCES {
                 return;
             }
@@ -112,6 +139,20 @@ impl AuthThrottle {
         prune(&mut window, now);
         if window.len() < MAX_FAILURES {
             window.push_back(now);
+        }
+    }
+
+    /// [`AuthThrottle::purge_at`] for a full table, at most once a minute.
+    fn purge_full_at(&self, now: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let last = self.last_full_purge.load(Relaxed);
+        if now.saturating_sub(last) >= 60_000
+            && self
+                .last_full_purge
+                .compare_exchange(last, now, Relaxed, Relaxed)
+                .is_ok()
+        {
+            self.purge_at(now);
         }
     }
 
@@ -140,38 +181,36 @@ impl AuthThrottle {
     }
 }
 
+/// A place in a source's failure window, taken by [`AuthThrottle::reserve`].
+#[derive(Debug)]
+#[must_use = "a reservation that is not released counts as a failure"]
+pub struct Reservation {
+    key: IpAddr,
+    at: u64,
+}
+
 /// A secret check in progress (see [`AuthThrottle::begin`]): it counts as a
 /// failure unless [`Attempt::passed`] is called.
 #[derive(Debug)]
 #[must_use = "an attempt that is dropped counts as a failure"]
 pub struct Attempt<'a> {
     throttle: &'a AuthThrottle,
-    key: IpAddr,
-    at: u64,
+    reservation: Reservation,
 }
 
 impl Attempt<'_> {
     /// The secret was right (or no secret was checked after all): take the
     /// attempt back out of the failure window.
     pub fn passed(self) {
-        if let Some(mut window) = self.throttle.failures.get_mut(&self.key)
-            && let Some(pos) = window.iter().rposition(|&t| t == self.at)
-        {
-            window.remove(pos);
-        }
-        self.throttle
-            .failures
-            .remove_if(&self.key, |_, window| window.is_empty());
+        self.throttle.release(self.reservation);
     }
 }
 
+/// Drop the entries of `window` that have elapsed. Callers take their
+/// timestamp before the window's lock, so entries are not strictly in order:
+/// filter by age instead of popping from the front.
 fn prune(window: &mut VecDeque<u64>, now: u64) {
-    while window
-        .front()
-        .is_some_and(|&t| now.saturating_sub(t) >= WINDOW_MS)
-    {
-        window.pop_front();
-    }
+    window.retain(|&t| now.saturating_sub(t) < WINDOW_MS);
 }
 
 /// Run a CPU-heavy, blocking computation (password hashing) from async
@@ -337,5 +376,22 @@ mod tests {
         let other: IpAddr = "192.0.2.2".parse().unwrap();
         t.begin_at(other, 1000).unwrap().passed();
         assert!(t.failures.get(&source_key(other)).is_none());
+    }
+
+    #[test]
+    fn out_of_order_entries_still_expire() {
+        // A timestamp taken before the lock can land behind a newer one.
+        let t = AuthThrottle::default();
+        let ip: IpAddr = "192.0.2.3".parse().unwrap();
+        t.record_failure_at(ip, 5000);
+        t.record_failure_at(ip, 1000);
+        for _ in 2..MAX_FAILURES {
+            t.record_failure_at(ip, 5000);
+        }
+        assert!(!t.allowed_at(ip, 5000));
+        assert!(
+            t.allowed_at(ip, 1000 + WINDOW_MS),
+            "the older entry expired"
+        );
     }
 }

@@ -139,7 +139,9 @@ pub fn is_valid_channel_with(name: &str, chantypes: &str) -> bool {
 /// zero-width and joiner characters, bidi embeddings, overrides and
 /// isolates, fillers, and other Unicode format characters (`Cf`). In names
 /// people compare by eye (channels, file names) they only serve spoofing.
-/// Variation selectors (emoji presentation) are left alone.
+/// Variation selectors (emoji presentation) are left alone; the tag
+/// characters (U+E0020–U+E007F) are not, although subdivision flags such as
+/// England's use them: they are invisible on their own.
 #[must_use]
 pub fn is_invisible(c: char) -> bool {
     matches!(
@@ -162,6 +164,7 @@ pub fn is_invisible(c: char) -> bool {
             | '\u{1BCA0}'..='\u{1BCA3}'
             | '\u{1D173}'..='\u{1D17A}'
             | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
     )
 }
 
@@ -232,7 +235,14 @@ mod tests {
         assert!(is_valid_channel("#日本語"));
         assert!(is_valid_channel("#\u{2764}\u{FE0F}"));
         for hidden in [
-            '\u{200B}', '\u{200D}', '\u{202E}', '\u{2066}', '\u{FEFF}', '\u{00AD}',
+            '\u{200B}',
+            '\u{200D}',
+            '\u{202E}',
+            '\u{2066}',
+            '\u{FEFF}',
+            '\u{00AD}',
+            '\u{E007F}',
+            '\u{E0041}',
         ] {
             assert!(!is_valid_channel(&format!("#help{hidden}")), "{hidden:?}");
         }

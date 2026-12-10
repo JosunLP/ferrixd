@@ -33,6 +33,9 @@ pub struct Registration {
     /// Recent registration times (epoch secs) per source network (the IPv4
     /// address or the IPv6 /64, see [`crate::authlimit::source_key`]).
     recent: DashMap<IpAddr, VecDeque<u64>>,
+    /// When a full table was last swept on demand (epoch secs), so refused
+    /// sources cannot make every request scan the whole table.
+    last_full_purge: std::sync::atomic::AtomicU64,
 }
 
 impl Registration {
@@ -68,7 +71,24 @@ impl Registration {
         let now = crate::state::now_unix();
         let key = crate::authlimit::source_key(ip);
         if self.recent.len() >= MAX_SOURCES && !self.recent.contains_key(&key) {
-            self.purge();
+            // Sweep at most once a minute here (housekeeping does it too);
+            // until then a full table refuses new sources.
+            let last = self
+                .last_full_purge
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if now.saturating_sub(last) >= 60
+                && self
+                    .last_full_purge
+                    .compare_exchange(
+                        last,
+                        now,
+                        std::sync::atomic::Ordering::Relaxed,
+                        std::sync::atomic::Ordering::Relaxed,
+                    )
+                    .is_ok()
+            {
+                self.purge();
+            }
             if self.recent.len() >= MAX_SOURCES {
                 return false;
             }

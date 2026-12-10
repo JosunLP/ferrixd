@@ -179,6 +179,10 @@ pub struct Exchange {
     /// No such account: the exchange runs to the end and then fails, so the
     /// server-first message does not reveal which accounts exist.
     unknown: bool,
+    /// The client asked to act as another account (a GS2 `a=` authzid that
+    /// is not its own). Delegated authorization is not supported, so the
+    /// exchange fails at [`Exchange::finish`].
+    foreign_authzid: bool,
     gs2_header: String,
     client_first_bare: String,
     server_first: String,
@@ -197,7 +201,29 @@ impl Exchange {
         server_nonce: &str,
         lookup: impl FnOnce(&str) -> Option<(String, ScramCreds)>,
     ) -> Option<(Exchange, String)> {
+        Self::start_folded(client_first, server_nonce, |name| name.to_owned(), lookup)
+    }
+
+    /// [`Exchange::start`] with the server's account case mapping: `fold`
+    /// keys the fake salt of an unknown account (so spellings that would name
+    /// the same account share one salt, as they do for a real account) and
+    /// compares a GS2 authzid with the account.
+    #[must_use]
+    pub fn start_folded(
+        client_first: &str,
+        server_nonce: &str,
+        fold: impl Fn(&str) -> String,
+        lookup: impl FnOnce(&str) -> Option<(String, ScramCreds)>,
+    ) -> Option<(Exchange, String)> {
         let (gs2_header, bare) = split_client_first(client_first)?;
+        let authzid = gs2_header
+            .trim_end_matches(',')
+            .split_once(',')
+            .and_then(|(_, a)| a.strip_prefix("a="));
+        let authzid = match authzid {
+            Some(a) => Some(decode_saslname(a)?),
+            None => None,
+        };
         let mut username = None;
         let mut client_nonce = None;
         for field in bare.split(',') {
@@ -214,7 +240,7 @@ impl Exchange {
         let (account, creds, unknown) = match lookup(&username) {
             Some((account, creds)) => (account, creds, false),
             None => {
-                let salt = hmac(fake_secret(), username.as_bytes())[..16].to_vec();
+                let salt = hmac(fake_secret(), fold(&username).as_bytes())[..16].to_vec();
                 let creds = ScramCreds {
                     salt,
                     iterations: DEFAULT_ITERATIONS,
@@ -224,6 +250,7 @@ impl Exchange {
                 (username, creds, true)
             }
         };
+        let foreign_authzid = authzid.is_some_and(|a: String| fold(&a) != fold(&account));
         let combined_nonce = format!("{client_nonce}{server_nonce}");
         let server_first = format!(
             "r={combined_nonce},s={},i={}",
@@ -235,6 +262,7 @@ impl Exchange {
                 account,
                 creds,
                 unknown,
+                foreign_authzid,
                 gs2_header: gs2_header.to_owned(),
                 client_first_bare: bare.to_owned(),
                 server_first: server_first.clone(),
@@ -282,7 +310,7 @@ impl Exchange {
         let matches: bool =
             subtle::ConstantTimeEq::ct_eq(&sha256(&client_key)[..], &self.creds.stored_key[..])
                 .into();
-        if !matches || self.unknown {
+        if !matches || self.unknown || self.foreign_authzid {
             return None;
         }
         let server_signature = hmac(&self.creds.server_key, auth_message.as_bytes());
@@ -390,5 +418,29 @@ mod tests {
         .unwrap();
         let cfin = client_final(&creds, "n=alice,r=cn", &server_first, "wrong");
         assert!(exchange.finish(&cfin).is_none());
+    }
+
+    #[test]
+    fn another_accounts_authzid_is_refused() {
+        let creds = derive("hunter2", &deterministic_salt("alice"), 4096);
+        let fold = |s: &str| s.to_ascii_lowercase();
+        for (gs2, ok) in [("n,a=Bob,", false), ("n,a=ALICE,", true), ("n,,", true)] {
+            let cf = format!("{gs2}n=alice,r=cn");
+            let creds_clone = creds.clone();
+            let (exchange, server_first) = Exchange::start_folded(&cf, "sn", fold, |_| {
+                Some(("Alice".to_owned(), creds_clone.clone()))
+            })
+            .unwrap();
+            let cfin = client_final_with(&creds, gs2, "n=alice,r=cn", &server_first, "hunter2");
+            assert_eq!(exchange.finish(&cfin).is_some(), ok, "{gs2}");
+        }
+    }
+
+    #[test]
+    fn unknown_spellings_of_one_name_share_a_salt() {
+        let fold = |s: &str| s.to_ascii_lowercase();
+        let (_, a) = Exchange::start_folded("n,,n=Ghost,r=cn", "sn", fold, |_| None).unwrap();
+        let (_, b) = Exchange::start_folded("n,,n=gHOST,r=cn", "sn", fold, |_| None).unwrap();
+        assert_eq!(a, b);
     }
 }

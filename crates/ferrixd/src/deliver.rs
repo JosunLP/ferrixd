@@ -19,15 +19,29 @@ use crate::state::{ChannelEntry, ClientEntry};
 use crate::wire::Line;
 
 /// A server-initiated `netsplit` or `netjoin` batch (IRCv3 batch types):
-/// opened lazily for each local client with `batch` that receives one of
+/// opened lazily for each local connection with `batch` that receives one of
 /// its QUITs or JOINs, and closed for all of them at the end.
+///
+/// Opening, delivery through the batch and closing all happen under one
+/// lock, so a batch closed by its safety timer while a JOIN is on its way
+/// cannot leave a client with an end before the start, or a tagged JOIN
+/// after the end: once closed, events go out plain.
 #[derive(Debug)]
 pub struct NetBatch {
     /// The batch reference tag.
     pub reference: String,
     kind: &'static str,
     server: String,
-    opened: parking_lot::Mutex<(HashSet<u64>, Vec<Arc<ClientEntry>>)>,
+    state: parking_lot::Mutex<NetBatchState>,
+}
+
+#[derive(Debug, Default)]
+struct NetBatchState {
+    /// Connection ids the batch was opened on.
+    opened: HashSet<u64>,
+    /// Those connections, to close the batch on.
+    connections: Vec<Arc<ClientEntry>>,
+    closed: bool,
 }
 
 impl NetBatch {
@@ -39,7 +53,7 @@ impl NetBatch {
             reference,
             kind,
             server: server.to_owned(),
-            opened: parking_lot::Mutex::new((HashSet::new(), Vec::new())),
+            state: parking_lot::Mutex::new(NetBatchState::default()),
         })
     }
 
@@ -52,37 +66,53 @@ impl NetBatch {
         }
     }
 
-    /// Open the batch for `entry` (once) if it negotiated `batch`.
-    pub fn open_for(&self, entry: &Arc<ClientEntry>) {
-        if !entry.caps().has(Cap::Batch) {
+    /// Deliver `event` (without a batch tag) to `entry`: inside the batch on
+    /// each of its connections that negotiated `batch` (opening it there
+    /// first), plain on the others and once the batch is closed. A
+    /// multiclient user's connections are judged one by one, since a batch
+    /// marker is not a tag that a connection without `batch` could drop.
+    pub fn deliver(&self, entry: &Arc<ClientEntry>, event: &Event) {
+        let mut state = self.state.lock();
+        if state.closed {
+            drop(state);
+            to_client(entry, event);
             return;
         }
-        let mut opened = self.opened.lock();
-        if !opened.0.insert(entry.id) {
-            return;
+        let batched = event.clone().with_batch(Cap::Batch, self.reference.clone());
+        for conn in entry.connections() {
+            let caps = conn.own_caps();
+            if !caps.has(Cap::Batch) {
+                conn.send_direct(event.render_for(caps));
+                continue;
+            }
+            if state.opened.insert(conn.id) {
+                state.connections.push(conn.clone());
+                conn.send_direct(
+                    Line::server(&self.server)
+                        .command("BATCH")
+                        .param(&format!("+{}", self.reference))
+                        .param(self.kind)
+                        .param("*.net")
+                        .param(self.tail())
+                        .build(),
+                );
+            }
+            conn.send_direct(batched.render_for(caps));
         }
-        opened.1.push(entry.clone());
-        drop(opened);
-        entry.send(
-            Line::server(&self.server)
-                .command("BATCH")
-                .param(&format!("+{}", self.reference))
-                .param(self.kind)
-                .param("*.net")
-                .param(self.tail())
-                .build(),
-        );
     }
 
-    /// Close the batch for every client it was opened for.
+    /// Close the batch on every connection it was opened on; later events
+    /// are delivered plain.
     pub fn close(&self) {
-        let entries = std::mem::take(&mut self.opened.lock().1);
+        let mut state = self.state.lock();
+        state.closed = true;
+        let connections = std::mem::take(&mut state.connections);
         let line = Line::server(&self.server)
             .command("BATCH")
             .param(&format!("-{}", self.reference))
             .build();
-        for entry in entries {
-            entry.send(line.clone());
+        for conn in connections {
+            conn.send_direct(line.clone());
         }
     }
 }

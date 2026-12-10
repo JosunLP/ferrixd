@@ -167,7 +167,15 @@ export function renderMarkdown(text: string): Node[] {
       case 'image':
         // Never loaded here: the preview row below the message handles
         // media (external images only on request).
-        return [h('a', { ...linkAttrs(node.href), title: node.href, class: 'md-image' }, icon('link'), node.alt || hostOf(node.href))];
+        // The alt text goes through the mIRC state like any other text.
+        return [
+          h(
+            'a',
+            { ...linkAttrs(node.href), title: node.href, class: 'md-image' },
+            icon('link'),
+            ...(node.alt ? runs(node.alt) : [document.createTextNode(hostOf(node.href))]),
+          ),
+        ];
     }
   };
   const block = (node: Block): Node => {

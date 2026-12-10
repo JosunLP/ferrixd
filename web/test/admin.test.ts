@@ -73,10 +73,17 @@ describe('admin helpers', () => {
     expect(ipMatches('0.0.0.0/0', '8.8.8.8')).toBe(true);
     expect(ipMatches('2001:db8::/32', '2001:db8::1')).toBe(false);
     const target = { nick: 'eve', user: '~eve', host: 'evil.example', ip: '198.51.100.9' };
-    expect(banHits('kline', '*@evil.example', target)).toBe(true);
-    expect(banHits('kline', '*!*@evil.example', target)).toBe(true);
+    // As the server: the full real hostmask nick!user@ip, never the shown host.
+    expect(banHits('kline', '*@evil.example', target)).toBe(false);
+    expect(banHits('kline', '*!*@198.51.100.9', target)).toBe(true);
     expect(banHits('gline', '*@198.51.100.*', target)).toBe(true);
     expect(banHits('kline', 'bob@*', target)).toBe(false);
+    // A nick qualifier picks one of two users on the same address.
+    const sibling = { ...target, nick: 'mallory' };
+    expect(banHits('kline', 'eve!*@198.51.100.9', target)).toBe(true);
+    expect(banHits('kline', 'eve!*@198.51.100.9', sibling)).toBe(false);
+    expect(banHits('kline', 'eve', target)).toBe(true);
+    expect(banHits('kline', 'eve', sibling)).toBe(false);
     expect(banHits('dline', '198.51.100.0/24', target)).toBe(true);
     expect(banHits('dline', '', target)).toBe(false);
   });
@@ -165,8 +172,20 @@ describe('admin table', () => {
     sortChannels?.click(); // numeric columns sort descending first
     expect(names(el)).toEqual(['bob', 'alice', 'carol']);
     expect(el.querySelectorAll('th')[1]?.getAttribute('aria-sort')).toBe('descending');
-    sortChannels?.click();
+    // The header is rebuilt: click the current button, which keeps focus.
+    const again = el.querySelectorAll<HTMLButtonElement>('th button.sort')[1];
+    expect(again).not.toBe(sortChannels);
+    expect(document.activeElement).toBe(again);
+    again?.click();
     expect(names(el)).toEqual(['carol', 'alice', 'bob']);
+    expect(el.querySelectorAll('th')[1]?.getAttribute('aria-sort')).toBe('ascending');
+    // Phones sort from the toolbar (the header row is hidden there).
+    const sortBy = el.querySelector<HTMLSelectElement>('select.table-sort');
+    expect(sortBy?.value).toBe('channels:asc');
+    if (!sortBy) throw new Error('no sort select');
+    sortBy.value = 'nick:desc';
+    sortBy.dispatchEvent(new Event('change'));
+    expect(names(el)).toEqual(['carol', 'bob', 'alice']);
     const search = el.querySelector<HTMLInputElement>('[data-admin-search]');
     if (!search) throw new Error('no search');
     search.value = 'o';
@@ -363,15 +382,40 @@ describe('admin sections', () => {
     [...el.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.includes('Add ban'))?.click();
     const mask = document.querySelector<HTMLInputElement>('dialog input[name=mask]');
     if (!mask) throw new Error('no mask');
-    mask.value = '*@*.example';
+    // K-lines match the real address (the server ignores a shown host).
+    mask.value = '*@19*';
     mask.dispatchEvent(new Event('input', { bubbles: true }));
     expect(document.querySelector('.dialog-preview')?.textContent).toContain('2 local user(s): alice, eve');
+    mask.value = '*@*.example';
+    mask.dispatchEvent(new Event('input', { bubbles: true }));
+    expect(document.querySelector('.dialog-preview')?.textContent).toContain('Matches no local user');
     mask.value = '198.51.100.0/24';
     const kind = document.querySelector<HTMLSelectElement>('dialog select[name=kind]');
     if (!kind) throw new Error('no kind');
     kind.value = 'dline';
     kind.dispatchEvent(new Event('change', { bubbles: true }));
     expect(document.querySelector('.dialog-preview')?.textContent).toContain('1 local user(s): eve');
+  });
+
+  it('marks ban hits unknown when the user list fails', async () => {
+    fakeApi((cmd) => {
+      if (cmd === 'clients') throw new Error('down');
+      return { klines: [{ mask: '*@192.0.2.*', reason: 'x', set_by: 'oper', set_at: 1 }], dlines: [] };
+    });
+    const el = await bansSection(context());
+    document.body.replaceChildren(el);
+    expect(el.querySelector('tbody')?.textContent).toContain('unknown');
+  });
+
+  it('joins live and registered channels on the server key', async () => {
+    fakeApi((cmd) =>
+      cmd === 'channels'
+        ? [{ name: '#[work]', key: '#{work}', members: 1, remote_members: 0, modes: '+nt', topic: '', bans: 0, created_at: 1, registered: true, founder: 'alice' }]
+        : [{ name: '#{work}', key: '#{work}', founder: 'alice' }],
+    );
+    const el = await channelsSection(context());
+    document.body.replaceChildren(el);
+    expect(el.querySelectorAll('tbody tr').length).toBe(1);
   });
 
   it('shows registered-but-empty channels and links founders to accounts', async () => {

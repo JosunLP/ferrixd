@@ -67,7 +67,10 @@ function loginScreen(notice = ''): HTMLElement {
             lastOperator.value = name.value.trim();
             void boot();
           } catch (err) {
-            error.textContent = err instanceof ApiError && err.status === 429 ? 'Too many failed logins from this address. Wait 15 minutes and try again.' : errorText(err);
+            error.textContent =
+              err instanceof ApiError && err.status === 429
+                ? 'Too many failed logins from this address. Failures count for 10 minutes; try again a little later.'
+                : errorText(err);
             error.hidden = false;
             password.value = '';
             password.focus();
@@ -174,7 +177,11 @@ function dashboard(scope: Scope, admin: string): HTMLElement {
     const ctx: SectionContext = {
       refresh: () => void renderTab(true),
       go,
-      query,
+      // Read when the view is built, not when the request started: a search
+      // typed while a refresh was loading must not be replaced by the old one.
+      get query() {
+        return query;
+      },
       setQuery,
       overview,
       rates,
@@ -228,8 +235,13 @@ function dashboard(scope: Scope, admin: string): HTMLElement {
 
   // Auto-refresh of list sections (the overview is live anyway).
   const autoTimer = setInterval(() => {
-    if (!autoRefresh.peek() || tab.peek() === 'overview' || tab.peek() === 'activity' || document.visibilityState === 'hidden') return;
+    // The overview is live anyway; the activity log is local; the Server
+    // section holds the console, whose draft a refresh would throw away.
+    const which = tab.peek();
+    if (!autoRefresh.peek() || which === 'overview' || which === 'activity' || which === 'server' || document.visibilityState === 'hidden') return;
     if (document.querySelector('dialog[open]')) return;
+    // A slow load still running is not superseded by the next tick.
+    if (loading.peek()) return;
     void renderTab(true);
   }, AUTO_REFRESH_MS);
   scope.onCleanup(() => clearInterval(autoTimer));
@@ -333,6 +345,8 @@ function dashboard(scope: Scope, admin: string): HTMLElement {
       h('button', {
         type: 'button',
         class: 'ghost',
+        // On narrow screens only the icon shows: keep the name for readers.
+        'aria-label': 'Log out',
         onclick: async () => {
           await api('POST', '/api/logout').catch(() => undefined);
           resetTableState();

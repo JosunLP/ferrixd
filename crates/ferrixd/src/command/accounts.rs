@@ -248,28 +248,40 @@ impl Session {
             self.fail("VERIFY", "NEED_MORE_PARAMS", &[], "Not enough parameters");
             return;
         };
-        if self.verify_failures >= MAX_VERIFY_FAILURES
-            || !self.server.auth_throttle.allowed(self.peer.ip())
-        {
-            self.fail(
+        let refuse = |this: &mut Self| {
+            this.fail(
                 "VERIFY",
                 "TEMPORARILY_UNAVAILABLE",
                 &[account],
                 "Too many failed attempts",
             );
+        };
+        if self.verify_failures >= MAX_VERIFY_FAILURES {
+            refuse(self);
             return;
         }
-        let pending = self
-            .server
-            .accounts
-            .record(account)
-            .and_then(|r| r.pending.clone());
-        let valid = pending.as_ref().is_some_and(|p| {
-            p.expires_ms > state::now_millis() && verify::code_matches(code, &p.code_hash)
+        let mut found = None;
+        let checked = self.with_auth_slot(|this| {
+            let pending = this
+                .server
+                .accounts
+                .record(account)
+                .and_then(|r| r.pending.clone());
+            let valid = pending.as_ref().is_some_and(|p| {
+                p.expires_ms > state::now_millis() && verify::code_matches(code, &p.code_hash)
+            });
+            if valid {
+                found = Some(pending);
+            } else {
+                this.verify_failures += 1;
+                this.count_source_failure();
+            }
         });
-        if !valid {
-            self.verify_failures += 1;
-            self.server.auth_throttle.record_failure(self.peer.ip());
+        if !checked {
+            refuse(self);
+            return;
+        }
+        let Some(pending) = found else {
             self.fail(
                 "VERIFY",
                 "INVALID_CODE",
@@ -277,7 +289,7 @@ impl Session {
                 "Invalid or expired verification code",
             );
             return;
-        }
+        };
         let new_email = pending.and_then(|p| p.new_email);
         let registration = new_email.is_none();
         self.server.accounts.update_managed(account, |r| {
@@ -591,10 +603,28 @@ impl Session {
             );
             return false;
         }
-        let accounts = &self.server.accounts;
-        if crate::authlimit::blocking(|| accounts.verify_password(account, password)).is_err() {
-            self.password_failures += 1;
-            self.server.auth_throttle.record_failure(self.peer.ip());
+        // The shared source window applies as well: a new connection starts
+        // with a fresh local count.
+        let mut verified = false;
+        let checked = self.with_auth_slot(|this| {
+            let accounts = &this.server.accounts;
+            if crate::authlimit::blocking(|| accounts.verify_password(account, password)).is_ok() {
+                verified = true;
+            } else {
+                this.password_failures += 1;
+                this.count_source_failure();
+            }
+        });
+        if !checked {
+            self.fail(
+                "ACCOUNT",
+                "TEMPORARILY_UNAVAILABLE",
+                &[account],
+                "Too many failed attempts",
+            );
+            return false;
+        }
+        if !verified {
             self.fail("ACCOUNT", "INVALID_PASSWORD", &[account], "Wrong password");
             return false;
         }

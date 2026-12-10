@@ -62,6 +62,21 @@ describe('chat model', () => {
     expect(c.lines.peek().find((l) => l.msgid === 'm1')!.reactions).toEqual({});
   });
 
+  it('takes reactions back under the server case mapping', () => {
+    const { chat, feed } = fakeChat();
+    feed(
+      ':srv 005 me CASEMAPPING=rfc1459 :are supported',
+      ':me!u@h JOIN #c',
+      ':srv 353 me = #c :me bob',
+      ':srv 366 me #c :End',
+      '@msgid=m1 :bob!u@h PRIVMSG #c :hi',
+      '@+draft/react=👍;+reply=m1 :[x]!u@h TAGMSG #c',
+      '@+draft/unreact=👍;+reply=m1 :{x}!u@h TAGMSG #c',
+    );
+    const c = chat.find('#c')!;
+    expect(c.lines.peek().find((l) => l.msgid === 'm1')!.reactions).toEqual({});
+  });
+
   it('treats inherited names as ordinary reactions', () => {
     const { chat, feed } = fakeChat();
     feed(':me!u@h JOIN #c', ':srv 353 me = #c :me bob', ':srv 366 me #c :End', '@msgid=m1 :bob!u@h PRIVMSG #c :hi');

@@ -240,6 +240,10 @@ impl Passkeys {
 #[derive(Debug, Default)]
 pub struct WebTokens {
     tokens: dashmap::DashMap<[u8; 32], (String, u64, u64)>,
+    /// Serializes [`WebTokens::issue`]: the per-account count, the eviction
+    /// and the insert must be one step, or parallel logins overshoot the
+    /// limit.
+    issuing: parking_lot::Mutex<()>,
 }
 
 /// How long a web token is valid.
@@ -262,12 +266,7 @@ impl WebTokens {
         created_ms: u64,
         now_ms: u64,
     ) -> Result<(String, u64), PasskeyError> {
-        if self.tokens.len() >= MAX_WEB_TOKENS {
-            self.tokens.retain(|_, (_, _, expires)| *expires > now_ms);
-            if self.tokens.len() >= MAX_WEB_TOKENS {
-                return Err(PasskeyError::Rejected("too many tokens"));
-            }
-        }
+        let _issuing = self.issuing.lock();
         // One account holds a few live tokens at most: a new one replaces its
         // oldest, so no account can use up the shared pool.
         let mut mine: Vec<([u8; 32], u64)> = self
@@ -276,7 +275,16 @@ impl WebTokens {
             .filter(|e| e.value().0 == account && e.value().2 > now_ms)
             .map(|e| (*e.key(), e.value().2))
             .collect();
-        if mine.len() >= MAX_TOKENS_PER_ACCOUNT {
+        let replaces = mine.len() >= MAX_TOKENS_PER_ACCOUNT;
+        // A full pool still lets an account replace one of its own tokens
+        // (no net growth); only a new slot is refused.
+        if !replaces && self.tokens.len() >= MAX_WEB_TOKENS {
+            self.tokens.retain(|_, (_, _, expires)| *expires > now_ms);
+            if self.tokens.len() >= MAX_WEB_TOKENS {
+                return Err(PasskeyError::Rejected("too many tokens"));
+            }
+        }
+        if replaces {
             mine.sort_by_key(|&(_, expires)| expires);
             for (key, _) in &mine[..=mine.len() - MAX_TOKENS_PER_ACCOUNT] {
                 self.tokens.remove(key);
@@ -1179,6 +1187,24 @@ mod tests {
         assert!(tokens.check(&first[1]).is_some());
         assert!(tokens.check(&newest).is_some());
         assert_eq!(tokens.tokens.len(), MAX_TOKENS_PER_ACCOUNT + 1);
+    }
+
+    #[test]
+    fn parallel_issuing_keeps_the_account_limit() {
+        let tokens = std::sync::Arc::new(WebTokens::default());
+        let now = crate::state::now_millis();
+        let threads: Vec<_> = (0..32u64)
+            .map(|i| {
+                let tokens = tokens.clone();
+                std::thread::spawn(move || {
+                    tokens.issue("alice", 1, now + i).unwrap();
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(tokens.tokens.len(), MAX_TOKENS_PER_ACCOUNT);
     }
 
     #[test]

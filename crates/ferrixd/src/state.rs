@@ -2249,7 +2249,8 @@ impl Server {
 
     /// Send a server NOTICE to local registered users (services excluded):
     /// everyone, or only the client whose folded nickname is `only`.
-    /// Returns how many users received it.
+    /// Returns how many users it was queued for: an always-on user with no
+    /// open connection is skipped (a server NOTICE is not kept for later).
     pub fn notice_local(&self, only: Option<&str>, text: &str) -> usize {
         let targets: Vec<Arc<ClientEntry>> = match only {
             Some(folded) => self.find_client(folded).into_iter().collect(),
@@ -2261,7 +2262,7 @@ impl Server {
                 let d = entry.data.lock();
                 (d.registered, d.service, d.nick.clone())
             };
-            if !registered || service {
+            if !registered || service || entry.live_connections() == 0 {
                 continue;
             }
             entry.send_line(
@@ -3276,19 +3277,16 @@ impl Server {
         };
         let user = self.remote_user_by_uid(uid);
         let quit = user.as_ref().map(|user| {
-            let event = self.remote_user_event(
+            self.remote_user_event(
                 user,
                 Line::user(&user.nick, &user.user, &user.host)
                     .command("QUIT")
                     .trailing(reason)
                     .body(),
-            );
-            // A netsplit's QUITs travel in its `netsplit` batch.
-            match crate::deliver::current_net_batch() {
-                Some(batch) => event.with_batch(crate::cap::Cap::Batch, batch.reference.clone()),
-                None => event,
-            }
+            )
         });
+        // A netsplit's QUITs travel in its `netsplit` batch.
+        let net_batch = crate::deliver::current_net_batch();
         let mut notified: HashSet<u64> = HashSet::new();
         for folded in folded_set {
             let Some(channel) = self.find_channel(&folded) else {
@@ -3302,10 +3300,10 @@ impl Server {
                 if let Some(quit) = &quit {
                     for (entry, _) in channel.member_snapshot() {
                         if notified.insert(entry.id) {
-                            if let Some(batch) = crate::deliver::current_net_batch() {
-                                batch.open_for(&entry);
+                            match &net_batch {
+                                Some(batch) => batch.deliver(&entry, quit),
+                                None => crate::deliver::to_client(&entry, quit),
                             }
-                            crate::deliver::to_client(&entry, quit);
                         }
                     }
                 }
@@ -4154,8 +4152,12 @@ impl Server {
     /// `time`, `account`, `bot` and `draft/oper` (IRCv3 server-time,
     /// account-tag, bot-mode, oper-tag).
     pub(crate) fn remote_event(&self, source: &str, body: String) -> crate::deliver::Event {
-        let nick = source.split('!').next().unwrap_or(source);
-        let (account, bot, oper) = self.remote_source_meta(nick);
+        // A user source is always a full mask; a bare name is a server
+        // (which may share its name with a user) and gets only `time`.
+        let (account, bot, oper) = match source.split_once('!') {
+            Some((nick, _)) => self.remote_source_meta(nick),
+            None => (None, false, false),
+        };
         crate::deliver::Event::new(body)
             .with_time(format_server_time(now_millis()))
             .with_account(account)
@@ -5186,7 +5188,10 @@ impl Server {
                 && d.remote_members.is_empty()
                 && ch.joining.load(Ordering::Acquire) == 0
         });
-        if removed.is_some() {
+        // A registered channel keeps its history ring while it is empty, so
+        // `CHATHISTORY` still replays it after the next JOIN (its ring is
+        // bounded like any other; the channel list is the operator's).
+        if removed.is_some() && !self.is_channel_registered(folded) {
             self.history.forget(folded);
         }
     }
@@ -5692,7 +5697,18 @@ impl Server {
         let Some(channel) = self.find_channel(&self.fold(channel_name)) else {
             return;
         };
-        let display = channel.data.lock().name.clone();
+        // This server's operators get one knock per channel per window,
+        // wherever it comes from: two servers admitting one each must not
+        // double what reaches them.
+        let display = {
+            let mut d = channel.data.lock();
+            let now = now_millis();
+            if now.saturating_sub(d.last_knock_ms) < crate::command::KNOCK_DELAY_MS {
+                return;
+            }
+            d.last_knock_ms = now;
+            d.name.clone()
+        };
         for (member, prefix) in channel.member_snapshot() {
             if !prefix.op {
                 continue;
@@ -6042,7 +6058,7 @@ impl Server {
             .param(&display)
             .body();
         let account_token = user.account.clone().unwrap_or_else(|| "*".to_owned());
-        let mut join = crate::deliver::Event::new(body)
+        let join = crate::deliver::Event::new(body)
             .with_time(format_server_time(now_millis()))
             .with_account(user.account.clone())
             .with_bot(user.bot)
@@ -6051,14 +6067,17 @@ impl Server {
                 crate::cap::Cap::ExtendedJoin,
                 format!(" {account_token} :{}", user.realname),
             );
-        // During the peer's burst the JOINs travel in its `netjoin` batch.
-        if let Some(batch) = self.netjoin_for(&user.server_sid) {
-            for (entry, _) in channel.member_snapshot() {
-                batch.open_for(&entry);
+        // During the peer's burst the JOINs travel in its `netjoin` batch:
+        // opened and delivered in one pass over the members, so nobody gets
+        // the tagged JOIN without the batch's start.
+        match self.netjoin_for(&user.server_sid) {
+            Some(batch) => {
+                for (entry, _) in channel.member_snapshot() {
+                    batch.deliver(&entry, &join);
+                }
             }
-            join = join.with_batch(crate::cap::Cap::Batch, batch.reference.clone());
+            None => crate::deliver::to_channel(&channel, &join, None), // local members only
         }
-        crate::deliver::to_channel(&channel, &join, None); // local members only
         self.record_channel_event(
             &self.fold(&display),
             &display,
@@ -9545,6 +9564,50 @@ mod tests {
         // The safety net does nothing once the batch is closed.
         server.end_netjoin_ref("2BB", reference);
         assert!(drain_mailbox(&mut alice_rx).is_empty());
+    }
+
+    #[test]
+    fn a_closed_net_batch_delivers_plain() {
+        let server = test_server();
+        let (alice, mut rx) = local_in_channel(&server, 1, "alice", "#g", false);
+        alice.set_caps(caps_of(&[crate::cap::Cap::Batch]));
+        let batch = crate::deliver::NetBatch::new("nj1".to_owned(), "netjoin", "irc.test");
+        let join = crate::deliver::Event::new(":bob!u@h JOIN #g".to_owned());
+        batch.deliver(&alice, &join);
+        batch.deliver(&alice, &join);
+        batch.close();
+        batch.deliver(&alice, &join);
+        let seen = drain_mailbox(&mut rx);
+        let lines: Vec<&str> = seen.lines().filter(|l| !l.is_empty()).collect();
+        assert_eq!(lines.len(), 5, "{seen}");
+        assert!(lines[0].contains("BATCH +nj1 netjoin"), "{seen}");
+        assert!(lines[1].starts_with("@batch=nj1 "), "{seen}");
+        assert!(lines[2].starts_with("@batch=nj1 "), "{seen}");
+        assert!(lines[3].contains("BATCH -nj1"), "{seen}");
+        assert!(!lines[4].contains("batch"), "{seen}");
+    }
+
+    #[test]
+    fn server_events_never_borrow_a_users_tags() {
+        let server = test_server();
+        assert!(server.route_authorize("2BB", "2BB"));
+        let mut user = remote("2BB", "2BBsvc", "services");
+        user.account = Some("svcacct".to_owned());
+        user.oper = true;
+        assert!(server.accept_remote_user(user).is_none());
+        let by_server = server.remote_event("services", ":services MODE #g +n".to_owned());
+        let by_user = server.remote_event("services!u@h", ":services!u@h MODE #g +n".to_owned());
+        let caps = caps_of(&[
+            crate::cap::Cap::ServerTime,
+            crate::cap::Cap::AccountTag,
+            crate::cap::Cap::OperTag,
+        ]);
+        let server_line = String::from_utf8_lossy(&by_server.render_for(caps)).into_owned();
+        let user_line = String::from_utf8_lossy(&by_user.render_for(caps)).into_owned();
+        assert!(server_line.contains("time="), "{server_line}");
+        assert!(!server_line.contains("account="), "{server_line}");
+        assert!(!server_line.contains("draft/oper"), "{server_line}");
+        assert!(user_line.contains("account=svcacct"), "{user_line}");
     }
 
     #[test]

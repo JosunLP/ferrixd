@@ -41,8 +41,22 @@ impl Session {
             return;
         }
         // Service passwords are guessed like any other: the same per-source
-        // failure window as OPER, SASL and the web logins applies.
-        if !self.server.auth_throttle.allowed(self.peer.ip()) {
+        // failure window as OPER, SASL and the web logins applies, and the
+        // check holds its place in it while it runs.
+        let ip = self.peer.ip().to_string();
+        let mut authorized = false;
+        let checked = self.with_auth_slot(|this| {
+            if this
+                .server
+                .services
+                .authorize(name, this.pass.as_deref(), &ip)
+            {
+                authorized = true;
+            } else {
+                this.note_auth_failure();
+            }
+        });
+        if !checked {
             self.numeric(
                 ERR_PASSWDMISMATCH,
                 &[],
@@ -51,13 +65,7 @@ impl Session {
             self.quit = Some("Service authorization failed".to_owned());
             return;
         }
-        let ip = self.peer.ip().to_string();
-        if !self
-            .server
-            .services
-            .authorize(name, self.pass.as_deref(), &ip)
-        {
-            self.note_auth_failure();
+        if !authorized {
             tracing::warn!(
                 event = "service.rejected",
                 peer = %self.peer,

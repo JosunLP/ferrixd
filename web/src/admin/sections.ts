@@ -6,7 +6,7 @@
 import type { Computed, Signal } from '@bquery/bquery/reactive';
 
 import { h, icon } from '../ui/dom';
-import { control, errorText } from './api';
+import { ApiError, control, errorText } from './api';
 import {
   type Column,
   act,
@@ -67,17 +67,27 @@ const num = (v: unknown): number => Number(v ?? 0) || 0;
 /** Run `fn` for every item, then report one summary toast and log entry. */
 async function bulk<T>(action: string, items: T[], label: (item: T) => string, fn: (item: T) => Promise<unknown>, after: () => void): Promise<void> {
   const failed: string[] = [];
-  for (const item of items) {
+  let done = 0;
+  let skipped = 0;
+  for (const [index, item] of items.entries()) {
     try {
       await fn(item);
+      done++;
     } catch (err) {
+      // Signed out: stop here instead of sending the rest without a session.
+      if (err instanceof ApiError && err.unauthorised) {
+        skipped = items.length - index;
+        break;
+      }
       failed.push(`${label(item)} (${errorText(err)})`);
     }
   }
-  const done = items.length - failed.length;
-  const detail = failed.length ? `${done} done, ${failed.length} failed: ${failed.join(', ')}` : `${done} done`;
-  record(action, failed.length === 0, detail);
-  notify(`${action}: ${detail}`, failed.length ? 'error' : 'ok');
+  const parts = [`${done} done`];
+  if (failed.length) parts.push(`${failed.length} failed: ${failed.join(', ')}`);
+  if (skipped) parts.push(`${skipped} not attempted (session ended)`);
+  const detail = parts.join(', ');
+  record(action, failed.length === 0 && skipped === 0, detail);
+  notify(`${action}: ${detail}`, failed.length || skipped ? 'error' : 'ok');
   after();
 }
 
@@ -96,7 +106,7 @@ const BAN_KINDS: [string, string][] = [
 ];
 
 /** Ask for a ban (optionally aimed at one user) and add it. */
-export async function banDialog(clients: BanTarget[], preset: BanTarget | null, after: () => void): Promise<void> {
+export async function banDialog(clients: BanTarget[] | null, preset: BanTarget | null, after: () => void): Promise<void> {
   const initialKind: BanKind = 'kline';
   const values = await formDialog({
     title: preset ? `Ban ${preset.nick ?? preset.host}` : 'Add a ban',
@@ -114,8 +124,9 @@ export async function banDialog(clients: BanTarget[], preset: BanTarget | null, 
     preview: (v) => {
       const mask = (v.mask ?? '').trim();
       if (!mask) return 'Enter a mask to see who it would hit.';
-      const hits = clients.filter((c) => banHits(v.kind as BanKind, mask, c));
       if (mask === '*' || mask === '*@*' || mask === '*!*@*') return '⚠ This mask matches everyone.';
+      if (!clients) return 'Who it would hit is unknown: the user list could not be loaded.';
+      const hits = clients.filter((c) => banHits(v.kind as BanKind, mask, c));
       return hits.length
         ? `Would disconnect ${hits.length} local user(s): ${hits.slice(0, 8).map((c) => c.nick ?? c.ip).join(', ')}${hits.length > 8 ? '…' : ''}`
         : 'Matches no local user right now.';
@@ -274,9 +285,15 @@ export async function overviewSection(ctx: SectionContext): Promise<HTMLElement>
         ? settings.map((setting) => {
             const id = `set-${str(setting.key)}`;
             const toggle = h('input', { type: 'checkbox', role: 'switch', id, checked: setting.value === true });
-            toggle.addEventListener('change', () =>
-              void act(`set ${str(setting.key)}`, () => control('set', str(setting.key), toggle.checked ? 'on' : 'off'), () => ctx.pollNow(), () => (toggle.checked ? 'on' : 'off')),
-            );
+            toggle.addEventListener('change', () => {
+              const wanted = toggle.checked;
+              toggle.disabled = true;
+              void act(`set ${str(setting.key)}`, () => control('set', str(setting.key), wanted ? 'on' : 'off'), () => ctx.pollNow(), () => (wanted ? 'on' : 'off')).then((ok) => {
+                toggle.disabled = false;
+                // Refused: show what the server still has.
+                if (!ok) toggle.checked = !wanted;
+              });
+            });
             const reset = setting.overridden === true
               ? h('button', { type: 'button', class: 'link', onclick: () => void act(`reset ${str(setting.key)}`, () => control('set', str(setting.key), 'default'), () => ctx.pollNow(), () => 'back to the config value') }, 'Reset to config')
               : null;
@@ -468,9 +485,12 @@ export async function channelsSection(ctx: SectionContext): Promise<HTMLElement>
     founder: c.founder ? str(c.founder) : null,
     live: true,
   }));
-  const liveNames = new Set(rows.map((c) => c.name.toLowerCase()));
+  // Joined on the server's case-folded key (its case mapping, e.g.
+  // rfc1459's `[` = `{`); older servers send none, so fall back to lowercase.
+  const keyOf = (c: Json) => (c.key ? str(c.key) : str(c.name).toLowerCase());
+  const liveNames = new Set((live ?? []).map(keyOf));
   for (const r of registered ?? []) {
-    if (liveNames.has(str(r.name).toLowerCase())) continue;
+    if (liveNames.has(keyOf(r))) continue;
     rows.push({ name: str(r.name), members: 0, remote: 0, modes: '', topic: '', bans: 0, created: 0, registered: true, founder: str(r.founder), live: false });
   }
 
@@ -483,7 +503,9 @@ export async function channelsSection(ctx: SectionContext): Promise<HTMLElement>
         { name: 'founder', label: 'Founder account', required: true, placeholder: 'account name' },
       ],
       confirmLabel: 'Register',
-      validate: (v) => (/^[#&]/.test((v.channel ?? '').trim()) ? null : 'Channel names start with # or &.'),
+      // The server checks the prefix against its CHANTYPES (which may
+      // include `+`); this only catches a forgotten prefix.
+      validate: (v) => (/^[#&+!]/.test((v.channel ?? '').trim()) ? null : 'Channel names start with a channel prefix such as # or &.'),
     });
     if (values) await act(`register ${values.channel}`, () => control('channel', 'register', (values.channel ?? '').trim(), (values.founder ?? '').trim()), ctx.refresh, () => `founder ${values.founder}`);
   };
@@ -651,8 +673,9 @@ interface Ban {
 }
 
 export async function bansSection(ctx: SectionContext): Promise<HTMLElement> {
-  const [data, clientRows] = await Promise.all([control<Record<string, Json[]>>('bans', 'list'), control<Json[]>('clients').catch(() => [] as Json[])]);
-  const clients = (clientRows ?? []).map(toClient);
+  // Without the user list the bans still show, but who they hit is unknown.
+  const [data, clientRows] = await Promise.all([control<Record<string, Json[]>>('bans', 'list'), control<Json[]>('clients').catch(() => null)]);
+  const clients = clientRows ? clientRows.map(toClient) : null;
   const toBan = (kind: Ban['kind']) => (b: Json): Ban => ({ kind, mask: str(b.mask), reason: str(b.reason), setBy: str(b.set_by), setAt: num(b.set_at) });
   const rows = [...(data.klines ?? []).map(toBan('kline')), ...(data.dlines ?? []).map(toBan('dline'))];
   const setters = [...new Set(rows.map((b) => b.setBy).filter((s) => s && s !== 'config'))].sort();
@@ -687,7 +710,7 @@ export async function bansSection(ctx: SectionContext): Promise<HTMLElement> {
     if (values?.setter) await act(`purge ${values.setter}`, () => control<Json>('bans', 'purge', values.setter ?? ''), ctx.refresh, (r) => `${num(r.removed)} removed`);
   };
 
-  const hits = (b: Ban) => clients.filter((c) => banHits(b.kind, b.mask, c)).length;
+  const hits = (b: Ban) => (clients ? clients.filter((c) => banHits(b.kind, b.mask, c)).length : null);
   return dataTable({
     id: 'bans',
     rows,
@@ -714,7 +737,17 @@ export async function bansSection(ctx: SectionContext): Promise<HTMLElement> {
       { key: 'reason', label: 'Reason', value: (b) => b.reason },
       { key: 'setBy', label: 'Set by', value: (b) => b.setBy, cell: (b) => (b.setBy.startsWith('plugin:') ? linkButton(b.setBy, () => ctx.go('plugins', b.setBy.slice(7))) : b.setBy || '—') },
       { key: 'setAt', label: 'Set', numeric: true, value: (b) => b.setAt || null, cell: (b) => h('span', { title: fmtDate(b.setAt) }, fmtAgo(b.setAt)) },
-      { key: 'hits', label: 'Matches now', numeric: true, value: hits, cell: (b) => { const n = hits(b); return n ? badge(String(n), 'danger', 'Local users matching this mask right now') : '0'; } },
+      {
+        key: 'hits',
+        label: 'Matches now',
+        numeric: true,
+        value: hits,
+        cell: (b) => {
+          const n = hits(b);
+          if (n === null) return h('span', { class: 'muted', title: 'The user list could not be loaded' }, 'unknown');
+          return n ? badge(String(n), 'danger', 'Local users matching this mask right now') : '0';
+        },
+      },
     ],
     actions: (b) => [b.setBy === 'config' ? h('span', { class: 'muted small', title: 'Remove it from the config file' }, 'config') : h('button', { type: 'button', class: 'ghost', onclick: () => void remove([b]) }, 'Remove')],
     bulk: [{ label: 'Remove', danger: true, run: (list) => remove(list) }],
@@ -844,6 +877,12 @@ export async function pluginsSection(ctx: SectionContext): Promise<HTMLElement> 
 // ----- server -----------------------------------------------------------------------
 
 const consoleHistory: { cmd: string; ok: boolean; output: unknown; time: number }[] = [];
+/** Console entries kept (and shown): older replies are dropped from memory. */
+const CONSOLE_KEEP = 10;
+function rememberConsole(entry: (typeof consoleHistory)[number]): void {
+  consoleHistory.push(entry);
+  if (consoleHistory.length > CONSOLE_KEEP) consoleHistory.splice(0, consoleHistory.length - CONSOLE_KEEP);
+}
 
 export async function serverSection(ctx: SectionContext): Promise<HTMLElement> {
   const [status, help, drain] = await Promise.all([control<Json>('status'), control<Json[]>('help').catch(() => [] as Json[]), control<Json>('drain-status').catch(() => null)]);
@@ -854,7 +893,7 @@ export async function serverSection(ctx: SectionContext): Promise<HTMLElement> {
   const output = h('div', { class: 'console-output', 'aria-live': 'polite' });
   const renderOutput = () =>
     output.replaceChildren(
-      ...consoleHistory.slice(-10).reverse().map((entry) =>
+      ...consoleHistory.slice(-CONSOLE_KEEP).reverse().map((entry) =>
         h('div', { class: `console-entry ${entry.ok ? '' : 'failed'}` }, h('div', { class: 'console-cmd' }, h('code', {}, `› ${entry.cmd}`), h('span', { class: 'muted small' }, new Date(entry.time).toLocaleTimeString())), entry.ok ? jsonBlock(entry.output) : h('p', { class: 'error' }, String(entry.output)))),
     );
   renderOutput();
@@ -864,10 +903,10 @@ export async function serverSection(ctx: SectionContext): Promise<HTMLElement> {
     if (!cmd) return;
     try {
       const result = await control(cmd, ...args);
-      consoleHistory.push({ cmd: parts.join(' '), ok: true, output: result, time: Date.now() });
+      rememberConsole({ cmd: parts.join(' '), ok: true, output: result, time: Date.now() });
       record(`console: ${cmd}`, true, args.join(' ') || 'ok');
     } catch (err) {
-      consoleHistory.push({ cmd: parts.join(' '), ok: false, output: errorText(err), time: Date.now() });
+      rememberConsole({ cmd: parts.join(' '), ok: false, output: errorText(err), time: Date.now() });
       record(`console: ${cmd}`, false, errorText(err));
     }
     input.value = '';
@@ -902,7 +941,7 @@ export async function serverSection(ctx: SectionContext): Promise<HTMLElement> {
     ),
     section(
       'Control console',
-      h('p', { class: 'muted small section-hint', id: 'console-hint' }, 'Runs any ferrixd ctl command through the admin API. Arguments are split on spaces; every command is logged on the server.'),
+      h('p', { class: 'muted small section-hint', id: 'console-hint' }, 'Runs ferrixd ctl commands through the admin API, except drain and backup, which need the local control socket. Arguments are split on spaces; every command is logged on the server.'),
       h('form', { class: 'row console-form', onsubmit: (e: Event) => { e.preventDefault(); void run(); } }, h('label', { for: 'console-input', class: 'sr-only' }, 'Command'), input, datalist, h('button', { type: 'submit', class: 'primary' }, 'Run')),
       output,
     ),

@@ -959,7 +959,7 @@ fn sanitize_username(raw: &str) -> String {
 }
 
 /// Minimum time between two delivered `KNOCK`s on one channel.
-const KNOCK_DELAY_MS: u64 = 30_000;
+pub(crate) const KNOCK_DELAY_MS: u64 = 30_000;
 
 /// Whether a ban keeps this sender from speaking in a channel: it matches a
 /// `+b` mask, no `+e` exception, and the sender holds neither op nor voice
@@ -1149,6 +1149,15 @@ pub(crate) const MAX_SILENCE_ENTRIES: usize = 32;
 pub(crate) const MONITOR_LIMIT: usize = 100;
 const MAX_METADATA_KEY_LEN: usize = 32;
 pub(crate) const MAX_METADATA_VALUE_LEN: usize = 300;
+
+/// The outcome of a permitted `METADATA SET`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MetadataWrite {
+    Done,
+    /// A removal of a key that is not set.
+    NotSet,
+    LimitReached,
+}
 
 /// Is `key` a valid metadata key?
 fn valid_metadata_key(key: &str) -> bool {
@@ -1489,11 +1498,24 @@ impl Session {
                     self.sasl.reset();
                     self.numeric(ERR_SASLFAIL, &[], Some("SASL authentication failed"));
                 }
-                ChunkResult::Complete(data) => match mechanism {
-                    Mechanism::Scram => self.scram_step(&data),
-                    Mechanism::WebAuthn => self.passkey_step(&data),
-                    _ => self.finish_sasl(mechanism, &data),
-                },
+                ChunkResult::Complete(data) => {
+                    // Checked again for every payload, not just when the
+                    // exchange starts: an exchange opened before the source
+                    // was locked out must not reach the secret afterwards.
+                    let ran = self.with_auth_slot(|this| match mechanism {
+                        Mechanism::Scram => this.scram_step(&data),
+                        Mechanism::WebAuthn => this.passkey_step(&data),
+                        _ => this.finish_sasl(mechanism, &data),
+                    });
+                    if !ran {
+                        self.sasl.reset();
+                        self.numeric(
+                            ERR_SASLFAIL,
+                            &[],
+                            Some("Too many failed authentication attempts, try again later"),
+                        );
+                    }
+                }
             },
         }
     }
@@ -1528,11 +1550,40 @@ impl Session {
         self.numeric(ERR_SASLFAIL, &[], Some("SASL authentication failed"));
     }
 
+    /// Run `check`, which may verify a secret, holding a place in the
+    /// source's failure window for its whole duration, so that parallel
+    /// connections from one network cannot all pass the throttle before the
+    /// first failure is recorded. A failure reported with
+    /// [`Session::note_auth_failure`] keeps the place; otherwise it is given
+    /// back. Returns `false` (and runs nothing) when the source is locked out.
+    pub(crate) fn with_auth_slot(&mut self, check: impl FnOnce(&mut Self)) -> bool {
+        let Some(slot) = self.server.auth_throttle.reserve(self.peer.ip()) else {
+            return false;
+        };
+        if let Some(previous) = self.auth_slot.replace(slot) {
+            self.server.auth_throttle.release(previous);
+        }
+        check(self);
+        if let Some(slot) = self.auth_slot.take() {
+            self.server.auth_throttle.release(slot);
+        }
+        true
+    }
+
+    /// Count a failure in the source's window. A check run under
+    /// [`Session::with_auth_slot`] already holds its place there: keeping that
+    /// place is the failure.
+    pub(crate) fn count_source_failure(&mut self) {
+        if self.auth_slot.take().is_none() {
+            self.server.auth_throttle.record_failure(self.peer.ip());
+        }
+    }
+
     /// Count a failed credential check (SASL or `OPER`).
     fn note_auth_failure(&mut self) {
         /// Failed credential checks one connection may make.
         const MAX_AUTH_FAILURES: u8 = 3;
-        self.server.auth_throttle.record_failure(self.peer.ip());
+        self.count_source_failure();
         self.auth_failures = self.auth_failures.saturating_add(1);
         if self.auth_failures >= MAX_AUTH_FAILURES {
             self.quit = Some("Too many failed authentication attempts".to_owned());
@@ -1554,7 +1605,13 @@ impl Session {
                     return;
                 };
                 let accounts = &self.server.accounts;
-                match scram::Exchange::start(text, &nonce, |user| accounts.scram_lookup(user)) {
+                let server = &self.server;
+                match scram::Exchange::start_folded(
+                    text,
+                    &nonce,
+                    |name| server.fold(name),
+                    |user| accounts.scram_lookup(user),
+                ) {
                     Some((exchange, server_first)) => {
                         self.send(
                             Line::bare()
@@ -1717,7 +1774,7 @@ impl Session {
                     &[name],
                     "Invalid batch reference tag",
                 );
-                self.ignored_batch = Some(name.to_owned());
+                self.ignore_batch(name);
                 return;
             }
             let caps = self.caps();
@@ -1730,23 +1787,43 @@ impl Session {
                     &[name, kind],
                     "Unknown or not negotiated batch type",
                 );
-                self.ignored_batch = Some(name.to_owned());
+                self.ignore_batch(name);
                 return;
             }
+            // A batch left open past its deadline frees the slot; its late
+            // lines stay suppressed.
+            if let Some(expired) = self
+                .multiline
+                .take_if(|m| m.opened.elapsed() > crate::session::CLIENT_BATCH_TIMEOUT)
+            {
+                if !expired.failed {
+                    self.fail(
+                        "BATCH",
+                        "TIMEOUT",
+                        &[&expired.reference],
+                        "Batch was left open for too long",
+                    );
+                }
+                self.ignore_batch(&expired.reference);
+            }
             if self.multiline.is_some() {
-                // Batches do not nest, and only one may be open.
+                // Batches do not nest, and only one may be open. The refused
+                // one's lines must not turn into standalone messages.
                 self.fail(
                     "BATCH",
                     "MULTILINE_INVALID",
                     &[],
                     "Another batch is still open",
                 );
+                self.ignore_batch(name);
                 return;
             }
             let Some(&target) = params.get(2) else {
                 self.fail("BATCH", "MULTILINE_INVALID_TARGET", &[], "Missing target");
+                self.ignore_batch(name);
                 return;
             };
+            self.ignored_batches.retain(|r| r != name);
             self.multiline = Some(MultilineBatch {
                 reference: name.to_owned(),
                 target: target.to_owned(),
@@ -1761,10 +1838,6 @@ impl Session {
                 opened: std::time::Instant::now(),
             });
         } else if let Some(name) = reference.strip_prefix('-') {
-            if self.ignored_batch.as_deref() == Some(name) {
-                self.ignored_batch = None;
-                return;
-            }
             match self.multiline.take() {
                 Some(batch) if batch.reference == name => {
                     if !batch.failed
@@ -1780,7 +1853,12 @@ impl Session {
                     }
                     self.flush_multiline(batch);
                 }
-                other => self.multiline = other, // mismatched close: leave as-is
+                other => {
+                    // Not the open batch: a refused one ends here (a
+                    // mismatched close leaves the open batch as it is).
+                    self.multiline = other;
+                    self.ignored_batches.retain(|r| r != name);
+                }
             }
         }
     }
@@ -4830,14 +4908,6 @@ impl Session {
                 d.real_ip.clone(),
             )
         };
-        if !self.server.auth_throttle.allowed(self.peer.ip()) {
-            self.numeric(
-                ERR_PASSWDMISMATCH,
-                &[],
-                Some("Too many failed attempts, try again later"),
-            );
-            return;
-        }
         if !self.server.oper_host_allowed(name, &hostmask, &real_ip) {
             tracing::warn!(
                 event = "oper.failed",
@@ -4848,9 +4918,24 @@ impl Session {
             self.numeric(ERR_NOOPERHOST, &[], Some("No O-lines for your host"));
             return;
         }
-        let opers = &self.server.opers;
-        if crate::authlimit::blocking(|| opers.verify_password(name, password)).is_err() {
-            self.note_auth_failure();
+        let mut verified = false;
+        let checked = self.with_auth_slot(|this| {
+            let opers = &this.server.opers;
+            if crate::authlimit::blocking(|| opers.verify_password(name, password)).is_ok() {
+                verified = true;
+            } else {
+                this.note_auth_failure();
+            }
+        });
+        if !checked {
+            self.numeric(
+                ERR_PASSWDMISMATCH,
+                &[],
+                Some("Too many failed attempts, try again later"),
+            );
+            return;
+        }
+        if !verified {
             tracing::warn!(
                 event = "oper.failed",
                 oper = %name,
@@ -5223,8 +5308,9 @@ impl Session {
         };
 
         // Fewer messages than asked for: nothing further in that direction
-        // (`draft/chathistory-end`).
-        let end = messages.len() < limit;
+        // (`draft/chathistory-end`). AROUND takes half the limit from each
+        // side, so a short answer there says nothing about the ends.
+        let end = sub != "AROUND" && messages.len() < limit;
         self.send_history_batch(target, &messages, end);
     }
 
@@ -5531,15 +5617,6 @@ impl Session {
                     return;
                 }
                 let value = params.get(3).copied().filter(|v| !v.is_empty());
-                // Removing a key that is not set fails (`KEY_NOT_SET`).
-                if value.is_none()
-                    && self
-                        .metadata_snapshot(target)
-                        .is_some_and(|m| !m.contains_key(key))
-                {
-                    self.fail("METADATA", "KEY_NOT_SET", &[target, key], "Key not set");
-                    return;
-                }
                 // Profile keys have their own limits, in characters
                 // (`profile::validate`); other keys a byte limit.
                 if !profile::is_profile_key(key)
@@ -5566,8 +5643,14 @@ impl Session {
                     None
                 };
                 match self.metadata_set(target, key, value) {
-                    Some(true) => {}
-                    Some(false) => {
+                    Some(MetadataWrite::Done) => {}
+                    // Removing a key that is not set fails (`KEY_NOT_SET`),
+                    // once the write itself was permitted.
+                    Some(MetadataWrite::NotSet) => {
+                        self.fail("METADATA", "KEY_NOT_SET", &[target, key], "Key not set");
+                        return;
+                    }
+                    Some(MetadataWrite::LimitReached) => {
                         self.fail(
                             "METADATA",
                             "LIMIT_REACHED",
@@ -6054,6 +6137,20 @@ impl Session {
                     };
                     add(&nick, &meta);
                 }
+                // Members on linked servers: their account profile, as a
+                // direct `GET` on their nick answers.
+                for member in channel.remote_member_snapshot() {
+                    if let Some(user) = self
+                        .server
+                        .find_remote_user(&self.server.fold(&member.nick))
+                    {
+                        let meta: HashMap<String, String> = user
+                            .account
+                            .map(|a| self.server.accounts.profile(&a).into_iter().collect())
+                            .unwrap_or_default();
+                        add(&user.nick, &meta);
+                    }
+                }
             }
         } else {
             let Some(map) = self.metadata_snapshot(target) else {
@@ -6146,13 +6243,21 @@ impl Session {
 
     /// Set metadata on a permitted target. `None` if not permitted,
     /// `Some(false)` if the target is at its key limit.
-    fn metadata_set(&self, target: &str, key: &str, value: Option<&str>) -> Option<bool> {
+    /// Set or remove a key on a permitted target; `None` if not permitted.
+    fn metadata_set(&self, target: &str, key: &str, value: Option<&str>) -> Option<MetadataWrite> {
+        let write =
+            |map: &mut HashMap<String, String>,
+             apply: fn(&mut HashMap<String, String>, &str, Option<&str>) -> bool| {
+                if value.is_none() && !map.contains_key(key) {
+                    MetadataWrite::NotSet
+                } else if apply(map, key, value) {
+                    MetadataWrite::Done
+                } else {
+                    MetadataWrite::LimitReached
+                }
+            };
         if self.is_self_target(target) {
-            return Some(apply_metadata(
-                &mut self.entry.data.lock().metadata,
-                key,
-                value,
-            ));
+            return Some(write(&mut self.entry.data.lock().metadata, apply_metadata));
         }
         if self.server.is_channel(target) {
             let channel = self.server.find_channel(&self.server.fold(target))?;
@@ -6160,7 +6265,7 @@ impl Session {
             if !data.member(self.entry.id).is_some_and(|m| m.prefix.op) {
                 return None;
             }
-            return Some(apply_channel_metadata(&mut data.metadata, key, value));
+            return Some(write(&mut data.metadata, apply_channel_metadata));
         }
         None // cannot set another user's metadata
     }
@@ -6864,10 +6969,16 @@ impl Session {
         // proves nothing: whoever takes a nick later must not be able to
         // erase what its earlier owner wrote.
         let my_account = self.account().map(|a| self.server.fold(&a));
-        let my_mask = format!("{nick}!{user}@{host}");
+        // The nick part compares case-folded (a case-only nick change keeps
+        // the session's messages its own); `user@host` exactly.
+        let my_nick = self.server.fold(&nick);
+        let my_rest = format!("{user}@{host}");
         let is_author = |stored: &StoredMessage| match &stored.account {
             Some(account) => my_account.as_deref() == Some(self.server.fold(account).as_str()),
-            None => stored.source == my_mask,
+            None => stored
+                .source
+                .split_once('!')
+                .is_some_and(|(n, rest)| rest == my_rest && self.server.fold(n) == my_nick),
         };
 
         if self.server.is_channel(target) {

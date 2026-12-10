@@ -160,19 +160,28 @@ export interface BanTarget {
   ip: string;
 }
 
-/** Whether a K/G-line (`user@host`, optionally `nick!user@host`) or D-line hits a user. */
+/** A K/G-line mask in the server's full `nick!user@host` form (as
+ * `normalize_ban_mask` does): `user@host` → `*!user@host`, `nick!user` →
+ * `nick!user@*`, a bare word → `word!*@*`. */
+export function normalizeBanMask(mask: string): string {
+  if (mask.includes('!')) return mask.includes('@') ? mask : `${mask}@*`;
+  return mask.includes('@') ? `*!${mask}` : `${mask}!*@*`;
+}
+
+/** Whether a K/G-line or D-line hits a user, as the server judges it: a
+ * K/G-line against the full real hostmask `nick!user@ip` (never the shown,
+ * possibly cloaked host), a D-line against the IP (CIDR allowed). */
 export function banHits(kind: 'kline' | 'gline' | 'dline', mask: string, target: BanTarget): boolean {
   const m = mask.trim();
   if (!m) return false;
   if (kind === 'dline') return ipMatches(m, target.ip);
-  const userHost = m.includes('!') ? m.slice(m.indexOf('!') + 1) : m;
-  const [userMask, hostMask] = userHost.includes('@') ? [userHost.slice(0, userHost.indexOf('@')), userHost.slice(userHost.indexOf('@') + 1)] : ['*', userHost];
-  return globMatch(userMask, target.user) && (globMatch(hostMask, target.host) || ipMatches(hostMask, target.ip));
+  return globMatch(normalizeBanMask(m), `${target.nick ?? '*'}!${target.user}@${target.ip}`);
 }
 
-/** The suggested ban mask for a user: `*@host` for K/G-lines, the IP for D-lines. */
+/** The suggested ban mask for a user: `*@ip` for K/G-lines (they match the
+ * real address, not a cloaked host), the IP for D-lines. */
 export function suggestBanMask(kind: 'kline' | 'gline' | 'dline', target: BanTarget): string {
-  return kind === 'dline' ? target.ip : `*@${target.host}`;
+  return kind === 'dline' ? target.ip : `*@${target.ip}`;
 }
 
 const PASSWORD_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789-_';

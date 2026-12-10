@@ -94,8 +94,7 @@ recommended for every public server.
   with `batch`); the `draft/oper-tag` capability (a `draft/oper` tag on what
   IRC operators send, visible to every client that asks for it);
   `draft/chathistory-end` on the last history page; `METADATA … SYNC`; the
-  `draft/metadata-2` value `max-subs=20,max-keys=20,max-value-bytes=300`
-  and `max-password-length=512` in the `draft/account-registration` value;
+  `draft/metadata-2` value `max-subs=20` and `max-password-length=512` in the `draft/account-registration` value;
   the client-batch errors `FAIL BATCH INVALID_REFTAG`, `UNKNOWN_TYPE` and
   `TIMEOUT`.
 - **Web client:** `+draft/unreact` (a second click on your own reaction
@@ -119,11 +118,14 @@ for every public server.
   uploads and the admin dashboard share one throttle: 10 failures per IPv4
   address or IPv6 /64 within 10 minutes, after which the source is refused
   without its secret being checked, and a connection is closed after 3
-  failures. Checks that are still running hold their place in the count, so
-  parallel HTTP requests cannot overrun it. Argon2 verification no longer
-  stalls the other tasks of a runtime worker, and at most twice as many
-  password checks as CPUs run at once (each takes ~19 MiB), so a flood of
-  logins from many networks cannot exhaust memory or threads.
+  failures. The limit is checked again for each credential (a SASL
+  exchange started before the lockout does not get past it), and checks
+  that are still running hold their place in the count, so parallel
+  connections and HTTP requests cannot overrun it; `SERVICE` logins count
+  too. Argon2 verification no longer stalls the other tasks of a runtime
+  worker, and at most twice as many password checks as CPUs (at least four)
+  run at once (each takes ~19 MiB), so a flood of logins from many networks
+  cannot exhaust memory or threads.
 - **Uploads authenticate before their body is read.** The HTTP server only
   buffers a body once the route has accepted the credentials in the request
   head, grows the buffer with the bytes that actually arrive, and limits open
@@ -146,7 +148,8 @@ for every public server.
   certificate is removed ([#88](https://github.com/josunlp/ferrixd/issues/88)).
 - **No account enumeration through SASL**
   ([#87](https://github.com/josunlp/ferrixd/issues/87)): `SCRAM-SHA-256`
-  answers an unknown account with a plausible salt and fails at the end, and
+  answers an unknown account with a plausible salt (the same for every
+  spelling of the name) and fails at the end, and
   `PLAIN`/HTTP Basic spend the same hashing time on unknown accounts.
 - **The control socket never exists with loose permissions**
   ([#91](https://github.com/josunlp/ferrixd/issues/91)): it is bound in a
@@ -177,7 +180,9 @@ for every public server.
   can no longer send `PRIVMSG`, `NOTICE` or `TAGMSG` to the channel unless
   voiced or opped; before, a ban only stopped the next `JOIN`.
 - **`KNOCK` is limited to one per channel every 30 seconds**
-  (`ERR_TOOMANYKNOCK`), so many connections cannot flood its operators.
+  (`ERR_TOOMANYKNOCK`), so many connections cannot flood its operators; a
+  server also delivers knocks from linked servers to its operators at most
+  once per window.
 - **The S2S link port bounds unauthenticated connections:** at most 64 may
   be in the TLS handshake at once, for at most 10 seconds each. Silent
   connections used to stay open forever.
@@ -234,7 +239,8 @@ for every public server.
   fixed `c=biws`, so clients sending `y,,` (channel-binding capable) or an
   authzid failed with a correct password. The `c=` attribute is now checked
   against the client's header, escaped user names (`=2C`, `=3D`) are decoded
-  and the proof is compared in constant time.
+  and the proof is compared in constant time. An authzid must name the
+  account that logs in (no delegated authorization).
 
 ### Changed
 

@@ -99,6 +99,22 @@ async function main(): Promise<void> {
     // then a token we logged in with stays; a password is never written.
     const remembered = login.remember && login.password?.startsWith(LOGIN_TOKEN_PREFIX) ? { token: login.password } : {};
     saveLogin({ url: login.url, nick: login.nick, ...(login.account ? { account: login.account } : {}), ...remembered, ...passkey });
+    // Another tab that logs in with the shared token renews it and revokes
+    // the old one: follow it, so this tab's next reconnect uses the token
+    // that still works (the storage event arrives before any reconnect).
+    window.addEventListener('storage', (event) => {
+      if (event.key !== 'ferrix.login') return;
+      const creds = client.credentials;
+      const saved = savedLogin();
+      if (
+        saved.token &&
+        creds?.password?.startsWith(LOGIN_TOKEN_PREFIX) &&
+        creds.password !== saved.token &&
+        saved.account?.toLowerCase() === creds.account.toLowerCase()
+      ) {
+        client.setCredentials({ account: creds.account, password: saved.token });
+      }
+    });
     let tokenRequested = false;
     const requestLoginToken = () => {
       if (!login.remember || tokenRequested || !client.account.peek()) return;
@@ -196,6 +212,9 @@ async function main(): Promise<void> {
       }
       if (msg.command === 'VERIFY' && msg.params[0] === 'SUCCESS' && login.account && login.password) {
         client.setCredentials({ account: login.account, password: login.password });
+        // The server logs the session in without a 900: take the account
+        // from the reply, as for REGISTER SUCCESS, before asking for a token.
+        client.account.value = msg.params[1] ?? login.account;
         requestLoginToken();
         chat.toast(msg.params.at(-1) ?? 'Verified');
       }
@@ -210,8 +229,9 @@ async function main(): Promise<void> {
       const error = client.lastError.value;
       if (!welcomed && state === 'disconnected' && error) {
         client.disconnect();
-        // A token that no longer works (revoked, expired) is forgotten.
-        if (login.password?.startsWith(LOGIN_TOKEN_PREFIX)) saveLogin({ url: login.url, nick: login.nick, ...(login.account ? { account: login.account } : {}) });
+        // A token that no longer works (revoked, expired) is forgotten; a
+        // connection that failed before the server checked it keeps it.
+        if (client.authRejected && login.password?.startsWith(LOGIN_TOKEN_PREFIX)) saveLogin({ url: login.url, nick: login.nick, ...(login.account ? { account: login.account } : {}) });
         loginError = error;
         showLogin();
       }

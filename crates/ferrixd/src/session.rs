@@ -66,6 +66,9 @@ pub struct Session {
     /// connection is closed after a few (see [`crate::authlimit`] for the
     /// per-network count that survives reconnects).
     pub auth_failures: u8,
+    /// The place this connection holds in its source's failure window while
+    /// a secret is being checked (see [`Session::with_auth_slot`]).
+    pub auth_slot: Option<crate::authlimit::Reservation>,
     /// The last nick refused as in use before registration: `REGISTER *`
     /// then means that name (and is refused, since someone holds it).
     pub attempted_nick: Option<String>,
@@ -97,9 +100,10 @@ pub struct Session {
     pub first_command_received: bool,
     /// An in-progress inbound `draft/multiline` batch, if any.
     pub multiline: Option<MultilineBatch>,
-    /// The reference of a client batch the server refused: its messages
-    /// are dropped until it closes.
-    pub ignored_batch: Option<String>,
+    /// References of client batches the server refused (or let expire):
+    /// their messages are dropped until they close. Bounded by
+    /// [`MAX_IGNORED_BATCHES`]; the oldest is forgotten first.
+    pub ignored_batches: std::collections::VecDeque<String>,
     /// The multiline batch currently being delivered, if any.
     pub multiline_send: Option<MultilineSend>,
     /// When a labeled command is in progress, its label and a buffer capturing
@@ -139,6 +143,9 @@ pub struct MultilineBatch {
     /// When the batch was opened (client-batch `TIMEOUT`).
     pub opened: std::time::Instant,
 }
+
+/// Refused client batches remembered at once per connection.
+pub const MAX_IGNORED_BATCHES: usize = 8;
 
 /// How long a client-initiated batch may stay open before it is dropped
 /// with `FAIL BATCH TIMEOUT` (IRCv3 client-batch).
@@ -218,6 +225,7 @@ impl Session {
             is_service: false,
             verify_failures: 0,
             auth_failures: 0,
+            auth_slot: None,
             attempted_nick: None,
             password_failures: 0,
             passkey_reg: None,
@@ -227,12 +235,30 @@ impl Session {
             quit: None,
             first_command_received: false,
             multiline: None,
-            ignored_batch: None,
+            ignored_batches: std::collections::VecDeque::new(),
             multiline_send: None,
             label: RefCell::new(None),
             label_buffer: RefCell::new(None),
             reply_batch: RefCell::new(None),
         }
+    }
+
+    /// Remember a refused client batch so its messages are dropped, never
+    /// the reference of the batch that is open (a refused duplicate must not
+    /// take over its close).
+    pub fn ignore_batch(&mut self, reference: &str) {
+        if self
+            .multiline
+            .as_ref()
+            .is_some_and(|m| m.reference == reference)
+            || self.ignored_batches.iter().any(|r| r == reference)
+        {
+            return;
+        }
+        if self.ignored_batches.len() >= MAX_IGNORED_BATCHES {
+            self.ignored_batches.pop_front();
+        }
+        self.ignored_batches.push_back(reference.to_owned());
     }
 
     /// If `msg` is a PRIVMSG/NOTICE tagged for the open multiline batch, absorb
@@ -247,11 +273,11 @@ impl Session {
         };
         // A batch the server refused (bad reference, unknown type): every
         // message in it is ignored (IRCv3 client-batch).
-        if self
-            .ignored_batch
-            .as_deref()
-            .is_some_and(|r| r == batch.as_ref())
-        {
+        let active = self
+            .multiline
+            .as_ref()
+            .is_some_and(|m| m.reference == batch.as_ref());
+        if !active && self.ignored_batches.iter().any(|r| r == batch.as_ref()) {
             return true;
         }
         let Some(multiline) = self.multiline.as_mut() else {
@@ -404,7 +430,14 @@ impl Session {
                 self.conn.send_direct(prepend_tag(&open, &label_tag));
                 let batch_tag = format!("batch={reference}");
                 for line in &buffer {
-                    self.conn.send_direct(prepend_tag(line, &batch_tag));
+                    // A line inside a nested batch (the `metadata` batch of
+                    // a registration burst, say) keeps its inner reference;
+                    // the nested batch's own markers join the outer one.
+                    if in_batch(line) {
+                        self.conn.send_direct(line.clone());
+                    } else {
+                        self.conn.send_direct(prepend_tag(line, &batch_tag));
+                    }
                 }
                 self.conn.send_direct(
                     Line::server(self.server_name())
@@ -1118,6 +1151,19 @@ fn opens_batch(line: &[u8]) -> bool {
         && tokens.next().is_some_and(|arg| arg.starts_with('+'))
 }
 
+/// Whether a rendered line already carries a `batch` tag.
+fn in_batch(line: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(line) else {
+        return false;
+    };
+    text.strip_prefix('@')
+        .and_then(|tagged| tagged.split_once(' '))
+        .is_some_and(|(tags, _)| {
+            tags.split(';')
+                .any(|tag| tag.split_once('=').map_or(tag, |(k, _)| k) == "batch")
+        })
+}
+
 /// Prepend a message tag to an already-rendered line, merging with any existing
 /// leading tags.
 pub(crate) fn prepend_tag(line: &[u8], tag: &str) -> Bytes {
@@ -1132,4 +1178,18 @@ pub(crate) fn prepend_tag(line: &[u8], tag: &str) -> Bytes {
         out.extend_from_slice(line);
     }
     Bytes::from(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lines_in_a_nested_batch_are_recognised() {
+        assert!(in_batch(b"@batch=m1 :irc.test 761 a * bio * :hi"));
+        assert!(in_batch(b"@time=x;batch=m1 :irc.test 761 a * bio * :hi"));
+        assert!(!in_batch(b":irc.test BATCH -m1"));
+        assert!(!in_batch(b"@batchy=1 :irc.test 001 a :hi"));
+        assert!(!in_batch(b":irc.test 001 a :@batch=x"));
+    }
 }

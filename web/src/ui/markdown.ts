@@ -84,7 +84,7 @@ export function parseMarkdown(text: string, depth = 0): Block[] {
       const body: string[] = [];
       i++;
       while (i < lines.length) {
-        const close = /^ {0,3}(`{3,}|~{3,}) *$/.exec(lines[i] ?? '');
+        const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(lines[i] ?? '');
         if (close && close[1]?.[0] === marker[0] && (close[1]?.length ?? 0) >= marker.length) {
           i++;
           break;

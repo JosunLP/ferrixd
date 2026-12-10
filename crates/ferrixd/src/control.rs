@@ -225,7 +225,7 @@ pub async fn execute(
                 return Err(format!("usage: {usage}"));
             }
             match server.notice_local(Some(&server.fold(nick)), &text) {
-                0 => Err(format!("no local user named {nick}")),
+                0 => Err(format!("no connected local user named {nick}")),
                 _ => Ok(json!({"noticed": nick})),
             }
         }
@@ -367,6 +367,9 @@ fn channels(server: &Server) -> Value {
             let (modes, _) = d.modes.render(false);
             json!({
                 "name": d.name,
+                // The case-folded name: the same channel under another
+                // spelling (`#[a]`, `#{a}` with rfc1459) has the same key.
+                "key": server.fold(&d.name),
                 "members": d.members.len(),
                 "remote_members": d.remote_members.len(),
                 "modes": modes,
@@ -535,7 +538,9 @@ fn channel(server: &Server, args: &[String]) -> Result<Value, String> {
             server
                 .registered_channels_snapshot()
                 .into_iter()
-                .map(|(name, founder)| json!({"name": name, "founder": founder}))
+                .map(|(name, founder)| {
+                    json!({"name": name, "key": server.fold(&name), "founder": founder})
+                })
                 .collect(),
         )),
         other => Err(format!("unknown channel subcommand {other:?}")),
@@ -700,22 +705,51 @@ fn bind_unix(path: &Path) -> Result<tokio::net::UnixListener> {
     // already restricted socket into place: it never exists at `path` with
     // looser permissions, not even for a moment.
     let staging = staging_dir(path)?;
-    let staged = staging.join("control.sock");
-    let bound = tokio::net::UnixListener::bind(&staged)
-        .with_context(|| format!("binding {}", staged.display()))
-        .and_then(|listener| {
-            std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))
-                .with_context(|| format!("restricting {}", staged.display()))?;
-            std::fs::rename(&staged, path)
-                .with_context(|| format!("moving the socket to {}", path.display()))?;
-            Ok(listener)
-        });
+    let staged = staging.join("s");
+    let bound = bind_staged(&staging, &staged).and_then(|listener| {
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("restricting {}", staged.display()))?;
+        std::fs::rename(&staged, path)
+            .with_context(|| format!("moving the socket to {}", path.display()))?;
+        Ok(listener)
+    });
     let _ = std::fs::remove_dir(&staging);
     bound
 }
 
+/// Bind the staged socket. Its path is at most one byte longer than a
+/// typical final path (see [`staging_dir`]); where it still exceeds the
+/// socket address limit, Linux binds through `/proc/self/fd/<dir>/s`, a
+/// short path to the same directory, so every path a direct bind accepted
+/// still works.
+#[cfg(unix)]
+fn bind_staged(staging: &Path, staged: &Path) -> Result<tokio::net::UnixListener> {
+    /// Longest socket path (`sun_path` without its NUL).
+    const MAX_SOCKET_PATH: usize = if cfg!(target_os = "linux") { 107 } else { 103 };
+    if staged.as_os_str().len() > MAX_SOCKET_PATH {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let dir = std::fs::File::open(staging)
+                .with_context(|| format!("opening {}", staging.display()))?;
+            let short = format!("/proc/self/fd/{}/s", dir.as_raw_fd());
+            return tokio::net::UnixListener::bind(&short)
+                .with_context(|| format!("binding {}", staged.display()));
+        }
+        #[cfg(not(target_os = "linux"))]
+        bail!(
+            "the control socket path {} is too long for a Unix socket ({} bytes at most)",
+            staged.display(),
+            MAX_SOCKET_PATH
+        );
+    }
+    let _ = staging;
+    tokio::net::UnixListener::bind(staged).with_context(|| format!("binding {}", staged.display()))
+}
+
 /// A fresh `0700` directory next to `path` (same file system, so the
-/// socket can be renamed out of it).
+/// socket can be renamed out of it). Its name is short (`.fx` and six hex
+/// digits) so the staged socket path stays about as long as `path` itself.
 #[cfg(unix)]
 fn staging_dir(path: &Path) -> Result<PathBuf> {
     use std::os::unix::fs::DirBuilderExt;
@@ -723,11 +757,11 @@ fn staging_dir(path: &Path) -> Result<PathBuf> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    for _ in 0..8 {
-        let mut suffix = [0u8; 8];
+    for _ in 0..32 {
+        let mut suffix = [0u8; 3];
         getrandom::fill(&mut suffix).map_err(|e| anyhow::anyhow!("gathering entropy: {e}"))?;
         let name: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
-        let dir = parent.join(format!(".ferrixd-ctl-{name}"));
+        let dir = parent.join(format!(".fx{name}"));
         match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
             Ok(()) => return Ok(dir),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -1011,7 +1045,7 @@ mod tests {
             execute(&server, "notice", &args(&["nobody", "hi"]), opts)
                 .await
                 .unwrap_err()
-                .contains("no local user")
+                .contains("no connected local user")
         );
         assert!(
             execute(&server, "notice", &args(&["nobody"]), opts)
@@ -1092,6 +1126,35 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("unknown command"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_socket_path_at_the_length_limit_still_binds() {
+        use std::os::unix::fs::PermissionsExt;
+        // The final path uses all 107 bytes; the staged one would not fit.
+        let base = std::env::temp_dir().join(format!("fxl{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let prefix = base.as_os_str().len() + 1;
+        let dir = base.join("d".repeat(107 - prefix - 3));
+        let path = dir.join("cs");
+        assert_eq!(path.as_os_str().len(), 107);
+        serve(
+            server(),
+            ControlConfig {
+                socket: Some(path.clone()),
+                bind: None,
+                token_env: None,
+                shutdown_grace_secs: 1,
+            },
+        )
+        .await
+        .unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let data = request(&Endpoint::Unix(path), "status", &[]).await.unwrap();
+        assert_eq!(data["network"], "Net");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test]

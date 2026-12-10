@@ -86,6 +86,11 @@ export class IrcClient {
   readonly nick: Signal<string> = signal('');
   readonly account: Signal<string | null> = signal(null);
   readonly lastError: Signal<string | null> = signal(null);
+  /**
+   * The server refused the credentials (SASL 904), as opposed to a
+   * connection that failed before they were checked.
+   */
+  authRejected = false;
   /** Acknowledged capabilities. */
   readonly caps = new Set<string>();
   /** Offered capabilities with their values. */
@@ -353,6 +358,7 @@ export class IrcClient {
           this.send('AUTHENTICATE', ['PLAIN']);
           return;
         }
+        this.authRejected = true;
         throw new FatalError(msg.params.at(-1) ?? 'SASL authentication failed');
       case '902':
       case '905':
@@ -363,6 +369,7 @@ export class IrcClient {
         this.state.value = 'connected';
         this.attempt = 0;
         this.lastError.value = null;
+        this.authRejected = false;
         this.welcomedOnce = true;
         if (this.account.value) this.fetchUploadToken();
         break;

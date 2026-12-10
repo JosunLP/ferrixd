@@ -337,11 +337,11 @@ export class Chat {
             // Own keys only: an "emoji" such as `constructor` or `__proto__`
             // must not resolve to something inherited.
             const who = Object.hasOwn(l.reactions, react) ? (l.reactions[react] ?? []) : [];
-            if (who.includes(nick)) return l;
+            if (who.some((n) => this.client.fold(n) === this.client.fold(nick))) return l;
             return { ...l, reactions: { ...l.reactions, [react]: [...who, nick] } };
           });
         } else if (unreact && target) {
-          buffer.update(target, (l) => withoutReaction(l, unreact, nick));
+          buffer.update(target, (l) => withoutReaction(l, unreact, nick, (n) => this.client.fold(n)));
         }
         break;
       }
@@ -697,7 +697,7 @@ export class Chat {
     const tag = mine ? '+draft/unreact' : '+draft/react';
     this.client.send('TAGMSG', [buffer.name.peek()], { [tag]: emoji, ...replyTags(msgid) });
     // No echo without echo-message: show the change right away.
-    if (mine && !this.client.has('echo-message')) buffer.update(msgid, (l) => withoutReaction(l, emoji, me));
+    if (mine && !this.client.has('echo-message')) buffer.update(msgid, (l) => withoutReaction(l, emoji, me, (n) => this.client.fold(n)));
   }
 
   redact(buffer: Buffer, msgid: string): void {
@@ -743,10 +743,16 @@ function sortBuffers(buffers: Buffer[]): Buffer[] {
 }
 
 /** `line` without `nick`'s `emoji` reaction (`+draft/unreact`). */
-export function withoutReaction<T extends { reactions: Record<string, string[]> }>(line: T, emoji: string, nick: string): T {
+export function withoutReaction<T extends { reactions: Record<string, string[]> }>(
+  line: T,
+  emoji: string,
+  nick: string,
+  fold: (name: string) => string = (name) => name.toLowerCase(),
+): T {
   const who = Object.hasOwn(line.reactions, emoji) ? line.reactions[emoji] : undefined;
   if (!who) return line;
-  const rest = who.filter((n) => n.toLowerCase() !== nick.toLowerCase());
+  // The server's case mapping: `[me]` and `{me}` are one nick under rfc1459.
+  const rest = who.filter((n) => fold(n) !== fold(nick));
   // Rebuilt rather than assigned: `reactions['__proto__'] = …` would set
   // the object's prototype instead of a key.
   const reactions = Object.fromEntries(Object.entries(line.reactions).filter(([e]) => e !== emoji));

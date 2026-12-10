@@ -184,11 +184,13 @@ credential.
 - **Links**: the server tree, connect, SQUIT. **Plugins**: counters, revoke
   grants, jump to a plugin's bans.
 - **Server**: rehash, certificate reload, log filter, announcements to every
-  user, a console for any `ferrixd ctl` command and the command reference.
+  user, a console for `ferrixd ctl` commands (all but `drain` and `backup`,
+  which need the local control socket) and the command reference.
 - **Activity**: what this browser did through the dashboard (kept locally,
   exportable as CSV).
 
-Every table can be searched (`-word` excludes), sorted and exported as CSV.
+Every table can be searched (`-word` excludes) and sorted; the data tables
+(users, channels, accounts, bans and the like) also export as CSV.
 Irreversible actions ask in a dialog; deleting an account or dropping a
 channel needs its name typed. The address bar keeps the section and search
 (`#users?q=alice`), so views can be bookmarked and the back button works.

@@ -119,7 +119,6 @@ export function openEmojiPicker(anchor: HTMLElement, onPick: (emoji: string, kee
       e.preventDefault();
       e.stopPropagation();
       close();
-      anchor.focus();
       return;
     }
     const buttons = [...list.querySelectorAll<HTMLButtonElement>('button.emoji')];
@@ -166,14 +165,21 @@ export function openEmojiPicker(anchor: HTMLElement, onPick: (emoji: string, kee
     if (target && !picker.contains(target) && !anchor.contains(target)) close();
   };
   let open = true;
+  let release: (() => void) | undefined;
   function close() {
     if (!open) return;
     open = false;
+    const hadFocus = picker.contains(document.activeElement);
     picker.remove();
     anchor.setAttribute('aria-expanded', 'false');
     document.removeEventListener('pointerdown', outside, true);
     window.removeEventListener('resize', close);
     if (closeOpen === close) closeOpen = null;
+    // The pane no longer needs to close it (nor keep its tree alive).
+    release?.();
+    // Focus goes back to the button that opened it, if that can still take
+    // it; otherwise the caller moves it (see `onPick`).
+    if (hadFocus && anchor.isConnected && !anchor.closest('[hidden]')) anchor.focus();
   }
 
   document.body.append(picker);
@@ -181,7 +187,7 @@ export function openEmojiPicker(anchor: HTMLElement, onPick: (emoji: string, kee
   anchor.setAttribute('aria-expanded', 'true');
   document.addEventListener('pointerdown', outside, true);
   window.addEventListener('resize', close);
-  scope?.onCleanup(close);
+  release = scope?.onCleanup(close);
   closeOpen = close;
   search.focus();
   return close;

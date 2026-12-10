@@ -55,6 +55,11 @@ describe('Markdown parsing', () => {
     expect(blocks[4]).toMatchObject({ ordered: true, start: 3 });
   });
 
+  it('closes a fence followed by spaces or tabs', () => {
+    expect(parseMarkdown('```\nx\n```\t\nafter').map((b) => b.t)).toEqual(['code', 'para']);
+    expect(parseMarkdown('```\nx\n``` \t \nafter').map((b) => b.t)).toEqual(['code', 'para']);
+  });
+
   it('treats #channel and inline triple backticks as text', () => {
     expect(parseMarkdown('#rust is nice')).toEqual([{ t: 'para', c: [{ t: 'text', v: '#rust is nice' }] }]);
     expect(parseMarkdown('```x``` y')).toEqual([{ t: 'para', c: [{ t: 'code', v: 'x' }, { t: 'text', v: ' y' }] }]);
@@ -140,6 +145,15 @@ describe('Markdown rendering', () => {
     expect(el.querySelector('strong span.b')?.textContent).toBe('md');
     expect(el.querySelector('span.fg4')?.textContent).toBe('red');
     expect(el.textContent).not.toMatch(/[\x02\x03]/);
+  });
+
+  it('runs image alt text through the mIRC state', () => {
+    const el = md('![\x02alt](https://example.org/x.png) tail **x**');
+    expect(el.textContent).not.toMatch(/\x02/);
+    const bold = [...el.querySelectorAll('span.b')].map((s) => s.textContent);
+    expect(bold).toContain('alt');
+    expect(bold.join('')).toContain(' tail ');
+    expect(el.querySelector('img')).toBeNull();
   });
 
   it('does not swallow a mIRC code into a link', () => {
