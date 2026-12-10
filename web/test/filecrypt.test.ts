@@ -6,6 +6,7 @@ import {
   encryptFile,
   encryptedLink,
   kindOf,
+  openEncrypted,
   padme,
   parseEncryptedLink,
   safeType,
@@ -126,8 +127,54 @@ describe('encrypted links', () => {
   });
 });
 
+describe('opening encrypted downloads', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('fetches once for concurrent opens and never sends the fragment or credentials', async () => {
+    const url = 'https://chat.example.org/files/shared/encrypted?version=1';
+    const { body, key } = await encryptFile(new Blob(['hello']), 'notes.txt', 'text/plain');
+    const link = parseEncryptedLink(encryptedLink(url, 'file', key))!;
+    const fetch = vi.fn(async () => new Response(body));
+    vi.stubGlobal('fetch', fetch);
+
+    const [first, second] = await Promise.all([openEncrypted(link), openEncrypted(link)]);
+
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenCalledWith(url, expect.objectContaining({
+      credentials: 'omit',
+      referrerPolicy: 'no-referrer',
+    }));
+    expect(second.objectUrl).toBe(first.objectUrl);
+    expect(first.name).toBe('notes.txt');
+    expect(await first.blob.text()).toBe('hello');
+  });
+
+  it('allows retrying after an HTTP failure', async () => {
+    const { body, key } = await encryptFile(new Blob(['recovered']), 'recovered.txt', 'text/plain');
+    const link = { url: 'https://chat.example.org/files/retry/encrypted', key, kind: 'file' } as const;
+    const fetch = vi.fn(async () => new Response(body))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }));
+    vi.stubGlobal('fetch', fetch);
+
+    await expect(openEncrypted(link)).rejects.toThrow('HTTP 503');
+    const opened = await openEncrypted(link);
+    expect(await opened.blob.text()).toBe('recovered');
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe('upload', () => {
   afterEach(() => vi.unstubAllGlobals());
+
+  it('refuses to send any data if Web Crypto is unavailable', async () => {
+    const fetch = vi.fn();
+    vi.stubGlobal('fetch', fetch);
+    vi.stubGlobal('crypto', undefined);
+
+    await expect(upload('https://chat.example.org/upload', { token: 'test-token' }, new Blob(['private']), 'notes.txt'))
+      .rejects.toMatchObject({ status: 0 });
+    expect(fetch).not.toHaveBeenCalled();
+  });
 
   it('sends only ciphertext and keeps the key out of the request', async () => {
     const requests: { url: string; init: RequestInit }[] = [];

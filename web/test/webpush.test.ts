@@ -6,7 +6,7 @@ import { fromBase64Url } from '../src/filecrypt';
 import { WANTED_CAPS } from '../src/irc/client';
 import type { IrcClient } from '../src/irc/client';
 import { PushOpener } from '../src/pushopen';
-import { PUSH_CAPS, enablePush, pushWanted, sameServerKey, serverVapidKey, subscriptionKeys } from '../src/webpush';
+import { PUSH_CAPS, disablePush, enablePush, pushWanted, sameServerKey, serverVapidKey, subscriptionKeys, syncPush } from '../src/webpush';
 
 interface Note {
   title: string;
@@ -190,6 +190,67 @@ describe('push opt-in failure', () => {
     expect(sent.some((m) => m[1] === 'UNREGISTER')).toBe(false);
     Reflect.deleteProperty(navigator, 'serviceWorker');
     localStorage.removeItem('ferrix.push.ok');
+  });
+});
+
+describe('push subscription lifecycle', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    Reflect.deleteProperty(navigator, 'serviceWorker');
+    localStorage.removeItem('ferrix.push');
+    localStorage.removeItem('ferrix.push.ok');
+  });
+
+  it('finishes a pending renewal before removing the subscription when switched off', async () => {
+    const endpoint = 'https://push.example/phone';
+    const vapidKey = new Uint8Array(65).fill(4);
+    const auth = new Uint8Array(16).fill(5);
+    const sub = {
+      endpoint,
+      options: { applicationServerKey: vapidKey.buffer },
+      getKey: (name: string) => name === 'auth' ? auth.buffer : vapidKey.buffer,
+      unsubscribe: vi.fn(async () => true),
+    };
+    const subscribe = vi.fn();
+    const reg = { pushManager: { getSubscription: async () => sub, subscribe } };
+    Object.defineProperty(navigator, 'serviceWorker', {
+      configurable: true,
+      value: { getRegistration: async () => reg, ready: Promise.resolve(reg) },
+    });
+    vi.stubGlobal('Notification', { permission: 'granted' });
+    vi.stubGlobal('PushManager', function PushManager() {});
+    vi.useFakeTimers();
+    localStorage.setItem('ferrix.push', 'on');
+    const unsubscribeFromIrc = vi.fn();
+    const onMessage = vi.fn((_receive: (message: { command: string; params: string[] }) => void) => unsubscribeFromIrc);
+    const send = vi.fn();
+    const client = {
+      available: new Map([['draft/webpush', '']]),
+      isupport: new Map([['VAPID', toB64(vapidKey)]]),
+      account: { peek: () => 'alice' },
+      onMessage,
+      send,
+    } as unknown as IrcClient;
+
+    const renewal = syncPush(client);
+    await vi.advanceTimersByTimeAsync(0);
+    const turnOff = disablePush(client);
+    await vi.advanceTimersByTimeAsync(0);
+    const receive = onMessage.mock.calls[0]![0];
+    receive({ command: 'WEBPUSH', params: ['REGISTER', 'https://push.example/other'] });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(send.mock.calls).toEqual([['WEBPUSH', ['REGISTER', endpoint, subscriptionKeys(vapidKey.buffer, auth.buffer)]]]);
+    expect(subscribe).not.toHaveBeenCalled();
+    expect(sub.unsubscribe).not.toHaveBeenCalled();
+    expect(pushWanted()).toBe(false);
+
+    receive({ command: 'WEBPUSH', params: ['REGISTER', endpoint] });
+    await Promise.all([renewal, turnOff]);
+    expect(send).toHaveBeenLastCalledWith('WEBPUSH', ['UNREGISTER', endpoint]);
+    expect(sub.unsubscribe).toHaveBeenCalledTimes(1);
+    expect(unsubscribeFromIrc).toHaveBeenCalledTimes(1);
   });
 });
 
