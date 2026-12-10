@@ -6,6 +6,52 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.8.0] — 2026-12-10
+
+The security release: the fixes from a five-round audit of the whole
+project, "stay logged in" with login tokens instead of a stored password, a
+rebuilt admin dashboard, Markdown and an emoji picker in the web client, and
+IRCv3 support brought up to the current specifications. Upgrading is
+recommended for every public server.
+
+### Upgrading from 1.7
+
+- **Deploy the new web client together with the server** and reload open
+  tabs: the 1.7 web client does not understand the new `draft/metadata-2`
+  replies and cannot use login tokens.
+- **`draft/metadata-2` replies changed** to follow the current
+  specification (766 for unset keys, replies in `metadata` and
+  `metadata-subs` batches, 762 is gone; details under Changed). Other
+  clients written against the old replies need an update.
+- **An unregistered channel starts with an empty history** when it is
+  created again, also after a restart. Only registered channels keep their
+  history across an empty period.
+- **Channel names with invisible or bidi characters** (zero-width, bidi
+  overrides and other format characters) are refused; uploaded file names
+  lose them.
+- **`RENAME` can no longer change a channel's prefix** (a `&` channel stays
+  local, a `#` channel stays a network channel; `FAIL RENAME CANNOT_RENAME`),
+  and it is refused onto a registered channel's name.
+- **Guests lose their direct-message history when they quit.** It is bound
+  to the session, not to the nick, so the next user of the nick cannot read
+  it. Accounts keep theirs as before.
+- **The web client no longer stores passwords.** "Remember me" keeps a
+  30-day login token; a password saved by an older version is used once to
+  log in and then replaced. A password change ends every login token.
+- **`[plugins.http]` entries without a port allow only 443 and 80.** Add the
+  port (`"127.0.0.1:11434"`) for a model server or other service on another
+  port.
+- **The web client loads images and media from other sites only after a
+  click**; avatars from other origins show initials. The server's own origin
+  and its file host load as before.
+- A ban now silences a member (no `PRIVMSG`, `NOTICE` or `TAGMSG` to the
+  channel without voice or op), failed logins are throttled (10 per address
+  or IPv6 /64 in 10 minutes), `KNOCK` and `SETNAME` are rate-limited, and
+  usernames are cut to a safe character set.
+- Configuration, CLI and plugin ABI stay compatible; no new configuration
+  keys are needed. Links to 1.7 servers keep working, but only 1.8 servers
+  accept login tokens, so upgrade every server of a network.
+
 ### Added
 
 - **Web client: Markdown in messages.** `**bold**`, `*italic*`,
@@ -39,7 +85,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Only its hash is stored; it syncs to linked servers with the account (a
   password change on a server without login tokens ends them too). A
   password that happens to start like a token still logs in.
-
 - **IRCv3: every ratified specification and the current drafts, checked
   against the specification repository.** New: `ACCOUNTEXTBAN=a` and
   `NAMELEN=150` in ISUPPORT; `908 RPL_SASLMECHS` for an unknown SASL
@@ -143,7 +188,6 @@ for every public server.
   way.
 - A `WEBIRC` host name that is not a plain DNS name (with `!`, `@` or `*`,
   say) is replaced by the client's address instead of going into hostmasks.
-
 - **`WATCH` is held to the watch-list limit.** It shared `MONITOR`'s list
   but not its limit of 100, so one connection could watch any number of
   nicks; it now answers `512` when the list is full.
@@ -173,6 +217,15 @@ for every public server.
 - A malformed reply from the SMTP server, an enormous DNSBL `ban_secs` or
   `filehost.retention_days` no longer panic or wrap (a panic aborts the
   server).
+- **Anonymous (`+a`) channels stay anonymous.** `draft/multiline` batch
+  frames, `TOPIC`, `MODE` and `REDACT` in a `+a` channel carried the
+  sender's mask, account or `draft/oper` tag; they now come from
+  `anonymous` like the messages. A `RENAME` there is anonymous too, and the
+  resync `NAMES` lists only the member itself.
+- **`RENAME` keeps the channel type**: a local `&` channel cannot become a
+  network channel or the reverse (`FAIL RENAME CANNOT_RENAME`).
+- **Guests on linked servers get a fresh DM identity per introduction**, so
+  the next remote guest with the same UID does not inherit a conversation.
 
 ### Fixed
 
@@ -1189,7 +1242,8 @@ daemon is the product, the crates are its implementation.
 - Bounded SendQ, token-bucket rate limits, per-IP connection throttling, ping
   timeouts, K/D/G-lines, and HMAC host cloaking.
 
-[Unreleased]: https://github.com/josunlp/ferrixd/compare/v1.7.1...HEAD
+[Unreleased]: https://github.com/josunlp/ferrixd/compare/v1.8.0...HEAD
+[1.8.0]: https://github.com/josunlp/ferrixd/releases/tag/v1.8.0
 [1.7.1]: https://github.com/josunlp/ferrixd/releases/tag/v1.7.1
 [1.7.0]: https://github.com/josunlp/ferrixd/releases/tag/v1.7.0
 [1.6.0]: https://github.com/josunlp/ferrixd/releases/tag/v1.6.0

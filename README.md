@@ -33,7 +33,7 @@ afternoon. What it never had was a server built like it matters — memory-safe,
 spec-complete, hostile-input-proof, and honest about persistence. **ferrixd**
 is that server: element 26, oxidised into software.
 
-**Version 1.7.1** builds on the stable 1.0 line: a security-hardened, IRCv3
+**Version 1.8.0** builds on the stable 1.0 line: a security-hardened, IRCv3
 server with persistent message history, a federated server-to-server mesh, a
 sandboxed WASM plugin host, and a demonstrated density of ~100k concurrent
 connections per node. 1.4 was the platform release — a first-party
@@ -59,7 +59,12 @@ in chat messages: hiding files from the server operator also needs
 end-to-end encrypted messages). Optional features stay off by default;
 post-quantum key exchange is preferred (with a classical fallback) and
 uploads, when enabled, must be encrypted unless the operator allows plain
-files. The
+files. New in 1.8: the results of a full **security audit** (login
+throttling, "stay logged in" with revocable **login tokens** instead of a
+stored password, channel history that does not outlive its channel), a
+rebuilt **admin dashboard** for daily operations, **Markdown** and an
+**emoji picker** in the web client, and **IRCv3** brought up to the current
+specifications. The
 [documentation](https://josunlp.github.io/ferrixd/) (source in
 [`docs/`](docs/), deployed via GitHub Pages) covers installation, the full
 configuration and command reference, operators, federation, and the plugin API
@@ -352,7 +357,7 @@ irm https://raw.githubusercontent.com/josunlp/ferrixd/main/scripts/install.ps1 |
 Defaults: binaries land in `/usr/local/bin` (as root) or `~/.local/bin`
 (as user) — `$PREFIX/bin` on Termux, `%LOCALAPPDATA%\Programs\ferrixd` on
 Windows (added to the user `PATH`). Pin a version with
-`sh -s -- install --version v1.7.1` (PowerShell: `... install v1.7.1`);
+`sh -s -- install --version v1.8.0` (PowerShell: `... install v1.8.0`);
 override the directory with `--dir`/`-Dir` or `$FERRIXD_INSTALL_DIR`.
 
 Cutting a release: bump `version` in `Cargo.toml`, then publish a GitHub Release
@@ -416,7 +421,7 @@ docker compose up -d
 Prebuilt multi-arch images (amd64/arm64, with the web client bundled at
 `/usr/share/ferrixd/web`) are published for every release:
 `docker pull ghcr.io/josunlp/ferrixd:latest` (or a version tag such as
-`1.7.1`). Map `8443` as well when you enable the `[web]` listener.
+`1.8.0`). Map `8443` as well when you enable the `[web]` listener.
 
 Paths inside the container: the config is expected at `/etc/ferrixd/ferrixd.toml`
 (the image's workdir, so the default `./ferrixd.toml` resolves there), and
