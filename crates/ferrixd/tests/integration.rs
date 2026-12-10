@@ -7415,3 +7415,174 @@ async fn login_tokens_log_in_until_revoked_and_never_change_the_password() {
             .is_empty()
     );
 }
+
+// ---------------------------------------------------------------------------
+// Fourth security audit (R4)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn watch_shares_the_monitor_limit() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 12001);
+    a.register("alice").await;
+    // WATCH used to accept any number of entries.
+    for line in 0..8 {
+        let batch: Vec<String> = (0..14).map(|i| format!("+w{}", line * 14 + i)).collect();
+        a.send(&format!("WATCH {}", batch.join(" "))).await;
+    }
+    let full = a.expect("512").await;
+    assert!(full.contains("512 alice w100 "), "{full}");
+    a.send("WATCH L").await;
+    let listed = a.expect("607").await;
+    assert_eq!(listed.matches(" 606 ").count(), 100, "{listed}");
+    // MONITOR refuses more too.
+    a.send("MONITOR + extra").await;
+    a.expect("734").await;
+}
+
+#[tokio::test]
+async fn usernames_cannot_shape_the_hostmask() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 12011);
+    let mut b = Conn::spawn(ctx.clone(), 12012);
+    a.send("NICK alice").await;
+    a.send("USER x@staff.example!\u{202E}* 0 * :Alice").await;
+    a.expect("001").await;
+    b.register("bob").await;
+    a.send("PRIVMSG bob :hi").await;
+    let got = b.expect("PRIVMSG bob").await;
+    assert!(
+        got.contains(":alice!~xstaff.exa@127.0.0.1 PRIVMSG"),
+        "{got}"
+    );
+
+    let mut c = Conn::spawn(ctx.clone(), 12013);
+    c.send("NICK carol").await;
+    c.send("USER @@@ 0 * :Carol").await;
+    c.expect("001").await;
+    c.send("PRIVMSG bob :yo").await;
+    let got = b.expect("PRIVMSG bob :yo").await;
+    assert!(got.contains(":carol!~user@127.0.0.1 PRIVMSG"), "{got}");
+}
+
+#[tokio::test]
+async fn redact_does_not_trust_a_reused_nick() {
+    let ctx = test_context();
+    let mut op = Conn::spawn(ctx.clone(), 12021);
+    op.register_caps("opal", "message-tags draft/message-redaction")
+        .await;
+    op.send("JOIN #r").await;
+    op.expect("End of /NAMES").await;
+
+    let mut alice = Conn::spawn_from(ctx.clone(), "127.0.0.1:12022", false);
+    alice.register("alice").await;
+    alice.send("JOIN #r").await;
+    alice.expect("End of /NAMES").await;
+    alice.send("PRIVMSG #r :first words").await;
+    let seen = op.expect("first words").await;
+    let msgid = seen
+        .split(';')
+        .flat_map(|part| part.split('@'))
+        .find_map(|part| part.strip_prefix("msgid="))
+        .map(|rest| rest.split_whitespace().next().unwrap().to_owned())
+        .expect("msgid");
+    alice.send("QUIT").await;
+    op.expect("QUIT").await;
+
+    // Someone else takes the nick and tries to erase alice's message.
+    let mut mallory = Conn::spawn_from(ctx.clone(), "127.0.0.9:12023", false);
+    mallory
+        .register_caps("alice", "message-tags draft/message-redaction")
+        .await;
+    mallory.send("JOIN #r").await;
+    mallory.expect("End of /NAMES").await;
+    mallory.send(&format!("REDACT #r {msgid}")).await;
+    mallory.expect("REDACT_FORBIDDEN").await;
+
+    // An author can still redact their own message.
+    mallory.send("PRIVMSG #r :oops").await;
+    let seen = op.expect("oops").await;
+    let own = seen
+        .split(';')
+        .flat_map(|part| part.split('@'))
+        .find_map(|part| part.strip_prefix("msgid="))
+        .map(|rest| rest.split_whitespace().next().unwrap().to_owned())
+        .unwrap();
+    mallory.send(&format!("REDACT #r {own}")).await;
+    op.expect(&format!("REDACT #r {own}")).await;
+}
+
+#[tokio::test]
+async fn service_passwords_are_throttled_and_never_empty() {
+    let ctx = test_context();
+    ctx.server
+        .services
+        .set_configs(vec![ferrixd::config::ServiceConfig {
+            name: "open".to_owned(),
+            password: String::new(),
+            hosts: Vec::new(),
+        }]);
+    // An empty configured password does not admit a PASS-less service.
+    let mut svc = Conn::spawn(ctx.clone(), 12031);
+    svc.send("SERVICE open * * 0 0 :Open").await;
+    svc.expect("464").await;
+    assert!(
+        ferrixd::config::Config::from_toml(
+            "[server]\nname = \"t.example\"\nnetwork = \"n\"\ntls_bind = \"127.0.0.1:6697\"\n\
+             [tls]\nself_signed_dev = true\n[[services]]\nname = \"x\"\npassword = \"\"\n"
+        )
+        .is_err(),
+        "an empty service password must not load"
+    );
+
+    // Wrong service passwords count towards the shared failure window.
+    ctx.server
+        .services
+        .set_configs(vec![ferrixd::config::ServiceConfig {
+            name: "stats".to_owned(),
+            password: "right".to_owned(),
+            hosts: Vec::new(),
+        }]);
+    for port in 0..12u16 {
+        let mut bad = Conn::spawn(ctx.clone(), 12040 + port);
+        bad.send("PASS wrong").await;
+        bad.send("SERVICE stats * * 0 0 :Stats").await;
+        bad.expect("464").await;
+    }
+    let mut good = Conn::spawn(ctx.clone(), 12060);
+    good.send("PASS right").await;
+    good.send("SERVICE stats * * 0 0 :Stats").await;
+    let refused = good.expect("464").await;
+    assert!(refused.contains("Too many failed attempts"), "{refused}");
+}
+
+#[tokio::test]
+async fn a_banned_member_listens_in_channel_calls() {
+    let ctx = group_calls_context();
+    let mut config = ctx.server.calls.config();
+    config.start_level = ferrixd::config::ChannelLevel::Member;
+    ctx.server.calls.set_config(config);
+    let mut alice = Conn::spawn(ctx.clone(), 12071);
+    tagged_login(&mut alice, "alice").await;
+    let mut bob = Conn::spawn(ctx.clone(), 12072);
+    tagged_login(&mut bob, "bob").await;
+    alice.send("JOIN #room").await;
+    alice.expect("366").await;
+    bob.send("JOIN #room").await;
+    bob.expect("366").await;
+    alice.send("MODE #room +b bob!*@*").await;
+    bob.expect("MODE #room +b").await;
+
+    // Banned: no starting a call that rings the whole channel.
+    bob.send("CALL START #room").await;
+    bob.expect("FAIL CALL NOT_PERMITTED").await;
+
+    alice.send("CALL START #room").await;
+    let started = bob.expect("CALL STARTED #room").await;
+    let id = word_after(&started, "STARTED #room ");
+    bob.send(&format!("CALL JOIN {id}")).await;
+    bob.expect("CALL JOINED").await;
+    let event = alice.expect("bob JOIN").await;
+    let line = event.lines().find(|l| l.contains("bob JOIN")).unwrap();
+    assert!(line.contains("muted=yes"), "{line}");
+}

@@ -187,6 +187,7 @@ pub async fn run_link_listener(
             Ok(pair) => pair,
             Err(err) => {
                 warn!(%addr, %err, "link accept failed");
+                tokio::time::sleep(crate::listener::ACCEPT_ERROR_PAUSE).await;
                 continue;
             }
         };

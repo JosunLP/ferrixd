@@ -65,6 +65,8 @@ pub const RPL_NOWOFF: u16 = 605;
 pub const RPL_WATCHOFF: u16 = 602;
 pub const RPL_WATCHLIST: u16 = 606;
 pub const RPL_ENDOFWATCHLIST: u16 = 607;
+/// `WATCH` list full (Bahamut/Unreal `ERR_TOOMANYWATCH`).
+pub const ERR_TOOMANYWATCH: u16 = 512;
 pub const ERR_SILELISTFULL: u16 = 511;
 pub const RPL_METADATASUBOK: u16 = 770;
 pub const RPL_METADATAUNSUBOK: u16 = 771;

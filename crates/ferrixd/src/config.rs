@@ -1961,6 +1961,15 @@ impl Config {
             }
         }
 
+        for service in &self.services {
+            if service.password.is_empty() {
+                return Err(ConfigError::Invalid(format!(
+                    "[[services]] {}: password must not be empty",
+                    service.name
+                )));
+            }
+        }
+
         let reg = &self.account_registration;
         if !(6..=32).contains(&reg.code_length) {
             return Err(ConfigError::Invalid(

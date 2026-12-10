@@ -444,47 +444,70 @@ fn render_command_histogram(out: &mut String, commands: &CommandMetrics) {
     }
 }
 
+/// Scrapes served at once; further connections are closed at once. A
+/// scraper needs one, so a flood of connections (the endpoint is often
+/// exposed in containers) cannot pin tasks, descriptors and render work.
+const MAX_CONCURRENT_SCRAPES: usize = 16;
+
 /// Serve the `/metrics` endpoint until the listener fails.
 pub async fn serve(addr: SocketAddr, server: Arc<Server>) -> Result<()> {
     let listener = TcpListener::bind(addr)
         .await
         .with_context(|| format!("binding metrics endpoint on {addr}"))?;
     info!(%addr, "metrics endpoint listening");
+    serve_on(listener, server).await;
+    Ok(())
+}
 
+/// Serve scrapes from an already bound listener (also the test entry point).
+pub async fn serve_on(listener: TcpListener, server: Arc<Server>) {
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SCRAPES));
     loop {
         let (mut stream, _peer) = match listener.accept().await {
             Ok(pair) => pair,
             Err(err) => {
                 debug!(%err, "metrics accept failed");
+                tokio::time::sleep(crate::listener::ACCEPT_ERROR_PAUSE).await;
                 continue;
             }
         };
+        let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
+            debug!("metrics endpoint busy; connection dropped");
+            continue;
+        };
         let server = server.clone();
         tokio::spawn(async move {
+            let _slot = slot;
             // Drain the request line (we serve the same body for any path).
-            // A peer that connects and never speaks must not pin a task and an
-            // fd forever, so the read is bounded.
-            let mut scratch = [0u8; 1024];
-            let read = tokio::time::timeout(REQUEST_TIMEOUT, stream.read(&mut scratch)).await;
-            if read.is_err() {
-                debug!("metrics request timed out before a request line arrived");
-                return;
+            // The whole exchange is bounded: a peer that never speaks, or
+            // never reads the answer, must not pin a task and an fd forever.
+            let exchange = async {
+                let mut scratch = [0u8; 1024];
+                if stream.read(&mut scratch).await.is_err() {
+                    return;
+                }
+                let body = render(&server);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            };
+            if tokio::time::timeout(REQUEST_TIMEOUT * 2, exchange)
+                .await
+                .is_err()
+            {
+                debug!("metrics client too slow; connection dropped");
             }
-            let body = render(&server);
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\n\
-                 Content-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = stream.write_all(response.as_bytes()).await;
-            let _ = stream.shutdown().await;
         });
     }
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use crate::casemap::CaseMapping;
@@ -508,6 +531,40 @@ mod tests {
             cloak_key: None,
             sts: None,
         })
+    }
+
+    #[tokio::test]
+    async fn silent_scrapers_cannot_pile_up() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_on(listener, test_server()));
+
+        let mut silent = Vec::new();
+        for _ in 0..MAX_CONCURRENT_SCRAPES {
+            silent.push(tokio::net::TcpStream::connect(addr).await.unwrap());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        // One more is closed straight away instead of waiting in a task.
+        let mut extra = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut buf = [0u8; 64];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(2), extra.read(&mut buf))
+            .await
+            .expect("an over-limit connection must be closed, not held")
+            .unwrap_or(0);
+        assert_eq!(n, 0);
+
+        // Once the silent ones go away, scrapes work again.
+        drop(silent);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let mut scrape = tokio::net::TcpStream::connect(addr).await.unwrap();
+        scrape
+            .write_all(b"GET /metrics HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut out = String::new();
+        scrape.read_to_string(&mut out).await.unwrap();
+        assert!(out.starts_with("HTTP/1.1 200 OK"), "{out}");
     }
 
     #[test]

@@ -776,8 +776,8 @@ impl Session {
             // Account extban (`~a:<account>`), honoured in +b/+e/+I matching.
             "EXTBAN=~,a".to_owned(),
             "MAXLIST=b:100,e:100,I:100".to_owned(),
-            "MONITOR=100".to_owned(),
-            "WATCH=100".to_owned(),
+            format!("MONITOR={}", crate::command::MONITOR_LIMIT),
+            format!("WATCH={}", crate::command::MONITOR_LIMIT),
             format!("SILENCE={}", crate::command::MAX_SILENCE_ENTRIES),
             "WHOX".to_owned(),
             "NICKLEN=30".to_owned(),

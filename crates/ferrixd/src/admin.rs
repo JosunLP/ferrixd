@@ -63,7 +63,7 @@ impl AdminService {
             server,
             root,
             secure,
-            session_ms: session_secs.max(60) * 1000,
+            session_ms: session_secs.max(60).saturating_mul(1000),
             sessions: DashMap::new(),
         })
     }
@@ -178,7 +178,7 @@ impl AdminService {
             AdminSession {
                 name: name.to_owned(),
                 password_hash: self.server.opers.password_hash(name),
-                expires_ms: now + self.session_ms,
+                expires_ms: now.saturating_add(self.session_ms),
             },
         );
         info!(event = "admin.login", peer = %request.peer, %name, "admin logged in");

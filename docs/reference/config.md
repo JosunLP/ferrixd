@@ -158,7 +158,7 @@ RFC 2812 services allowed to register with `SERVICE`
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `name` | string | **required** | the service name it must register as |
-| `password` | string | **required** | sent by the service with `PASS` before `SERVICE`; compared in constant time |
+| `password` | string | **required** | sent by the service with `PASS` before `SERVICE`; compared in constant time; must not be empty. Failures count towards the login throttle |
 | `hosts` | list of globs | `[]` | source addresses the service may connect from; empty = any |
 
 ```toml

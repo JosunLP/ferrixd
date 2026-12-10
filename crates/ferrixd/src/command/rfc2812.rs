@@ -40,12 +40,24 @@ impl Session {
             self.numeric(ERR_ERRONEUSNICKNAME, &[name], Some("Erroneous nickname"));
             return;
         }
+        // Service passwords are guessed like any other: the same per-source
+        // failure window as OPER, SASL and the web logins applies.
+        if !self.server.auth_throttle.allowed(self.peer.ip()) {
+            self.numeric(
+                ERR_PASSWDMISMATCH,
+                &[],
+                Some("Too many failed attempts, try again later"),
+            );
+            self.quit = Some("Service authorization failed".to_owned());
+            return;
+        }
         let ip = self.peer.ip().to_string();
         if !self
             .server
             .services
             .authorize(name, self.pass.as_deref(), &ip)
         {
+            self.note_auth_failure();
             tracing::warn!(
                 event = "service.rejected",
                 peer = %self.peer,

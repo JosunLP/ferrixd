@@ -494,7 +494,9 @@ impl FileHost {
         if days == 0 {
             return 0;
         }
-        let cutoff = crate::state::now_millis().saturating_sub(days * 86_400_000);
+        // Saturating: an absurd retention must mean "keep", never wrap
+        // around to a cutoff in the future (which would delete every file).
+        let cutoff = crate::state::now_millis().saturating_sub(days.saturating_mul(86_400_000));
         let expired = self.select(
             "SELECT id, account, name, mime, size, created_ms FROM uploads WHERE created_ms < ?1",
             rusqlite::types::Value::Integer(cutoff as i64),
@@ -560,7 +562,12 @@ pub fn sanitize_filename(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
     let mut out = String::new();
     for c in base.chars() {
-        if c.is_control() || matches!(c, '"' | '\'' | '<' | '>' | ':' | '|' | '?' | '*') {
+        // Bidi overrides would let `invoice\u{202E}fdp.exe` pass for
+        // `invoiceexe.pdf`; zero-width characters hide what a name is.
+        if c.is_control()
+            || crate::casemap::is_invisible(c)
+            || matches!(c, '"' | '\'' | '<' | '>' | ':' | '|' | '?' | '*')
+        {
             continue;
         }
         if out.len() + c.len_utf8() > 128 {
@@ -946,6 +953,11 @@ mod tests {
         assert_eq!(sanitize_filename("C:\\x\\a\"b.png"), "ab.png");
         assert_eq!(sanitize_filename(".hidden"), "hidden");
         assert_eq!(sanitize_filename("\u{0}\n"), "upload");
+        assert_eq!(
+            sanitize_filename("invoice\u{202E}fdp.exe"),
+            "invoicefdp.exe"
+        );
+        assert_eq!(sanitize_filename("a\u{200B}b\u{2066}.png"), "ab.png");
         assert_eq!(
             disposition_filename("attachment; filename=\"cat.png\"").as_deref(),
             Some("cat.png")

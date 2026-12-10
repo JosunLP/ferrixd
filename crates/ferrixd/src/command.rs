@@ -923,6 +923,27 @@ fn webirc_hostname_ok(host: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
 }
 
+/// The username part of a `nick!user@host` mask from a client's `USER`:
+/// at most 10 characters from a conservative set. A `@`, `!` or wildcard
+/// there would let a client shape its own mask (`~x@staff.example@host`)
+/// and confuse everyone who splits it; control and formatting characters
+/// would disguise it. Nothing usable left gives `user`.
+fn sanitize_username(raw: &str) -> String {
+    let name: String = raw
+        .chars()
+        .filter(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '-' | '_' | '.' | '[' | ']' | '{' | '}' | '|' | '^' | '`')
+        })
+        .take(10)
+        .collect();
+    if name.is_empty() {
+        "user".to_owned()
+    } else {
+        name
+    }
+}
+
 /// Minimum time between two delivered `KNOCK`s on one channel.
 const KNOCK_DELAY_MS: u64 = 30_000;
 
@@ -1100,6 +1121,9 @@ const MAX_METADATA_KEYS: usize = 20;
 const MAX_METADATA_SUBS: usize = 20;
 /// Maximum masks in one client's `SILENCE` list (advertised as `SILENCE=`).
 pub(crate) const MAX_SILENCE_ENTRIES: usize = 32;
+/// Most nicks one client may watch, with `MONITOR` and `WATCH` together
+/// (advertised as `MONITOR=` and `WATCH=`).
+pub(crate) const MONITOR_LIMIT: usize = 100;
 const MAX_METADATA_KEY_LEN: usize = 32;
 const MAX_METADATA_VALUE_LEN: usize = 300;
 
@@ -2145,7 +2169,7 @@ impl Session {
             self.need_more_params("USER");
             return;
         }
-        let username: String = params[0].chars().take(10).collect();
+        let username = sanitize_username(params[0]);
         let realname = params[3];
         {
             let mut d = self.entry.data.lock();
@@ -6335,7 +6359,6 @@ impl Session {
     /// Watched nicks trigger RPL_MONONLINE/RPL_MONOFFLINE as they connect,
     /// disconnect, or change nick.
     fn cmd_monitor(&mut self, params: &[&str]) {
-        const MONITOR_LIMIT: usize = 100;
         let Some(&sub) = params.first() else {
             self.need_more_params("MONITOR");
             return;
@@ -6526,10 +6549,15 @@ impl Session {
         };
         let reason = params.get(2).copied().unwrap_or("");
         let (nick, user, host) = self.identity();
-        let folded_nick = self.server.fold(&nick);
-        let author_of = |stored: &StoredMessage| {
-            self.server
-                .fold(stored.source.split('!').next().unwrap_or(&stored.source))
+        // Authorship is the account a message was sent from; a message sent
+        // without one belongs to that exact `nick!user@host`. The nick alone
+        // proves nothing: whoever takes a nick later must not be able to
+        // erase what its earlier owner wrote.
+        let my_account = self.account().map(|a| self.server.fold(&a));
+        let my_mask = format!("{nick}!{user}@{host}");
+        let is_author = |stored: &StoredMessage| match &stored.account {
+            Some(account) => my_account.as_deref() == Some(self.server.fold(account).as_str()),
+            None => stored.source == my_mask,
         };
 
         if self.server.is_channel(target) {
@@ -6566,7 +6594,7 @@ impl Session {
                 );
                 return;
             };
-            if !is_op && author_of(&stored) != folded_nick {
+            if !is_op && !is_author(&stored) {
                 self.fail(
                     "REDACT",
                     "REDACT_FORBIDDEN",
@@ -6618,7 +6646,7 @@ impl Session {
                 );
                 return;
             };
-            if author_of(&stored) != folded_nick {
+            if !is_author(&stored) {
                 self.fail(
                     "REDACT",
                     "REDACT_FORBIDDEN",
@@ -6666,7 +6694,23 @@ impl Session {
                         continue;
                     }
                     let folded = self.server.fold(nick);
-                    self.entry.data.lock().monitor.insert(folded.clone());
+                    {
+                        // The list MONITOR shares, under the same limit:
+                        // WATCH must not be a way around it.
+                        let mut d = self.entry.data.lock();
+                        if !d.monitor.contains(&folded) && d.monitor.len() >= MONITOR_LIMIT {
+                            drop(d);
+                            self.numeric(
+                                ERR_TOOMANYWATCH,
+                                &[nick],
+                                Some(&format!(
+                                    "Maximum size for WATCH-list is {MONITOR_LIMIT} entries"
+                                )),
+                            );
+                            break;
+                        }
+                        d.monitor.insert(folded.clone());
+                    }
                     self.server.monitor_watch(&folded, id);
                     match self.server.presence_mask(&folded) {
                         Some(mask) => {

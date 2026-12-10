@@ -127,6 +127,36 @@ for every public server.
 - A `WEBIRC` host name that is not a plain DNS name (with `!`, `@` or `*`,
   say) is replaced by the client's address instead of going into hostmasks.
 
+- **`WATCH` is held to the watch-list limit.** It shared `MONITOR`'s list
+  but not its limit of 100, so one connection could watch any number of
+  nicks; it now answers `512` when the list is full.
+- **`REDACT` checks who sent a message, not just the nick.** Anyone who later
+  took a nick could erase messages its earlier owner had sent. A message is
+  now its sender's when it came from the same account, or, without one,
+  from the same `nick!user@host`.
+- **Usernames cannot shape the hostmask.** `USER` accepted `@`, `!`,
+  wildcards and formatting characters (`~x@staff.example@host`); the
+  username now keeps letters, digits, `-_.[]{}|^` and backticks, and falls
+  back to `user`.
+- **Service passwords**: an empty `[[services]] password` is refused at load
+  and never matches, and failed `SERVICE` logins count towards the login
+  throttle like `OPER` and SASL.
+- **Banned members listen in channel calls**: they join muted, as in a
+  moderated channel, and cannot start a call.
+- **No invisible characters in channel and file names.** Zero-width, bidi
+  override and other format characters let `#help` and `#help` + U+200B
+  coexist, or an upload `invoice` + U+202E `fdp.exe` pass for
+  `invoiceexe.pdf`. Channel names with them are refused; file names lose them.
+- **Listeners pause after a failed `accept`.** With all descriptors in use,
+  the IRC, link, metrics and ACME listeners retried in a tight loop that
+  burned a core and wrote a warning per retry.
+- **The metrics endpoint and the ACME HTTP-01 port bound their connections**
+  (16 and 64 at once) and the time an exchange may take, so silent
+  connections cannot pile up there.
+- A malformed reply from the SMTP server, an enormous DNSBL `ban_secs` or
+  `filehost.retention_days` no longer panic or wrap (a panic aborts the
+  server).
+
 ### Fixed
 
 - **`SCRAM-SHA-256` works with every GS2 header**

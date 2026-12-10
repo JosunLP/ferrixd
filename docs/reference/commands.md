@@ -61,7 +61,7 @@ Status-targeted messages are not recorded in the shared channel history.
 | `USERHOST <nick>…` | | up to 5 nicks, short form |
 | `ISON <nick>…` | | presence poll |
 | `MONITOR +/-/C/L/S <nicks>` | | server-side presence notifications (730/731); ≤ 100 entries; presence is **network-wide** (a nick on a linked server counts as online); with `extended-monitor`, watchers also receive AWAY/ACCOUNT/SETNAME/CHGHOST for monitored nicks |
-| `WATCH [+nick\|-nick\|C\|L\|S]…` | | the legacy spelling of MONITOR (600–607); shares the same watch list |
+| `WATCH [+nick\|-nick\|C\|L\|S]…` | | the legacy spelling of MONITOR (600–607); shares the same watch list and its limit of 100 entries (`512` when full) |
 | `SILENCE [+mask\|-mask]` | | personal server-side ignore list (≤ 32 masks, `SILENCE=32`): private messages from a matching mask are dropped, local or remote |
 | `MAP` | | the network as a tree of servers (015/017) |
 | `LUSERS` | | population statistics incl. operators (252) and unknown connections (253) |
@@ -88,7 +88,7 @@ Status-targeted messages are not recorded in the shared channel history.
 | `CHATHISTORY <sub> …` | | `LATEST` / `BEFORE` / `AFTER` / `AROUND` / `BETWEEN` / `TARGETS` — full grammar in the [CHATHISTORY reference](/reference/chathistory); with `draft/event-playback`, JOIN/PART/QUIT/NICK/KICK/TOPIC/MODE events are replayed too |
 | `METADATA <target> GET\|LIST\|SET\|CLEAR\|SUB\|UNSUB\|SUBS …` | | `draft/metadata-2` key-value store on users and channels; ≤ 20 keys (`FAIL METADATA LIMIT_REACHED` beyond; profile keys do not count), key ≤ 32 chars, value ≤ 300 chars; channel keys are op-gated (`FAIL METADATA KEY_NO_PERMISSION`). `SUB`/`UNSUB`/`SUBS` (770/771/772) manage key subscriptions — a subscriber gets a `METADATA` event whenever a visible user or channel changes that key |
 | `MARKREAD <target> [timestamp=…]` | | get or set your read marker (`draft/read-marker`); markers only move forward and sync to every connection of the same account |
-| `REDACT <target> <msgid> [:<reason>]` | | delete a sent message from history (`draft/message-redaction`); channel ops may redact anything, everyone else only their own; federated over S2S |
+| `REDACT <target> <msgid> [:<reason>]` | | delete a sent message from history (`draft/message-redaction`); channel ops may redact anything, everyone else only their own (sent from the same account, or without one from the same `nick!user@host`); federated over S2S |
 | `RENAME <#old> <#new> [:<reason>]` | | rename a channel in place (`draft/channel-rename`, op-only); members, modes, topic, history, registration and read markers follow; non-supporting members get a PART/JOIN resync |
 
 ## Accounts
