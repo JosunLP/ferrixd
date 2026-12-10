@@ -62,6 +62,21 @@ describe('chat model', () => {
     expect(c.lines.peek().find((l) => l.msgid === 'm1')!.reactions).toEqual({});
   });
 
+  it('treats inherited names as ordinary reactions', () => {
+    const { chat, feed } = fakeChat();
+    feed(':me!u@h JOIN #c', ':srv 353 me = #c :me bob', ':srv 366 me #c :End', '@msgid=m1 :bob!u@h PRIVMSG #c :hi');
+    const c = chat.find('#c')!;
+    for (const name of ['constructor', 'toString', '__proto__']) {
+      feed(`@+draft/react=${name};+reply=m1 :bob!u@h TAGMSG #c`);
+      expect(Object.hasOwn(c.lines.peek().find((l) => l.msgid === 'm1')!.reactions, name)).toBe(true);
+      feed(`@+draft/unreact=${name};+reply=m1 :bob!u@h TAGMSG #c`);
+      feed(`@+draft/unreact=${name};+reply=m1 :bob!u@h TAGMSG #c`);
+    }
+    const line = c.lines.peek().find((l) => l.msgid === 'm1')!;
+    expect(Object.keys(line.reactions)).toEqual([]);
+    expect(Object.getPrototypeOf(line.reactions)).toBe(Object.prototype);
+  });
+
   it('handles netsplit and netjoin batches line by line', () => {
     const { chat, feed } = fakeChat();
     feed(':me!u@h JOIN #c', ':srv 353 me = #c :me bob dan', ':srv 366 me #c :End');

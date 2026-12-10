@@ -1865,7 +1865,19 @@ impl Session {
     /// Send the opening/closing `BATCH` frame of a multiline batch to the
     /// recipients that negotiated `draft/multiline` (nobody else may see it).
     fn multiline_frame(&self, target: &str, send: &crate::session::MultilineSend, open: bool) {
-        let (nick, user, host) = self.identity();
+        // RFC 2811 `+a`: the frames must not unmask the sender either (the
+        // lines inside already come from `anonymous`).
+        let anonymous = self.server.is_channel(target)
+            && self
+                .server
+                .find_channel(&self.server.fold(target))
+                .is_some_and(|c| c.data.lock().modes.anonymous);
+        let (nick, user, host) = if anonymous {
+            let (n, u, h) = state::ANONYMOUS;
+            (n.to_owned(), u.to_owned(), h.to_owned())
+        } else {
+            self.identity()
+        };
         let reference = &send.reference;
         let mut line = Line::user(&nick, &user, &host).command("BATCH");
         line = if open {
@@ -1881,7 +1893,7 @@ impl Session {
             event = event
                 .with_msgid(send.msgid.clone())
                 .with_time(state::format_server_time(send.time_ms))
-                .with_account(self.account());
+                .with_account(if anonymous { None } else { self.account() });
             if let Some(tags) = &send.client_tags {
                 event = event.with_client_tags(tags.clone());
             }
@@ -2741,9 +2753,10 @@ impl Session {
                 // The live TOPIC and its history entry share msgid and time.
                 let msgid = self.server.history.next_msgid();
                 let now_ms = state::now_millis();
+                // No account tag on an anonymous channel either.
                 let event = Event::new(body)
                     .with_time(state::format_server_time(now_ms))
-                    .with_account(self.account())
+                    .with_account(if anonymous { None } else { self.account() })
                     .with_msgid(msgid.clone());
                 deliver::to_channel(&channel, &event, Some(self.entry.id));
                 self.deliver_self(&event);
@@ -3293,11 +3306,15 @@ impl Session {
         };
         let msgid = self.server.history.next_msgid();
         let now_ms = state::now_millis();
-        // TAGMSGs meant to last (`+draft/persist`, reactions) are kept in
-        // history and replayed to event-playback clients.
-        let persist = tagstr
-            .split(';')
-            .any(|t| matches!(t.split('=').next(), Some("+draft/persist" | "+draft/react")));
+        // TAGMSGs meant to last (`+draft/persist`, reactions, and taking a
+        // reaction back with `+draft/unreact`) are kept in history and
+        // replayed to event-playback clients.
+        let persist = tagstr.split(';').any(|t| {
+            matches!(
+                t.split('=').next(),
+                Some("+draft/persist" | "+draft/react" | "+draft/unreact")
+            )
+        });
 
         if self.server.is_channel(target) {
             let folded = self.server.fold(target);
@@ -4410,7 +4427,9 @@ impl Session {
             for arg in &shown_args {
                 masked = masked.param(arg);
             }
-            deliver::to_channel(channel, &self.event(masked.body()), Some(self.entry.id));
+            // Without the account and oper tags `self.event` would add.
+            let masked = Event::new(masked.body()).with_time(self.now_time());
+            deliver::to_channel(channel, &masked, Some(self.entry.id));
         } else {
             deliver::to_channel(channel, &event, Some(self.entry.id));
         }
@@ -6774,6 +6793,18 @@ impl Session {
             );
             return;
         }
+        // The channel type stays: a local `&` channel (and its `+a`/`+q`,
+        // which only `&` channels may have) must not become a network
+        // channel whose traffic goes to linked servers, nor the reverse.
+        if old_display.chars().next() != new_name.chars().next() {
+            self.fail(
+                "RENAME",
+                "CANNOT_RENAME",
+                &[old, new_name],
+                "A channel cannot change its type",
+            );
+            return;
+        }
         // A registered name belongs to its founder even while nobody is in
         // it: taking it over would hand the renamer that channel's
         // registration (topic, modes, key) and its stored history.
@@ -6896,7 +6927,12 @@ impl Session {
             if !reason.is_empty() {
                 line = line.trailing(reason);
             }
-            let event = self.event(line.body());
+            // Nor may its account or oper tag.
+            let event = if anonymous {
+                Event::new(line.body()).with_time(self.now_time())
+            } else {
+                self.event(line.body())
+            };
             deliver::to_channel_capped(
                 &channel,
                 &event,

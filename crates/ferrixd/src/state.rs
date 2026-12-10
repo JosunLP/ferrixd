@@ -743,6 +743,12 @@ pub struct Server {
     /// O(1). Kept consistent via [`Server::remote_insert`] /
     /// [`Server::remote_remove_by_uid`].
     remote_by_uid: DashMap<String, String>,
+    /// A random value per remote user, drawn when its uid first appears and
+    /// dropped when it leaves: a remote server's uids restart with that
+    /// server, so the uid alone would hand a guest's direct-message history
+    /// here to the next guest that gets the same uid (see
+    /// [`Server::dm_identity`]).
+    remote_epochs: DashMap<String, String>,
     /// Secondary index of remote users' channel memberships (uid → folded
     /// channel names), so a remote quit or nick change touches only that user's
     /// channels instead of scanning every channel (O(channels-of-user), not
@@ -889,6 +895,7 @@ impl Server {
             remote_servers: DashMap::new(),
             remote_users: DashMap::new(),
             remote_by_uid: DashMap::new(),
+            remote_epochs: DashMap::new(),
             remote_channels: DashMap::new(),
             registered_channels: DashMap::new(),
             chanreg: OnceLock::new(),
@@ -3062,13 +3069,18 @@ impl Server {
             .and_then(|prev| (prev.uid != user.uid).then(|| prev.uid.clone()));
         if let Some(old) = stale_uid {
             self.remote_by_uid.remove(&old);
+            self.remote_epochs.remove(&old);
         }
+        self.remote_epochs
+            .entry(user.uid.clone())
+            .or_insert_with(boot_id);
         self.remote_by_uid.insert(user.uid.clone(), folded.clone());
         self.remote_users.insert(folded, user);
     }
 
     /// Remove a remote user by UID via the index. Returns the removed record.
     fn remote_remove_by_uid(&self, uid: &str) -> Option<RemoteUser> {
+        self.remote_epochs.remove(uid);
         let folded = self.remote_by_uid.remove(uid).map(|(_, f)| f)?;
         self.remote_users.remove(&folded).map(|(_, u)| u)
     }
@@ -3167,6 +3179,7 @@ impl Server {
                     self.send_towards(&loser_sid, kill_for(existing.uid.clone()).to_line());
                     self.purge_remote_memberships(&existing.uid, "Nick collision");
                     self.remote_by_uid.remove(&existing.uid);
+                    self.remote_epochs.remove(&existing.uid);
                 } else {
                     self.purge_remote_memberships(uid, "Nick collision");
                     self.remote_remove_by_uid(uid);
@@ -3384,7 +3397,12 @@ impl Server {
         if let Some(user) = self.find_remote_user(&folded) {
             return match user.account {
                 Some(account) => format!("a:{}", self.fold(&account)),
-                None => format!("g:{}", user.uid),
+                // Remote uids restart with their server: the epoch keeps
+                // this guest's conversations from the next one's.
+                None => match self.remote_epochs.get(&user.uid) {
+                    Some(epoch) => format!("g:{}.{}", user.uid, epoch.as_str()),
+                    None => format!("g:{}", user.uid),
+                },
             };
         }
         folded
@@ -3420,10 +3438,22 @@ impl Server {
             // `g:<uid>.<run>` is a guest of this server (of this run only),
             // `g:<uid>` a guest of another server.
             return match guest.split_once('.') {
-                Some((uid, run)) => (run == self.boot_id)
-                    .then(|| self.client_by_uid(uid).map(|c| c.nick()))
-                    .flatten()
-                    .unwrap_or_else(|| uid.to_owned()),
+                // `g:<uid>.<epoch>` a guest of another server, while it
+                // is still the same user.
+                Some((uid, run)) => {
+                    let local = (run == self.boot_id)
+                        .then(|| self.client_by_uid(uid).map(|c| c.nick()))
+                        .flatten();
+                    local
+                        .or_else(|| {
+                            self.remote_epochs
+                                .get(uid)
+                                .is_some_and(|e| e.as_str() == run)
+                                .then(|| self.remote_user_by_uid(uid).map(|u| u.nick))
+                                .flatten()
+                        })
+                        .unwrap_or_else(|| uid.to_owned())
+                }
                 None => self
                     .remote_user_by_uid(guest)
                     .map(|u| u.nick)
@@ -5255,7 +5285,7 @@ impl Server {
         source_mask: &str,
         reason: &str,
     ) {
-        let (new_display, topic, names) = {
+        let (new_display, topic, names, quiet, anonymous) = {
             let d = channel.data.lock();
             let mut names: Vec<(String, MemberPrefix)> = d
                 .members
@@ -5267,7 +5297,25 @@ impl Server {
                     .values()
                     .map(|m| (m.nick.clone(), m.prefix)),
             );
-            (d.name.clone(), d.topic.clone(), names)
+            (
+                d.name.clone(),
+                d.topic.clone(),
+                names,
+                d.modes.quiet,
+                d.modes.anonymous,
+            )
+        };
+        // RFC 2811: an anonymous (`+a`) channel must not learn who renamed
+        // it, a quiet (`+q`) one nothing about its members.
+        let anonymous_mask;
+        let source_mask = if anonymous {
+            let (n, u, h) = ANONYMOUS;
+            anonymous_mask = format!("{n}!{u}@{h}");
+            anonymous_mask.as_str()
+        } else if quiet {
+            self.info.name.as_str()
+        } else {
+            source_mask
         };
         let mut line = Line::server(source_mask)
             .command("RENAME")
@@ -5305,8 +5353,11 @@ impl Server {
                 );
             }
             let multi = caps.has(crate::cap::Cap::MultiPrefix);
+            // Quiet and anonymous channels list only the member itself, as
+            // their NAMES does.
             let rendered: Vec<String> = names
                 .iter()
+                .filter(|(n, _)| !(quiet || anonymous) || self.fold(n) == self.fold(&nick))
                 .map(|(n, p)| format!("{}{n}", p.render(multi)))
                 .collect();
             for chunk in rendered.chunks(12) {
@@ -8239,6 +8290,40 @@ mod tests {
         // shows the bare UID for an earlier run's.
         assert_eq!(after.dm_party_display(&new_identity), "bob");
         assert_ne!(after.dm_party_display(&old_identity), "bob");
+    }
+
+    #[test]
+    fn remote_guest_dm_identity_is_not_reused_for_the_next_holder_of_a_uid() {
+        // A remote server's uids restart with it: the next guest there with
+        // the same uid must not land in a conversation of the previous one.
+        let server = test_server();
+        assert!(server.route_authorize("2BB", "2BB"));
+        assert!(
+            server
+                .accept_remote_user(remote("2BB", "2BBAAAAAB", "bob"))
+                .is_none()
+        );
+        let first = server.dm_identity("bob");
+        assert!(first.starts_with("g:2BBAAAAAB."), "{first}");
+        assert_eq!(server.dm_party_display(&first), "bob");
+        // A re-introduction (burst refresh) keeps the identity.
+        assert!(
+            server
+                .accept_remote_user(remote("2BB", "2BBAAAAAB", "bob"))
+                .is_none()
+        );
+        assert_eq!(server.dm_identity("bob"), first);
+
+        server.remote_quit("2BBAAAAAB", "restart");
+        assert!(
+            server
+                .accept_remote_user(remote("2BB", "2BBAAAAAB", "mallory"))
+                .is_none()
+        );
+        let second = server.dm_identity("mallory");
+        assert_ne!(first, second, "same uid, different user");
+        assert_eq!(server.dm_party_display(&second), "mallory");
+        assert_ne!(server.dm_party_display(&first), "mallory");
     }
 
     #[test]

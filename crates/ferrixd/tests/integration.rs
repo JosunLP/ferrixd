@@ -7930,3 +7930,143 @@ async fn account_registration_advertises_the_password_limit() {
     let ls = a.expect("LS :").await;
     assert!(ls.contains("max-password-length=512"), "{ls}");
 }
+
+#[tokio::test]
+async fn anonymous_channels_hide_account_and_oper_tags_everywhere() {
+    let ctx = test_context_with_account("alice", "hunter2");
+    let hash = AccountStore::hash_password("secret", "admin").unwrap();
+    ctx.server.opers.upsert_password("admin", hash);
+    let mut a = Conn::spawn(ctx.clone(), 12101);
+    a.send("CAP REQ :sasl message-tags echo-message batch draft/multiline draft/message-redaction")
+        .await;
+    a.expect("ACK").await;
+    a.send("AUTHENTICATE PLAIN").await;
+    a.expect("AUTHENTICATE +").await;
+    a.send(&format!(
+        "AUTHENTICATE {}",
+        plain_payload("alice", "hunter2")
+    ))
+    .await;
+    a.expect("903").await;
+    a.send("NICK alice").await;
+    a.send("USER alice 0 * :Alice").await;
+    a.send("CAP END").await;
+    a.expect("001").await;
+    a.send("OPER admin secret").await;
+    a.expect("381").await;
+    a.send("JOIN &anon").await;
+    a.expect("366").await;
+    a.send("MODE &anon +a").await;
+    a.expect("MODE &anon +a").await;
+
+    let mut b = Conn::spawn(ctx.clone(), 12102);
+    b.register_caps(
+        "bob",
+        "message-tags account-tag draft/oper-tag batch draft/multiline draft/message-redaction server-time",
+    )
+    .await;
+    b.send("JOIN &anon").await;
+    b.expect("366").await;
+    a.sync().await;
+
+    let mut seen = String::new();
+    a.send("TOPIC &anon :hidden").await;
+    seen += &b.expect("TOPIC &anon").await;
+    a.send("MODE &anon +v bob").await;
+    seen += &b.expect("MODE &anon").await;
+    a.send("BATCH +ml1 draft/multiline &anon").await;
+    a.send("@batch=ml1 PRIVMSG &anon :one").await;
+    a.send("@batch=ml1 PRIVMSG &anon :two").await;
+    a.send("BATCH -ml1").await;
+    seen += &b.expect("BATCH -").await;
+    a.send("PRIVMSG &anon :to be redacted").await;
+    let echo = a.expect("to be redacted").await;
+    let msgid = echo
+        .lines()
+        .find(|l| l.contains("to be redacted"))
+        .and_then(|l| l.split("msgid=").nth(1))
+        .and_then(|s| s.split([';', ' ']).next())
+        .expect("msgid")
+        .to_owned();
+    a.send(&format!("REDACT &anon {msgid}")).await;
+    seen += &b.expect("REDACT &anon").await;
+    seen += &b.sync().await;
+    assert!(seen.contains("draft/multiline"), "{seen}");
+    // Everything bob received since joining, nothing may name alice.
+    for leak in ["alice", "account=", "draft/oper"] {
+        assert!(
+            !seen.contains(leak),
+            "anonymous channel leaked {leak}: {seen}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_withdrawn_reaction_stays_withdrawn_in_history() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 12103);
+    a.register_caps("alice", "message-tags").await;
+    a.send("JOIN #r").await;
+    a.expect("366").await;
+    a.send("@+draft/react=x;+reply=m1 TAGMSG #r").await;
+    a.send("@+draft/unreact=x;+reply=m1 TAGMSG #r").await;
+    a.sync().await;
+
+    let mut b = Conn::spawn(ctx.clone(), 12104);
+    b.register_caps(
+        "bob",
+        "batch draft/chathistory message-tags draft/event-playback",
+    )
+    .await;
+    b.send("JOIN #r").await;
+    b.expect("366").await;
+    b.send("CHATHISTORY LATEST #r * 10").await;
+    let hist = b.expect("BATCH -").await;
+    let react = hist.find("+draft/react=x").expect("reaction replayed");
+    let unreact = hist
+        .find("+draft/unreact=x")
+        .unwrap_or_else(|| panic!("the unreact is lost: {hist}"));
+    assert!(react < unreact, "{hist}");
+}
+
+#[tokio::test]
+async fn renaming_keeps_the_channel_type_and_anonymity() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 12105);
+    a.register_caps("alice", "draft/channel-rename").await;
+    let mut b = Conn::spawn(ctx.clone(), 12106);
+    b.register_caps("bob", "draft/channel-rename").await;
+    let mut c = Conn::spawn(ctx.clone(), 12107);
+    c.register("carol").await;
+    a.send("JOIN &anon").await;
+    a.expect("366").await;
+    a.send("MODE &anon +a").await;
+    a.expect("MODE &anon +a").await;
+    b.send("JOIN &anon").await;
+    b.expect("366").await;
+    c.send("JOIN &anon").await;
+    c.expect("366").await;
+    a.sync().await;
+
+    // A local channel cannot become a network one (or the reverse).
+    a.send("RENAME &anon #anon").await;
+    a.expect("CANNOT_RENAME").await;
+    a.send("JOIN #net").await;
+    a.expect("366").await;
+    a.send("RENAME #net &net").await;
+    a.expect("CANNOT_RENAME").await;
+
+    // Within its type it may be renamed, without naming the renamer or the
+    // members.
+    a.send("RENAME &anon &masked").await;
+    let rename = b.expect("RENAME &anon &masked").await;
+    assert!(
+        !rename.contains("alice"),
+        "RENAME named the renamer: {rename}"
+    );
+    let resync = c.expect("366").await;
+    for nick in ["alice", "bob"] {
+        assert!(!resync.contains(nick), "resync listed {nick}: {resync}");
+    }
+    assert!(resync.contains("JOIN &masked"), "{resync}");
+}

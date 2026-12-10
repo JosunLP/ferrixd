@@ -334,7 +334,9 @@ export class Chat {
         const target = replyTag(msg.tags);
         if (react && target) {
           buffer.update(target, (l) => {
-            const who = l.reactions[react] ?? [];
+            // Own keys only: an "emoji" such as `constructor` or `__proto__`
+            // must not resolve to something inherited.
+            const who = Object.hasOwn(l.reactions, react) ? (l.reactions[react] ?? []) : [];
             if (who.includes(nick)) return l;
             return { ...l, reactions: { ...l.reactions, [react]: [...who, nick] } };
           });
@@ -691,7 +693,7 @@ export class Chat {
   react(buffer: Buffer, msgid: string, emoji: string): void {
     const me = this.client.nick.peek();
     const line = buffer.lines.peek().find((l) => l.msgid === msgid);
-    const mine = line?.reactions[emoji]?.some((n) => this.client.fold(n) === this.client.fold(me)) ?? false;
+    const mine = (line && Object.hasOwn(line.reactions, emoji) ? line.reactions[emoji] : undefined)?.some((n) => this.client.fold(n) === this.client.fold(me)) ?? false;
     const tag = mine ? '+draft/unreact' : '+draft/react';
     this.client.send('TAGMSG', [buffer.name.peek()], { [tag]: emoji, ...replyTags(msgid) });
     // No echo without echo-message: show the change right away.
@@ -742,13 +744,13 @@ function sortBuffers(buffers: Buffer[]): Buffer[] {
 
 /** `line` without `nick`'s `emoji` reaction (`+draft/unreact`). */
 export function withoutReaction<T extends { reactions: Record<string, string[]> }>(line: T, emoji: string, nick: string): T {
-  const who = line.reactions[emoji];
+  const who = Object.hasOwn(line.reactions, emoji) ? line.reactions[emoji] : undefined;
   if (!who) return line;
   const rest = who.filter((n) => n.toLowerCase() !== nick.toLowerCase());
-  const reactions = { ...line.reactions };
-  if (rest.length) reactions[emoji] = rest;
-  else delete reactions[emoji];
-  return { ...line, reactions };
+  // Rebuilt rather than assigned: `reactions['__proto__'] = …` would set
+  // the object's prototype instead of a key.
+  const reactions = Object.fromEntries(Object.entries(line.reactions).filter(([e]) => e !== emoji));
+  return { ...line, reactions: rest.length ? { ...reactions, [emoji]: rest } : reactions };
 }
 
 /** The message a line replies to: the ratified `+reply`, or the draft name
