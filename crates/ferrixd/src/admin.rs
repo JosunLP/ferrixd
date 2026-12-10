@@ -224,7 +224,14 @@ impl AdminService {
         let _admission = self.admission.lock();
         let now = crate::state::now_millis();
         self.sessions.retain(|_, s| self.still_valid(s, now));
-        if self.sessions.len() >= MAX_SESSIONS {
+        // A login from a browser that already holds a valid session of the
+        // same operator replaces it (the cookie is overwritten below): its
+        // place is the one the new session takes.
+        let replaced = request
+            .cookie(COOKIE)
+            .filter(|old| self.sessions.get(*old).is_some_and(|s| s.name == name))
+            .map(str::to_owned);
+        if self.sessions.len() - usize::from(replaced.is_some()) >= MAX_SESSIONS {
             return Response::json(503, &json!({"error": "too many open sessions, try later"}));
         }
         let session = AdminSession {
@@ -238,6 +245,9 @@ impl AdminService {
         if !self.still_valid(&session, now) {
             warn!(event = "admin.login_failed", peer = %request.peer, name = %name.escape_debug(), "operator changed during the admin login");
             return Response::json(401, &json!({"error": "invalid credentials"}));
+        }
+        if let Some(old) = replaced {
+            self.sessions.remove(&old);
         }
         self.sessions.insert(token.clone(), session);
         info!(event = "admin.login", peer = %request.peer, %name, "admin logged in");

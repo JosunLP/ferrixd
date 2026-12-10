@@ -330,6 +330,11 @@ impl Gate {
             // A waiter woken after its deadline gives up even if a slot just
             // came free: its caller was promised an answer by then.
             if waited && std::time::Instant::now() >= deadline {
+                // The wake-up it took may have been for a slot another
+                // waiter, still in time, can use: pass it on.
+                if state.1 < limit {
+                    self.freed.notify_one();
+                }
                 return Err(Busy);
             }
             state.1 += 1;

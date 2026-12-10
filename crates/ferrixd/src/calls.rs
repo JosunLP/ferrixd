@@ -2670,6 +2670,7 @@ pub fn remote_server_frame(
         source: server.info.name.clone(),
         target: user.nick.clone(),
         tags: format!("{CALL_TAG}={kind};{CALL_ID_TAG}={call_id};{REASON_TAG}={reason}"),
+        origin: None,
     };
     server.send_towards(&user.server_sid, msg.to_line());
 }

@@ -93,7 +93,7 @@ channel-membership and mode arguments always use UIDs, never nicks.
 | --- | --- |
 | `SMSG <source> <target> <P\|N> <msgid\|*> <time_ms\|*> <tags\|*> :<text>` | direct message relay (`P`RIVMSG / `N`OTICE); carries the origin's msgid, send time and client-only tags so every server shows the same message identity (`*` = absent → the receiver mints; the 4- and 6-param legacy forms are still parsed) |
 | `SCMSG <source> <channel> <P\|N> <msgid\|*> <time_ms\|*> <tags\|*> :<text>` | channel message relay; a STATUSMSG target keeps its `@`/`+` sigil |
-| `STAGMSG <source> <target> :<tags>` | tags-only message (`TAGMSG`) — typing/react/reply reach members on other servers |
+| `STAGMSG <source> <target> :<tags>`, or `STAGMSG <source> <target> <tags> :<msgid> <time_ms>` (1.8+) | tags-only message (`TAGMSG`) — typing/react/reply reach members on other servers; the second form carries the origin's msgid and time, so a persistent one is kept under the same id everywhere (older servers read the tags and ignore the rest) |
 | `SREDACT <source> <target> <msgid> :<reason>` | message redaction (draft/message-redaction): flooded; every server deletes the message from its history and tells capable local clients |
 
 ### Services
@@ -145,7 +145,7 @@ and the TS6 bridge does not carry channel-call frames. On a netsplit each server
 | Frame | Meaning |
 | --- | --- |
 | `SWALLOPS <source> :<text>` | operator broadcast, fanned out to `+w` users on every server |
-| `SBAN <+\|-> <mask> <setby> :<reason>` | network ban (G-Line) add/remove, applied as a local K-Line everywhere |
+| `SBAN <+\|-> <mask> <setby> :<reason>` | network ban (G-Line) add/remove, applied as a local K-Line everywhere. A removal with the reason `by-setter` (1.8+) ends only the G-Line `<setby>` set on the mask; any other removal ends every G-Line on it (local K-Lines stay) |
 
 Like `KILL`, these are trusted network-wide (every link is mutually
 authenticated); they are flooded to all links rather than routed.

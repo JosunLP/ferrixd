@@ -39,6 +39,9 @@ pub struct Registration {
     /// When a full table was last swept on demand (epoch secs), so refused
     /// sources cannot make every request scan the whole table.
     last_full_purge: std::sync::atomic::AtomicU64,
+    /// Held while a new source is checked against [`MAX_SOURCES`] and
+    /// added, so parallel new sources cannot overrun the table.
+    admission: parking_lot::Mutex<()>,
 }
 
 impl Registration {
@@ -102,13 +105,21 @@ impl Registration {
                 return None;
             }
         }
+        // A new source is checked and added in one step (a known one takes
+        // the indexed path below).
+        let _admission = if self.recent.contains_key(&key) {
+            None
+        } else {
+            let guard = self.admission.lock();
+            if self.recent.len() >= MAX_SOURCES && !self.recent.contains_key(&key) {
+                return None;
+            }
+            Some(guard)
+        };
         let mut recent = self.recent.entry(key).or_default();
-        while recent
-            .front()
-            .is_some_and(|&(t, _)| now.saturating_sub(t) >= 3600)
-        {
-            recent.pop_front();
-        }
+        // By time, not position: two addresses of one /64 may append out
+        // of order.
+        recent.retain(|&(t, _)| now.saturating_sub(t) < 3600);
         if recent.len() >= limit as usize {
             return None;
         }
@@ -123,18 +134,22 @@ impl Registration {
     /// Give back the registration `reservation` counted for `ip` (the
     /// server was too busy to try it): that one, not a later request's.
     pub fn refund(&self, ip: IpAddr, reservation: Reservation) {
-        if let Some(mut recent) = self.recent.get_mut(&crate::authlimit::source_key(ip)) {
+        let key = crate::authlimit::source_key(ip);
+        if let Some(mut recent) = self.recent.get_mut(&key) {
             recent.retain(|&(_, id)| id != reservation.0);
         }
+        // Its last reservation gone, the source frees its place in the
+        // table (checked again under the map's lock: a reservation made
+        // meanwhile keeps it).
+        self.recent.remove_if(&key, |_, recent| recent.is_empty());
     }
 
     /// Forget rate-limit windows that have fully elapsed (housekeeping).
     pub fn purge(&self) {
         let now = crate::state::now_unix();
         self.recent.retain(|_, times| {
-            times
-                .back()
-                .is_some_and(|&(t, _)| now.saturating_sub(t) < 3600)
+            times.retain(|&(t, _)| now.saturating_sub(t) < 3600);
+            !times.is_empty()
         });
     }
 }

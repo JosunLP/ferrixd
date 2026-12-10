@@ -1278,7 +1278,19 @@ impl AccountStore {
             // evicted tokens leave behind.
             let mut stored = r.clone();
             note_revocations(&prior.0, &mut stored, now_ms);
-            too_big = !fits_sync_line_now(&stored);
+            if !stored.login_tokens.iter().any(|t| t.hash == entry.hash) {
+                // Those revocations overflowed into the floor, past this
+                // token's issue time: it is issued after the new floor.
+                entry.created_ms = stored.tokens_floor_ms + 1;
+                if let Some(token) = r.login_tokens.iter_mut().find(|t| t.hash == entry.hash) {
+                    token.created_ms = entry.created_ms;
+                }
+                stored = r.clone();
+                note_revocations(&prior.0, &mut stored, now_ms);
+            }
+            // Only an issue whose token is in the record as stored succeeds.
+            too_big = !fits_sync_line_now(&stored)
+                || !stored.login_tokens.iter().any(|t| t.hash == entry.hash);
             !too_big
         });
         if let Some(revision) = issued {
@@ -1318,6 +1330,11 @@ impl AccountStore {
             account.rev = next_rev();
             return;
         }
+        // The account changed meanwhile: take back only this issue. The
+        // tokens it evicted stay gone: their revocation markers cannot be
+        // told apart from a revocation of the same token a linked server
+        // merged in since, and reviving a revoked token is worse than losing
+        // an old one after a failed save.
         self.update_managed(name, |r| {
             r.login_tokens.retain(|t| t.hash != issued.entry.hash);
         });
@@ -1603,6 +1620,22 @@ impl AccountStore {
     /// Returns [`AuthError::InvalidCredentials`] if the account is unknown, has
     /// no password set, or the password does not verify.
     pub fn verify_password(&self, name: &str, password: &str) -> Result<String, AuthError> {
+        self.verify_password_hash(name, password)
+            .map(|(display, _)| display)
+    }
+
+    /// [`AccountStore::verify_password`], also returning the password hash
+    /// that was checked, so a caller can tell whether the credential changed
+    /// while it was hashed (compare with [`AccountStore::password_hash`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`AccountStore::verify_password`].
+    pub fn verify_password_hash(
+        &self,
+        name: &str,
+        password: &str,
+    ) -> Result<(String, String), AuthError> {
         let key = self.casemapping.fold(name);
         // Copy what is needed and release the map entry before hashing.
         let found = self
@@ -1621,8 +1654,8 @@ impl AccountStore {
         let parsed = PasswordHash::new(&hash).map_err(|_| AuthError::InvalidCredentials)?;
         Argon2::default()
             .verify_password(password.as_bytes(), &parsed)
-            .map(|()| display)
-            .map_err(|_| AuthError::InvalidCredentials)
+            .map_err(|_| AuthError::InvalidCredentials)?;
+        Ok((display, hash))
     }
 
     /// Verify a SASL EXTERNAL login by certificate fingerprint. If `name` is

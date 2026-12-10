@@ -149,14 +149,16 @@ fn rest(args: &[String], from: usize, default: &str) -> String {
 ///
 /// Matched without regard to case, so a mistyped `Account SET-PASSWORD`
 /// (which dispatch then refuses) still keeps its password out of the log;
-/// for `set-password` everything from the secret on is redacted (a password
-/// with spaces arrives split into several arguments).
+/// for `create` and `set-password` everything from the secret on is
+/// redacted (a password with spaces arrives split into several arguments).
 fn loggable(cmd: &str, args: &[String]) -> String {
     let cmd = cmd.to_ascii_lowercase();
     let sub = args.first().map(|a| a.to_ascii_lowercase());
     // (index of the secret, whether every later argument is part of it)
     let secret = match (cmd.as_str(), sub.as_deref()) {
-        ("account", Some("create")) => Some((2, false)),
+        // The e-mail address too: a password with spaces would put its
+        // second word there.
+        ("account", Some("create")) => Some((2, true)),
         ("account", Some("set-password")) => Some((2, true)),
         _ => None,
     };
@@ -473,6 +475,13 @@ fn account(server: &Arc<Server>, args: &[String]) -> Result<Value, String> {
             if !crate::casemap::is_valid_nick(name) {
                 return Err(format!("{name} is not a valid account name"));
             }
+            // More words: a password with spaces, split by a console (the
+            // account would get only its first word as the password).
+            if args.len() > 4 {
+                return Err(
+                    "too many arguments (a password with spaces cannot be given here)".to_owned(),
+                );
+            }
             let email = args.get(3).cloned();
             if email
                 .as_deref()
@@ -494,7 +503,11 @@ fn account(server: &Arc<Server>, args: &[String]) -> Result<Value, String> {
                     "{name} is not a self-managed account (config accounts are edited in the file)"
                 ));
             }
-            server.drop_account(name, None, true);
+            if !server.drop_account(name, None, true) {
+                return Err(format!(
+                    "{name} could not be deleted (see the server log); try again"
+                ));
+            }
             Ok(json!({"deleted": name}))
         }
         "set-password" => {
@@ -642,13 +655,14 @@ fn bans(server: &Server, args: &[String]) -> Result<Value, String> {
             for mask in &masks {
                 // Only this setter's entries: another setter's ban on the
                 // same mask stays, and so does its effect on the network.
-                let (gone, network_ended) = server.remove_kline_by(mask, setter);
+                let (gone, gline) = server.remove_kline_by(mask, setter);
                 if gone {
                     removed += 1;
                 }
-                if network_ended {
-                    // Bulk removal of plugin G-Lines must reach the network too.
-                    server.propagate_gline(false, mask, "server administrator", "");
+                if gline {
+                    // Bulk removal of plugin G-Lines must reach the network
+                    // too, for this setter's entry only.
+                    server.propagate_gline_by(mask, setter);
                 }
             }
             Ok(json!({"removed": removed, "set_by": setter}))
@@ -1140,7 +1154,7 @@ mod tests {
     fn passwords_never_reach_the_audit_log() {
         assert_eq!(
             loggable("account", &args(&["create", "bob", "s3cret", "b@x.y"])),
-            "create bob <redacted> b@x.y"
+            "create bob <redacted> <redacted>"
         );
         assert_eq!(
             loggable("account", &args(&["set-password", "bob", "s3cret"])),

@@ -274,17 +274,28 @@ pub async fn serve<S>(
                         // ends the connection like any SendQ overflow.
                         if let Some(lines) = session.take_stream() {
                             let conn = session.conn.clone();
-                            let sent = tokio::time::timeout(STREAM_TIMEOUT, async move {
+                            let drain = tokio::time::timeout(STREAM_TIMEOUT, async move {
                                 for line in lines {
                                     if !conn.send_direct_wait(line).await {
                                         return false;
                                     }
                                 }
                                 true
-                            })
-                            .await;
-                            if !matches!(sent, Ok(true)) {
-                                break "SendQ exceeded".to_owned();
+                            });
+                            // A KILL (or K-Line) while the client is slow to
+                            // read ends it now, with its own reason.
+                            let sent = tokio::select! {
+                                sent = drain => Some(sent),
+                                () = entry.kill.notified() => None,
+                            };
+                            match sent {
+                                Some(Ok(true)) => {}
+                                Some(_) => break "SendQ exceeded".to_owned(),
+                                None => {
+                                    break entry
+                                        .take_kill_reason()
+                                        .unwrap_or_else(|| "Killed".to_owned());
+                                }
                             }
                         }
                     }

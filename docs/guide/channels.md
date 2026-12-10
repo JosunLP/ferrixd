@@ -136,7 +136,10 @@ limit to SQLite. From then on:
   even if the channel was empty;
 - its **history is kept** while the channel is empty and across restarts
   (an unregistered channel's history ends with the channel, so whoever
-  creates the name next does not read it);
+  creates the name next does not read it). What a restart loads back is
+  bounded by `[persistence] load_limit` and the history limits: a quiet
+  channel's rows can stay in SQLite yet not be replayed when other
+  conversations have filled the load since;
 - the founder is **auto-opped** on join — identity-based, via their account.
 
 Requirements: you must be logged in (any [SASL mechanism](/guide/accounts))

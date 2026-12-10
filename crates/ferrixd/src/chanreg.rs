@@ -636,14 +636,20 @@ impl ChanRegStore {
     }
 
     /// Delete a self-registered account (best-effort; logs on failure).
-    pub fn delete_account(&self, folded: &str) {
-        if let Err(err) = self
-            .connection
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error when the row could not be deleted (the
+    /// account and its login tokens are then still stored).
+    pub fn delete_account(&self, folded: &str) -> anyhow::Result<()> {
+        self.connection
             .lock()
             .execute("DELETE FROM accounts WHERE folded = ?1", params![folded])
-        {
-            warn!(%err, account = %folded, "account deletion failed");
-        }
+            .map(|_| ())
+            .map_err(|err| {
+                warn!(%err, account = %folded, "account deletion failed");
+                err.into()
+            })
     }
 
     /// All persisted self-registered accounts (malformed rows are skipped).
@@ -892,7 +898,7 @@ mod tests {
         assert!(!store.update_existing_account("alice", &newer));
         assert_eq!(store.load_accounts()[0].updated_ms, 4);
 
-        store.delete_account("alice");
+        store.delete_account("alice").unwrap();
         assert!(store.load_accounts().is_empty());
         // A snapshot taken before the drop never brings the account back.
         later.updated_ms = 5;

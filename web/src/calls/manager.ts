@@ -203,6 +203,8 @@ export class CallManager {
   private readonly peers = new Map<string, PeerLink>();
   private readonly detectors = new Map<string, SpeakingDetector>();
   private sfu: SfuSession | null = null;
+  /** The server's mute of this seat when the SFU session was opened: its token carries it. */
+  private sfuMuted: boolean | null = null;
   private ice: { config: IceConfig; until: number } | null = null;
   private readonly iceWaiters: ((ice: IceConfig) => void)[] = [];
   /** Offers waiting for the user to accept (by call id). */
@@ -864,10 +866,13 @@ export class CallManager {
     void this.updateSafety();
     this.ice = { config: info.ice, until: Date.now() + 5 * 60 * 1000 };
     if (info.mode === 'sfu' && info.sfu) {
-      if (resumed && !sidChanged) {
+      // Same seat and same permissions: the open SFU session carries on. A
+      // mute lifted (or imposed) meanwhile needs the new token's rights.
+      if (resumed && !sidChanged && this.sfuMuted === info.self.muted) {
         if (dropped && e2ee) this.rotateMediaKey();
         return;
       }
+      this.sfuMuted = info.self.muted;
       this.sfu?.disconnect();
       const sfu = this.deps.sfu({
         onStream: (sid, stream) => this.remoteStream(sid, stream),

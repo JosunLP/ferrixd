@@ -476,7 +476,9 @@ export class IrcClient {
       const live = (batch as { live?: Set<string> }).live;
       for (const m of batch.messages) {
         // Not over a newer live value of the same key.
-        if (live && m.command === 'METADATA' && live.has(`${this.fold(m.params[0] ?? '')}\0${m.params[1]}`)) continue;
+        // (METADATA <target> <key> …, and the numerics 761/766 <me> <target> <key> …)
+        const at = m.command === 'METADATA' ? 0 : m.command === '761' || m.command === '766' ? 1 : -1;
+        if (live && at >= 0 && live.has(`${this.fold(m.params[at] ?? '')}\0${m.params[at + 1]}`)) continue;
         const { batch: _ref, ...tags } = m.tags;
         this.handle({ ...m, tags });
       }

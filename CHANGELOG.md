@@ -40,8 +40,9 @@ recommended for every public server.
   `ferrixd check` cannot tell, so log in to the dashboard once after the
   upgrade.
 - **`max-password-length` is now 256** in the `draft/account-registration`
-  value, so a `REGISTER` line with a long account name and address still
-  fits 512 bytes.
+  value, so a `REGISTER` line with a typical account name and address fits
+  512 bytes. It is an upper bound: the whole line still has to fit, so with
+  a very long account name and address the usable password is shorter.
 - **`RENAME` can no longer change a channel's prefix** (a `&` channel stays
   local, a `#` channel stays a network channel; `FAIL RENAME CANNOT_RENAME`),
   and it is refused onto a registered channel's name.
@@ -50,7 +51,9 @@ recommended for every public server.
   it. Accounts keep theirs as before.
 - **The web client no longer stores passwords.** "Remember me" keeps a
   30-day login token; a password saved by an older version is used once to
-  log in and then replaced. A password change ends every login token.
+  log in and then replaced. It is removed before that login, so if the login
+  or the token issue fails, the password has to be entered again. A password
+  change ends every login token.
 - **`[plugins.http]` entries without a port allow only 443 and 80.** Add the
   port (`"127.0.0.1:11434"`) for a model server or other service on another
   port.
@@ -97,8 +100,9 @@ recommended for every public server.
   (`ACCOUNT LOGINTOKEN REVOKE <token|*>`) and ended by a password change.
   Only its hash is stored; it syncs to linked servers with the account (a
   password change on a server without login tokens ends them too). A
-  token is only handed out once it is saved, a revocation is confirmed only
-  once it is saved, and removing a passkey or certificate ends the tokens in
+  token is only handed out once it is saved (to disk with `[persistence]`;
+  without it, tokens end with a restart, like everything else in memory), a
+  revocation is confirmed only once it is saved, and removing a passkey or certificate ends the tokens in
   the same write. Accounts keep room for ten tokens in the link sync, so a
   passkey that would leave less is refused. A password that happens to start
   like a token still logs in.
@@ -194,8 +198,9 @@ for every public server.
 - **No account enumeration through SASL**
   ([#87](https://github.com/josunlp/ferrixd/issues/87)): `SCRAM-SHA-256`
   answers an unknown account with a plausible salt (the same for every
-  spelling of the name; stable across restarts only with `cloak_key` set,
-  and shaped like an account with the default SCRAM parameters) and fails
+  spelling of the name; stable across restarts when `[persistence]` keeps a
+  secret for them, `cloak_key` is set or the accounts carry configured SCRAM
+  credentials, and shaped like an account with the default SCRAM parameters) and fails
   at the end, and
   `PLAIN`/HTTP Basic spend the same hashing time on unknown accounts.
 - **The control socket never exists with loose permissions**
@@ -207,7 +212,8 @@ for every public server.
 - **The web client no longer stores the password**
   ([#89](https://github.com/josunlp/ferrixd/issues/89)). "Remember me"
   keeps a login token instead, renewed at every login and revoked on logout;
-  a password saved by an older version is used once more and then replaced.
+  a password saved by an older version is used once more and then replaced
+  (it is removed first: if that login fails, enter the password again).
 - Login-failure tables are bounded and pruned, and admin sessions are capped
   (sessions a password change ended do not count)
   ([#90](https://github.com/josunlp/ferrixd/issues/90)).
@@ -303,13 +309,15 @@ for every public server.
   first; shows whether the server accepts connections while draining; and
   links to the web client's own address.
 - **`KNOCK`** answers "passed on" rather than "delivered" when no operator
-  is on this server, and a moderator's call mute is told apart from a
+  is on this server (and `FAIL KNOCK CANNOT_KNOCK` when no operator can be
+  reached at all), and a moderator's call mute is told apart from a
   listen-only seat when a participant moves to another server.
 
-- **`SCRAM-SHA-256` works with every GS2 header**
+- **`SCRAM-SHA-256` works with every GS2 header without channel binding**
   ([#86](https://github.com/josunlp/ferrixd/issues/86)). The server signed a
   fixed `c=biws`, so clients sending `y,,` (channel-binding capable) or an
-  authzid failed with a correct password. The `c=` attribute is now checked
+  authzid of their own account failed with a correct password (`p=` channel
+  binding is still refused). The `c=` attribute is now checked
   against the client's header, escaped user names (`=2C`, `=3D`) are decoded
   and the proof is compared in constant time. An authzid must name the
   account that logs in (no delegated authorization).

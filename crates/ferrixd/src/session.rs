@@ -260,10 +260,19 @@ impl Session {
         {
             return;
         }
-        // Full: the opener ends the connection instead of opening anything,
-        // so a reference is never forgotten while its close may still come.
+        // Full (an expired batch took the last place before its opener was
+        // refused, say): a reference that cannot be remembered must not be
+        // forgotten while its close may still come, so the connection ends.
         if self.ignored_batches.len() < MAX_IGNORED_BATCHES {
             self.ignored_batches.push_back(reference.to_owned());
+        } else if self.quit.is_none() {
+            self.fail(
+                "BATCH",
+                "MULTILINE_INVALID",
+                &[],
+                "Too many unfinished batches",
+            );
+            self.quit = Some("Too many unfinished batches".to_owned());
         }
     }
 
@@ -547,7 +556,9 @@ impl Session {
             }
         }
         let mut out = Vec::with_capacity(lines.len() + 2);
-        if self.caps().has(Cap::Batch) {
+        // A labelled request is answered in a batch that carries the label,
+        // as [`Session::end_label`] frames a labelled multi-line reply.
+        if self.caps().has(Cap::Batch) || label.is_some() {
             let reference = self.server.history.next_msgid();
             let mut open = Line::server(self.server_name())
                 .command("BATCH")

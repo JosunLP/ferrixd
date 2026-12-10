@@ -420,9 +420,6 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
         cloak_key: config.server.cloak_key.clone(),
         sts: config.server.sts.clone(),
     });
-    if let Some(key) = &config.server.cloak_key {
-        crate::scram::seed_fake_salts(key);
-    }
     server.set_config_path(config_path);
     server
         .apply_config(&config)
@@ -460,6 +457,23 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
     // Optional SQLite persistence: load recent history and attach write-behind.
     if let Some(persistence) = &config.persistence {
         crate::backup::attach_persistence(&server, persistence)?;
+    }
+    // Fake SCRAM salts for unknown accounts must stay as stable as the real
+    // ones: the secret persistence stored (seeded above, first seed wins),
+    // else the cloak key, else the configured SCRAM credentials themselves
+    // (which survive restarts as they are); only without any of these do
+    // both change with every start.
+    if let Some(key) = &config.server.cloak_key {
+        crate::scram::seed_fake_salts(key);
+    } else {
+        let configured: Vec<&str> = config
+            .accounts
+            .iter()
+            .filter_map(|a| a.scram.as_deref())
+            .collect();
+        if !configured.is_empty() {
+            crate::scram::seed_fake_salts_from(configured.join("\n").as_bytes());
+        }
     }
 
     // Optional WebAssembly plugin host.

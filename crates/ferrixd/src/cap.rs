@@ -14,8 +14,9 @@ pub const SASL_PASSKEY: &str = "WEBAUTHN";
 
 /// The longest password `REGISTER` accepts, in bytes (advertised as the
 /// `draft/account-registration` key `max-password-length`). Small enough
-/// that `REGISTER <account> <email> <password>` with a long account name and
-/// address still fits the default 512-byte line.
+/// that `REGISTER <account> <email> <password>` with a typical account name
+/// and address fits the default 512-byte line; an upper bound, since the
+/// whole line must fit (a very long name and address leave less room).
 pub const MAX_PASSWORD_LEN: usize = 256;
 
 /// `draft/multiline` limits, advertised as the capability's value and enforced

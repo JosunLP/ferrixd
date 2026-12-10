@@ -874,7 +874,7 @@ impl Session {
                 "ACCOUNT",
                 "TEMPORARILY_UNAVAILABLE",
                 &[account],
-                "The new password is active but could not be saved; set it again later",
+                "The new password is active but could not be saved; to retry, give the new password as the current one",
             );
             return;
         }
@@ -1144,7 +1144,7 @@ impl Session {
                 let mut old_name: Option<String> = None;
                 let mut removed: Option<passkey::Credential> = None;
                 let mut cleared_tokens: Vec<crate::account::LoginToken> = Vec::new();
-                let mut prev_floor = (0, 0, Vec::new());
+                let mut prev_floor = (0, 0, Vec::new(), (0, 0));
                 let revision = self.server.accounts.update_managed_rev(account, |r| {
                     if login != Some(r.created_ms) {
                         other_account = true;
@@ -1168,8 +1168,9 @@ impl Session {
                         // Removing a credential ends every "stay logged in"
                         // session (on every server), saved in the same write.
                         cleared_tokens = r.login_tokens.clone();
-                        prev_floor = (r.tokens_floor_ms, r.tokens_gen, r.revoked_tokens.clone());
+                        prev_floor = (r.tokens_floor_ms, r.tokens_gen, r.revoked_tokens.clone(), (0, 0));
                         crate::account::void_login_tokens(r);
+                        prev_floor.3 = (r.tokens_floor_ms, r.tokens_gen);
                         found = true;
                     }
                 });
@@ -1297,14 +1298,29 @@ impl Session {
                     );
                     return;
                 }
-                let mut full = false;
+                let (mut full, mut too_big) = (false, false);
                 self.server.accounts.update_managed(account, |r| {
                     if r.fingerprints.len() >= MAX_FINGERPRINTS {
                         full = true;
                     } else {
                         r.fingerprints.push(fp.clone());
+                        // The record must still reach linked servers in one
+                        // SACCT line, with room for its tokens and profile.
+                        if !crate::account::fits_sync_line(r) {
+                            r.fingerprints.pop();
+                            too_big = true;
+                        }
                     }
                 });
+                if too_big {
+                    self.fail(
+                        "ACCOUNT",
+                        "TOO_MANY_CERTS",
+                        &[account],
+                        "No room for another certificate on this account",
+                    );
+                    return;
+                }
                 if full {
                     self.fail(
                         "ACCOUNT",
@@ -1334,7 +1350,7 @@ impl Session {
                 };
                 let mut found = false;
                 let mut cleared_tokens: Vec<crate::account::LoginToken> = Vec::new();
-                let (mut prev_floor, mut registration) = ((0, 0, Vec::new()), 0);
+                let (mut prev_floor, mut registration) = ((0, 0, Vec::new(), (0, 0)), 0);
                 let revision = self.server.accounts.update_managed_rev(account, |r| {
                     let before = r.fingerprints.len();
                     r.fingerprints.retain(|f| *f != fp);
@@ -1343,9 +1359,15 @@ impl Session {
                         // Saved in the same write as the removal; ends the
                         // tokens on every server.
                         cleared_tokens = r.login_tokens.clone();
-                        prev_floor = (r.tokens_floor_ms, r.tokens_gen, r.revoked_tokens.clone());
+                        prev_floor = (
+                            r.tokens_floor_ms,
+                            r.tokens_gen,
+                            r.revoked_tokens.clone(),
+                            (0, 0),
+                        );
                         registration = r.created_ms;
                         crate::account::void_login_tokens(r);
+                        prev_floor.3 = (r.tokens_floor_ms, r.tokens_gen);
                     }
                 });
                 if !found {
@@ -1488,21 +1510,47 @@ impl Session {
 fn restore_tokens(
     record: &mut crate::account::AccountRecord,
     tokens: Vec<crate::account::LoginToken>,
-    (floor_ms, generation, revoked): (u64, u64, Vec<crate::account::RevokedToken>),
+    (floor_ms, generation, revoked, voided): (
+        u64,
+        u64,
+        Vec<crate::account::RevokedToken>,
+        (u64, u64),
+    ),
     revision: Option<u64>,
     current: u64,
 ) {
-    if revision != Some(current) {
+    let unchanged = revision == Some(current);
+    // Changed since, but not by another invalidation (the floor and
+    // generation are still the ones this removal set): the tokens issued or
+    // revoked meanwhile stay as they are, and the removal's own invalidation
+    // is still taken back.
+    if !unchanged && (record.tokens_floor_ms, record.tokens_gen) != voided {
         return;
     }
+    // Revocations recorded after the removal (by value) keep their tokens out.
+    let later: Vec<String> = record
+        .revoked_tokens
+        .iter()
+        .filter(|m| !revoked.iter().any(|p| p.id == m.id))
+        .map(|m| m.id.clone())
+        .collect();
     record.tokens_floor_ms = floor_ms;
     record.tokens_gen = generation;
-    record.revoked_tokens = revoked;
+    if unchanged {
+        record.revoked_tokens = revoked;
+    } else {
+        for marker in revoked {
+            if !record.revoked_tokens.iter().any(|m| m.id == marker.id) {
+                record.revoked_tokens.push(marker);
+            }
+        }
+    }
     let now = state::now_millis();
     for token in tokens {
         if token.expires_ms > now
             && record.login_tokens.len() < crate::account::MAX_LOGIN_TOKENS
             && !record.login_tokens.contains(&token)
+            && !later.iter().any(|id| token.hash.starts_with(id.as_str()))
         {
             record
                 .revoked_tokens

@@ -268,11 +268,16 @@ impl WebTokens {
     ) -> Result<(String, u64), PasskeyError> {
         let _issuing = self.issuing.lock();
         // One account holds a few live tokens at most: a new one replaces its
-        // oldest, so no account can use up the shared pool.
+        // oldest, so no account can use up the shared pool. Counted per
+        // registration: a request of an account dropped meanwhile (a stale
+        // creation time) never evicts a token of the one registered since.
         let mut mine: Vec<([u8; 32], u64)> = self
             .tokens
             .iter()
-            .filter(|e| e.value().0 == account && e.value().2 > now_ms)
+            .filter(|e| {
+                let (owner, created, expires) = e.value();
+                owner == account && *created == created_ms && *expires > now_ms
+            })
             .map(|e| (*e.key(), e.value().2))
             .collect();
         let replaces = mine.len() >= MAX_TOKENS_PER_ACCOUNT;

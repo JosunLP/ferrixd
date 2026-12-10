@@ -5,6 +5,7 @@
 //! owns the SQLite connection and drains the queue in batched transactions.
 //! On startup the most recent messages are loaded back into the in-memory ring.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -219,6 +220,10 @@ fn writer_loop(
     // Targets whose last erasure failed: rows of an earlier channel are
     // still stored under them (see `PersistOp::Rename`'s fence).
     let mut stuck: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Renames whose re-key failed (old → new name): the rows are still
+    // under the old name but belong to the renamed channel, so an erasure
+    // of the old name (a new channel created there) moves them first.
+    let mut unmoved: HashMap<String, String> = HashMap::new();
     while let Some(first) = rx.blocking_recv() {
         let mut batch = vec![first];
         while batch.len() < BATCH {
@@ -231,8 +236,9 @@ fn writer_loop(
             .iter()
             .filter(|op| !matches!(op, PersistOp::Flush(_)))
             .count() as u64;
-        let committed = write_with_retry(&connection, &batch, progress);
+        let committed = write_with_retry(&connection, &batch, &unmoved, progress);
         settle_erasures(&batch, committed.is_ok(), &mut stuck);
+        settle_renames(&batch, committed.is_ok(), &mut unmoved);
         match committed {
             Ok(last_row) => {
                 if let Some(row) = last_row {
@@ -288,16 +294,41 @@ fn settle_erasures(
     }
 }
 
+/// Track renames whose re-key did not commit (see `writer_loop`): a failed
+/// batch leaves its renames pending; a committed one resolves the erasures
+/// that moved them and follows later renames of the new name.
+fn settle_renames(batch: &[PersistItem], committed: bool, unmoved: &mut HashMap<String, String>) {
+    for op in batch {
+        match op {
+            PersistOp::Rename { old, new, .. } if !committed => {
+                unmoved.insert(old.clone(), new.clone());
+            }
+            PersistOp::Rename { old, new, .. } => {
+                for target in unmoved.values_mut() {
+                    if target == old {
+                        new.clone_into(target);
+                    }
+                }
+            }
+            PersistOp::EraseTarget { folded, .. } if committed => {
+                unmoved.remove(folded);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Commit a batch, retrying with back-off while the database is locked or
 /// briefly unavailable. Returns the row id of the last message inserted.
 fn write_with_retry(
     connection: &Connection,
     batch: &[PersistItem],
+    unmoved: &HashMap<String, String>,
     progress: &PersistProgress,
 ) -> rusqlite::Result<Option<u64>> {
     let mut attempt = 0;
     loop {
-        match write_batch(connection, batch) {
+        match write_batch(connection, batch, unmoved) {
             Ok(row) => {
                 progress.retrying.store(false, Ordering::SeqCst);
                 return Ok(row);
@@ -337,7 +368,11 @@ fn is_transient(err: &rusqlite::Error) -> bool {
     )
 }
 
-fn write_batch(connection: &Connection, batch: &[PersistItem]) -> rusqlite::Result<Option<u64>> {
+fn write_batch(
+    connection: &Connection,
+    batch: &[PersistItem],
+    unmoved: &HashMap<String, String>,
+) -> rusqlite::Result<Option<u64>> {
     let mut last_row = None;
     let tx = connection.unchecked_transaction()?;
     {
@@ -369,6 +404,12 @@ fn write_batch(connection: &Connection, batch: &[PersistItem]) -> rusqlite::Resu
                         .execute(params![old, new])?;
                 }
                 PersistOp::EraseTarget { folded, .. } => {
+                    // Rows a failed rename left behind are the renamed
+                    // channel's: move them now instead of erasing them.
+                    if let Some(new) = unmoved.get(folded) {
+                        tx.prepare_cached("UPDATE history SET folded = ?2 WHERE folded = ?1")?
+                            .execute(params![folded, new])?;
+                    }
                     tx.prepare_cached("DELETE FROM history WHERE folded = ?1")?
                         .execute(params![folded])?;
                 }
@@ -430,5 +471,48 @@ mod tests {
         settle_erasures(&[erase(&map, "#b", 3)], true, &mut stuck);
         assert!(!map.contains_key("#b"));
         assert!(stuck.is_empty());
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn an_erasure_moves_rows_a_failed_rename_left_behind() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE history (id INTEGER PRIMARY KEY, folded TEXT, msgid TEXT,
+                 time_ms INTEGER, source TEXT, account TEXT, kind INTEGER, target TEXT, body TEXT);
+                 INSERT INTO history (folded, msgid, time_ms, source, kind, target, body)
+                 VALUES ('#a', 'm1', 1, 'x', 0, '#a', 'hi');",
+            )
+            .unwrap();
+        let mut unmoved = HashMap::new();
+        let rename = PersistOp::Rename {
+            old: "#a".to_owned(),
+            new: "#b".to_owned(),
+            fence: None,
+        };
+        // The rename's batch failed: its rows are still under #a.
+        settle_renames(&[rename], false, &mut unmoved);
+        let erase = PersistOp::EraseTarget {
+            folded: "#a".to_owned(),
+            pending: None,
+        };
+        write_batch(&connection, std::slice::from_ref(&erase), &unmoved).unwrap();
+        settle_renames(&[erase], true, &mut unmoved);
+        let rows = |name: &str| -> i64 {
+            connection
+                .query_row(
+                    "SELECT COUNT(*) FROM history WHERE folded = ?1",
+                    [name],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            (rows("#a"), rows("#b")),
+            (0, 1),
+            "the renamed channel keeps its backlog"
+        );
+        assert!(unmoved.is_empty());
     }
 }

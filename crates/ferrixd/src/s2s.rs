@@ -165,10 +165,15 @@ pub enum LinkMessage {
     /// `STAGMSG <source> <target> :<tags>` — a relayed tags-only message
     /// (IRCv3 `TAGMSG`). `tags` is the client-only (`+`-prefixed) tag section
     /// without its leading `@`; `target` is a channel display name or a nick.
+    /// Since 1.8 the origin's msgid and time may follow:
+    /// `STAGMSG <source> <target> <tags> :<msgid> <time_ms>` (older servers
+    /// read the tags and ignore the rest), so every server keeps the event
+    /// under the same id (a redaction of it then finds every copy).
     TagMessage {
         source: String,
         target: String,
         tags: String,
+        origin: Option<(String, u64)>,
     },
     /// `SREDACT <source> <target> <msgid> :<reason>` — a message redaction
     /// (draft/message-redaction). `target` is a channel display name or a nick;
@@ -581,12 +586,21 @@ impl LinkMessage {
                 source,
                 target,
                 tags,
-            } => Line::bare()
-                .command("STAGMSG")
-                .param(source)
-                .param(target)
-                .trailing(tags)
-                .build(),
+                origin,
+            } => {
+                let line = Line::bare().command("STAGMSG").param(source).param(target);
+                // The tags go in a middle parameter only when they can.
+                match origin {
+                    Some((msgid, time_ms))
+                        if !tags.is_empty() && !tags.starts_with(':') && !tags.contains(' ') =>
+                    {
+                        line.param(tags)
+                            .trailing(&format!("{msgid} {time_ms}"))
+                            .build()
+                    }
+                    _ => line.trailing(tags).build(),
+                }
+            }
             LinkMessage::Sredact {
                 source,
                 target,
@@ -1011,6 +1025,16 @@ impl LinkMessage {
                 source: s(0)?,
                 target: s(1)?,
                 tags: s(2)?,
+                origin: p.get(3).and_then(|o| {
+                    let (msgid, time) = o.split_once(' ')?;
+                    let valid = !msgid.is_empty()
+                        && msgid.len() <= 64
+                        && msgid.bytes().all(|b| b.is_ascii_graphic() && b != b';');
+                    if !valid {
+                        return None;
+                    }
+                    Some((msgid.to_owned(), time.parse().ok()?))
+                }),
             }),
             "SREDACT" => Some(LinkMessage::Sredact {
                 source: s(0)?,
@@ -1369,6 +1393,13 @@ mod tests {
             source: "alice!~a@host".into(),
             target: "#global".into(),
             tags: "+typing=active".into(),
+            origin: None,
+        });
+        roundtrip(LinkMessage::TagMessage {
+            source: "alice!~a@host".into(),
+            target: "#global".into(),
+            tags: "+draft/react=x;+draft/reply=m1".into(),
+            origin: Some(("42F-00000000000000ff".into(), 1_720_000_000_456)),
         });
         roundtrip(LinkMessage::Sredact {
             source: "42BAAAAAA".into(),

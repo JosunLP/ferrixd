@@ -594,11 +594,12 @@ where
                 source,
                 target,
                 tags,
+                origin,
             } => {
                 if server.remote_source_authorized(peer_sid, &source) {
                     // Delivers locally and relays onward (channel) or routes to
                     // the target's server (user).
-                    server.deliver_tagmsg(peer_sid, &source, &target, &tags);
+                    server.deliver_tagmsg(peer_sid, &source, &target, &tags, origin);
                 } else {
                     warn!(%peer_sid, %source, "rejecting relayed TAGMSG with forged source");
                 }

@@ -153,7 +153,16 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
         ),
       );
     } else {
-      gutter.append(h('time', { class: 'hover-time', datetime: new Date(line.time).toISOString(), title: new Date(line.time).toLocaleString() }, time(line.time)));
+      // Focusable where the row has actions: a continuation row has no
+      // other control outside its toolbar, which shows on focus-within.
+      const reachable = !!line.msgid && !line.redacted && buffer.kind !== 'server';
+      gutter.append(
+        h(
+          'time',
+          { class: 'hover-time', datetime: new Date(line.time).toISOString(), title: new Date(line.time).toLocaleString(), ...(reachable ? { tabindex: '0' } : {}) },
+          time(line.time),
+        ),
+      );
     }
     const body = h('div', { class: 'body' });
     if (line.redacted) {

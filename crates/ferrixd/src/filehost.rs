@@ -100,6 +100,8 @@ pub enum UploadError {
     MalformedCiphertext,
     /// The storage backend failed.
     Storage(String),
+    /// The uploading account was deleted while the upload was stored.
+    AccountGone,
 }
 
 impl UploadError {
@@ -121,6 +123,7 @@ impl UploadError {
             ),
             Self::MalformedCiphertext => (400, "malformed encrypted upload".to_owned()),
             Self::Storage(_) => (503, "storage unavailable".to_owned()),
+            Self::AccountGone => (401, "authentication required".to_owned()),
         }
     }
 }
@@ -297,6 +300,27 @@ impl FileHost {
         mime: &str,
         body: Vec<u8>,
     ) -> Result<Upload, UploadError> {
+        self.upload_for(account, filename, mime, body, &|| true)
+            .await
+    }
+
+    /// [`FileHost::upload`] for an account that may be deleted meanwhile:
+    /// `owner_live` is asked under the index lock right before the upload is
+    /// published. If it says no, the stored object is discarded (a purge
+    /// that started already would miss it); if it says yes, a purge that
+    /// follows the deletion sees the new row.
+    ///
+    /// # Errors
+    ///
+    /// As [`FileHost::upload`], and [`UploadError::AccountGone`].
+    pub async fn upload_for(
+        &self,
+        account: &str,
+        filename: &str,
+        mime: &str,
+        body: Vec<u8>,
+        owner_live: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<Upload, UploadError> {
         let config = self.config();
         let mime = base_mime(mime);
         if body.len() > config.max_bytes {
@@ -328,7 +352,9 @@ impl FileHost {
         if !self.reserve(account, size, config.quota_bytes) {
             return Err(UploadError::QuotaExceeded);
         }
-        let result = self.store(account, filename, mime, body, &config).await;
+        let result = self
+            .store(account, filename, mime, body, &config, owner_live)
+            .await;
         self.release(account, size);
         result
     }
@@ -363,6 +389,7 @@ impl FileHost {
         mime: String,
         body: Vec<u8>,
         config: &FilehostConfig,
+        owner_live: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<Upload, UploadError> {
         if !self.allow_upload(account, config.uploads_per_hour) {
             return Err(UploadError::RateLimited);
@@ -382,20 +409,32 @@ impl FileHost {
                 warn!(err = %e, "filehost: storing an upload failed");
                 UploadError::Storage(e.to_string())
             })?;
-        let inserted = self.index.lock().execute(
-            "INSERT INTO uploads (id, account, name, mime, size, created_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                upload.id,
-                upload.account,
-                upload.name,
-                upload.mime,
-                upload.size as i64,
-                upload.created_ms as i64
-            ],
-        );
+        let inserted = {
+            // Checked and published in one step under the index lock, which
+            // a purge of the account takes to find its uploads.
+            let index = self.index.lock();
+            if owner_live() {
+                index
+                    .execute(
+                        "INSERT INTO uploads (id, account, name, mime, size, created_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![
+                            upload.id,
+                            upload.account,
+                            upload.name,
+                            upload.mime,
+                            upload.size as i64,
+                            upload.created_ms as i64
+                        ],
+                    )
+                    .map(|_| ())
+                    .map_err(|err| UploadError::Storage(err.to_string()))
+            } else {
+                Err(UploadError::AccountGone)
+            }
+        };
         if let Err(err) = inserted {
             let _ = self.storage.delete(&upload.id).await;
-            return Err(UploadError::Storage(err.to_string()));
+            return Err(err);
         }
         info!(
             event = "filehost.upload",

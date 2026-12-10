@@ -312,7 +312,21 @@ impl WebService {
                     .header("content-disposition")
                     .and_then(crate::filehost::disposition_filename)
                     .unwrap_or_default();
-                match host.upload(&account, &filename, &mime, request.body).await {
+                // Published only while the same registration still exists
+                // (see `FileHost::upload_for`): an account dropped during
+                // the storage write keeps no upload.
+                let server = self.server.clone();
+                let (owner, registration) = (account.clone(), created_ms);
+                let owner_live = move || {
+                    server
+                        .accounts
+                        .info(&owner)
+                        .is_some_and(|i| i.verified && i.created_ms == registration)
+                };
+                match host
+                    .upload_for(&account, &filename, &mime, request.body, &owner_live)
+                    .await
+                {
                     Ok(upload) => {
                         let url = host.file_url(&upload);
                         cors(Response::text(201, &url)).with("Location", &url)

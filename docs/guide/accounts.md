@@ -357,7 +357,7 @@ linked servers with the account. It is *not* the password: `ACCOUNT
 PASSWORD` and `ACCOUNT DROP` still ask for the real one.
 
 `ACCOUNT LOGINTOKEN REVOKE <token>` ends one token, `ACCOUNT LOGINTOKEN
-REVOKE *` all of them; a password change, removing a passkey or a
+REVOKE *` all of them (and the account's upload tokens, on every server); a password change, removing a passkey or a
 certificate, and dropping the account end them too — also tokens a linked
 server issued that this server has not seen yet. The web client's
 "Remember me" uses this: it stores the token, never the password, fetches a

@@ -644,6 +644,9 @@ pub enum RenameError {
     NameInUse,
 }
 
+/// The reason of an `SBAN -` that ends only its setter's G-Line on the mask.
+pub const GLINE_BY_SETTER: &str = "by-setter";
+
 /// A server ban (K-Line): a hostmask that is refused at registration.
 #[derive(Debug, Clone)]
 pub struct ServerBan {
@@ -4293,7 +4296,14 @@ impl Server {
     /// Deliver a relayed `TAGMSG` (tags-only message) to local recipients and
     /// forward it onward: to peers with members for a channel target, or along
     /// the route to a remote user's server.
-    pub fn deliver_tagmsg(&self, origin_sid: &str, source: &str, target: &str, tags: &str) {
+    pub fn deliver_tagmsg(
+        &self,
+        origin_sid: &str,
+        source: &str,
+        target: &str,
+        tags: &str,
+        origin: Option<(String, u64)>,
+    ) {
         let (account, bot, oper) = self.remote_source_meta(source);
         // Call signalling only ever goes to a user, and only to connections
         // that negotiated `ferrix.chat/calls` (never as chat to others).
@@ -4334,8 +4344,11 @@ impl Server {
                 let d = channel.data.lock();
                 (d.name.clone(), d.modes.quiet || d.modes.anonymous)
             };
-            let msgid = self.history.next_msgid();
-            let now_ms = now_millis();
+            // The origin's id and time where it sent them (a 1.8 server), so a
+            // redaction of the event finds this copy too.
+            let (msgid, now_ms) = origin
+                .clone()
+                .unwrap_or_else(|| (self.history.next_msgid(), now_millis()));
             let event = crate::deliver::Event::new(format!(":{source} TAGMSG {display}"))
                 .with_client_tags(tags.to_owned())
                 .with_time(format_server_time(now_ms))
@@ -4358,7 +4371,7 @@ impl Server {
                     &folded,
                     Some(&channel),
                     Arc::new(crate::history::StoredMessage {
-                        msgid,
+                        msgid: msgid.clone(),
                         time_ms: now_ms,
                         source: source.to_owned(),
                         account,
@@ -4368,10 +4381,19 @@ impl Server {
                     }),
                 );
             }
-            self.relay_tagmsg(source, &display, tags, Some(origin_sid));
+            self.relay_tagmsg(
+                source,
+                &display,
+                tags,
+                Some(origin_sid),
+                Some((msgid.as_str(), now_ms)),
+            );
         } else if let Some(client) = self.find_client(&self.fold(target)) {
-            let msgid = self.history.next_msgid();
-            let now_ms = now_millis();
+            // The origin's id and time where it sent them (a 1.8 server), so a
+            // redaction of the event finds this copy too.
+            let (msgid, now_ms) = origin
+                .clone()
+                .unwrap_or_else(|| (self.history.next_msgid(), now_millis()));
             // Kept like a local DM's: reactions, their withdrawal and
             // `+draft/persist` replay here too (typing does not).
             let persist = tags.split(';').any(|t| {
@@ -4412,6 +4434,7 @@ impl Server {
                 source: source.to_owned(),
                 target: remote.nick.clone(),
                 tags: tags.to_owned(),
+                origin: origin.clone(),
             };
             self.send_towards(&remote.server_sid, msg.to_line());
         }
@@ -4425,6 +4448,7 @@ impl Server {
         channel_display: &str,
         tags: &str,
         origin_sid: Option<&str>,
+        origin: Option<(&str, u64)>,
     ) {
         if self.links.is_empty() {
             return;
@@ -4447,6 +4471,7 @@ impl Server {
             source: source.to_owned(),
             target: channel_display.to_owned(),
             tags: tags.to_owned(),
+            origin: origin.map(|(id, t)| (id.to_owned(), t)),
         }
         .to_line();
         for peer in peers {
@@ -4459,10 +4484,24 @@ impl Server {
 
     /// Route a locally-originated `TAGMSG` to a remote user's server.
     pub fn send_tagmsg_towards(&self, sid: &str, source: &str, target: &str, tags: &str) {
+        self.send_tagmsg_towards_as(sid, source, target, tags, None);
+    }
+
+    /// [`Server::send_tagmsg_towards`] with the origin's msgid and time
+    /// (a persistent `TAGMSG` the target's server keeps under that id).
+    pub fn send_tagmsg_towards_as(
+        &self,
+        sid: &str,
+        source: &str,
+        target: &str,
+        tags: &str,
+        origin: Option<(&str, u64)>,
+    ) {
         let msg = crate::s2s::LinkMessage::TagMessage {
             source: source.to_owned(),
             target: target.to_owned(),
             tags: tags.to_owned(),
+            origin: origin.map(|(id, t)| (id.to_owned(), t)),
         };
         self.send_towards(sid, msg.to_line());
     }
@@ -4857,6 +4896,13 @@ impl Server {
         self.accounts
             .revoke_login_tokens(account, token, created_ms)
             .ok()?;
+        // Ending every login token starts a new token generation, which
+        // linked servers read as a credential change and end their upload
+        // tokens for: this server does the same, so the account is in the
+        // same state everywhere ("log out everywhere").
+        if token.is_none() {
+            self.revoke_web_tokens(account);
+        }
         let persisted = self.persist_account(account);
         // Announced either way: the revocation marker (or the new floor)
         // must reach servers that hold a copy of the token.
@@ -4880,11 +4926,20 @@ impl Server {
             // Removed and deleted under the save lock: a save that read the
             // record before finishes first, one after finds it gone.
             let _io = self.account_io.lock();
+            let record = self.accounts.record(name);
             if !self.accounts.remove_managed(name, older_than) {
                 return false;
             }
-            if let Some(store) = self.chanreg.get() {
-                store.delete_account(&folded);
+            // Only a deletion that is stored counts: otherwise the account
+            // (with its login tokens) would come back at the next start.
+            // It stays, and the drop can be retried.
+            if let Some(store) = self.chanreg.get()
+                && store.delete_account(&folded).is_err()
+            {
+                if let Some(record) = record {
+                    self.accounts.restore_record(record);
+                }
+                return false;
             }
         }
         self.web_tokens.revoke_account(&folded, |a| self.fold(a));
@@ -4998,9 +5053,8 @@ impl Server {
 
     /// Remove the server bans on `mask` that `set_by` set, leaving other
     /// setters' entries on the same mask. Returns (whether one was removed,
-    /// whether the network-wide ban on the mask ended: a G-Line of this
-    /// setter was removed and no other G-Line on the mask remains; a local
-    /// K-Line that stays does not keep it on the network).
+    /// whether one of them was a G-Line, which the network must drop too:
+    /// only that setter's entry, see [`Server::propagate_gline_by`]).
     pub fn remove_kline_by(&self, mask: &str, set_by: &str) -> (bool, bool) {
         let mut bans = self.server_bans.lock();
         let before = bans.len();
@@ -5010,8 +5064,16 @@ impl Server {
             network_removed |= ours && b.network;
             !ours
         });
-        let network_left = bans.iter().any(|b| b.mask == mask && b.network);
-        (bans.len() != before, network_removed && !network_left)
+        (bans.len() != before, network_removed)
+    }
+
+    /// Remove the network-wide bans (G-Lines) on `mask`, of `set_by` only
+    /// when given. Local K-Lines on the same mask stay.
+    pub fn remove_gline(&self, mask: &str, set_by: Option<&str>) -> bool {
+        let mut bans = self.server_bans.lock();
+        let before = bans.len();
+        bans.retain(|b| !(b.network && b.mask == mask && set_by.is_none_or(|s| b.set_by == s)));
+        bans.len() != before
     }
 
     /// The ban reason if `hostmask` (`nick!user@host`) matches any K-Line.
@@ -5714,8 +5776,10 @@ impl Server {
                 true
             }
             Err(RenameError::NameInUse) => {
-                // A server (not a user) as the source: an undo.
-                if !source.contains('.') {
+                // A server as the source is an undo (only servers send
+                // those; a user's rename names the user's uid).
+                let undo = source == "*" || self.server_source_sid(source).is_some();
+                if !undo {
                     let msg = crate::s2s::LinkMessage::Srename {
                         source: self.info.name.clone(),
                         old: new.to_owned(),
@@ -6076,12 +6140,13 @@ impl Server {
 
     /// Propagate a local `KNOCK` to every peer that has a member of the channel
     /// (its operators may live on another server).
-    pub fn propagate_knock(&self, source_uid: &str, channel_display: &str, mask: &str) {
+    /// Returns whether it went to any linked server.
+    pub fn propagate_knock(&self, source_uid: &str, channel_display: &str, mask: &str) -> bool {
         if self.links.is_empty() {
-            return;
+            return false;
         }
         let Some(channel) = self.find_channel(&self.fold(channel_display)) else {
-            return;
+            return false;
         };
         let sids: HashSet<String> = channel
             .data
@@ -6097,9 +6162,11 @@ impl Server {
             mask: mask.to_owned(),
         }
         .to_line();
+        let sent = !peers.is_empty();
         for peer in peers {
             self.send_to_link(&peer, bytes.clone());
         }
+        sent
     }
 
     /// Propagate a local user's displayed-host change to all peers (S2S).
@@ -6183,6 +6250,12 @@ impl Server {
     }
 
     /// Propagate a network-wide ban (G-Line) add/remove to all peers (S2S).
+    /// Tell the network that the G-Line `set_by` set on `mask` ended, and
+    /// only that one (peers before 1.8 drop every G-Line on the mask).
+    pub fn propagate_gline_by(&self, mask: &str, set_by: &str) {
+        self.propagate_gline(false, mask, set_by, GLINE_BY_SETTER);
+    }
+
     pub fn propagate_gline(&self, add: bool, mask: &str, set_by: &str, reason: &str) {
         if self.links.is_empty() {
             return;
@@ -6319,8 +6392,12 @@ impl Server {
         if add {
             self.add_gline(mask.to_owned(), reason.to_owned(), set_by.to_owned());
             self.kill_matching(mask, &format!("G-Lined: {reason}"));
+        } else if reason == GLINE_BY_SETTER {
+            // One setter's entry ended; another setter's G-Line on the mask
+            // (and any local K-Line) stays.
+            self.remove_gline(mask, Some(set_by));
         } else {
-            self.remove_kline(mask);
+            self.remove_gline(mask, None);
         }
     }
 
@@ -7854,12 +7931,13 @@ impl ClientData {
     /// Remember the current `user@host` before the host changes.
     pub fn remember_mask(&mut self) {
         let mask = format!("{}@{}", self.user, self.host);
-        if !self.former_masks.contains(&mask) {
-            if self.former_masks.len() >= MAX_FORMER_MASKS {
-                self.former_masks.remove(0);
-            }
-            self.former_masks.push(mask);
+        // A mask used again moves to the newest end, so the oldest one
+        // dropped is the one used least recently.
+        self.former_masks.retain(|m| *m != mask);
+        if self.former_masks.len() >= MAX_FORMER_MASKS {
+            self.former_masks.remove(0);
         }
+        self.former_masks.push(mask);
     }
 }
 

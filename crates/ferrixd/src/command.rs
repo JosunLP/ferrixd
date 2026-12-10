@@ -3614,8 +3614,13 @@ impl Session {
             }
             // Members on linked servers get it too (typing/react/reply are
             // useless if they stop at the server boundary).
-            self.server
-                .relay_tagmsg(&source_mask, &display, &tagstr, None);
+            self.server.relay_tagmsg(
+                &source_mask,
+                &display,
+                &tagstr,
+                None,
+                Some((msgid.as_str(), now_ms)),
+            );
         } else {
             let folded = self.server.fold(target);
             let Some(dest) = self.server.find_client(&folded) else {
@@ -3637,11 +3642,12 @@ impl Session {
                             }),
                         );
                     }
-                    self.server.send_tagmsg_towards(
+                    self.server.send_tagmsg_towards_as(
                         &remote.server_sid,
                         &source_mask,
                         &remote.nick,
                         &tagstr,
+                        Some((msgid.as_str(), now_ms)),
                     );
                     if echo && self.caps().has(Cap::MessageTags) {
                         let event = Event::new(format!(":{source_mask} TAGMSG {}", remote.nick))
@@ -5096,8 +5102,15 @@ impl Session {
         let (mut verified, mut busy) = (false, false);
         let checked = self.with_auth_slot(|this| {
             let opers = &this.server.opers;
-            match crate::authlimit::blocking(|| opers.verify_password(name, password)) {
-                Ok(Ok(_)) => verified = true,
+            match crate::authlimit::blocking(|| opers.verify_password_hash(name, password)) {
+                // Only while the checked password is still the block's (a
+                // REHASH during the hashing may have changed or removed it).
+                Ok(Ok((_, hash))) => {
+                    verified = opers.password_hash(name).as_deref() == Some(hash.as_str());
+                    if !verified {
+                        this.note_auth_failure();
+                    }
+                }
                 Ok(Err(_)) => this.note_auth_failure(),
                 // Too many password checks at once: not a wrong password.
                 Err(crate::authlimit::Busy) => busy = true,
@@ -5560,6 +5573,18 @@ impl Session {
             .get(1)
             .and_then(|s| parse_selector(s))
             .unwrap_or(Selector::Latest);
+        // TARGETS takes timestamps only: a message id names no point in a
+        // list of conversations, and a short answer would claim the end of
+        // a range that was never resolved.
+        if matches!(after, Selector::MsgId(_)) || matches!(before, Selector::MsgId(_)) {
+            self.fail(
+                "CHATHISTORY",
+                "INVALID_PARAMS",
+                &["TARGETS"],
+                "TARGETS takes timestamp= selectors",
+            );
+            return;
+        }
         let limit = args
             .get(2)
             .and_then(|s| s.parse::<usize>().ok())
@@ -6854,12 +6879,13 @@ impl Session {
         // operator (and crosses the links), so many connections must not be
         // able to flood them.
         let now = state::now_millis();
+        let mut previous_knock = 0;
         let throttled = {
             let mut d = channel.data.lock();
             if now.saturating_sub(d.last_knock_ms) < KNOCK_DELAY_MS {
                 true
             } else {
-                d.last_knock_ms = now;
+                previous_knock = std::mem::replace(&mut d.last_knock_ms, now);
                 false
             }
         };
@@ -6893,8 +6919,27 @@ impl Session {
         }
         // The channel's operators may all be on other servers, so the knock has
         // to cross the link too — otherwise the "delivered" below is a lie.
-        self.server
-            .propagate_knock(&self.server.local_uid(self.entry.id), &display, &mask);
+        let forwarded =
+            self.server
+                .propagate_knock(&self.server.local_uid(self.entry.id), &display, &mask);
+        if told_here == 0 && !forwarded {
+            // Nobody to tell: no operator here and no server of a member.
+            // The knock did not happen, so it does not hold the channel's
+            // cooldown either.
+            {
+                let mut d = channel.data.lock();
+                if d.last_knock_ms == now {
+                    d.last_knock_ms = previous_knock;
+                }
+            }
+            self.fail(
+                "KNOCK",
+                "CANNOT_KNOCK",
+                &[&display],
+                "No channel operator can be reached",
+            );
+            return;
+        }
         // Delivered only where this server told an operator itself; a linked
         // server may still drop a forwarded knock under its own rate limit.
         self.numeric(
