@@ -284,6 +284,13 @@ fn decode_login_tokens(value: &str) -> Vec<LoginToken> {
 /// Most revocations an account remembers (the ones expiring last are kept).
 pub const MAX_REVOKED_TOKENS: usize = 32;
 
+/// How far ahead of this server's clock a linked server's clock may run
+/// for a revocation of a token this server does not hold to still reach
+/// it: such a revocation takes the token as issued this far after now
+/// (its real issue time is unknown here), so a later floor rise below that
+/// time does not discard the revocation while the token stays valid.
+pub const MAX_CLOCK_SKEW_MS: u64 = 24 * 60 * 60 * 1000;
+
 fn token_id(hash: &str) -> &str {
     hash.get(..16).unwrap_or(hash)
 }
@@ -1370,14 +1377,17 @@ impl AccountStore {
                         // marker and the new revision keep it from coming
                         // back. (A held one gets its marker, with its real
                         // expiry, from the update itself.)
-                        // Its issue time is unknown here: taken as now, but
-                        // never at or below the floor (set by a server whose
-                        // clock may run ahead, which can have issued it
-                        // after), so pruning does not read the marker as
-                        // already covered by the floor and drop it.
+                        // Its issue time is unknown here: a server whose
+                        // clock runs ahead may have issued it after now, or
+                        // after the floor. Taken as late as such a clock can
+                        // be (`MAX_CLOCK_SKEW_MS`), so a floor that later
+                        // rises past now (or past the floor of today) does
+                        // not make pruning read the marker as covered by the
+                        // floor and drop it while the token is still valid.
+                        let issued = now.max(r.tokens_floor_ms + 1) + MAX_CLOCK_SKEW_MS;
                         r.revoked_tokens.push(RevokedToken {
                             id: token_id(hash).to_owned(),
-                            expires_ms: now.max(r.tokens_floor_ms + 1) + LOGIN_TOKEN_TTL_MS,
+                            expires_ms: issued + LOGIN_TOKEN_TTL_MS,
                         });
                     }
                 }
@@ -2079,6 +2089,39 @@ mod tests {
         // Tokens issued afterwards belong to the new generation.
         let fresh = store.issue_login_token("ivy", created, ahead + 1).unwrap();
         assert!(store.login_token_holder("ivy", &fresh.token).is_some());
+    }
+
+    #[test]
+    fn a_named_revocation_in_a_split_survives_a_later_floor_rise() {
+        let store = AccountStore::new(CaseMapping::Ascii);
+        store.register("lou", "pw", None, None).unwrap();
+        let created = store.info("lou").unwrap().created_ms;
+        // A peer whose clock runs a minute ahead issues a token during a
+        // split...
+        let peer = AccountStore::new(CaseMapping::Ascii);
+        peer.apply_record(store.record("lou").unwrap(), true);
+        let ahead = crate::state::now_millis() + 60_000;
+        let token = peer.issue_login_token("lou", created, ahead).unwrap();
+        // ...that this server revokes by value without holding it...
+        assert_eq!(
+            store.revoke_login_tokens("lou", Some(&token.token), created),
+            Ok(false)
+        );
+        // ...and then its floor rises past now (other revocations overflowed
+        // into it), still below the token's issue time.
+        store.update_inner("lou", |r| {
+            r.tokens_floor_ms = crate::state::now_millis() + 30_000;
+            prune_revoked(
+                &mut r.revoked_tokens,
+                &mut r.tokens_floor_ms,
+                crate::state::now_millis(),
+            );
+            true
+        });
+        let mut theirs = peer.record("lou").unwrap();
+        theirs.updated_ms = store.record("lou").unwrap().updated_ms + 1;
+        assert!(store.apply_record_with(theirs, true, true));
+        assert!(store.login_token_holder("lou", &token.token).is_none());
     }
 
     #[test]
