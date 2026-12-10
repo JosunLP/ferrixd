@@ -414,3 +414,37 @@ describe('push ownership', () => {
     await renewal;
   });
 });
+
+describe('logout without a ready service worker', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    Reflect.deleteProperty(navigator, 'serviceWorker');
+    localStorage.removeItem('ferrix.push');
+  });
+
+  it('still finishes when the service worker never becomes ready', async () => {
+    Object.defineProperty(navigator, 'serviceWorker', {
+      configurable: true,
+      // Installing: registered, but `ready` never settles.
+      value: { getRegistration: async () => ({}), ready: new Promise(() => undefined) },
+    });
+    vi.stubGlobal('Notification', { permission: 'granted' });
+    vi.stubGlobal('PushManager', function PushManager() {});
+    localStorage.setItem('ferrix.push', 'alice');
+    const client = {
+      available: new Map(),
+      isupport: new Map(),
+      account: { peek: () => 'alice' },
+      onMessage: () => () => undefined,
+      send: vi.fn(),
+    } as unknown as IrcClient;
+    vi.useFakeTimers();
+    let finished = false;
+    const done = logoutPush(client, 1_000).then(() => (finished = true));
+    await vi.advanceTimersByTimeAsync(2_500);
+    await done;
+    expect(finished).toBe(true);
+    expect(pushWanted('alice')).toBe(false);
+  });
+});

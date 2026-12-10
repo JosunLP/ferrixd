@@ -2788,6 +2788,19 @@ impl Session {
                 None => deliver::to_channel(&channel, &event, Some(self.entry.id)),
             }
             // Web Push: members this message mentions (never STATUSMSG).
+            // A blank batch line still separates the lines around it in the
+            // collected text, so they never join into one word.
+            if status.is_none()
+                && !is_notice
+                && blank_batch_line
+                && let Some(push) = self
+                    .multiline_send
+                    .as_mut()
+                    .filter(|_| batch_ref.is_some())
+                    .and_then(|ml| ml.channel_push.as_mut())
+            {
+                push.text.push('\n');
+            }
             if status.is_none() && !is_notice && !blank_batch_line && crate::webpush::pushable(text)
             {
                 match self.multiline_send.as_mut().filter(|_| batch_ref.is_some()) {

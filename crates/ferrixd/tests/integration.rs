@@ -6987,6 +6987,16 @@ async fn webpush_registers_and_pushes_dms_and_mentions_only() {
     dave.expect("x is a word").await;
     settle().await;
     assert_eq!(pushes(&ctx), 4, "davex is not dave");
+    // A blank line between two fragments keeps them apart.
+    erin.send("BATCH +c3 draft/multiline #ml").await;
+    erin.send("@batch=c3 PRIVMSG #ml :da").await;
+    erin.send("@batch=c3 PRIVMSG #ml :").await;
+    erin.send("@batch=c3;draft/multiline-concat PRIVMSG #ml :ve split")
+        .await;
+    erin.send("BATCH -c3").await;
+    dave.expect("ve split").await;
+    settle().await;
+    assert_eq!(pushes(&ctx), 4, "da / blank / ve is not dave");
 
     // An unknown subcommand is echoed only as one token.
     dave.send("WEBPUSH :foo bar").await;

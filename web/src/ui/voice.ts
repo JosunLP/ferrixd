@@ -11,6 +11,9 @@ import { h, icon } from './dom';
 const SPEEDS = [1, 1.5, 2];
 /** The player that is playing now: starting another pauses it. */
 let playing: HTMLAudioElement | null = null;
+/** The latest play request (any player): one still decrypting when a newer
+ * one was made does not start or pause anything once it is ready. */
+let playRequest = 0;
 
 /** An inline voice message player. `source`, for an end-to-end encrypted
  * file, fetches and decrypts it on first play and gives its object URL. */
@@ -86,7 +89,8 @@ export function voicePlayer(url: string, meta: VoiceMeta | null, source?: () => 
 
   playButton.addEventListener('click', async () => {
     if (audio.paused) {
-      if (!(await ready())) return;
+      const request = ++playRequest;
+      if (!(await ready()) || request !== playRequest) return;
       if (playing && playing !== audio) playing.pause();
       playing = audio;
       void audio.play().catch(() => setPlaying(false));

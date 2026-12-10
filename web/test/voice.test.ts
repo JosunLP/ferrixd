@@ -25,3 +25,34 @@ describe('encrypted voice player', () => {
     player.remove();
   });
 });
+
+describe('voice playback order', () => {
+  it('a play request that finishes decrypting late does not interrupt a newer one', async () => {
+    let releaseA!: (url: string) => void;
+    const a = voicePlayer('https://chat.example.org/files/a/encrypted', null, () => new Promise((r) => (releaseA = r)));
+    const b = voicePlayer('https://chat.example.org/files/b/encrypted', null, async () => 'blob:https://chat.example.org/b');
+    document.body.replaceChildren(a, b);
+    const audioA = a.querySelector('audio')!;
+    const audioB = b.querySelector('audio')!;
+    const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockImplementation(async function (this: HTMLMediaElement) {
+      Object.defineProperty(this, 'paused', { configurable: true, value: false });
+    });
+    const pause = vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => undefined);
+    try {
+      a.querySelector<HTMLButtonElement>('.voice-play')!.click();
+      b.querySelector<HTMLButtonElement>('.voice-play')!.click();
+      await vi.waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+      expect(play.mock.contexts[0]).toBe(audioB);
+      releaseA('blob:https://chat.example.org/a');
+      await vi.waitFor(() => expect(audioA.src).toBe('blob:https://chat.example.org/a'));
+      await new Promise((r) => setTimeout(r, 0));
+      // A's late result neither pauses B nor starts A.
+      expect(play).toHaveBeenCalledTimes(1);
+      expect(pause).not.toHaveBeenCalled();
+    } finally {
+      play.mockRestore();
+      pause.mockRestore();
+      document.body.replaceChildren();
+    }
+  });
+});

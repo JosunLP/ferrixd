@@ -239,12 +239,15 @@ export function disablePush(client: IrcClient): Promise<void> {
  * so the server forgets the endpoint at its next push; should even that
  * fail, the next login's {@link syncPush} drops it. */
 export async function logoutPush(client: IrcClient, timeoutMs = 5000): Promise<void> {
+  const within = <T>(work: Promise<T>, fallback: T): Promise<T> =>
+    Promise.race([work, new Promise<T>((resolve) => setTimeout(() => resolve(fallback), timeoutMs))]);
   const done = disablePush(client).then(
     () => true,
     () => false,
   );
-  const timeout = new Promise<boolean>((resolve) => setTimeout(() => resolve(false), timeoutMs));
-  if (!(await Promise.race([done, timeout]))) await dropBrowserSubscription();
+  // The fallback is bounded too (a service worker still installing never
+  // settles `ready`): logout goes on, and the next login cleans up.
+  if (!(await within(done, false))) await within(dropBrowserSubscription(), false);
 }
 
 /** Whether this browser currently holds a push subscription. */
