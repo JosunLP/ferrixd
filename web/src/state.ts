@@ -333,13 +333,7 @@ export class Chat {
         const unreact = msg.tags['+draft/unreact'];
         const target = replyTag(msg.tags);
         if (react && target) {
-          buffer.update(target, (l) => {
-            // Own keys only: an "emoji" such as `constructor` or `__proto__`
-            // must not resolve to something inherited.
-            const who = Object.hasOwn(l.reactions, react) ? (l.reactions[react] ?? []) : [];
-            if (who.some((n) => this.client.fold(n) === this.client.fold(nick))) return l;
-            return { ...l, reactions: { ...l.reactions, [react]: [...who, nick] } };
-          });
+          buffer.update(target, (l) => withReaction(l, react, nick, (n) => this.client.fold(n)));
         } else if (unreact && target) {
           buffer.update(target, (l) => withoutReaction(l, unreact, nick, (n) => this.client.fold(n)));
         }
@@ -419,10 +413,12 @@ export class Chat {
             buffer.add([this.line(msg, 'nick', to)], false);
           }
           // Reactions follow the nick, so the renamed user can still take
-          // theirs back (and is not counted twice).
-          for (const line of buffer.lines.peek()) {
-            if (!line.msgid || !Object.values(line.reactions).some((nicks) => nicks.some((n) => this.client.fold(n) === folded))) continue;
-            buffer.update(line.msgid, (l) => {
+          // theirs back (and is not counted twice): one pass, one update.
+          const reactedBy = (l: Line) => Object.values(l.reactions).some((nicks) => nicks.some((n) => this.client.fold(n) === folded));
+          const lines = buffer.lines.peek();
+          if (lines.some(reactedBy)) {
+            buffer.lines.value = lines.map((l) => {
+              if (!reactedBy(l)) return l;
               const reactions = Object.fromEntries(
                 Object.entries(l.reactions).map(([emoji, nicks]) => {
                   const renamed = nicks.map((n) => (this.client.fold(n) === folded ? to : n));
@@ -710,8 +706,12 @@ export class Chat {
     const mine = (line && Object.hasOwn(line.reactions, emoji) ? line.reactions[emoji] : undefined)?.some((n) => this.client.fold(n) === this.client.fold(me)) ?? false;
     const tag = mine ? '+draft/unreact' : '+draft/react';
     this.client.send('TAGMSG', [buffer.name.peek()], { [tag]: emoji, ...replyTags(msgid) });
-    // No echo without echo-message: show the change right away.
-    if (mine && !this.client.has('echo-message')) buffer.update(msgid, (l) => withoutReaction(l, emoji, me, (n) => this.client.fold(n)));
+    // No echo without echo-message: show the change right away, an
+    // addition as well as a removal (so the next click takes it back).
+    if (!this.client.has('echo-message')) {
+      const fold = (n: string) => this.client.fold(n);
+      buffer.update(msgid, (l) => (mine ? withoutReaction(l, emoji, me, fold) : withReaction(l, emoji, me, fold)));
+    }
   }
 
   redact(buffer: Buffer, msgid: string): void {
@@ -754,6 +754,21 @@ function sortBuffers(buffers: Buffer[]): Buffer[] {
   return buffers.sort(
     (a, b) => rank[a.kind] - rank[b.kind] || a.name.peek().localeCompare(b.name.peek(), undefined, { sensitivity: 'base' }),
   );
+}
+
+/** `line` with `nick`'s `emoji` reaction (`+draft/react`), once. */
+export function withReaction<T extends { reactions: Record<string, string[]> }>(
+  line: T,
+  emoji: string,
+  nick: string,
+  fold: (name: string) => string = (name) => name.toLowerCase(),
+): T {
+  // Own keys only: an "emoji" such as `constructor` or `__proto__` must not
+  // resolve to something inherited.
+  const who = Object.hasOwn(line.reactions, emoji) ? (line.reactions[emoji] ?? []) : [];
+  if (who.some((n) => fold(n) === fold(nick))) return line;
+  // In place, so the reactions keep their order.
+  return { ...line, reactions: { ...line.reactions, [emoji]: [...who, nick] } };
 }
 
 /** `line` without `nick`'s `emoji` reaction (`+draft/unreact`). */

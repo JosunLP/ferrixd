@@ -285,13 +285,16 @@ impl Session {
         };
         if !multiline.failed && multiline.opened.elapsed() > CLIENT_BATCH_TIMEOUT {
             multiline.failed = true;
+            let batch_label = multiline.label.take();
             let reference = multiline.reference.clone();
-            self.fail(
-                "BATCH",
-                "TIMEOUT",
-                &[&reference],
-                "Batch was left open for too long",
-            );
+            self.under_label(batch_label, |this| {
+                this.fail(
+                    "BATCH",
+                    "TIMEOUT",
+                    &[&reference],
+                    "Batch was left open for too long",
+                );
+            });
             return true;
         }
         let Command::Named(name) = msg.command else {
@@ -303,12 +306,15 @@ impl Session {
                 return true;
             }
             multiline.failed = true;
-            self.fail(
-                "BATCH",
-                "MULTILINE_INVALID",
-                &[],
-                "A multiline batch may only contain PRIVMSG or NOTICE",
-            );
+            let batch_label = multiline.label.take();
+            self.under_label(batch_label, |this| {
+                this.fail(
+                    "BATCH",
+                    "MULTILINE_INVALID",
+                    &[],
+                    "A multiline batch may only contain PRIVMSG or NOTICE",
+                );
+            });
             return true;
         }
         if multiline.failed {
@@ -321,13 +327,16 @@ impl Session {
         let line_target = msg.params.first().copied().unwrap_or_default();
         if self.server.fold(line_target) != self.server.fold(&multiline.target) {
             multiline.failed = true;
+            let batch_label = multiline.label.take();
             let batch_target = multiline.target.clone();
-            self.fail(
-                "BATCH",
-                "MULTILINE_INVALID_TARGET",
-                &[&batch_target, line_target],
-                "Mismatched target in a multiline batch",
-            );
+            self.under_label(batch_label, |this| {
+                this.fail(
+                    "BATCH",
+                    "MULTILINE_INVALID_TARGET",
+                    &[&batch_target, line_target],
+                    "Mismatched target in a multiline batch",
+                );
+            });
             return true;
         }
         // The command type is fixed by the batch's first line; mixing
@@ -336,12 +345,15 @@ impl Session {
             multiline.is_notice = is_notice;
         } else if multiline.is_notice != is_notice {
             multiline.failed = true;
-            self.fail(
-                "BATCH",
-                "MULTILINE_INVALID",
-                &[],
-                "A multiline batch may not mix PRIVMSG and NOTICE",
-            );
+            let batch_label = multiline.label.take();
+            self.under_label(batch_label, |this| {
+                this.fail(
+                    "BATCH",
+                    "MULTILINE_INVALID",
+                    &[],
+                    "A multiline batch may not mix PRIVMSG and NOTICE",
+                );
+            });
             return true;
         }
         let concat = msg.tag("draft/multiline-concat").is_some();
@@ -352,13 +364,16 @@ impl Session {
         let over_bytes = multiline.bytes + joiner + text.len() > cap::MULTILINE_MAX_BYTES;
         if over_lines || over_bytes {
             multiline.failed = true;
+            let batch_label = multiline.label.take();
             let (code, limit) = if over_lines {
                 ("MULTILINE_MAX_LINES", cap::MULTILINE_MAX_LINES)
             } else {
                 ("MULTILINE_MAX_BYTES", cap::MULTILINE_MAX_BYTES)
             };
             let limit = limit.to_string();
-            self.fail("BATCH", code, &[&limit], "Multiline batch is too large");
+            self.under_label(batch_label, |this| {
+                this.fail("BATCH", code, &[&limit], "Multiline batch is too large");
+            });
             return true;
         }
         multiline.bytes += joiner + text.len();
@@ -371,6 +386,24 @@ impl Session {
     pub fn take_label(&self) -> Option<String> {
         self.label_buffer.borrow_mut().take();
         self.label.borrow_mut().take()
+    }
+
+    /// Send what `f` sends under `label` (a labeled response of its own), or
+    /// unlabeled with `None` — either way outside the current command's
+    /// label and buffer, which are left as they were. For the answer to a
+    /// client batch opened earlier (a timeout or a refusal).
+    pub fn under_label(&mut self, label: Option<String>, f: impl FnOnce(&mut Self)) {
+        let saved_label = self.label.borrow_mut().take();
+        let saved_buffer = self.label_buffer.borrow_mut().take();
+        if let Some(label) = label {
+            self.resume_label(label);
+            f(self);
+            self.end_label();
+        } else {
+            f(self);
+        }
+        *self.label.borrow_mut() = saved_label;
+        *self.label_buffer.borrow_mut() = saved_buffer;
     }
 
     /// Start buffering replies under `label` (see [`Session::end_label`]).
@@ -544,6 +577,9 @@ impl Session {
         };
         let network = &self.server.info.network;
         let mut d = self.entry.data.lock();
+        if d.registered {
+            d.remember_mask();
+        }
         d.host = match &d.account {
             Some(account) => format!("{account}.{network}"),
             None => crate::cloak::cloak_ip(key, &d.real_ip, network),

@@ -7856,11 +7856,9 @@ async fn multiline_checks_targets_commands_and_counts_line_feeds() {
     a.send("@batch=t2 PRIVMSG bob :one").await;
     a.send("@batch=t2 NOTICE bob :two").await;
     a.send("BATCH -t2").await;
-    assert!(
-        a.expect("FAIL")
-            .await
-            .contains("FAIL BATCH MULTILINE_INVALID")
-    );
+    let mixed = a.expect("FAIL").await;
+    // The whole code, not a longer one that starts with it.
+    assert!(mixed.contains("FAIL BATCH MULTILINE_INVALID :"), "{mixed}");
 
     // Nine lines of 455 bytes are 4095 bytes of text; the eight joining
     // line feeds make it 4103, over `max-bytes`.
@@ -8017,6 +8015,12 @@ async fn chathistory_marks_the_last_page() {
     let all = a.expect("BATCH -").await;
     let open = all.lines().find(|l| l.contains("BATCH +")).unwrap();
     assert!(open.starts_with("@draft/chathistory-end :"), "{all}");
+    // A cursor the history cannot find is not the end of it.
+    a.send("CHATHISTORY BEFORE #h msgid=no-such-message 10")
+        .await;
+    let unknown = a.expect("BATCH -").await;
+    let open = unknown.lines().find(|l| l.contains("BATCH +")).unwrap();
+    assert!(!open.contains("chathistory-end"), "{unknown}");
 }
 
 #[tokio::test]

@@ -62,6 +62,8 @@ struct Account {
     login_tokens: Vec<LoginToken>,
     /// Login tokens revoked while they were still valid, see [`RevokedToken`].
     revoked_tokens: Vec<RevokedToken>,
+    /// Login tokens issued at or before this time (epoch ms) are void.
+    tokens_floor_ms: u64,
 }
 
 impl Account {
@@ -82,6 +84,7 @@ impl Account {
             profile: BTreeMap::new(),
             login_tokens: Vec::new(),
             revoked_tokens: Vec::new(),
+            tokens_floor_ms: 0,
         }
     }
 
@@ -101,6 +104,7 @@ impl Account {
             profile: self.profile.clone(),
             login_tokens: self.login_tokens.clone(),
             revoked_tokens: self.revoked_tokens.clone(),
+            tokens_floor_ms: self.tokens_floor_ms,
         }
     }
 
@@ -121,6 +125,7 @@ impl Account {
             profile: record.profile,
             login_tokens: record.login_tokens,
             revoked_tokens: record.revoked_tokens,
+            tokens_floor_ms: record.tokens_floor_ms,
         }
     }
 }
@@ -170,6 +175,12 @@ pub struct AccountRecord {
     /// Login tokens revoked before they expired (synced, so a linked server
     /// that saved an unrelated change meanwhile cannot bring one back).
     pub revoked_tokens: Vec<RevokedToken>,
+    /// Login tokens issued at or before this time (epoch ms) are void, on
+    /// every server: set by a password change, a credential removal and
+    /// `REVOKE *` (which also covers tokens issued on a linked server that
+    /// this one has not seen yet), and raised when a revocation no longer
+    /// fits [`MAX_REVOKED_TOKENS`]. Synced as the later of both sides.
+    pub tokens_floor_ms: u64,
 }
 
 /// A login token revoked before its expiry: the first 16 hex digits of its
@@ -270,34 +281,56 @@ fn decode_revoked(value: &str) -> Vec<RevokedToken> {
 }
 
 /// Drop elapsed and duplicate revocations and keep at most
-/// [`MAX_REVOKED_TOKENS`] (those that stay relevant longest).
-fn prune_revoked(list: &mut Vec<RevokedToken>, now_ms: u64) {
+/// [`MAX_REVOKED_TOKENS`] (those that stay relevant longest). A revocation
+/// that no longer fits is not forgotten: the floor rises past the token's
+/// issue time instead, which voids it (and every older token) for good.
+fn prune_revoked(list: &mut Vec<RevokedToken>, floor_ms: &mut u64, now_ms: u64) {
     list.retain(|r| r.expires_ms > now_ms);
     list.sort_by(|a, b| b.expires_ms.cmp(&a.expires_ms).then(a.id.cmp(&b.id)));
     list.dedup_by(|a, b| a.id == b.id);
-    list.truncate(MAX_REVOKED_TOKENS);
+    for dropped in list.drain(list.len().min(MAX_REVOKED_TOKENS)..) {
+        // Every token lives exactly LOGIN_TOKEN_TTL_MS: this is its issue time.
+        *floor_ms = (*floor_ms).max(dropped.expires_ms.saturating_sub(LOGIN_TOKEN_TTL_MS));
+    }
+    let floor = *floor_ms;
+    list.retain(|r| r.expires_ms.saturating_sub(LOGIN_TOKEN_TTL_MS) > floor);
 }
 
 /// Remember the still-valid tokens of `before` that `record` no longer has
-/// as revoked, and drop tokens a revocation names.
+/// as revoked, and drop tokens a revocation or the floor voids.
 fn note_revocations(before: &[LoginToken], record: &mut AccountRecord, now_ms: u64) {
     for token in before {
-        if token.expires_ms > now_ms && !record.login_tokens.iter().any(|t| t.hash == token.hash) {
+        if token.expires_ms > now_ms
+            && token.created_ms > record.tokens_floor_ms
+            && !record.login_tokens.iter().any(|t| t.hash == token.hash)
+        {
             record.revoked_tokens.push(RevokedToken {
                 id: token_id(&token.hash).to_owned(),
                 expires_ms: token.expires_ms,
             });
         }
     }
-    prune_revoked(&mut record.revoked_tokens, now_ms);
+    prune_revoked(
+        &mut record.revoked_tokens,
+        &mut record.tokens_floor_ms,
+        now_ms,
+    );
     let revoked = &record.revoked_tokens;
+    let floor = record.tokens_floor_ms;
     record
         .login_tokens
-        .retain(|t| !revoked.iter().any(|r| r.id == token_id(&t.hash)));
+        .retain(|t| t.created_ms > floor && !revoked.iter().any(|r| r.id == token_id(&t.hash)));
+}
+
+/// End every login token of `record`, including any a linked server issued
+/// that this one has not seen yet: the floor moves to now.
+pub fn void_login_tokens(record: &mut AccountRecord) {
+    record.login_tokens.clear();
+    record.tokens_floor_ms = record.tokens_floor_ms.max(crate::state::now_millis());
 }
 
 /// Room [`MAX_REVOKED_TOKENS`] revocations take in a `SACCT` line.
-const REVOKED_TOKENS_RESERVE: usize = MAX_REVOKED_TOKENS * (16 + 20 + 2) + 8;
+const REVOKED_TOKENS_RESERVE: usize = MAX_REVOKED_TOKENS * (16 + 20 + 2) + 8 + 24;
 
 /// Room an account's profile can take in a `SACCT` line once JSON-encoded
 /// and tag-escaped, with every key at its limit and every character the
@@ -317,6 +350,7 @@ pub fn fits_sync_line(record: &AccountRecord) -> bool {
         profile: BTreeMap::new(),
         login_tokens: Vec::new(),
         revoked_tokens: Vec::new(),
+        tokens_floor_ms: 0,
         ..record.clone()
     };
     without_reserved.display.len()
@@ -411,6 +445,9 @@ impl AccountRecord {
         if !self.revoked_tokens.is_empty() {
             push("ltr", &encode_revoked(&self.revoked_tokens));
         }
+        if self.tokens_floor_ms > 0 {
+            push("ltf", &self.tokens_floor_ms.to_string());
+        }
         // Marks a record that carries the 1.6 fields, so an empty `pk`/`pf`
         // means "none" — not "sent by a 1.5 server that does not know them".
         push(EXTENSIONS_MARKER, "1");
@@ -451,6 +488,7 @@ impl AccountRecord {
                     || p.starts_with("pf=")
                     || p.starts_with("lt=")
                     || p.starts_with("ltr=")
+                    || p.starts_with("ltf=")
             })
             .collect::<Vec<_>>()
             .join(";")
@@ -464,6 +502,7 @@ impl AccountRecord {
             self.profile = parsed.profile;
             self.login_tokens = parsed.login_tokens;
             self.revoked_tokens = parsed.revoked_tokens;
+            self.tokens_floor_ms = parsed.tokens_floor_ms;
         }
     }
 
@@ -486,6 +525,7 @@ impl AccountRecord {
             profile: BTreeMap::new(),
             login_tokens: Vec::new(),
             revoked_tokens: Vec::new(),
+            tokens_floor_ms: 0,
         };
         let (mut code, mut expires, mut new_email) = (None, None, None);
         for part in fields.split(';').filter(|p| !p.is_empty()) {
@@ -512,6 +552,7 @@ impl AccountRecord {
                 "pf" => record.profile = serde_json::from_str(&value).unwrap_or_default(),
                 "lt" => record.login_tokens = decode_login_tokens(&value),
                 "ltr" => record.revoked_tokens = decode_revoked(&value),
+                "ltf" => record.tokens_floor_ms = value.parse().unwrap_or(0),
                 _ => {}
             }
         }
@@ -818,12 +859,18 @@ impl AccountStore {
                     let mut merged = current.to_record();
                     let before = merged.login_tokens.clone();
                     merged.revoked_tokens.extend(record.revoked_tokens);
+                    merged.tokens_floor_ms = merged.tokens_floor_ms.max(record.tokens_floor_ms);
                     note_revocations(&before, &mut merged, now);
                     if merged.login_tokens == current.login_tokens
                         && merged.revoked_tokens == current.revoked_tokens
+                        && merged.tokens_floor_ms == current.tokens_floor_ms
                     {
                         return false;
                     }
+                    // A new revision: a save of the record as it was before
+                    // this merge (read earlier, written later) must not put
+                    // a revoked token back on disk.
+                    merged.updated_ms = now.max(current.updated_ms + 1);
                     o.insert(Account::from_record(merged));
                     return true;
                 }
@@ -846,6 +893,7 @@ impl AccountStore {
                     record
                         .revoked_tokens
                         .extend(current.revoked_tokens.iter().cloned());
+                    record.tokens_floor_ms = record.tokens_floor_ms.max(current.tokens_floor_ms);
                     record.login_tokens.retain(|t| t.expires_ms > now);
                     record.login_tokens.sort_by_key(|t| t.created_ms);
                     note_revocations(&[], &mut record, now);
@@ -858,6 +906,7 @@ impl AccountStore {
                     // in" token, on every server.
                     record.login_tokens = current.login_tokens.clone();
                     record.revoked_tokens = current.revoked_tokens.clone();
+                    record.tokens_floor_ms = current.tokens_floor_ms;
                 }
                 if keeps_profile {
                     record.passkeys = current.passkeys.clone();
@@ -1008,8 +1057,9 @@ impl AccountStore {
         if self.update_managed(name, |r| {
             r.password_hash = Some(hash);
             r.scram = Some(creds);
-            // A new password ends every "stay logged in" session.
-            r.login_tokens.clear();
+            // A new password ends every "stay logged in" session, also
+            // those a linked server issued that this one has not seen.
+            void_login_tokens(r);
         }) {
             Ok(())
         } else {
@@ -1039,17 +1089,21 @@ impl AccountStore {
             "{LOGIN_TOKEN_PREFIX}{}",
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
         );
-        let expires_ms = now_ms + LOGIN_TOKEN_TTL_MS;
-        let entry = LoginToken {
+        let mut entry = LoginToken {
             hash: token_hash(&token),
             created_ms: now_ms,
-            expires_ms,
+            expires_ms: now_ms + LOGIN_TOKEN_TTL_MS,
         };
         let mut evicted = Vec::new();
         let mut too_big = false;
         let issued = self.update_inner(name, |r| {
             if !r.verified || r.created_ms != created_ms {
                 return false;
+            }
+            // Issued after the floor (set in this very millisecond, say).
+            if entry.created_ms <= r.tokens_floor_ms {
+                entry.created_ms = r.tokens_floor_ms + 1;
+                entry.expires_ms = entry.created_ms + LOGIN_TOKEN_TTL_MS;
             }
             r.login_tokens.retain(|t| t.expires_ms > now_ms);
             r.login_tokens.sort_by_key(|t| t.created_ms);
@@ -1063,7 +1117,7 @@ impl AccountStore {
         if let Some(revision) = issued {
             Ok(IssuedLoginToken {
                 token,
-                expires_ms,
+                expires_ms: entry.expires_ms,
                 entry,
                 evicted,
                 revision,
@@ -1109,6 +1163,7 @@ impl AccountStore {
     ) -> Result<bool, ()> {
         let hash = token.map(token_hash);
         let (mut current, mut removed) = (false, false);
+        let now = crate::state::now_millis();
         self.try_update_managed(name, |r| {
             current = r.created_ms == created_ms;
             if !current {
@@ -1116,11 +1171,26 @@ impl AccountStore {
             }
             let before = r.login_tokens.len();
             match &hash {
-                Some(hash) => r.login_tokens.retain(|t| t.hash != *hash),
-                None => r.login_tokens.clear(),
+                Some(hash) => {
+                    let held = r.login_tokens.iter().any(|t| t.hash == *hash);
+                    r.login_tokens.retain(|t| t.hash != *hash);
+                    if !held {
+                        // Named even when it is not held right now (an issue
+                        // that evicted it may still be rolled back): the
+                        // marker and the new revision keep it from coming
+                        // back. (A held one gets its marker, with its real
+                        // expiry, from the update itself.)
+                        r.revoked_tokens.push(RevokedToken {
+                            id: token_id(hash).to_owned(),
+                            expires_ms: now + LOGIN_TOKEN_TTL_MS,
+                        });
+                    }
+                }
+                None => void_login_tokens(r),
             }
             removed = r.login_tokens.len() != before;
-            removed
+            // Always a change: the revocation is recorded and synced.
+            true
         });
         if current { Ok(removed) } else { Err(()) }
     }
@@ -1156,7 +1226,10 @@ impl AccountStore {
             .filter(|a| a.verified && a.managed)
             .filter(|a| {
                 a.login_tokens.iter().any(|t| {
-                    t.expires_ms > now && bool::from(t.hash.as_bytes().ct_eq(hash.as_bytes()))
+                    t.expires_ms > now
+                        && t.created_ms > a.tokens_floor_ms
+                        && !a.revoked_tokens.iter().any(|r| r.id == token_id(&t.hash))
+                        && bool::from(t.hash.as_bytes().ct_eq(hash.as_bytes()))
                 })
             })
             .map(|a| a.display.clone())
@@ -1639,13 +1712,105 @@ mod tests {
         );
         let record = store.record("erin").unwrap();
         assert!(record.login_tokens.is_empty());
-        assert_eq!(record.revoked_tokens.len(), 1);
-        assert!(issued.entry.hash.starts_with(&record.revoked_tokens[0].id));
+        // `REVOKE *` moves the floor: it also covers tokens a linked server
+        // issued that this one has not seen.
+        assert!(record.tokens_floor_ms >= issued.entry.created_ms);
+        let fields = record.encode_fields();
+        let decoded = AccountRecord::decode_fields("erin", record.updated_ms, &fields).unwrap();
+        assert_eq!(decoded.tokens_floor_ms, record.tokens_floor_ms);
         // A withdrawn issuance after a later change restores nothing.
         let second = store.issue_login_token("erin", created, now).unwrap();
         store.update_managed("erin", |r| r.email = Some("e@example.org".into()));
         store.withdraw_login_token("erin", &second);
         assert!(store.record("erin").unwrap().login_tokens.is_empty());
+    }
+
+    #[test]
+    fn a_revocation_that_no_longer_fits_still_voids_its_token() {
+        let store = AccountStore::new(CaseMapping::Ascii);
+        store.register("finn", "pw", None, None).unwrap();
+        let created = store.info("finn").unwrap().created_ms;
+        let now = crate::state::now_millis();
+        let first = store.issue_login_token("finn", created, now).unwrap();
+        // A peer still holding the first token, with a newer unrelated edit.
+        let mut peer = store.record("finn").unwrap();
+        assert!(
+            store
+                .revoke_login_tokens("finn", Some(&first.token), created)
+                .is_ok()
+        );
+        // Many later revocations push the first one out of the list...
+        for i in 0..=MAX_REVOKED_TOKENS as u64 {
+            let t = store
+                .issue_login_token("finn", created, now + 1 + i)
+                .unwrap();
+            store
+                .revoke_login_tokens("finn", Some(&t.token), created)
+                .unwrap();
+        }
+        let record = store.record("finn").unwrap();
+        assert!(record.revoked_tokens.len() <= MAX_REVOKED_TOKENS);
+        assert!(
+            record.tokens_floor_ms >= first.entry.created_ms,
+            "...into the floor"
+        );
+        // ...and the peer's newer record cannot bring it back.
+        peer.updated_ms = record.updated_ms + 1;
+        peer.email = Some("f@example.org".into());
+        assert!(store.apply_record_with(peer, true, true));
+        assert!(store.login_token_holder("finn", &first.token).is_none());
+    }
+
+    #[test]
+    fn a_credential_removal_on_a_peer_voids_tokens_it_never_saw() {
+        let store = AccountStore::new(CaseMapping::Ascii);
+        store.register("gwen", "pw", None, None).unwrap();
+        let created = store.info("gwen").unwrap().created_ms;
+        let before = store.record("gwen").unwrap();
+        // Issued here during a split; the peer never saw it.
+        let token = store
+            .issue_login_token("gwen", created, crate::state::now_millis())
+            .unwrap();
+        let mut removal = before;
+        void_login_tokens(&mut removal);
+        removal.updated_ms = store.record("gwen").unwrap().updated_ms + 1;
+        assert!(store.apply_record_with(removal, true, true));
+        assert!(store.login_token_holder("gwen", &token.token).is_none());
+        // An unrelated edit merges independently issued tokens as before.
+        let fresh = store
+            .issue_login_token("gwen", created, crate::state::now_millis() + 5)
+            .unwrap();
+        let mut edit = store.record("gwen").unwrap();
+        edit.login_tokens.clear();
+        edit.email = Some("g@example.org".into());
+        edit.updated_ms += 1;
+        assert!(store.apply_record_with(edit, true, true));
+        assert!(store.login_token_holder("gwen", &fresh.token).is_some());
+    }
+
+    #[test]
+    fn an_explicit_revoke_of_an_evicted_token_survives_a_failed_issue() {
+        let store = AccountStore::new(CaseMapping::Ascii);
+        store.register("hal", "pw", None, None).unwrap();
+        let created = store.info("hal").unwrap().created_ms;
+        let now = crate::state::now_millis();
+        let oldest = store.issue_login_token("hal", created, now).unwrap();
+        for i in 1..MAX_LOGIN_TOKENS as u64 {
+            store.issue_login_token("hal", created, now + i).unwrap();
+        }
+        let issued = store
+            .issue_login_token("hal", created, now + MAX_LOGIN_TOKENS as u64)
+            .unwrap();
+        assert_eq!(issued.evicted.len(), 1);
+        // The evicted token is revoked while the issue's save is pending...
+        assert!(
+            store
+                .revoke_login_tokens("hal", Some(&oldest.token), created)
+                .is_ok()
+        );
+        // ...so the failed issue's rollback must not bring it back.
+        store.withdraw_login_token("hal", &issued);
+        assert!(store.login_token_holder("hal", &oldest.token).is_none());
     }
 
     fn store() -> AccountStore {

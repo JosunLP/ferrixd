@@ -71,6 +71,9 @@ describe('admin helpers', () => {
     expect(redactConsole('clients', [])).toBe('clients');
     expect(redactConsole('channel', ['set-modes', '#c', '+k', 'hunter2'])).toBe('channel set-modes #c +k <redacted>');
     expect(redactConsole('channel', ['set-modes', '#c', '+o', 'bob'])).toBe('channel set-modes #c +o bob');
+    // Whatever the casing (the server refuses it, the history still hides it).
+    expect(redactConsole('ACCOUNT', ['Create', 'bob', 'pw'])).toBe('ACCOUNT Create bob <redacted>');
+    expect(redactConsole('Channel', ['SET-MODES', '#c', '+K', 'hunter2'])).toBe('Channel SET-MODES #c +K <redacted>');
   });
 
   it('matches ban masks like the server', () => {

@@ -22,7 +22,7 @@ in `[limits]` (see the [configuration reference](/reference/config));
 | Registration time | 30 s | `registration_timeout_secs` | disconnect (`Registration timeout`) |
 | Idle ping interval | 120 s | `ping_interval_secs` | server PINGs; second miss disconnects (`Ping timeout`) |
 | Connections per source | 10 | `max_clients_per_ip` | further connections refused; an IPv6 /64 counts as one source |
-| Failed logins | 3 per connection, 10 per source per 10 min | fixed | the connection is closed; the source (IPv4 address, IPv6 /64) is refused for the rest of the window — shared by SASL, `OPER`, `VERIFY`, `ACCOUNT PASSWORD`, web uploads and the admin dashboard |
+| Failed logins | 10 per source per 10 min; 3 per connection for SASL and `OPER` | fixed | the source (IPv4 address, IPv6 /64) is refused for the rest of the window — shared by SASL, `OPER`, `VERIFY`, `ACCOUNT PASSWORD`, web uploads and the admin dashboard. SASL and `OPER` close the connection after its third failure; `VERIFY` refuses further codes on a connection after five wrong ones, without closing it |
 | HTTP connections (web, admin) | 64 per source (64 + `max_clients_per_ip` on a web listener with `irc = true`), 8,192 per listener | fixed | further connections are closed at once |
 
 ## Flood & queue controls
@@ -73,7 +73,7 @@ refuse control characters (`FAIL METADATA VALUE_INVALID`); see
 | SASL buffer | 8,192 B | `ERR_SASLTOOLONG` beyond |
 | AUTHENTICATE chunk | 400 B | per spec |
 | Password hashing | Argon2id | constant-time verify |
-| Password checks at once | 2 × CPUs (at least 4) | further checks wait their turn; bounds the memory (~19 MiB each) and threads a login flood can take |
+| Password checks at once | 2 × CPUs (at least 4) | as many more wait (at most 5 s); any beyond that are refused at once as busy ("try again"), which does not count as a failed login. Bounds the memory (~19 MiB per check) and the threads a login flood can take |
 | SCRAM iterations | 4,096 | PBKDF2, stored-key scheme |
 | Passkeys per account | 10 | `FAIL ACCOUNT TOO_MANY_PASSKEYS` beyond, also when the account record with one more would not fit one 16 KiB `SACCT` link line |
 | Passkey name | 64 characters | longer names are truncated; `RENAME` fails with `FAIL ACCOUNT PASSKEY_TOO_LONG` when the account record with the new name would not fit one 16 KiB `SACCT` link line |

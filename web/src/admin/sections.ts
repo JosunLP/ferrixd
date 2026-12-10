@@ -577,11 +577,13 @@ interface Account {
   email: string | null;
   verified: boolean | null;
   certificates: number;
-  online: number;
+  /** Connections logged in to it; null when the client list failed. */
+  online: number | null;
 }
 
 export async function accountsSection(ctx: SectionContext): Promise<HTMLElement> {
-  const [list, clients] = await Promise.all([control<Json[]>('accounts'), control<Json[]>('clients').catch(() => [] as Json[])]);
+  // A failed client list leaves the sessions unknown, not zero.
+  const [list, clients] = await Promise.all([control<Json[]>('accounts'), control<Json[]>('clients').catch(() => null)]);
   const sessions = new Map<string, number>();
   for (const c of clients ?? []) if (c.account) sessions.set(str(c.account).toLowerCase(), (sessions.get(str(c.account).toLowerCase()) ?? 0) + 1);
   const rows: Account[] = (list ?? []).map((a) => ({
@@ -590,7 +592,7 @@ export async function accountsSection(ctx: SectionContext): Promise<HTMLElement>
     email: a.email ? str(a.email) : null,
     verified: typeof a.verified === 'boolean' ? a.verified : null,
     certificates: num(a.certificates),
-    online: sessions.get(str(a.name).toLowerCase()) ?? 0,
+    online: clients ? (sessions.get(str(a.name).toLowerCase()) ?? 0) : null,
   }));
 
   const create = async () => {
@@ -628,7 +630,7 @@ export async function accountsSection(ctx: SectionContext): Promise<HTMLElement>
   return h(
     'div',
     {},
-    h('div', { class: 'chips' }, badge(`${rows.length} accounts`), badge(`${managed} self-registered`, 'info'), badge(`${rows.length - managed} from config`), unverified ? badge(`${unverified} unverified`, 'warn') : null, badge(`${rows.filter((a) => a.online).length} online`, 'ok')),
+    h('div', { class: 'chips' }, badge(`${rows.length} accounts`), badge(`${managed} self-registered`, 'info'), badge(`${rows.length - managed} from config`), unverified ? badge(`${unverified} unverified`, 'warn') : null, clients ? badge(`${rows.filter((a) => a.online).length} online`, 'ok') : badge('sessions unknown', 'warn')),
     dataTable({
       id: 'accounts',
       rows,
@@ -645,7 +647,7 @@ export async function accountsSection(ctx: SectionContext): Promise<HTMLElement>
           ['managed', 'Self-registered', (a) => a.managed],
           ['config', 'From config', (a) => !a.managed],
           ['unverified', 'Unverified', (a) => a.verified === false],
-          ['online', 'Online now', (a) => a.online > 0],
+          ['online', 'Online now', (a) => (a.online ?? 0) > 0],
           ['certs', 'With certificates', (a) => a.certificates > 0],
         ],
       },
@@ -655,7 +657,7 @@ export async function accountsSection(ctx: SectionContext): Promise<HTMLElement>
         { key: 'email', label: 'E-mail', value: (a) => a.email },
         { key: 'verified', label: 'Verified', value: (a) => (a.verified === null ? '' : a.verified ? 'yes' : 'no'), cell: (a) => (a.verified === null ? '—' : a.verified ? badge('yes', 'ok') : badge('no', 'warn')) },
         { key: 'certificates', label: 'Certificates', numeric: true, value: (a) => a.certificates },
-        { key: 'online', label: 'Online', numeric: true, value: (a) => a.online, cell: (a) => (a.online ? linkButton(`${a.online} connection(s)`, () => ctx.go('users', a.name)) : h('span', { class: 'muted' }, 'offline')) },
+        { key: 'online', label: 'Online', numeric: true, value: (a) => a.online ?? '', cell: (a) => (a.online === null ? h('span', { class: 'muted' }, 'unknown') : a.online ? linkButton(`${a.online} connection(s)`, () => ctx.go('users', a.name)) : h('span', { class: 'muted' }, 'offline')) },
       ],
       actions: (a) => [
         a.managed ? h('button', { type: 'button', class: 'ghost', onclick: () => void password(a) }, 'Password') : null,
@@ -885,7 +887,10 @@ const consoleHistory: { cmd: string; ok: boolean; output: unknown; time: number 
  * operator in this tab must not see them. */
 export function clearConsoleHistory(): void {
   consoleHistory.length = 0;
+  consoleGeneration++;
 }
+/** Bumped by every clear: a reply to a request from before it is dropped. */
+let consoleGeneration = 0;
 /** Console entries kept (and shown): older replies are dropped from memory. */
 const CONSOLE_KEEP = 10;
 function rememberConsole(entry: (typeof consoleHistory)[number]): void {
@@ -913,11 +918,15 @@ export async function serverSection(ctx: SectionContext): Promise<HTMLElement> {
     // Only the request itself sees the arguments unredacted.
     const shown = redactConsole(cmd, args);
     const shownArgs = shown.slice(cmd.length + 1);
+    const generation = consoleGeneration;
     try {
       const result = await control(cmd, ...args);
+      // The session ended meanwhile (logout): its reply is not kept.
+      if (generation !== consoleGeneration) return;
       rememberConsole({ cmd: shown, ok: true, output: result, time: Date.now() });
       record(`console: ${cmd}`, true, shownArgs || 'ok');
     } catch (err) {
+      if (generation !== consoleGeneration) return;
       rememberConsole({ cmd: shown, ok: false, output: errorText(err), time: Date.now() });
       record(`console: ${cmd}`, false, errorText(err));
     }

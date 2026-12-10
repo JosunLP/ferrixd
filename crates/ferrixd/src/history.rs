@@ -45,9 +45,10 @@ pub enum PersistOp {
     EraseTarget {
         /// The folded target.
         folded: String,
-        /// Counted down once the deletion is committed (see
-        /// [`History::erase_pending`]).
-        pending: Option<ErasePending>,
+        /// The pending-erasure map and this erasure's sequence number: the
+        /// mark is cleared once the latest erasure of the target commits
+        /// (see [`History::erase_pending`]).
+        pending: Option<(ErasePending, u64)>,
     },
     /// A shutdown barrier: the writer acknowledges it once every operation
     /// queued *before* it has been committed. The queue is FIFO, so this is a
@@ -55,15 +56,15 @@ pub enum PersistOp {
     Flush(oneshot::Sender<()>),
 }
 
-/// Queued, not yet committed target erasures, by folded target.
-pub type ErasePending = Arc<dashmap::DashMap<String, usize>>;
+/// Targets whose stored rows are not (known to be) erased yet, with the
+/// sequence number of the latest erasure asked for.
+pub type ErasePending = Arc<dashmap::DashMap<String, u64>>;
 
-/// Count one committed erasure of `folded` off `pending`.
-pub fn erase_committed(pending: &ErasePending, folded: &str) {
-    if let Some(mut n) = pending.get_mut(folded) {
-        *n = n.saturating_sub(1);
-    }
-    pending.remove_if(folded, |_, n| *n == 0);
+/// Erasure `seq` of `folded` committed. Its `DELETE` removed every row of the
+/// target, so it also covers earlier erasures that failed; a later one still
+/// queued keeps the mark.
+pub fn erase_committed(pending: &ErasePending, folded: &str, seq: u64) {
+    pending.remove_if(folded, |_, latest| *latest == seq);
 }
 
 /// A `(folded_target, message)` pair queued for durable storage.
@@ -264,6 +265,8 @@ pub struct History {
     /// Targets whose stored rows are being erased: until the writer has
     /// committed that, their rows belong to an earlier channel of the name.
     erasing: ErasePending,
+    /// Sequence numbers for [`History::erase_target`].
+    erase_seq: std::sync::atomic::AtomicU64,
 }
 
 impl History {
@@ -279,6 +282,7 @@ impl History {
             msgid_prefix: OnceLock::new(),
             persist: OnceLock::new(),
             erasing: ErasePending::default(),
+            erase_seq: std::sync::atomic::AtomicU64::new(1),
         }
     }
 
@@ -376,6 +380,14 @@ impl History {
         if let Some((_, ring)) = self.log.remove(old_folded) {
             self.log.insert(new_folded.to_owned(), ring);
         }
+        // Rows of the old name whose erasure never committed move along:
+        // they stay hidden under the new name until an erasure of it commits.
+        if self.erasing.contains_key(old_folded) {
+            let seq = self
+                .erase_seq
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.erasing.insert(new_folded.to_owned(), seq);
+        }
         if let Some(sink) = self.persist.get() {
             sink.send(PersistOp::Rename {
                 old: old_folded.to_owned(),
@@ -454,11 +466,14 @@ impl History {
     pub fn erase_target(&self, folded_target: &str) {
         self.log.remove(folded_target);
         if let Some(sink) = self.persist.get() {
-            *self.erasing.entry(folded_target.to_owned()).or_insert(0) += 1;
+            let seq = self
+                .erase_seq
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.erasing.insert(folded_target.to_owned(), seq);
             // A deletion the writer never gets stays pending: fail closed.
             sink.send(PersistOp::EraseTarget {
                 folded: folded_target.to_owned(),
-                pending: Some(self.erasing.clone()),
+                pending: Some((self.erasing.clone(), seq)),
             });
         }
     }
@@ -496,6 +511,20 @@ impl History {
                 .cloned()
                 .collect(),
             None => Vec::new(),
+        }
+    }
+
+    /// Whether `selector` names a point this target's history can find: a
+    /// `msgid` that aged out (or never existed) cannot, so a short answer
+    /// to it says nothing about the end of the history.
+    #[must_use]
+    pub fn resolves(&self, folded_target: &str, selector: &Selector, include_events: bool) -> bool {
+        match selector {
+            Selector::MsgId(id) => self
+                .snapshot(folded_target, include_events)
+                .iter()
+                .any(|m| &m.msgid == id),
+            _ => true,
         }
     }
 

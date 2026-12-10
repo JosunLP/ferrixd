@@ -128,15 +128,17 @@ for every public server.
   `EXTERNAL`, `WEBAUTHN`), `OPER`, `VERIFY`, `ACCOUNT PASSWORD|DROP`, web
   uploads and the admin dashboard share one throttle: 10 failures per IPv4
   address or IPv6 /64 within 10 minutes, after which the source is refused
-  without its secret being checked, and a connection is closed after 3
-  failures. The limit is checked again for each credential (a SASL
+  without its secret being checked; a SASL or `OPER` connection is closed
+  after 3 failures (`VERIFY` refuses further codes after 5, without closing
+  the connection). The limit is checked again for each credential (a SASL
   exchange started before the lockout does not get past it), and checks
   that are still running hold their place in the count, so parallel
   connections and HTTP requests cannot overrun it; `SERVICE` logins count
   too. Argon2 verification no longer stalls the other tasks of a runtime
   worker, and at most twice as many password checks as CPUs (at least four)
-  run at once (each takes ~19 MiB), so a flood of logins from many networks
-  cannot exhaust memory or threads.
+  run at once (each takes ~19 MiB) with as many waiting; any beyond that
+  are refused as busy ("try again", not counted as a failure), so a flood
+  of logins from many networks cannot exhaust memory or threads.
 - **Uploads authenticate before their body is read.** The HTTP server only
   buffers a body once the route has accepted the credentials in the request
   head, grows the buffer with the bytes that actually arrive, checks the
@@ -152,9 +154,13 @@ for every public server.
   gateway's, so one abusive user behind a gateway does not lock out the
   others.
 - **Login-token revocations sync between servers**, so a token revoked on
-  one server cannot come back from a linked server's older copy.
+  one server cannot come back from a linked server's older copy. A password
+  change, a removed passkey or certificate and `REVOKE *` also end tokens a
+  linked server issued that this one has not seen yet.
 - **`SEARCH` hides a conversation whose erasure is still pending**, until
-  the deletion is committed.
+  the deletion is committed; `REGISTER` and `RENAME` of such a channel
+  answer "try again later" meanwhile, so an earlier channel's history can
+  never become the new one's.
 - **`ferrixd ctl` and the dashboard refuse arguments with CR, LF or NUL.**
   Notice and announcement texts, kill and ban reasons and modes go into
   protocol lines to users and linked servers, where a line break would have

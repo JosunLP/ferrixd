@@ -616,6 +616,7 @@ impl ChanRegStore {
                 profile: std::collections::BTreeMap::new(),
                 login_tokens: Vec::new(),
                 revoked_tokens: Vec::new(),
+                tokens_floor_ms: 0,
             };
             record.apply_extra(&extra);
             Ok(record)
@@ -743,6 +744,7 @@ mod tests {
                 id: "cd".repeat(8),
                 expires_ms: u64::MAX,
             }],
+            tokens_floor_ms: 5,
         };
 
         {
@@ -761,6 +763,7 @@ mod tests {
         assert_eq!(got.profile, record.profile);
         assert_eq!(got.login_tokens, record.login_tokens);
         assert_eq!(got.revoked_tokens, record.revoked_tokens);
+        assert_eq!(got.tokens_floor_ms, 5);
         assert_eq!(got.password_hash.as_deref(), Some("$argon2id$fake"));
         let got_scram = got.scram.as_ref().unwrap();
         assert_eq!(got_scram.salt, creds.salt);

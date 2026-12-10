@@ -11,7 +11,7 @@ import { loadConfig } from './config';
 import { setTrustedOrigins } from './trust';
 import { i18n, t } from './i18n';
 import { CallManager } from './calls/manager';
-import { IrcClient, LOGIN_TOKEN_PREFIX } from './irc/client';
+import { IrcClient } from './irc/client';
 import { assertPasskey } from './passkey';
 import { logoutPush, syncPush } from './webpush';
 import { Chat } from './state';
@@ -37,13 +37,22 @@ function savedLogin(): SavedLogin {
   }
 }
 
-function saveLogin(login: SavedLogin | null): void {
+/** Store (or forget) the login; `false` if the storage refused. */
+function saveLogin(login: SavedLogin | null): boolean {
   try {
     if (login) localStorage.setItem('ferrix.login', JSON.stringify(login));
     else localStorage.removeItem('ferrix.login');
+    return true;
   } catch {
-    /* no storage */
+    return false;
   }
+}
+
+/** The saved login token, if it belongs to this server and account. */
+function savedTokenFor(url: string, account: string | null | undefined): string | undefined {
+  const saved = savedLogin();
+  if (!saved.token || saved.url !== url || !account) return undefined;
+  return saved.account?.toLowerCase() === account.toLowerCase() ? saved.token : undefined;
 }
 
 /** Keep `--app-height` equal to the visual viewport, so the composer stays
@@ -96,8 +105,10 @@ async function main(): Promise<void> {
     const passkey = login.passkey ? { passkey: true } : {};
     // "Stay logged in" keeps a login token, never the password: the token is
     // fetched once logged in (see below) and can be revoked on its own. Until
-    // then a token we logged in with stays; a password is never written.
-    const remembered = login.remember && login.password?.startsWith(LOGIN_TOKEN_PREFIX) ? { token: login.password } : {};
+    // then a token we logged in with stays; a password is never written
+    // (whatever it starts with: only a token we saved or received counts).
+    const usingToken = Boolean(login.fromToken && login.password);
+    const remembered = login.remember && usingToken && login.password ? { token: login.password } : {};
     saveLogin({ url: login.url, nick: login.nick, ...(login.account ? { account: login.account } : {}), ...remembered, ...passkey });
     // Another tab that logs in with the shared token renews it and revokes
     // the old one: follow it, so this tab's next reconnect uses the token
@@ -110,7 +121,8 @@ async function main(): Promise<void> {
         saved.token &&
         // Only a token for this server: another tab may use another one.
         saved.url === login.url &&
-        creds?.password?.startsWith(LOGIN_TOKEN_PREFIX) &&
+        usingToken &&
+        creds?.password &&
         creds.password !== saved.token &&
         saved.account?.toLowerCase() === creds.account.toLowerCase()
       ) {
@@ -133,9 +145,12 @@ async function main(): Promise<void> {
       // so a shared browser stops showing this account's messages.
       await logoutPush(client);
       // End this account's upload tokens too: a logout is a logout everywhere.
-      if (client.account.peek()) {
+      const account = client.account.peek();
+      if (account) {
         client.send('ACCOUNT', ['TOKEN', 'REVOKE']);
-        const token = savedLogin().token;
+        // Only a token of this server and account (another tab may keep
+        // one for another server).
+        const token = savedTokenFor(login.url, account);
         if (token) client.send('ACCOUNT', ['LOGINTOKEN', 'REVOKE', token]);
       }
       client.disconnect();
@@ -185,14 +200,22 @@ async function main(): Promise<void> {
       if (msg.command === 'NOTE' && msg.params[0] === 'ACCOUNT' && msg.params[1] === 'LOGINTOKEN' && msg.params[3]) {
         const token = msg.params[3];
         tokenReceived = true;
-        const account = msg.params[2] ?? login.account ?? '';
-        const previous = savedLogin().token;
-        // Reconnects use the new token from now on; the old one ends.
-        if (client.credentials?.password?.startsWith(LOGIN_TOKEN_PREFIX)) {
-          client.setCredentials({ account, password: token });
+        // A token asked for by hand (`/quote`) without "Remember me" is the
+        // user's to keep: it is neither stored nor used here.
+        if (login.remember) {
+          const account = msg.params[2] ?? login.account ?? '';
+          const previous = savedTokenFor(login.url, account);
+          // The new token is stored first; only then does the old one end,
+          // so a failed write leaves the working token in place.
+          if (saveLogin({ url: login.url, nick: login.nick, account, token, ...passkey })) {
+            // Reconnects use the new token from now on.
+            if (usingToken) client.setCredentials({ account, password: token });
+            if (previous && previous !== token) client.send('ACCOUNT', ['LOGINTOKEN', 'REVOKE', previous]);
+          } else {
+            client.send('ACCOUNT', ['LOGINTOKEN', 'REVOKE', token]);
+            chat.toast(t('login.tokenNotSaved'));
+          }
         }
-        if (previous && previous !== token) client.send('ACCOUNT', ['LOGINTOKEN', 'REVOKE', previous]);
-        saveLogin({ url: login.url, nick: login.nick, account, token, ...passkey });
       }
       if (msg.command === '001') {
         welcomed = true;
@@ -237,8 +260,13 @@ async function main(): Promise<void> {
       if (!welcomed && state === 'disconnected' && error) {
         client.disconnect();
         // A token that no longer works (revoked, expired) is forgotten; a
-        // connection that failed before the server checked it keeps it.
-        if (client.authRejected && login.password?.startsWith(LOGIN_TOKEN_PREFIX)) saveLogin({ url: login.url, nick: login.nick, ...(login.account ? { account: login.account } : {}) });
+        // connection that failed before the server checked it (or was told
+        // to try again) keeps it, and so does a newer token another tab
+        // saved meanwhile.
+        const used = client.credentials?.password ?? login.password;
+        if (client.authRejected && usingToken && used && savedTokenFor(login.url, login.account) === used) {
+          saveLogin({ url: login.url, nick: login.nick, ...(login.account ? { account: login.account } : {}) });
+        }
         loginError = error;
         showLogin();
       }
@@ -281,7 +309,7 @@ async function main(): Promise<void> {
   // replaced by a token (it is not written back).
   const secret = saved.token ?? saved.password;
   if (saved.url && saved.nick && secret && saved.account) {
-    start({ url: saved.url, nick: saved.nick, account: saved.account, password: secret, remember: true });
+    start({ url: saved.url, nick: saved.nick, account: saved.account, password: secret, remember: true, fromToken: Boolean(saved.token) });
   } else {
     showLogin();
   }

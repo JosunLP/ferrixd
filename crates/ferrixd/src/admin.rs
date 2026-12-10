@@ -42,6 +42,9 @@ struct AdminSession {
     /// The operator's password hash at login: a removed operator or a
     /// changed password (REHASH) ends the session.
     password_hash: Option<String>,
+    /// The address the session logged in from: a session the operator's
+    /// current `hosts` would no longer admit does not hold a place.
+    login_ip: String,
     expires_ms: u64,
 }
 
@@ -77,6 +80,11 @@ impl AdminService {
         session.expires_ms > now
             && self.server.opers.exists(&session.name)
             && self.server.opers.password_hash(&session.name) == session.password_hash
+            && self.server.oper_host_allowed(
+                &session.name,
+                &format!("*!*@{}", session.login_ip),
+                &session.login_ip,
+            )
     }
 
     /// The session behind the request's cookie.
@@ -133,16 +141,19 @@ impl AdminService {
         if request.path == "/api/login" && request.method == "POST" {
             return self.login(&request);
         }
+        // Logging out needs no valid session: a cookie whose host is no
+        // longer allowed can still be ended (and cleared).
+        if request.path == "/api/logout" && request.method == "POST" {
+            if let Some(token) = request.cookie(COOKIE) {
+                self.sessions.remove(token);
+            }
+            return Response::json(200, &json!({"ok": true}))
+                .with("Set-Cookie", &self.cookie("", 0));
+        }
         let Some(session) = self.session(&request) else {
             return Response::json(401, &json!({"error": "not logged in"}));
         };
         match (request.method.as_str(), request.path.as_str()) {
-            ("POST", "/api/logout") => {
-                if let Some(token) = request.cookie(COOKIE) {
-                    self.sessions.remove(token);
-                }
-                Response::json(200, &json!({"ok": true})).with("Set-Cookie", &self.cookie("", 0))
-            }
             ("GET", "/api/session") => Response::json(200, &json!({"name": session.name})),
             ("GET", "/api/overview") => Response::json(200, &self.overview()),
             ("POST", "/api/control") => self.control(&request, &session).await,
@@ -176,7 +187,16 @@ impl AdminService {
             return Response::json(401, &json!({"error": "invalid credentials"}));
         }
         let opers = &self.server.opers;
-        if crate::authlimit::blocking(|| opers.verify_password(name, password)).is_err() {
+        // The hash the password is checked against is the one the session
+        // keeps: a REHASH that changes it meanwhile leaves no valid session.
+        let checked_hash = opers.password_hash(name);
+        let Ok(checked) = crate::authlimit::blocking(|| opers.verify_password(name, password))
+        else {
+            // Too many password checks at once: not a failed login.
+            attempt.passed();
+            return Response::json(503, &json!({"error": "busy, try again shortly"}));
+        };
+        if checked.is_err() || opers.password_hash(name) != checked_hash {
             drop(attempt);
             warn!(event = "admin.login_failed", peer = %request.peer, name = %name.escape_debug(), "failed admin login");
             return Response::json(401, &json!({"error": "invalid credentials"}));
@@ -198,7 +218,8 @@ impl AdminService {
             token.clone(),
             AdminSession {
                 name: name.to_owned(),
-                password_hash: self.server.opers.password_hash(name),
+                password_hash: checked_hash,
+                login_ip: peer_ip,
                 expires_ms: now.saturating_add(self.session_ms),
             },
         );

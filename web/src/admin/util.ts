@@ -269,9 +269,12 @@ export function splitModes(input: string): { flags: string; args: string[] } | n
  * arguments of a `channel set-modes` with `k` are replaced, mirroring the
  * server's own log redaction. */
 export function redactConsole(cmd: string, args: string[]): string {
-  const sub = args[0];
-  const secret = cmd === 'account' && (sub === 'create' || sub === 'set-password') ? 2 : -1;
-  // `channel set-modes <#chan> <modes> [args…]`: with k in the modes, the arguments include a channel key.
-  const keyed = cmd === 'channel' && sub === 'set-modes' && (args[2] ?? '').includes('k');
+  // Compared case-insensitively: a mistyped `ACCOUNT create` is refused by
+  // the server, but its password must not be kept in the history either.
+  const command = cmd.toLowerCase();
+  const sub = args[0]?.toLowerCase();
+  const secret = command === 'account' && (sub === 'create' || sub === 'set-password') ? 2 : -1;
+  // `channel set-modes <#chan> <modes> [args…]`: with k (any case) in the modes, the arguments may include a channel key.
+  const keyed = command === 'channel' && sub === 'set-modes' && /k/i.test(args[2] ?? '');
   return [cmd, ...args.map((a, i) => (i === secret || (keyed && i >= 3) ? '<redacted>' : a))].join(' ');
 }

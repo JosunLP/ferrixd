@@ -20,6 +20,8 @@ export interface LoginResult {
   /** Register this account (with this e-mail or `*`) once connected. */
   register?: { email: string };
   remember: boolean;
+  /** `password` is a saved login token, not something the user typed. */
+  fromToken?: boolean;
 }
 
 export interface SavedLogin {

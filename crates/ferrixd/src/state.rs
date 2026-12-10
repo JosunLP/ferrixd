@@ -2348,6 +2348,12 @@ impl Server {
             let budget = 512usize
                 .saturating_sub(self.info.name.len() + nick.len() + 14)
                 .max(64);
+            // Counted only if some connection took the whole notice: a
+            // SendQ that overflows drops it (and closes that connection).
+            let connections = entry.connections();
+            if connections.iter().all(|c| c.overflowed()) {
+                continue;
+            }
             for chunk in split_utf8(text, budget) {
                 entry.send_line(
                     Line::server(&self.info.name)
@@ -2356,7 +2362,9 @@ impl Server {
                         .trailing(chunk),
                 );
             }
-            sent += 1;
+            if connections.iter().any(|c| !c.overflowed()) {
+                sent += 1;
+            }
         }
         sent
     }
@@ -4164,7 +4172,7 @@ impl Server {
         let folded_target = self.fold(target);
         let source_nick = source.split('!').next().unwrap_or(source);
         if let Some(client) = self.find_client(&folded_target) {
-            let (account, bot, oper) = self.remote_source_meta(source_nick);
+            let (account, bot, oper) = self.remote_source_meta(source);
             let push_account = account.clone();
             // Keep the origin's msgid/time when the wire carried them, so the
             // message is identical on every server (cross-server msgid refs).
@@ -4226,8 +4234,15 @@ impl Server {
     /// both values and returns immediately, so the `remote_users` shard guard
     /// is never held across delivery fan-out (which could block writers or
     /// deadlock if a delivery path touched the same shard).
-    fn remote_source_meta(&self, source_nick: &str) -> (Option<String>, bool, bool) {
-        match self.remote_users.get(&self.fold(source_nick)) {
+    ///
+    /// `source` is the full source: a user is always a full mask, and a bare
+    /// name is a server (which may share its name with a user) that must not
+    /// borrow that user's tags.
+    fn remote_source_meta(&self, source: &str) -> (Option<String>, bool, bool) {
+        let Some((nick, _)) = source.split_once('!') else {
+            return (None, false, false);
+        };
+        match self.remote_users.get(&self.fold(nick)) {
             Some(user) => (user.account.clone(), user.bot, user.oper),
             None => (None, false, false),
         }
@@ -4240,10 +4255,7 @@ impl Server {
     pub(crate) fn remote_event(&self, source: &str, body: String) -> crate::deliver::Event {
         // A user source is always a full mask; a bare name is a server
         // (which may share its name with a user) and gets only `time`.
-        let (account, bot, oper) = match source.split_once('!') {
-            Some((nick, _)) => self.remote_source_meta(nick),
-            None => (None, false, false),
-        };
+        let (account, bot, oper) = self.remote_source_meta(source);
         crate::deliver::Event::new(body)
             .with_time(format_server_time(now_millis()))
             .with_account(account)
@@ -4264,8 +4276,7 @@ impl Server {
     /// forward it onward: to peers with members for a channel target, or along
     /// the route to a remote user's server.
     pub fn deliver_tagmsg(&self, origin_sid: &str, source: &str, target: &str, tags: &str) {
-        let source_nick = source.split('!').next().unwrap_or(source);
-        let (account, bot, oper) = self.remote_source_meta(source_nick);
+        let (account, bot, oper) = self.remote_source_meta(source);
         // Call signalling only ever goes to a user, and only to connections
         // that negotiated `ferrix.chat/calls` (never as chat to others).
         let call_frame = tags
@@ -4677,6 +4688,24 @@ impl Server {
         }
     }
 
+    /// Persist an account's current record only if it is still the
+    /// registration created at `created_ms` and still holds the login token
+    /// `token_hash`: what is saved is what the caller is about to hand out.
+    pub fn persist_account_holding(&self, name: &str, created_ms: u64, token_hash: &str) -> bool {
+        let Some(record) = self.accounts.record(name) else {
+            return false;
+        };
+        if record.created_ms != created_ms
+            || !record.login_tokens.iter().any(|t| t.hash == token_hash)
+        {
+            return false;
+        }
+        match self.chanreg.get() {
+            Some(store) => store.upsert_account(&self.fold(name), &record),
+            None => true,
+        }
+    }
+
     /// Persist a self-managed account and announce its new state to the
     /// network (`SACCT`). Call after every change. Returns `false` when the
     /// configured store failed to write it (the change is still announced).
@@ -4712,14 +4741,27 @@ impl Server {
         };
         let extensions = crate::account::AccountRecord::carries_extensions(fields);
         let login_tokens = crate::account::AccountRecord::carries_login_tokens(fields);
-        let before = self.accounts.record(account).map(|r| Credentials::of(&r));
+        let current = self.accounts.record(account);
+        let before = current.as_ref().map(Credentials::of);
+        // A newer record that drops a credential ends the upload tokens
+        // before it takes effect, so no upload slips in between.
+        if let (Some(current), Some(before)) = (&current, &before)
+            && current.updated_ms < record.updated_ms
+        {
+            let mut incoming = Credentials::of(&record);
+            if !extensions {
+                incoming.passkeys.clone_from(&before.passkeys);
+            }
+            if before.lost_any(&incoming) {
+                self.revoke_web_tokens(account);
+            }
+        }
         if !self
             .accounts
             .apply_record_with(record, extensions, login_tokens)
         {
             return false;
         }
-        self.persist_account(account);
         // A credential the peer removed or replaced takes the upload tokens
         // this server issued with it along, as it does on the server where
         // the change was made (a passkey rename keeps them).
@@ -4729,6 +4771,7 @@ impl Server {
         {
             self.revoke_web_tokens(account);
         }
+        self.persist_account(account);
         // Sessions logged in to an account that is no longer usable (e.g. it
         // was replaced by an unverified registration) are logged out.
         if !self.accounts.info(account).is_some_and(|i| i.verified) {
@@ -4755,14 +4798,13 @@ impl Server {
         token: Option<&str>,
         created_ms: u64,
     ) -> Option<bool> {
-        let removed = self
-            .accounts
+        self.accounts
             .revoke_login_tokens(account, token, created_ms)
             .ok()?;
         let persisted = self.persist_account(account);
-        if removed {
-            self.announce_account(account);
-        }
+        // Announced either way: the revocation marker (or the new floor)
+        // must reach servers that hold a copy of the token.
+        self.announce_account(account);
         Some(persisted)
     }
 
@@ -5368,16 +5410,19 @@ impl Server {
                     return Err(RenameError::NameInUse);
                 }
                 Entry::Vacant(slot) => {
+                    // History an earlier channel left under the new name is
+                    // not this channel's; this channel's own history then
+                    // moves over. Both are queued while the new name is
+                    // still claimed but not yet reachable (so nothing said
+                    // under it can be erased with the leftovers), and while
+                    // the old name still points at this channel (so a JOIN
+                    // that re-creates it cannot erase the history on its way
+                    // to the new one).
+                    self.history.erase_target(&new_folded);
+                    self.history.rename_target(old_folded, &new_folded);
                     slot.insert(channel.clone());
                 }
             }
-            // History an earlier channel left under the new name is not this
-            // channel's; this channel's own history then moves over. Both
-            // happen while the old name still points at this channel, so a
-            // JOIN that re-creates the old name cannot erase the history on
-            // its way to the new one.
-            self.history.erase_target(&new_folded);
-            self.history.rename_target(old_folded, &new_folded);
             if let Some((_, mut record)) = self.registered_channels.remove(old_folded) {
                 record.folded = new_folded.clone();
                 record.name = new_name.to_owned();
@@ -6894,7 +6939,7 @@ impl Server {
         };
         let text = plugin_replacement.as_deref().unwrap_or(text);
         let display = channel.data.lock().name.clone();
-        let (account, bot, oper) = self.remote_source_meta(source_nick);
+        let (account, bot, oper) = self.remote_source_meta(source);
         let push_account = account.clone();
         // Keep the origin's msgid/time when the wire carried them, so the
         // message is identical on every server (cross-server msgid refs).
@@ -7623,6 +7668,26 @@ pub struct ClientData {
     pub connected_at: u64,
     /// Last time the client sent a command (Unix seconds), for WHOIS idle.
     pub last_active: u64,
+    /// `user@host` values this session showed before a host change
+    /// (`CHGHOST`, a cloak), newest last, at most [`MAX_FORMER_MASKS`]: its
+    /// messages sent under them are still its own (`REDACT`).
+    pub former_masks: Vec<String>,
+}
+
+/// Most earlier `user@host` values a session remembers.
+pub const MAX_FORMER_MASKS: usize = 8;
+
+impl ClientData {
+    /// Remember the current `user@host` before the host changes.
+    pub fn remember_mask(&mut self) {
+        let mask = format!("{}@{}", self.user, self.host);
+        if !self.former_masks.contains(&mask) {
+            if self.former_masks.len() >= MAX_FORMER_MASKS {
+                self.former_masks.remove(0);
+            }
+            self.former_masks.push(mask);
+        }
+    }
 }
 
 impl ClientData {
@@ -7653,6 +7718,7 @@ impl ClientData {
             dnsbl_mark: None,
             connected_at: now_unix(),
             last_active: now_unix(),
+            former_masks: Vec::new(),
         }
     }
 }

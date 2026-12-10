@@ -95,10 +95,16 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     scope.onCleanup(() => io.disconnect());
   }
 
-  const cache = new WeakMap<Line, { el: HTMLElement; sig: string }>();
+  // Each rendered row has its own scope for its effects (avatar, name), so
+  // a row that is rendered again or leaves the buffer gives them up.
+  const cache = new Map<Line, { el: HTMLElement; sig: string; scope: Scope }>();
+  scope.onCleanup(() => {
+    for (const entry of cache.values()) entry.scope.dispose();
+    cache.clear();
+  });
   const byMsgid = (msgid: string) => buffer.lines.peek().find((l) => l.msgid === msgid);
 
-  const renderLine = (line: Line, continuation: boolean, markdown: boolean): HTMLElement => {
+  const renderLine = (line: Line, continuation: boolean, markdown: boolean, rowScope: Scope): HTMLElement => {
     if (!isMessage(line.kind)) {
       return h('li', { class: `line event ${line.kind}` }, h('time', { datetime: new Date(line.time).toISOString() }, time(line.time)), h('span', { class: 'text' }, eventText(line)));
     }
@@ -118,16 +124,16 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
         setTimeout(() => target?.classList.remove('flash'), 1600);
       };
       const quoteName = h('strong', { class: parent ? `nick c${nickColour(parent.nick)}` : 'nick' });
-      if (parent) scope.text(quoteName, () => chat.profiles.displayName(parent.nick));
+      if (parent) rowScope.text(quoteName, () => chat.profiles.displayName(parent.nick));
       content.append(
         h('button', { type: 'button', class: 'quote', onclick: jump }, icon('reply'), parent ? quoteName : null, ' ', h('span', { class: 'quote-text' }, parent ? (parent.redacted ? t('chat.deleted') : parent.voice ? t('voice.message') : parent.text.slice(0, 140)) : '…')),
       );
     }
     if (!continuation || line.replyTo) {
-      gutter.append(h('button', { type: 'button', class: 'avatar-button', tabindex: '-1', 'aria-hidden': 'true', onclick: showProfile }, avatar(scope, chat, line.nick, 'md')));
+      gutter.append(h('button', { type: 'button', class: 'avatar-button', tabindex: '-1', 'aria-hidden': 'true', onclick: showProfile }, avatar(rowScope, chat, line.nick, 'md')));
       const name = h('button', { class: `nick c${nickColour(line.nick)}`, type: 'button', onclick: showProfile });
       const handle = h('span', { class: 'handle' });
-      scope.effect(() => {
+      rowScope.effect(() => {
         const p = chat.profiles.get(line.nick);
         const display = p['display-name']?.trim();
         name.textContent = display || line.nick;
@@ -265,13 +271,28 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
       const sig = `${cont}|${markdown}`;
       let cached = cache.get(line);
       if (!cached || cached.sig !== sig) {
-        cached = { el: renderLine(line, cont, markdown), sig };
+        cached?.scope.dispose();
+        const rowScope = new Scope();
+        cached = { el: renderLine(line, cont, markdown, rowScope), sig, scope: rowScope };
         cache.set(line, cached);
       }
       nodes.push(cached.el);
       prev = line;
     }
+    // Rows of lines that left the buffer (replaced by an echo, trimmed).
+    const present = new Set(lines);
+    for (const [line, entry] of cache) {
+      if (!present.has(line)) {
+        entry.scope.dispose();
+        cache.delete(line);
+      }
+    }
+    // A focused react button whose row is replaced (its reaction's echo
+    // arrives) keeps the focus on the new row, unless the user moved on.
+    const focused = document.activeElement;
+    const focusedKey = focused instanceof HTMLElement && focused.classList.contains('react-toggle') && list.contains(focused) ? focused.closest<HTMLElement>('li[data-key]')?.dataset.key : undefined;
     list.replaceChildren(...nodes);
+    if (focusedKey && focused instanceof HTMLElement && !focused.isConnected) focusReactToggle(focusedKey);
     if (stick) {
       scroller.scrollTop = scroller.scrollHeight;
     } else if (firstBefore && list.firstElementChild !== firstBefore) {

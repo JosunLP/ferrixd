@@ -301,11 +301,52 @@ mod tests {
         let history = crate::history::History::new(10, 10);
         history.attach_persistence(sink.clone());
         history.erase_target("#old");
-        assert!(history.erase_pending("#old"));
         let (ack, done) = tokio::sync::oneshot::channel();
         assert!(sink.send(crate::history::PersistOp::Flush(ack)));
         done.await.unwrap();
         assert!(!history.erase_pending("#old"));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn an_erasure_stays_pending_until_its_own_or_a_later_one_commits() {
+        // A writer under the test's control: nothing commits on its own.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sink = crate::history::PersistSink::new(tx, std::sync::Arc::default());
+        let history = crate::history::History::new(10, 10);
+        history.attach_persistence(sink);
+        let mut take = || {
+            let op = rx.try_recv().unwrap();
+            let crate::history::PersistOp::EraseTarget {
+                folded,
+                pending: Some((pending, seq)),
+            } = op
+            else {
+                unreachable!("expected an erasure");
+            };
+            (folded, pending, seq)
+        };
+        history.erase_target("#old");
+        assert!(history.erase_pending("#old"), "queued, not committed");
+        let (folded, pending, failed) = take();
+        // The first erasure fails (never committed); a later one commits and
+        // covers it, as its DELETE removes every row of the target...
+        history.erase_target("#old");
+        let (_, _, second) = take();
+        history.erase_target("#old");
+        let (_, _, third) = take();
+        let _ = failed;
+        crate::history::erase_committed(&pending, &folded, second);
+        assert!(
+            history.erase_pending("#old"),
+            "...but not a newer one still queued"
+        );
+        crate::history::erase_committed(&pending, &folded, third);
+        assert!(!history.erase_pending("#old"));
+        // Rows whose erasure never committed stay hidden across a rename.
+        history.erase_target("#gone");
+        let _ = take();
+        history.rename_target("#gone", "#new");
+        assert!(history.erase_pending("#new"));
     }
 }

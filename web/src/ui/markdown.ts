@@ -158,17 +158,36 @@ function codeSpanEnd(s: string, i: number): { len: number; close: number } {
   return { len, close: -1 };
 }
 
-/** Find the closer for a `len`-long run of `ch` opened before `from`. */
-function findCloser(s: string, from: number, ch: string, len: number): number {
+/** Work shared by one message's scans: once used up, delimiters that are
+ * still open stay text. Code spans found once are remembered. */
+interface ScanBudget {
+  left: number;
+  spans: Map<number, { len: number; close: number }>;
+}
+
+function newBudget(s: string): ScanBudget {
+  return { left: s.length * 8 + 8192, spans: new Map() };
+}
+
+/** Find the closer for a `len`-long run of `ch` opened before `from`, or -1
+ * (also once the message's scan budget is used up). */
+function findCloser(s: string, from: number, ch: string, len: number, budget: ScanBudget): number {
   let j = from;
   while (j < s.length) {
+    if (--budget.left < 0) return -1;
     const c = s[j];
     if (c === '\\') {
       j += 2;
       continue;
     }
     if (c === '`') {
-      const span = codeSpanEnd(s, j);
+      let span = budget.spans.get(j);
+      if (!span) {
+        span = codeSpanEnd(s, j);
+        // Charged by the distance it looked ahead.
+        budget.left -= (span.close === -1 ? s.length : span.close) - j;
+        budget.spans.set(j, span);
+      }
       j = span.close === -1 ? j + span.len : span.close + span.len;
       continue;
     }
@@ -190,7 +209,7 @@ function findCloser(s: string, from: number, ch: string, len: number): number {
 }
 
 /** `[label](url)` starting at `i` (the `[`): the label and URL, or null. */
-function linkAt(s: string, i: number, budget: { left: number }): { label: string; url: string; end: number } | null {
+function linkAt(s: string, i: number, budget: ScanBudget): { label: string; url: string; end: number } | null {
   let depth = 0;
   let j = i;
   for (; j < s.length; j++) {
@@ -217,7 +236,7 @@ function linkAt(s: string, i: number, budget: { left: number }): { label: string
 }
 
 /** Parse inline Markdown. Links inside links are left as text. */
-export function parseInline(s: string, depth = 0, inLink = false): Inline[] {
+export function parseInline(s: string, depth = 0, inLink = false, budget: ScanBudget = newBudget(s)): Inline[] {
   const out: Inline[] = [];
   let buf = '';
   const flush = () => {
@@ -225,7 +244,6 @@ export function parseInline(s: string, depth = 0, inLink = false): Inline[] {
     buf = '';
   };
   const nested = depth < MAX_DEPTH;
-  const linkBudget = { left: s.length * 4 + 4096 };
   let i = 0;
   while (i < s.length) {
     const c = s[i] ?? '';
@@ -271,12 +289,12 @@ export function parseInline(s: string, depth = 0, inLink = false): Inline[] {
     }
     if (!inLink && nested && (c === '[' || (c === '!' && s[i + 1] === '['))) {
       const image = c === '!';
-      const link = linkAt(s, image ? i + 1 : i, linkBudget);
+      const link = linkAt(s, image ? i + 1 : i, budget);
       const href = link ? safeHref(link.url) : null;
       if (link && href) {
         flush();
         if (image) out.push({ t: 'image', href, alt: link.label });
-        else out.push({ t: 'link', href, c: link.label ? parseInline(link.label, depth + 1, true) : [{ t: 'text', v: href }] });
+        else out.push({ t: 'link', href, c: link.label ? parseInline(link.label, depth + 1, true, newBudget(link.label)) : [{ t: 'text', v: href }] });
         i = link.end;
         continue;
       }
@@ -292,10 +310,13 @@ export function parseInline(s: string, depth = 0, inLink = false): Inline[] {
         for (const [len, kind] of tries) {
           // The opener is the first `len` characters of the run; the rest
           // of the run belongs to the content ("***x***" is strong(em(x))).
-          const close = findCloser(s, i + run, c, len);
+          const close = findCloser(s, i + run, c, len, budget);
           if (close === -1) continue;
           flush();
-          out.push({ t: kind, c: parseInline(s.slice(i + len, close), depth + 1, inLink) });
+          // The content is scanned on the same budget.
+          const innerBudget: ScanBudget = { left: budget.left, spans: new Map() };
+          out.push({ t: kind, c: parseInline(s.slice(i + len, close), depth + 1, inLink, innerBudget) });
+          budget.left = innerBudget.left;
           i = close + len;
           matched = true;
           break;

@@ -155,9 +155,15 @@ impl Session {
         // Argon2 + SCRAM derivation: off the async worker and through the
         // same bounded gate as password checks.
         let accounts = &self.server.accounts;
-        if crate::authlimit::blocking(|| accounts.register(&name, password, email.clone(), pending))
-            .is_err()
-        {
+        if !matches!(
+            crate::authlimit::blocking(|| accounts.register(
+                &name,
+                password,
+                email.clone(),
+                pending
+            )),
+            Ok(Ok(_))
+        ) {
             self.fail(
                 "REGISTER",
                 "TEMPORARILY_UNAVAILABLE",
@@ -545,7 +551,11 @@ impl Session {
                     Ok(issued) => {
                         // A token is only handed out once it is stored: an
                         // isolated server that restarts must still know it.
-                        if !self.server.persist_account(account) {
+                        if !self.server.persist_account_holding(
+                            account,
+                            created_ms,
+                            &issued.entry.hash,
+                        ) {
                             self.server.accounts.withdraw_login_token(account, &issued);
                             self.fail(
                                 "ACCOUNT",
@@ -656,16 +666,28 @@ impl Session {
         }
         // The shared source window applies as well: a new connection starts
         // with a fresh local count.
-        let mut verified = false;
+        let (mut verified, mut busy) = (false, false);
         let checked = self.with_auth_slot(|this| {
             let accounts = &this.server.accounts;
-            if crate::authlimit::blocking(|| accounts.verify_password(account, password)).is_ok() {
-                verified = true;
-            } else {
-                this.password_failures += 1;
-                this.count_source_failure();
+            match crate::authlimit::blocking(|| accounts.verify_password(account, password)) {
+                Ok(Ok(_)) => verified = true,
+                Ok(Err(_)) => {
+                    this.password_failures += 1;
+                    this.count_source_failure();
+                }
+                // Too many password checks at once: not a wrong password.
+                Err(crate::authlimit::Busy) => busy = true,
             }
         });
+        if busy {
+            self.fail(
+                "ACCOUNT",
+                "TEMPORARILY_UNAVAILABLE",
+                &[account],
+                "The server is busy, try again shortly",
+            );
+            return false;
+        }
         if !checked {
             self.fail(
                 "ACCOUNT",
@@ -808,7 +830,10 @@ impl Session {
             return;
         }
         let accounts = &self.server.accounts;
-        if crate::authlimit::blocking(|| accounts.change_password(account, new)).is_err() {
+        if !matches!(
+            crate::authlimit::blocking(|| accounts.change_password(account, new)),
+            Ok(Ok(()))
+        ) {
             self.fail(
                 "ACCOUNT",
                 "TEMPORARILY_UNAVAILABLE",
@@ -1096,6 +1121,7 @@ impl Session {
                 let mut old_name: Option<String> = None;
                 let mut removed: Option<passkey::Credential> = None;
                 let mut cleared_tokens: Vec<crate::account::LoginToken> = Vec::new();
+                let mut prev_floor = 0;
                 let revision = self.server.accounts.update_managed_rev(account, |r| {
                     if login != Some(r.created_ms) {
                         other_account = true;
@@ -1117,8 +1143,10 @@ impl Session {
                     } else if let Some(at) = r.passkeys.iter().position(|c| c.id == id) {
                         removed = Some(r.passkeys.remove(at));
                         // Removing a credential ends every "stay logged in"
-                        // session, saved in the same write.
-                        cleared_tokens = std::mem::take(&mut r.login_tokens);
+                        // session (on every server), saved in the same write.
+                        cleared_tokens = r.login_tokens.clone();
+                        prev_floor = r.tokens_floor_ms;
+                        crate::account::void_login_tokens(r);
                         found = true;
                     }
                 });
@@ -1144,6 +1172,10 @@ impl Session {
                 // write fails, restore the passkeys so a retry works.
                 if !self.server.persist_account(account) {
                     self.server.accounts.update_managed(account, |r| {
+                        // Only into the registration it came from.
+                        if login != Some(r.created_ms) {
+                            return;
+                        }
                         if let Some(name) = old_name {
                             // Not over a later rename of the same passkey.
                             if let Some(c) = r.passkeys.iter_mut().find(|c| c.id == id)
@@ -1155,7 +1187,7 @@ impl Session {
                             && !r.passkeys.iter().any(|p| p.id == c.id)
                         {
                             r.passkeys.push(c);
-                            restore_tokens(r, cleared_tokens, revision);
+                            restore_tokens(r, cleared_tokens, prev_floor, revision);
                         }
                     });
                     self.fail(
@@ -1278,13 +1310,18 @@ impl Session {
                 };
                 let mut found = false;
                 let mut cleared_tokens: Vec<crate::account::LoginToken> = Vec::new();
+                let (mut prev_floor, mut registration) = (0, 0);
                 let revision = self.server.accounts.update_managed_rev(account, |r| {
                     let before = r.fingerprints.len();
                     r.fingerprints.retain(|f| *f != fp);
                     found = r.fingerprints.len() != before;
                     if found {
-                        // Saved in the same write as the removal.
-                        cleared_tokens = std::mem::take(&mut r.login_tokens);
+                        // Saved in the same write as the removal; ends the
+                        // tokens on every server.
+                        cleared_tokens = r.login_tokens.clone();
+                        prev_floor = r.tokens_floor_ms;
+                        registration = r.created_ms;
+                        crate::account::void_login_tokens(r);
                     }
                 });
                 if !found {
@@ -1298,9 +1335,10 @@ impl Session {
                 }
                 if !self.server.persist_account(account) {
                     self.server.accounts.update_managed(account, |r| {
-                        if !r.fingerprints.contains(&fp) {
+                        // Only into the registration it came from.
+                        if r.created_ms == registration && !r.fingerprints.contains(&fp) {
                             r.fingerprints.push(fp.clone());
-                            restore_tokens(r, cleared_tokens, revision);
+                            restore_tokens(r, cleared_tokens, prev_floor, revision);
                         }
                     });
                     self.fail(
@@ -1424,11 +1462,13 @@ impl Session {
 fn restore_tokens(
     record: &mut crate::account::AccountRecord,
     tokens: Vec<crate::account::LoginToken>,
+    floor_ms: u64,
     revision: Option<u64>,
 ) {
     if revision != Some(record.updated_ms) {
         return;
     }
+    record.tokens_floor_ms = floor_ms;
     let now = state::now_millis();
     for token in tokens {
         if token.expires_ms > now

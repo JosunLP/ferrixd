@@ -62,6 +62,20 @@ describe('chat model', () => {
     expect(c.lines.peek().find((l) => l.msgid === 'm1')!.reactions).toEqual({});
   });
 
+  it('toggles a reaction without echo-message', () => {
+    const { chat, feed, sent } = fakeChat();
+    (chat.client as unknown as { caps: Set<string> }).caps.delete('echo-message');
+    feed(':me!u@h JOIN #c', ':srv 353 me = #c :me bob', ':srv 366 me #c :End', '@msgid=m1 :bob!u@h PRIVMSG #c :hi');
+    const c = chat.find('#c')!;
+    chat.react(c, 'm1', '👍');
+    expect(sent.at(-1)).toContain('+draft/react=👍');
+    // Shown at once, so the second click takes it back.
+    expect(c.lines.peek().find((l) => l.msgid === 'm1')!.reactions['👍']).toEqual(['me']);
+    chat.react(c, 'm1', '👍');
+    expect(sent.at(-1)).toContain('+draft/unreact=👍');
+    expect(c.lines.peek().find((l) => l.msgid === 'm1')!.reactions).toEqual({});
+  });
+
   it('takes reactions back under the server case mapping', () => {
     const { chat, feed } = fakeChat();
     feed(

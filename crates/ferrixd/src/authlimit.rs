@@ -237,25 +237,30 @@ fn prune(window: &mut VecDeque<u64>, now: u64) {
     window.retain(|&t| now.saturating_sub(t) < WINDOW_MS);
 }
 
+/// The password-check gate is full: the caller answers "try again later"
+/// (a temporary refusal, not a failed login).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Busy;
+
+/// How long an admitted check waits for a free slot before giving up.
+const SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Run a CPU-heavy, blocking computation (password hashing) from async
 /// context without stalling the other tasks on this worker: on a
 /// multi-threaded runtime the worker hands its queue to another thread first.
 ///
-/// At most [`hash_slots`] such computations run at once; the rest wait their
-/// turn. Each Argon2 check holds ~19 MiB and a whole thread, so without the
-/// gate every connection that sends a password at the same moment (thousands,
-/// from many source networks) would cost that much at once.
-pub fn blocking<T>(f: impl FnOnce() -> T) -> T {
-    let run = || {
-        let _slot = HASH_GATE.enter();
-        f()
-    };
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(run)
-        }
-        _ => run(),
-    }
+/// At most [`hash_slots`] such computations run at once, and at most as many
+/// more wait (each for [`SLOT_WAIT`] at the longest); anything beyond that is
+/// refused with [`Busy`] before it takes a thread. Each Argon2 check holds
+/// ~19 MiB and a whole thread, so without the gate every connection that
+/// sends a password at the same moment would cost that much at once — and
+/// waiters without a bound could use up the runtime's blocking threads.
+///
+/// # Errors
+///
+/// [`Busy`] when the gate's queue is full or no slot came free in time.
+pub fn blocking<T>(f: impl FnOnce() -> T) -> Result<T, Busy> {
+    HASH_GATE.run(hash_slots(), SLOT_WAIT, f)
 }
 
 /// How many password checks may run at once: twice the CPUs, at least 4.
@@ -269,48 +274,91 @@ pub fn hash_slots() -> usize {
 
 static HASH_GATE: Gate = Gate::new();
 
-/// A counting semaphore for blocking threads.
+/// A counting semaphore for blocking threads, with a bounded queue.
 struct Gate {
-    busy: std::sync::Mutex<usize>,
+    /// (admitted: running or waiting, running)
+    state: std::sync::Mutex<(usize, usize)>,
     freed: std::sync::Condvar,
 }
 
 impl Gate {
     const fn new() -> Self {
         Self {
-            busy: std::sync::Mutex::new(0),
+            state: std::sync::Mutex::new((0, 0)),
             freed: std::sync::Condvar::new(),
         }
     }
 
-    fn enter(&self) -> GateSlot<'_> {
-        let limit = hash_slots();
-        let mut busy = self
-            .busy
+    fn lock(&self) -> std::sync::MutexGuard<'_, (usize, usize)> {
+        self.state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while *busy >= limit {
-            busy = self
-                .freed
-                .wait(busy)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn run<T>(
+        &self,
+        limit: usize,
+        wait: std::time::Duration,
+        f: impl FnOnce() -> T,
+    ) -> Result<T, Busy> {
+        // Admission happens before any thread is blocked: a full queue is
+        // refused right away.
+        {
+            let mut state = self.lock();
+            if state.0 >= limit.saturating_mul(2) {
+                return Err(Busy);
+            }
+            state.0 += 1;
         }
-        *busy += 1;
-        GateSlot(self)
+        let ticket = Ticket(self);
+        let work = || -> Result<T, Busy> {
+            let deadline = std::time::Instant::now() + wait;
+            let mut state = self.lock();
+            while state.1 >= limit {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return Err(Busy);
+                }
+                state = self
+                    .freed
+                    .wait_timeout(state, left)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0;
+            }
+            state.1 += 1;
+            drop(state);
+            let _slot = Slot(self);
+            Ok(f())
+        };
+        let result = match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(work)
+            }
+            _ => work(),
+        };
+        drop(ticket);
+        result
     }
 }
 
-struct GateSlot<'a>(&'a Gate);
+/// An admitted check (running or waiting); leaves the queue when dropped.
+struct Ticket<'a>(&'a Gate);
 
-impl Drop for GateSlot<'_> {
+impl Drop for Ticket<'_> {
     fn drop(&mut self) {
-        let mut busy = self
-            .0
-            .busy
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *busy = busy.saturating_sub(1);
-        drop(busy);
+        let mut state = self.0.lock();
+        state.0 = state.0.saturating_sub(1);
+    }
+}
+
+/// A running check; frees its slot when dropped.
+struct Slot<'a>(&'a Gate);
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.lock();
+        state.1 = state.1.saturating_sub(1);
+        drop(state);
         self.0.freed.notify_one();
     }
 }
@@ -351,19 +399,31 @@ mod tests {
     fn password_checks_run_a_bounded_number_at_once() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let limit = hash_slots();
+        static GATE: Gate = Gate::new();
+        let limit = 3;
         let running = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
-        let threads: Vec<_> = (0..limit * 3)
+        let refused = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(std::sync::Barrier::new(limit * 4));
+        let threads: Vec<_> = (0..limit * 4)
             .map(|_| {
-                let (running, peak) = (running.clone(), peak.clone());
+                let (running, peak, refused, barrier) = (
+                    running.clone(),
+                    peak.clone(),
+                    refused.clone(),
+                    barrier.clone(),
+                );
                 std::thread::spawn(move || {
-                    blocking(|| {
+                    barrier.wait();
+                    let result = GATE.run(limit, std::time::Duration::from_secs(5), || {
                         let now = running.fetch_add(1, Ordering::SeqCst) + 1;
                         peak.fetch_max(now, Ordering::SeqCst);
-                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        std::thread::sleep(std::time::Duration::from_millis(50));
                         running.fetch_sub(1, Ordering::SeqCst);
                     });
+                    if result.is_err() {
+                        refused.fetch_add(1, Ordering::SeqCst);
+                    }
                 })
             })
             .collect();
@@ -375,6 +435,55 @@ mod tests {
             peak.load(Ordering::SeqCst) >= 2,
             "checks still run in parallel"
         );
+        // At most `limit` run and `limit` wait: the rest are refused at
+        // once instead of holding a thread.
+        assert!(
+            refused.load(Ordering::SeqCst) >= limit * 2,
+            "queue unbounded"
+        );
+        assert_eq!(*GATE.lock(), (0, 0), "every place given back");
+    }
+
+    #[test]
+    fn a_waiting_check_gives_up_after_its_wait() {
+        static GATE: Gate = Gate::new();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            GATE.run(1, std::time::Duration::from_secs(5), || {
+                started_tx.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            })
+        });
+        started_rx.recv().unwrap();
+        let waited = GATE.run(1, std::time::Duration::from_millis(20), || ());
+        assert_eq!(waited, Err(Busy));
+        assert!(holder.join().unwrap().is_ok());
+        assert_eq!(*GATE.lock(), (0, 0));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn other_tasks_keep_running_while_the_gate_is_full() {
+        static GATE: Gate = Gate::new();
+        let checks: Vec<_> = (0..8)
+            .map(|_| {
+                tokio::spawn(async {
+                    let _ = GATE.run(1, std::time::Duration::from_millis(200), || {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    });
+                })
+            })
+            .collect();
+        // An unrelated task still gets polled meanwhile.
+        let ticked = tokio::time::timeout(
+            std::time::Duration::from_millis(150),
+            tokio::spawn(async { tokio::time::sleep(std::time::Duration::from_millis(10)).await }),
+        )
+        .await;
+        assert!(ticked.is_ok(), "the runtime stalled");
+        for c in checks {
+            c.await.unwrap();
+        }
+        assert_eq!(*GATE.lock(), (0, 0));
     }
 
     #[test]

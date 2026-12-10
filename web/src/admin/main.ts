@@ -28,7 +28,7 @@ import {
   serverSection,
   usersSection,
 } from './sections';
-import { dismissToast, infoDialog, resetTableState, setTableQuery, toasts } from './ui';
+import { closeAllDialogs, dismissToast, infoDialog, resetTableState, setTableQuery, toasts } from './ui';
 import { type Json, type Rate, type Sample, type Tab, TAB_IDS, fmtAgo, formatHash, parseHash, ratesOf } from './util';
 
 const root = document.getElementById('app') ?? document.body;
@@ -199,9 +199,12 @@ function dashboard(scope: Scope, admin: string): HTMLElement {
       if (seq !== renderSeq) return nextScope.dispose();
       sectionScope.dispose();
       sectionScope = nextScope;
+      // Only if the search still has the focus: the operator may have
+      // moved on while the refresh was loading.
+      const searchStillFocused = restoreSearch && document.activeElement === focused;
       content.replaceChildren(view);
       updated.value = Date.now();
-      if (restoreSearch) content.querySelector<HTMLInputElement>('[data-admin-search]')?.focus();
+      if (searchStillFocused) content.querySelector<HTMLInputElement>('[data-admin-search]')?.focus();
     } catch (err) {
       nextScope.dispose();
       if (seq !== renderSeq) return;
@@ -350,6 +353,7 @@ function dashboard(scope: Scope, admin: string): HTMLElement {
         'aria-label': 'Log out',
         onclick: async () => {
           await api('POST', '/api/logout').catch(() => undefined);
+          closeAllDialogs();
           resetTableState();
           clearConsoleHistory();
           toasts.value = [];
@@ -393,6 +397,7 @@ async function boot(): Promise<void> {
   applyTheme(theme.peek());
   setUnauthorisedHandler(() => {
     if (!root.querySelector('.login-screen')) {
+      closeAllDialogs();
       resetTableState();
       clearConsoleHistory();
       toasts.value = [];

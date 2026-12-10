@@ -241,6 +241,17 @@ export async function confirmDialog(title: string, description: string, options:
   return (await formDialog({ title, description, ...options })) !== null;
 }
 
+/** Close every dashboard dialog (the session ended): a form dialog counts
+ * as cancelled, so no old action carries on. */
+export function closeAllDialogs(): void {
+  for (const dialog of document.querySelectorAll<HTMLDialogElement>('dialog.admin-dialog')) {
+    // close() fires `close`, which resolves the dialog's promise.
+    if (dialog.open && typeof dialog.close === 'function') dialog.close();
+    else dialog.dispatchEvent(new Event('close'));
+    dialog.remove();
+  }
+}
+
 /** Show read-only content (details, JSON) in a dialog. */
 export function infoDialog(title: string, ...content: Node[]): Promise<void> {
   const seq = ++dialogSeq;

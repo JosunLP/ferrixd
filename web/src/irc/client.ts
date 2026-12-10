@@ -369,7 +369,10 @@ export class IrcClient {
           this.send('AUTHENTICATE', ['PLAIN']);
           return;
         }
-        this.authRejected = true;
+        // ferrixd answers a login it did not check (throttled, or too
+        // many password checks at once) with a 904 that says to try again:
+        // the secret was not rejected.
+        this.authRejected = !/try again/i.test(msg.params.at(-1) ?? '');
         throw new FatalError(msg.params.at(-1) ?? 'SASL authentication failed');
       case '902':
       case '905':

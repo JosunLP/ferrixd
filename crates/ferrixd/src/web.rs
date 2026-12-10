@@ -179,7 +179,13 @@ impl WebService {
             return Err(unauthorized());
         };
         let accounts = &self.server.accounts;
-        match crate::authlimit::blocking(|| accounts.verify_login(user, password)) {
+        let Ok(checked) = crate::authlimit::blocking(|| accounts.verify_login(user, password))
+        else {
+            // Too many password checks at once: not a failed login.
+            attempt.passed();
+            return Err(Response::text(503, "busy, try again shortly"));
+        };
+        match checked {
             Ok(account) => {
                 attempt.passed();
                 let created_ms = accounts.info(&account).map_or(0, |i| i.created_ms);
@@ -226,7 +232,7 @@ impl WebService {
                     // merely looks like one (checked as at login).
                     accounts.login_token_holder(user, secret).is_some()
                         || crate::authlimit::blocking(|| accounts.verify_password(user, secret))
-                            .is_ok()
+                            .is_ok_and(|r| r.is_ok())
                 }
                 _ => true,
             }

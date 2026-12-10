@@ -327,7 +327,9 @@ a bearer token instead:
 
 The token is valid for 12 hours; an account holds at most 8 (a new one
 replaces the oldest). `ACCOUNT TOKEN REVOKE` ends all of them (the web
-client sends it on logout), and so does a password change or removing a
+client sends it on logout when it is still connected, without waiting for
+the answer, so an offline logout leaves them to expire), and so does a
+password change or removing a
 passkey or certificate. Tokens are revoked with the account too: a token is
 accepted only while the account it was issued to exists and is verified, so
 a token of a dropped account never works for a later account of the same
@@ -337,7 +339,10 @@ instead. The web client renews it automatically.
 ### Staying logged in: `ACCOUNT LOGINTOKEN`
 
 A client that wants to log in again later without asking for the password
-keeps a **login token** instead of the password:
+keeps a **login token** instead of the password. Only a verified,
+self-registered account can get one; an account defined in the server
+configuration (`[[accounts]]`) answers `FAIL ACCOUNT ACCOUNT_READONLY`, so
+"Remember me" cannot keep its login:
 
 ```
 → ACCOUNT LOGINTOKEN
@@ -352,9 +357,14 @@ PASSWORD` and `ACCOUNT DROP` still ask for the real one.
 
 `ACCOUNT LOGINTOKEN REVOKE <token>` ends one token, `ACCOUNT LOGINTOKEN
 REVOKE *` all of them; a password change, removing a passkey or a
-certificate, and dropping the account end them too. The web client's
+certificate, and dropping the account end them too — also tokens a linked
+server issued that this server has not seen yet. The web client's
 "Remember me" uses this: it stores the token, never the password, fetches a
-fresh one at every login and revokes it on logout.
+fresh one when a remembered login starts (not again on an automatic
+reconnect), and asks the server to revoke it on logout. That last step is
+best effort: a logout while offline only forgets the token in the browser,
+and it stays valid on the server until it expires or is revoked with
+`REVOKE *`.
 
 ## Profiles
 

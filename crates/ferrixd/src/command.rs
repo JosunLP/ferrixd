@@ -1522,10 +1522,17 @@ impl Session {
 
     fn finish_sasl(&mut self, mechanism: Mechanism, data: &[u8]) {
         self.sasl.reset();
+        let mut busy = false;
         let result = match mechanism {
             Mechanism::Plain => sasl::decode_plain(data).and_then(|(_authz, authcid, password)| {
                 let accounts = &self.server.accounts;
-                crate::authlimit::blocking(|| accounts.verify_login(&authcid, &password)).ok()
+                match crate::authlimit::blocking(|| accounts.verify_login(&authcid, &password)) {
+                    Ok(checked) => checked.ok(),
+                    Err(crate::authlimit::Busy) => {
+                        busy = true;
+                        None
+                    }
+                }
             }),
             Mechanism::External => {
                 let requested = String::from_utf8_lossy(data);
@@ -1537,6 +1544,13 @@ impl Session {
         };
         match result {
             Some(account) => self.sasl_success(&account),
+            // Too many password checks at once: a temporary refusal that
+            // costs no attempt (the slot is given back by the caller).
+            None if busy => self.numeric(
+                ERR_SASLFAIL,
+                &[],
+                Some("The server is busy, try again shortly"),
+            ),
             None => self.auth_failed(),
         }
     }
@@ -1809,14 +1823,46 @@ impl Session {
                 .take_if(|m| m.opened.elapsed() > crate::session::CLIENT_BATCH_TIMEOUT)
             {
                 if !expired.failed {
-                    self.fail(
-                        "BATCH",
-                        "TIMEOUT",
-                        &[&expired.reference],
-                        "Batch was left open for too long",
-                    );
+                    // Under the expired batch's own label, not this request's.
+                    self.under_label(expired.label.clone(), |this| {
+                        this.fail(
+                            "BATCH",
+                            "TIMEOUT",
+                            &[&expired.reference],
+                            "Batch was left open for too long",
+                        );
+                    });
                 }
                 self.ignore_batch(&expired.reference);
+            }
+            // A reference whose close has not arrived yet (a refused or
+            // expired batch) stays taken: a late close or line must not land
+            // in a new batch of the same name.
+            if self.ignored_batches.iter().any(|r| r == name) {
+                self.fail(
+                    "BATCH",
+                    "MULTILINE_INVALID",
+                    &[],
+                    "This batch reference is still in use",
+                );
+                return;
+            }
+            if let Some(open) = self.multiline.as_mut()
+                && open.reference == name
+            {
+                // The open batch's own reference, opened again: ambiguous,
+                // so that batch fails too (its close then ends it).
+                open.failed = true;
+                let label = open.label.take();
+                self.under_label(label, |this| {
+                    this.fail(
+                        "BATCH",
+                        "MULTILINE_INVALID",
+                        &[],
+                        "The batch reference was opened twice",
+                    );
+                });
+                return;
             }
             if self.multiline.is_some() {
                 // Batches do not nest, and only one may be open. The refused
@@ -1835,7 +1881,6 @@ impl Session {
                 self.ignore_batch(name);
                 return;
             };
-            self.ignored_batches.retain(|r| r != name);
             self.multiline = Some(MultilineBatch {
                 reference: name.to_owned(),
                 target: target.to_owned(),
@@ -1855,12 +1900,22 @@ impl Session {
                     if !batch.failed
                         && batch.opened.elapsed() > crate::session::CLIENT_BATCH_TIMEOUT
                     {
-                        self.fail(
-                            "BATCH",
-                            "TIMEOUT",
-                            &[name],
-                            "Batch was left open for too long",
-                        );
+                        self.under_label(batch.label.clone(), |this| {
+                            this.fail(
+                                "BATCH",
+                                "TIMEOUT",
+                                &[name],
+                                "Batch was left open for too long",
+                            );
+                        });
+                        return;
+                    }
+                    if batch.failed {
+                        // Refused earlier; a label it still holds gets its
+                        // answer now.
+                        if let Some(label) = batch.label.clone() {
+                            self.under_label(Some(label), |_| {});
+                        }
                         return;
                     }
                     self.flush_multiline(batch);
@@ -1904,6 +1959,17 @@ impl Session {
         }
         if let Some(label) = batch.label.clone() {
             self.resume_label(label);
+        }
+        // A sender who may not speak in the channel gets one refusal, and
+        // nobody sees an (empty) batch from them.
+        if self.server.is_channel(&batch.target)
+            && let Some(channel) = self.server.find_channel(&self.server.fold(&batch.target))
+            && let Some((display, reason)) = self.channel_send_refusal(&channel)
+        {
+            if !batch.is_notice {
+                self.numeric(ERR_CANNOTSENDTOCHAN, &[&display], Some(reason));
+            }
+            return;
         }
         let reference = self.server.history.next_msgid();
         let send = crate::session::MultilineSend {
@@ -1954,6 +2020,28 @@ impl Session {
 
     /// Send the opening/closing `BATCH` frame of a multiline batch to the
     /// recipients that negotiated `draft/multiline` (nobody else may see it).
+    /// Why this client may not speak in `channel` right now (its display
+    /// name and the `404` text), or `None` if it may.
+    fn channel_send_refusal(&self, channel: &ChannelEntry) -> Option<(String, &'static str)> {
+        let hostmask = self.entry.hostmask();
+        let account = self.account();
+        let data = channel.data.lock();
+        let member = data.member(self.entry.id);
+        let reason = if data.modes.no_external && member.is_none() {
+            "Cannot send to channel"
+        } else if data.modes.moderated && !member.is_some_and(|m| m.prefix.op || m.prefix.voice) {
+            "Cannot send to channel (+m)"
+        } else if banned_from_speaking(&data, member, &hostmask, account.as_deref()) {
+            // A banned user who is still in the channel (or outside a `-n`
+            // channel) is silenced until voiced, opped or excepted: a ban
+            // must not leave its target talking.
+            "Cannot send to channel (+b)"
+        } else {
+            return None;
+        };
+        Some((data.name.clone(), reason))
+    }
+
     fn multiline_frame(&self, target: &str, send: &crate::session::MultilineSend, open: bool) {
         // RFC 2811 `+a`: the frames must not unmask the sender either (the
         // lines inside already come from `anonymous`).
@@ -2048,6 +2136,18 @@ impl Session {
                 "CHANOPRIVSNEEDED",
                 &[&display],
                 "You must be a channel operator to register it",
+            );
+            return;
+        }
+        // An earlier channel's history under this name is not erased on
+        // disk yet: a registration now would keep it (and a restart would
+        // hand it to this channel's members).
+        if self.server.history.erase_pending(&folded) {
+            self.fail(
+                "REGISTER",
+                "TEMPORARILY_UNAVAILABLE",
+                &[&display],
+                "The channel's old history is still being erased; try again later",
             );
             return;
         }
@@ -2965,50 +3065,14 @@ impl Session {
                 }
                 return;
             };
-            let hostmask = self.entry.hostmask();
-            let account = self.account();
+            if let Some((display, reason)) = self.channel_send_refusal(&channel) {
+                if !is_notice {
+                    self.numeric(ERR_CANNOTSENDTOCHAN, &[&display], Some(reason));
+                }
+                return;
+            }
             let display = {
                 let data = channel.data.lock();
-                let member = data.member(self.entry.id);
-                if data.modes.no_external && member.is_none() {
-                    let display = data.name.clone();
-                    drop(data);
-                    if !is_notice {
-                        self.numeric(
-                            ERR_CANNOTSENDTOCHAN,
-                            &[&display],
-                            Some("Cannot send to channel"),
-                        );
-                    }
-                    return;
-                }
-                if data.modes.moderated && !member.is_some_and(|m| m.prefix.op || m.prefix.voice) {
-                    let display = data.name.clone();
-                    drop(data);
-                    if !is_notice {
-                        self.numeric(
-                            ERR_CANNOTSENDTOCHAN,
-                            &[&display],
-                            Some("Cannot send to channel (+m)"),
-                        );
-                    }
-                    return;
-                }
-                // A banned user who is still in the channel (or outside a
-                // `-n` channel) is silenced until voiced, opped or excepted:
-                // a ban must not leave its target talking.
-                if banned_from_speaking(&data, member, &hostmask, account.as_deref()) {
-                    let display = data.name.clone();
-                    drop(data);
-                    if !is_notice {
-                        self.numeric(
-                            ERR_CANNOTSENDTOCHAN,
-                            &[&display],
-                            Some("Cannot send to channel (+b)"),
-                        );
-                    }
-                    return;
-                }
                 (data.name.clone(), data.modes.anonymous)
             };
             let (display, anonymous) = display;
@@ -4932,15 +4996,24 @@ impl Session {
             self.numeric(ERR_NOOPERHOST, &[], Some("No O-lines for your host"));
             return;
         }
-        let mut verified = false;
+        let (mut verified, mut busy) = (false, false);
         let checked = self.with_auth_slot(|this| {
             let opers = &this.server.opers;
-            if crate::authlimit::blocking(|| opers.verify_password(name, password)).is_ok() {
-                verified = true;
-            } else {
-                this.note_auth_failure();
+            match crate::authlimit::blocking(|| opers.verify_password(name, password)) {
+                Ok(Ok(_)) => verified = true,
+                Ok(Err(_)) => this.note_auth_failure(),
+                // Too many password checks at once: not a wrong password.
+                Err(crate::authlimit::Busy) => busy = true,
             }
         });
+        if busy {
+            self.numeric(
+                ERR_PASSWDMISMATCH,
+                &[],
+                Some("The server is busy, try again shortly"),
+            );
+            return;
+        }
         if !checked {
             self.numeric(
                 ERR_PASSWDMISMATCH,
@@ -5181,6 +5254,7 @@ impl Session {
                 d.host.clone(),
                 d.channels.clone(),
             );
+            d.remember_mask();
             d.host = new_host.to_owned();
             old
         };
@@ -5276,12 +5350,19 @@ impl Session {
             limit = limit_at(idx);
             limit
         };
+        // A cursor the history cannot find gives an empty answer, which is
+        // not the end of the history.
+        let mut resolved = true;
+        let mut resolve = |sel: &Selector| {
+            resolved &= history.resolves(&folded, sel, events);
+        };
         let messages = match sub.as_str() {
             "LATEST" => {
                 let sel = rest
                     .first()
                     .and_then(|s| parse_selector(s))
                     .unwrap_or(Selector::Latest);
+                resolve(&sel);
                 history.latest(&folded, &sel, limit_at(1), events)
             }
             "BEFORE" | "AFTER" | "AROUND" => {
@@ -5289,6 +5370,7 @@ impl Session {
                     self.fail("CHATHISTORY", "INVALID_PARAMS", &[&sub], "Invalid selector");
                     return;
                 };
+                resolve(&sel);
                 match sub.as_str() {
                     "BEFORE" => history.before(&folded, &sel, limit_at(1), events),
                     "AFTER" => history.after(&folded, &sel, limit_at(1), events),
@@ -5308,6 +5390,8 @@ impl Session {
                     );
                     return;
                 };
+                resolve(&a);
+                resolve(&b);
                 history.between(&folded, &a, &b, limit_at(2), events)
             }
             _ => {
@@ -5324,7 +5408,7 @@ impl Session {
         // Fewer messages than asked for: nothing further in that direction
         // (`draft/chathistory-end`). AROUND takes half the limit from each
         // side, so a short answer there says nothing about the ends.
-        let end = sub != "AROUND" && messages.len() < limit;
+        let end = resolved && sub != "AROUND" && messages.len() < limit;
         self.send_history_batch(target, &messages, end);
     }
 
@@ -6937,6 +7021,17 @@ impl Session {
             );
             return;
         }
+        // An earlier channel's history under the old name is not erased on
+        // disk yet: it must not move along with this channel's.
+        if new_folded != old_folded && self.server.history.erase_pending(&old_folded) {
+            self.fail(
+                "RENAME",
+                "CANNOT_RENAME",
+                &[old, new_name],
+                "The channel's old history is still being erased; try again later",
+            );
+            return;
+        }
         match self.server.rename_channel(&old_folded, new_name) {
             Ok(channel) => {
                 let (nick, user, host) = self.identity();
@@ -6987,12 +7082,15 @@ impl Session {
         // the session's messages its own); `user@host` exactly.
         let my_nick = self.server.fold(&nick);
         let my_rest = format!("{user}@{host}");
+        // A host change (CHGHOST, a cloak) does not make this session's
+        // earlier messages someone else's.
+        let former = self.entry.data.lock().former_masks.clone();
         let is_author = |stored: &StoredMessage| match &stored.account {
             Some(account) => my_account.as_deref() == Some(self.server.fold(account).as_str()),
-            None => stored
-                .source
-                .split_once('!')
-                .is_some_and(|(n, rest)| rest == my_rest && self.server.fold(n) == my_nick),
+            None => stored.source.split_once('!').is_some_and(|(n, rest)| {
+                (rest == my_rest || former.iter().any(|f| f == rest))
+                    && self.server.fold(n) == my_nick
+            }),
         };
 
         if self.server.is_channel(target) {

@@ -235,10 +235,10 @@ fn writer_loop(
             for op in &batch {
                 if let PersistOp::EraseTarget {
                     folded,
-                    pending: Some(pending),
+                    pending: Some((pending, seq)),
                 } = op
                 {
-                    crate::history::erase_committed(pending, folded);
+                    crate::history::erase_committed(pending, folded, *seq);
                 }
             }
         }

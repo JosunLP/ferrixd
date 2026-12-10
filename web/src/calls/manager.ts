@@ -840,7 +840,11 @@ export class CallManager {
     if (this.keys) this.keys.callId = id;
     this.selfSid = info.self.sid;
     this.call.value = { ...call, id, peer: channel, mode: info.mode, video: info.media === 'video', status: resumed ? call.status : 'connecting', e2ee };
+    // The server's word at each (re)join, both ways: a restriction that has
+    // ended (voice granted meanwhile) lifts the forced mute, while the
+    // user's own microphone choice stays as it was.
     if (info.self.muted) this.mutedByModerator(true, false);
+    else if (this.local.peek().muted) this.mutedByModerator(false, false);
     const local = this.local.peek();
     this.setSelfTile();
     // Whoever left while we were away (a resume) is gone.

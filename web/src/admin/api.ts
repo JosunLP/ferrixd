@@ -26,7 +26,12 @@ export function setUnauthorisedHandler(fn: () => void): void {
   onUnauthorised = fn;
 }
 
+/** Counts sessions: a login and an ended session each start a new one, so a
+ * late 401 from a request of an earlier session ends nothing. */
+let generation = 0;
+
 export async function api(method: 'GET' | 'POST', path: string, body?: unknown): Promise<Json> {
+  const started = generation;
   let response: Response;
   try {
     response = await fetch(path, {
@@ -42,10 +47,14 @@ export async function api(method: 'GET' | 'POST', path: string, body?: unknown):
   const data = (await response.json().catch(() => ({}))) as Json;
   if (response.status === 401) {
     const err = new ApiError(path === '/api/login' ? String(data.error ?? 'invalid credentials') : 'your session has ended', 401);
-    if (path !== '/api/login' && path !== '/api/session') onUnauthorised();
+    if (path !== '/api/login' && path !== '/api/session' && started === generation) {
+      generation++;
+      onUnauthorised();
+    }
     throw err;
   }
   if (!response.ok) throw new ApiError(String(data.error ?? response.statusText), response.status);
+  if (path === '/api/login' || path === '/api/logout') generation++;
   return data;
 }
 
