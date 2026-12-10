@@ -162,16 +162,39 @@ Open `http://127.0.0.1:8080/` (from the server, or through an SSH tunnel:
 [`[[operators]]`](/reference/config)
 credential.
 
-- **Overview**: users, channels, servers, messages and commands per second
-  (live), uptime, certificate expiry, the busiest commands with their mean
-  latency.
+- **Overview**: users, channels, servers, accounts, messages, commands and
+  new connections (live chart with current, average and peak values),
+  uptime, certificate expiry (with a warning banner when it runs low, and a
+  drain banner), quick actions and the busiest commands with their mean
+  latency. The stat cards open the matching section.
 - **Runtime switches**: open/close account registration, calls, E2EE and
   multiclient without editing the config. A switch overrides the file across
   `REHASH`; with `overrides` set it also survives restarts. The same switches
   are available as `ferrixd ctl settings` / `ferrixd ctl set`.
-- **Users** (kill), **Channels** (register, drop), **Accounts** (create,
-  set password, delete), **Bans** (K/G/D-lines), **Links** (connect, SQUIT)
-  and **Plugins** (revoke grants).
+- **Users**: filters (operators, guests, away, without TLS, idle, new),
+  details, server notices, kill and ban (the ban dialog suggests the mask and
+  previews which local users it would hit); several users at once.
+- **Channels**: registered channels with their founder (also empty ones),
+  register, drop, set modes as the server.
+- **Accounts**: create (with a password generator and optional e-mail),
+  set password, delete, and who is online with each account.
+- **Bans**: all K/G/D-lines in one table with who set them and when, how many
+  local users each matches now, bulk removal, and purging everything a
+  plugin set.
+- **Links**: the server tree, connect, SQUIT. **Plugins**: counters, revoke
+  grants, jump to a plugin's bans.
+- **Server**: rehash, certificate reload, log filter, announcements to every
+  user, a console for any `ferrixd ctl` command and the command reference.
+- **Activity**: what this browser did through the dashboard (kept locally,
+  exportable as CSV).
+
+Every table can be searched (`-word` excludes), sorted and exported as CSV.
+Irreversible actions ask in a dialog; deleting an account or dropping a
+channel needs its name typed. The address bar keeps the section and search
+(`#users?q=alice`), so views can be bookmarked and the back button works.
+Keyboard: `1`–`9` switch sections, `/` searches, `r` refreshes, `a` toggles
+auto-refresh, `t` cycles the theme, `?` lists the shortcuts. When the session
+ends the dashboard returns to the login form.
 
 `[admin]` needs no `[control]` section; the dashboard runs the operations
 in-process. It serves `admin.html` from `[admin] root` (default: `[web]

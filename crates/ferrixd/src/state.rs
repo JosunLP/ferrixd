@@ -2217,6 +2217,34 @@ impl Server {
         }
     }
 
+    /// Send a server NOTICE to local registered users (services excluded):
+    /// everyone, or only the client whose folded nickname is `only`.
+    /// Returns how many users received it.
+    pub fn notice_local(&self, only: Option<&str>, text: &str) -> usize {
+        let targets: Vec<Arc<ClientEntry>> = match only {
+            Some(folded) => self.find_client(folded).into_iter().collect(),
+            None => self.clients_snapshot(),
+        };
+        let mut sent = 0;
+        for entry in targets {
+            let (registered, service, nick) = {
+                let d = entry.data.lock();
+                (d.registered, d.service, d.nick.clone())
+            };
+            if !registered || service {
+                continue;
+            }
+            entry.send_line(
+                Line::server(&self.info.name)
+                    .command("NOTICE")
+                    .param(&nick)
+                    .trailing(text),
+            );
+            sent += 1;
+        }
+        sent
+    }
+
     /// Count a plugin action and, for network-layer ones, write the audit
     /// trail: a `plugin.action` log event and a notice to every operator.
     fn audit_plugin_action(

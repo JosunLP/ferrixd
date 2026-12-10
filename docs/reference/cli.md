@@ -154,6 +154,7 @@ ferrixd ctl drain --wait --timeout 120
 | `kill <nick> [reason]` | disconnect a local or remote user |
 | `channels` / `links` | channels on this server / linked and known servers |
 | `connect <name>` / `squit <server> [reason]` | bring a configured link up / drop a direct link |
+| `notice <nick> <text>` / `announce <text>` | server NOTICE to one local user / to every local user (e.g. before maintenance) |
 | `accounts` | every account (self-managed and configured) |
 | `account create <name> <password> [email]` | create a self-managed account |
 | `account delete <name>` | delete it with its registrations, read markers and DMs |

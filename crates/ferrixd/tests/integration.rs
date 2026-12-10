@@ -3155,6 +3155,42 @@ async fn drain_refuses_newcomers_and_moves_clients_off() {
     );
 }
 
+#[tokio::test]
+async fn control_notice_and_announce_reach_local_users() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 9962);
+    a.register("alice").await;
+    let mut b = Conn::spawn(ctx.clone(), 9963);
+    b.register("bob").await;
+    let opts = ferrixd::control::Options::default();
+    let one = ferrixd::control::execute(
+        &ctx.server,
+        "notice",
+        &["alice".to_owned(), "just".to_owned(), "you".to_owned()],
+        opts,
+    )
+    .await
+    .unwrap();
+    assert_eq!(one["noticed"], "alice");
+    let line = a.expect("just you").await;
+    assert!(line.contains("NOTICE alice"), "{line}");
+    let all = ferrixd::control::execute(
+        &ctx.server,
+        "announce",
+        &["restart".to_owned(), "at".to_owned(), "noon".to_owned()],
+        opts,
+    )
+    .await
+    .unwrap();
+    assert_eq!(all["recipients"], 2);
+    a.expect("restart at noon").await;
+    b.expect("restart at noon").await;
+    let channels = ferrixd::control::execute(&ctx.server, "channels", &[], opts)
+        .await
+        .unwrap();
+    assert!(channels.as_array().unwrap().is_empty());
+}
+
 // ---------------------------------------------------------------------------
 // Plugin ABI v4: bot pseudo-client + outbound HTTP (#51), network audit (#35)
 // ---------------------------------------------------------------------------

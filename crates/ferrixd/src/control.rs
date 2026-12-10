@@ -50,6 +50,14 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "kill <nick> [reason]",
         "disconnect a user (local or remote)",
     ),
+    (
+        "notice <nick> <text>",
+        "send a server notice to one local user",
+    ),
+    (
+        "announce <text>",
+        "send a server notice to every local user",
+    ),
     ("channels", "channels on this server"),
     ("links", "linked and known servers"),
     ("connect <name>", "bring up a configured link"),
@@ -72,6 +80,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "register a channel to an account",
     ),
     ("channel drop <#chan>", "drop a channel registration"),
+    ("channel list", "registered channels and their founders"),
     (
         "channel set-modes <#chan> <modes> [args…]",
         "change channel modes as the server",
@@ -200,6 +209,27 @@ pub async fn execute(
                 return Err(format!("no such nick: {nick}"));
             }
             Ok(json!({"killed": nick}))
+        }
+        "notice" => {
+            let usage = "notice <nick> <text>";
+            let nick = arg(args, 0, usage)?;
+            let text = rest(args, 1, "");
+            if text.trim().is_empty() {
+                return Err(format!("usage: {usage}"));
+            }
+            match server.notice_local(Some(&server.fold(nick)), &text) {
+                0 => Err(format!("no local user named {nick}")),
+                _ => Ok(json!({"noticed": nick})),
+            }
+        }
+        "announce" => {
+            let text = rest(args, 0, "");
+            if text.trim().is_empty() {
+                return Err("usage: announce <text>".to_owned());
+            }
+            let recipients = server.notice_local(None, &text);
+            server.notice_opers(&format!("Announcement sent to {recipients} user(s) by the administrator"));
+            Ok(json!({"recipients": recipients}))
         }
         "channels" => Ok(channels(server)),
         "links" => Ok(links(server)),
@@ -337,6 +367,7 @@ fn channels(server: &Server) -> Value {
                 "bans": d.bans.len(),
                 "created_at": d.created_at,
                 "registered": server.is_channel_registered(&server.fold(&d.name)),
+                "founder": server.channel_founder(&server.fold(&d.name)),
             })
         })
         .collect();
@@ -927,6 +958,28 @@ mod tests {
                 .unwrap_err()
                 .contains("persistence")
         );
+        assert!(
+            execute(&server, "notice", &args(&["nobody", "hi"]), opts)
+                .await
+                .unwrap_err()
+                .contains("no local user")
+        );
+        assert!(
+            execute(&server, "notice", &args(&["nobody"]), opts)
+                .await
+                .unwrap_err()
+                .starts_with("usage")
+        );
+        assert!(
+            execute(&server, "announce", &[], opts)
+                .await
+                .unwrap_err()
+                .starts_with("usage")
+        );
+        let none = execute(&server, "announce", &args(&["maintenance", "soon"]), opts)
+            .await
+            .unwrap();
+        assert_eq!(none["recipients"], 0);
         assert!(execute(&server, "frobnicate", &[], opts).await.is_err());
         let help = execute(&server, "help", &[], opts).await.unwrap();
         assert!(help.as_array().unwrap().len() >= 20);

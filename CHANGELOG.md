@@ -6,6 +6,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Admin dashboard, rebuilt for daily operations.** Side navigation with
+  live counts, searchable and sortable tables with filters, bulk actions and
+  CSV export, modal dialogs instead of browser prompts (type-to-confirm for
+  irreversible actions), a ban dialog that previews which users a mask hits,
+  a multi-series live chart, certificate and drain banners, a server tree,
+  a new Server section (rehash, certificate reload, log filter,
+  announcements, a control console, the command reference), a local
+  activity log, bookmarkable views (`#users?q=alice`), keyboard shortcuts,
+  auto-refresh, a theme switch and a card layout on phones.
+- **`ferrixd ctl notice <nick> <text>` and `announce <text>`**: a server
+  NOTICE to one local user or to every local user, also in the dashboard.
+- `ferrixd ctl channels` reports each registered channel's `founder`;
+  `channel list` is listed in `ferrixd ctl help`.
+
 ## [1.7.1] — 2026-12-10
 
 Bug-fix release for the web client. No configuration, protocol, CLI, S2S or
