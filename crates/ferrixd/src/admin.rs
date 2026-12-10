@@ -19,7 +19,6 @@
 //! | `GET /api/overview` | status, settings, per-command latency |
 //! | `POST /api/control` `{"cmd","args":[…]}` | any `ferrixd ctl` operation |
 
-use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -67,10 +66,6 @@ impl AdminService {
             session_ms: session_secs.max(60) * 1000,
             sessions: DashMap::new(),
         })
-    }
-
-    fn locked_out(&self, ip: IpAddr) -> bool {
-        !self.server.auth_throttle.allowed(ip)
     }
 
     /// The session behind the request's cookie.
@@ -140,12 +135,15 @@ impl AdminService {
 
     fn login(&self, request: &Request) -> Response {
         let ip = request.peer.ip();
-        if self.locked_out(ip) {
+        // The attempt holds its place in the failure window while the
+        // password is checked, so parallel requests cannot overrun it.
+        let Some(attempt) = self.server.auth_throttle.begin(ip) else {
             return Response::json(429, &json!({"error": "too many failed logins, try later"}));
-        }
+        };
         let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
         let (Some(name), Some(password)) = (body["name"].as_str(), body["password"].as_str())
         else {
+            attempt.passed();
             return Response::json(400, &json!({"error": "name and password required"}));
         };
         // The operator block's host restriction applies here as it does to
@@ -156,16 +154,17 @@ impl AdminService {
             .server
             .oper_host_allowed(name, &format!("*!*@{peer_ip}"), &peer_ip)
         {
-            self.server.auth_throttle.record_failure(ip);
+            drop(attempt);
             warn!(event = "admin.login_failed", peer = %request.peer, name = %name.escape_debug(), "admin login from a host outside the operator's allowlist");
             return Response::json(401, &json!({"error": "invalid credentials"}));
         }
         let opers = &self.server.opers;
         if crate::authlimit::blocking(|| opers.verify_password(name, password)).is_err() {
-            self.server.auth_throttle.record_failure(ip);
+            drop(attempt);
             warn!(event = "admin.login_failed", peer = %request.peer, name = %name.escape_debug(), "failed admin login");
             return Response::json(401, &json!({"error": "invalid credentials"}));
         }
+        attempt.passed();
         let now = crate::state::now_millis();
         self.sessions.retain(|_, s| s.expires_ms > now);
         if self.sessions.len() >= MAX_SESSIONS {

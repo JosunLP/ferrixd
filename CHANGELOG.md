@@ -26,7 +26,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Login tokens: `ACCOUNT LOGINTOKEN`.** A 30-day "stay logged in" token,
   used as the SASL `PLAIN` password, revocable one by one
   (`ACCOUNT LOGINTOKEN REVOKE <token|*>`) and ended by a password change.
-  Only its hash is stored; it syncs to linked servers with the account.
+  Only its hash is stored; it syncs to linked servers with the account (a
+  password change on a server without login tokens ends them too). A
+  password that happens to start like a token still logs in.
 
 ### Security
 
@@ -36,21 +38,30 @@ for every public server.
 - **Direct-message history of guests is bound to their session.** A guest's
   conversations were filed under its nick, so whoever took the nick next
   could replay them with `CHATHISTORY` or `SEARCH`. They are now filed under
-  the guest's network-wide UID and end with its session; accounts are
+  the guest's network-wide UID together with a random id of the server run
+  (client ids restart with the process, so a guest after a restart cannot
+  inherit a persisted conversation) and end with its session; accounts are
   unaffected.
 - **Failed logins are throttled.** SASL (`PLAIN`, `SCRAM-SHA-256`,
   `EXTERNAL`, `WEBAUTHN`), `OPER`, `VERIFY`, `ACCOUNT PASSWORD|DROP`, web
   uploads and the admin dashboard share one throttle: 10 failures per IPv4
   address or IPv6 /64 within 10 minutes, after which the source is refused
   without its secret being checked, and a connection is closed after 3
-  failures. Argon2 verification no longer stalls the other tasks of a
-  runtime worker.
+  failures. Checks that are still running hold their place in the count, so
+  parallel HTTP requests cannot overrun it. Argon2 verification no longer
+  stalls the other tasks of a runtime worker, and at most twice as many
+  password checks as CPUs run at once (each takes ~19 MiB), so a flood of
+  logins from many networks cannot exhaust memory or threads.
 - **Uploads authenticate before their body is read.** The HTTP server only
   buffers a body once the route has accepted the credentials in the request
   head, grows the buffer with the bytes that actually arrive, and limits open
   HTTP connections (64 per source, 8,192 per listener).
 - **The admin dashboard enforces an operator's `hosts` restriction**, as
   `OPER` does.
+- **`ferrixd ctl` and the dashboard refuse arguments with CR, LF or NUL.**
+  Notice and announcement texts, kill and ban reasons and modes go into
+  protocol lines to users and linked servers, where a line break would have
+  started a line of the caller's choosing.
 - **The web client loads media from other sites only on request.** Image,
   audio and video previews and avatars on other origins would have told
   those sites every reader's IP address; previews from them now wait for a

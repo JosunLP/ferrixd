@@ -235,6 +235,16 @@ impl RemoteUser {
     }
 }
 
+/// A random value for [`Server::boot_id`]; falls back to the start time
+/// (still distinct across restarts) without entropy.
+fn boot_id() -> String {
+    let mut bytes = [0u8; 8];
+    if getrandom::fill(&mut bytes).is_err() {
+        bytes = now_millis().to_le_bytes();
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// The longest link line (including CRLF) a native peer accepts.
 pub const LINK_LINE_LIMIT: usize = 16_384;
 
@@ -746,6 +756,9 @@ pub struct Server {
     tls: OnceLock<Arc<crate::tls::SharedServerTls>>,
     /// Monotonic id source for clients.
     next_id: AtomicU64,
+    /// Random per-process value that tells this run's client ids from those
+    /// of an earlier run (ids restart at 1): see [`Server::dm_identity`].
+    boot_id: String,
     /// Startup time (Unix seconds), for `STATS u`.
     started_at: u64,
     /// Recently-departed identities for `WHOWAS`, newest last (bounded ring).
@@ -877,6 +890,7 @@ impl Server {
             plugins: OnceLock::new(),
             tls: OnceLock::new(),
             next_id: AtomicU64::new(1),
+            boot_id: boot_id(),
             started_at: now_unix(),
             whowas: Mutex::new(VecDeque::new()),
             oper_hosts: RwLock::new(HashMap::new()),
@@ -3291,7 +3305,10 @@ impl Server {
             let account = client.data.lock().account.clone();
             return match account {
                 Some(account) => format!("a:{}", self.fold(&account)),
-                None => format!("g:{}", self.local_uid(client.id)),
+                // Client ids restart at 1 with the process, so the UID alone
+                // would hand a persisted guest conversation to whoever gets
+                // the same id after a restart: the run's id makes it unique.
+                None => format!("g:{}.{}", self.local_uid(client.id), self.boot_id),
             };
         }
         if let Some(user) = self.find_remote_user(&folded) {
@@ -3329,12 +3346,19 @@ impl Server {
     /// folded nick itself.
     #[must_use]
     pub fn dm_party_display(&self, party: &str) -> String {
-        if let Some(uid) = party.strip_prefix("g:") {
-            return self
-                .client_by_uid(uid)
-                .map(|c| c.nick())
-                .or_else(|| self.remote_user_by_uid(uid).map(|u| u.nick))
-                .unwrap_or_else(|| uid.to_owned());
+        if let Some(guest) = party.strip_prefix("g:") {
+            // `g:<uid>.<run>` is a guest of this server (of this run only),
+            // `g:<uid>` a guest of another server.
+            return match guest.split_once('.') {
+                Some((uid, run)) => (run == self.boot_id)
+                    .then(|| self.client_by_uid(uid).map(|c| c.nick()))
+                    .flatten()
+                    .unwrap_or_else(|| uid.to_owned()),
+                None => self
+                    .remote_user_by_uid(guest)
+                    .map(|u| u.nick)
+                    .unwrap_or_else(|| guest.to_owned()),
+            };
         }
         let Some(account) = party.strip_prefix("a:") else {
             return self
@@ -8035,6 +8059,33 @@ mod tests {
             assert!(frame.contains("irc.a"), "not attributed: {frame}");
             assert!(!frame.contains(" * "), "bursts as `*`: {frame}");
         }
+    }
+
+    #[test]
+    fn guest_dm_identity_is_not_reused_after_a_restart() {
+        // Client ids restart at 1 with the process: a guest of the next run
+        // with the same id must not land in a persisted conversation of a
+        // guest of this run.
+        let guest = |server: &Server| {
+            let (entry, _rx) = ClientEntry::new(1, "h".to_owned(), 16);
+            {
+                let mut d = entry.data.lock();
+                d.nick = "bob".to_owned();
+                d.registered = true;
+            }
+            assert!(server.claim_nick("bob", &entry));
+            (server.dm_identity("bob"), entry)
+        };
+        let before = test_server();
+        let (old_identity, _old) = guest(&before);
+        let after = test_server();
+        let (new_identity, _new) = guest(&after);
+        assert!(old_identity.starts_with("g:") && new_identity.starts_with("g:"));
+        assert_ne!(old_identity, new_identity, "same UID, different run");
+        // The display of a party still resolves this run's guest, and only
+        // shows the bare UID for an earlier run's.
+        assert_eq!(after.dm_party_display(&new_identity), "bob");
+        assert_ne!(after.dm_party_display(&old_identity), "bob");
     }
 
     #[test]

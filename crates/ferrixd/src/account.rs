@@ -690,7 +690,12 @@ impl AccountStore {
                 // keep ours, but only for the same account (not one that was
                 // dropped and registered again meanwhile).
                 let keeps_profile = !extensions && current.created_ms == record.created_ms;
-                if !login_tokens && current.created_ms == record.created_ms {
+                // ...unless the password changed there: that ends every
+                // "stay logged in" token, on every server.
+                if !login_tokens
+                    && current.created_ms == record.created_ms
+                    && current.password_hash == record.password_hash
+                {
                     record.login_tokens = current.login_tokens.clone();
                 }
                 if keeps_profile {
@@ -874,19 +879,20 @@ impl AccountStore {
         }
         let hash = token_hash(secret);
         let now = crate::state::now_millis();
-        let account = self
+        let by_token = self
             .accounts
             .get(&self.casemapping.fold(name))
             .filter(|a| a.verified && a.managed)
-            .ok_or(AuthError::InvalidCredentials)?;
-        let valid = account
-            .login_tokens
-            .iter()
-            .any(|t| t.expires_ms > now && bool::from(t.hash.as_bytes().ct_eq(hash.as_bytes())));
-        if valid {
-            Ok(account.display.clone())
-        } else {
-            Err(AuthError::InvalidCredentials)
+            .filter(|a| {
+                a.login_tokens.iter().any(|t| {
+                    t.expires_ms > now && bool::from(t.hash.as_bytes().ct_eq(hash.as_bytes()))
+                })
+            })
+            .map(|a| a.display.clone());
+        match by_token {
+            Some(display) => Ok(display),
+            // A password may happen to start like a token: it still works.
+            None => self.verify_password(name, secret),
         }
     }
 
@@ -1249,6 +1255,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_password_that_looks_like_a_login_token_still_logs_in() {
+        let store = AccountStore::new(CaseMapping::Ascii);
+        store
+            .register("carol", "fxlt1.not-a-token", None, None)
+            .unwrap();
+        assert!(store.verify_login("carol", "fxlt1.not-a-token").is_ok());
+        assert!(store.verify_login("carol", "fxlt1.wrong").is_err());
+    }
+
+    #[test]
     fn login_tokens_sync_and_survive_peers_that_do_not_know_them() {
         let store = AccountStore::new(CaseMapping::Ascii);
         store.register("bob", "pw", None, None).unwrap();
@@ -1272,8 +1288,27 @@ mod tests {
         let mut older_peer = record.clone();
         older_peer.login_tokens.clear();
         older_peer.updated_ms += 1;
-        assert!(store.apply_record_with(older_peer, true, false));
+        assert!(store.apply_record_with(older_peer.clone(), true, false));
         assert!(store.verify_login("bob", &token).is_ok());
+        // ...but not once the password changed there.
+        let mut new_password = older_peer;
+        new_password.password_hash =
+            Some(AccountStore::hash_password("pw2", "othersaltvalue").unwrap());
+        new_password.updated_ms += 1;
+        let backup = store.record("bob").unwrap();
+        assert!(store.apply_record_with(new_password, true, false));
+        assert!(
+            store.verify_login("bob", &token).is_err(),
+            "password change ends tokens"
+        );
+        assert!(store.apply_record_with(
+            AccountRecord {
+                updated_ms: backup.updated_ms + 10,
+                ..backup
+            },
+            true,
+            true
+        ));
         // One that knows them and has none removes them.
         let mut cleared = store.record("bob").unwrap();
         cleared.login_tokens.clear();

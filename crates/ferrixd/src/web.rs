@@ -23,7 +23,6 @@
 //! fragment, fetches the ciphertext and decrypts it locally — so links work
 //! for people on other IRC clients too.
 
-use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -118,21 +117,10 @@ impl WebService {
         }
     }
 
-    fn locked_out(&self, ip: IpAddr) -> bool {
-        !self.server.auth_throttle.allowed(ip)
-    }
-
-    fn record_failure(&self, ip: IpAddr) {
-        self.server.auth_throttle.record_failure(ip);
-    }
-
     /// Authenticate HTTP Basic credentials. `Ok(folded account)`, or the
     /// error response to send.
     fn authenticate(&self, request: &Request) -> Result<String, Response> {
         let ip = request.peer.ip();
-        if self.locked_out(ip) {
-            return Err(cors(Response::text(429, "too many failed logins")));
-        }
         let unauthorized = || {
             cors(Response::text(401, "authentication required")).with(
                 "WWW-Authenticate",
@@ -141,6 +129,16 @@ impl WebService {
         };
         // A bearer upload token (`ACCOUNT TOKEN`), for sessions that logged
         // in without a password (passkeys, client certificates).
+        // A request without credentials (a browser's first try) checks
+        // nothing and counts nothing.
+        if request.header("authorization").is_none() {
+            return Err(unauthorized());
+        }
+        // The attempt holds its place in the failure window while the secret
+        // is checked, so parallel requests cannot overrun it.
+        let Some(attempt) = self.server.auth_throttle.begin(ip) else {
+            return Err(cors(Response::text(429, "too many failed logins")));
+        };
         if let Some(token) = request.header("authorization").and_then(|v| {
             v.strip_prefix("Bearer ")
                 .or_else(|| v.strip_prefix("bearer "))
@@ -159,11 +157,11 @@ impl WebService {
                             .is_some_and(|i| i.verified && i.created_ms == *created_ms)
                     });
             return match live {
-                Some((account, _)) => Ok(self.server.fold(&account)),
-                None => {
-                    self.record_failure(ip);
-                    Err(unauthorized())
+                Some((account, _)) => {
+                    attempt.passed();
+                    Ok(self.server.fold(&account))
                 }
+                None => Err(unauthorized()),
             };
         }
         let Some(encoded) = request.header("authorization").and_then(|v| {
@@ -181,9 +179,12 @@ impl WebService {
         };
         let accounts = &self.server.accounts;
         match crate::authlimit::blocking(|| accounts.verify_login(user, password)) {
-            Ok(account) => Ok(self.server.fold(&account)),
+            Ok(account) => {
+                attempt.passed();
+                Ok(self.server.fold(&account))
+            }
             Err(_) => {
-                self.record_failure(ip);
+                drop(attempt);
                 tracing::warn!(event = "web.auth_failed", peer = %request.peer, "failed web login");
                 Err(unauthorized())
             }

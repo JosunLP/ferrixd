@@ -176,7 +176,14 @@ pub async fn execute(
     args: &[String],
     options: Options,
 ) -> Result<Value, String> {
-    info!(event = "control.command", cmd, args = %loggable(cmd, args), "control command");
+    info!(event = "control.command", cmd = %cmd.escape_debug(), args = %loggable(cmd, args).escape_debug(), "control command");
+    // Arguments end up in protocol lines (notices, kill and ban reasons,
+    // modes) sent to users and linked servers: a CR or LF would start a line
+    // of the caller's choosing there. (IRC formatting codes stay allowed.)
+    let breaks_line = |s: &str| s.contains(['\r', '\n', '\0']);
+    if breaks_line(cmd) || args.iter().any(|a| breaks_line(a)) {
+        return Err("arguments must not contain line breaks or NUL".to_owned());
+    }
     match cmd {
         "help" => Ok(json!(COMMANDS
             .iter()
@@ -1023,6 +1030,22 @@ mod tests {
             .unwrap();
         assert_eq!(none["recipients"], 0);
         assert!(execute(&server, "frobnicate", &[], opts).await.is_err());
+        // No line injection through notices, reasons or masks.
+        for (cmd, a) in [
+            ("announce", vec!["hi\r\n:evil!e@x PRIVMSG #c :spoofed"]),
+            ("notice", vec!["nobody", "a\nb"]),
+            ("kill", vec!["nobody", "bye\r\nSQUIT x"]),
+            ("bans", vec!["add", "kline", "*@x", "r\nSQUIT x"]),
+        ] {
+            let err = execute(&server, cmd, &args(&a), opts).await.unwrap_err();
+            assert!(err.contains("line breaks"), "{cmd}: {err}");
+        }
+        // IRC formatting codes are not line breaks.
+        assert!(
+            execute(&server, "announce", &args(&["\u{2}bold\u{2} news"]), opts)
+                .await
+                .is_ok()
+        );
         let help = execute(&server, "help", &[], opts).await.unwrap();
         assert!(help.as_array().unwrap().len() >= 20);
     }
