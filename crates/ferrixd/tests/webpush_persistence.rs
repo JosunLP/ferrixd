@@ -1,3 +1,7 @@
+//! Web Push persistence and admission tests against the SQLite store.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use ferrixd::chanreg::ChanRegStore;
 use ferrixd::webpush::{Subscription, Vapid, WebPush};
 use rusqlite::Connection;
