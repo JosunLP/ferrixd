@@ -104,6 +104,7 @@ refuse control characters (`FAIL METADATA VALUE_INVALID`); see
 | Plugin actions | 4 per hook call, 120 per minute | fixed | granted actions beyond the budget are refused and logged |
 | Plugin log line | 4,096 B | fixed | truncated |
 | Link reconnect delay | 30 s | fixed | dial-side retry |
+| Inbound link TLS handshake | 10 s; 64 at once | fixed | until a peer has shown a pinned certificate; excess connections are closed at once |
 
 ## Web, uploads, calls & E2EE
 
@@ -132,7 +133,7 @@ All of these are off by default; values are the defaults when enabled.
 | Concurrent push requests | 32 | fixed | further pushes wait |
 | Pending pushes | 256 (in flight or waiting) | fixed | further pushes are dropped (`ferrixd_webpush_total{outcome="dropped"}`) |
 | Devices per account | 4 | `[multiclient] max_connections` | multiclient only |
-| Self-registrations | 5 per IP per hour | `[account_registration] max_per_ip_per_hour` | `0` = unlimited |
+| Self-registrations | 5 per IP (IPv6: per /64) per hour | `[account_registration] max_per_ip_per_hour` | `0` = unlimited |
 | Admin login failures | see *Failed logins* | fixed | shared with every other login surface |
 
 ## Disconnect reasons → metrics

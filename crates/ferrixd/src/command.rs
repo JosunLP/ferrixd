@@ -912,6 +912,34 @@ fn client_tag_string(msg: &Message<'_>) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
+/// Whether a host name a `WEBIRC` gateway reports is a plain DNS name (or
+/// an address) that is safe to put into a `nick!user@host` mask.
+fn webirc_hostname_ok(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && !host.starts_with([':', '-', '.'])
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
+}
+
+/// Minimum time between two delivered `KNOCK`s on one channel.
+const KNOCK_DELAY_MS: u64 = 30_000;
+
+/// Whether a ban keeps this sender from speaking in a channel: it matches a
+/// `+b` mask, no `+e` exception, and the sender holds neither op nor voice
+/// there.
+fn banned_from_speaking(
+    data: &state::ChannelData,
+    member: Option<&state::Member>,
+    hostmask: &str,
+    account: Option<&str>,
+) -> bool {
+    !member.is_some_and(|m| m.prefix.op || m.prefix.voice)
+        && data.is_banned(hostmask, account)
+        && !data.is_excepted(hostmask, account)
+}
+
 /// Limits advertised in `RPL_ISUPPORT` and enforced here, so what the server
 /// promises and what it accepts cannot drift (see `Session::send_isupport`).
 /// Mode changes applied per `MODE` command (`MODES=6`).
@@ -2470,6 +2498,11 @@ impl Session {
         };
 
         match params.get(1) {
+            // A secret or private channel's topic is for its members: to
+            // anyone else the channel does not exist (as in NAMES/LIST).
+            None if !self.may_list_channel(&channel) => {
+                self.numeric(ERR_NOSUCHCHANNEL, &[name], Some("No such channel"));
+            }
             None => {
                 let (display, topic) = {
                     let d = channel.data.lock();
@@ -2681,6 +2714,8 @@ impl Session {
                 }
                 return;
             };
+            let hostmask = self.entry.hostmask();
+            let account = self.account();
             let display = {
                 let data = channel.data.lock();
                 let member = data.member(self.entry.id);
@@ -2704,6 +2739,21 @@ impl Session {
                             ERR_CANNOTSENDTOCHAN,
                             &[&display],
                             Some("Cannot send to channel (+m)"),
+                        );
+                    }
+                    return;
+                }
+                // A banned user who is still in the channel (or outside a
+                // `-n` channel) is silenced until voiced, opped or excepted:
+                // a ban must not leave its target talking.
+                if banned_from_speaking(&data, member, &hostmask, account.as_deref()) {
+                    let display = data.name.clone();
+                    drop(data);
+                    if !is_notice {
+                        self.numeric(
+                            ERR_CANNOTSENDTOCHAN,
+                            &[&display],
+                            Some("Cannot send to channel (+b)"),
                         );
                     }
                     return;
@@ -3100,12 +3150,15 @@ impl Session {
                 self.numeric(ERR_NOSUCHNICK, &[target], Some("No such nick/channel"));
                 return;
             };
+            let hostmask = self.entry.hostmask();
+            let account = self.account();
             let (display, blocked, anonymous) = {
                 let d = channel.data.lock();
                 let member = d.member(self.entry.id);
                 (
                     d.name.clone(),
-                    d.modes.no_external && member.is_none(),
+                    (d.modes.no_external && member.is_none())
+                        || banned_from_speaking(&d, member, &hostmask, account.as_deref()),
                     d.modes.anonymous,
                 )
             };
@@ -3892,6 +3945,13 @@ impl Session {
             self.numeric(ERR_NOSUCHCHANNEL, &[target], Some("No such channel"));
             return;
         };
+        // A secret or private channel does not exist for outsiders: no
+        // modes, no ban lists (which hold members' hostmasks), and no
+        // "not an operator" hint either.
+        if !self.may_list_channel(&channel) {
+            self.numeric(ERR_NOSUCHCHANNEL, &[target], Some("No such channel"));
+            return;
+        }
 
         // Query: report current modes.
         if args.is_empty() {
@@ -5508,9 +5568,12 @@ impl Session {
             return Some(self.entry.data.lock().metadata.clone());
         }
         if self.server.is_channel(target) {
+            // A secret or private channel answers like a missing one to
+            // outsiders, as NAMES/WHO/LIST do.
             return self
                 .server
                 .find_channel(&self.server.fold(target))
+                .filter(|c| self.may_list_channel(c))
                 .map(|c| c.data.lock().metadata.clone());
         }
         if let Some(client) = self.server.find_client(&self.server.fold(target)) {
@@ -5911,10 +5974,18 @@ impl Session {
         }
         // `secure` in the options marks the client↔gateway leg as TLS.
         let secure = params.get(4..).is_some_and(|opts| opts.contains(&"secure"));
+        // The host name goes into every hostmask and ban match: only a
+        // plain DNS name is taken, anything else (`!`, `@`, `*`, a leading
+        // `:`) falls back to the address.
+        let host = if webirc_hostname_ok(hostname) {
+            hostname.to_owned()
+        } else {
+            real_ip.clone()
+        };
         {
             let mut d = self.entry.data.lock();
             d.real_ip = real_ip;
-            d.host = hostname.to_owned();
+            d.host = host;
             if secure {
                 d.secure = true;
             }
@@ -6110,13 +6181,22 @@ impl Session {
             self.numeric(ERR_NOSUCHCHANNEL, &[chan], Some("No such channel"));
             return;
         };
+        // A secret or private channel does not exist for outsiders.
+        if !self.may_list_channel(&channel) {
+            self.numeric(ERR_NOSUCHCHANNEL, &[chan], Some("No such channel"));
+            return;
+        }
+        // Read our own identity before taking the channel lock: never hold
+        // a channel and a client lock at once from here.
+        let hostmask = self.entry.hostmask();
+        let account = self.account();
         let (display, is_member, invite_only, banned) = {
             let d = channel.data.lock();
             (
                 d.name.clone(),
                 d.has_member(self.entry.id),
                 d.modes.invite_only,
-                d.is_banned(&self.entry.hostmask(), self.account().as_deref()),
+                d.is_banned(&hostmask, account.as_deref()),
             )
         };
         if is_member {
@@ -6132,6 +6212,27 @@ impl Session {
                 ERR_BANNEDFROMCHAN,
                 &[&display],
                 Some("Cannot knock on channel (+b)"),
+            );
+            return;
+        }
+        // One knock per channel per KNOCK_DELAY_MS: each one reaches every
+        // operator (and crosses the links), so many connections must not be
+        // able to flood them.
+        let now = state::now_millis();
+        let throttled = {
+            let mut d = channel.data.lock();
+            if now.saturating_sub(d.last_knock_ms) < KNOCK_DELAY_MS {
+                true
+            } else {
+                d.last_knock_ms = now;
+                false
+            }
+        };
+        if throttled {
+            self.numeric(
+                ERR_TOOMANYKNOCK,
+                &[&display],
+                Some("Too many KNOCKs (channel); try again later"),
             );
             return;
         }
@@ -6368,6 +6469,19 @@ impl Session {
                 ERR_CHANOPRIVSNEEDED,
                 &[&old_display],
                 Some("You're not channel operator"),
+            );
+            return;
+        }
+        // A registered name belongs to its founder even while nobody is in
+        // it: taking it over would hand the renamer that channel's
+        // registration (topic, modes, key) and its stored history.
+        let new_folded = self.server.fold(new_name);
+        if new_folded != old_folded && self.server.is_channel_registered(&new_folded) {
+            self.fail(
+                "RENAME",
+                "CHANNEL_NAME_IN_USE",
+                &[old, new_name],
+                "Channel name already in use",
             );
             return;
         }

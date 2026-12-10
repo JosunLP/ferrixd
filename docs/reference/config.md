@@ -180,7 +180,7 @@ Self-registration (`REGISTER`) policy. `REHASH`-reloadable. See
 | `code_length` | int | `8` | code length, 6–32 |
 | `verify_url` | string | *unset* | link included in the message; `{account}`, `{code}`, `{network}` are substituted (URL-encoded) |
 | `subject` | string | `"Your {network} verification code"` | mail subject |
-| `max_per_ip_per_hour` | int | `5` | registrations per source address per hour; `0` = unlimited |
+| `max_per_ip_per_hour` | int | `5` | registrations per source address (IPv6: per /64) per hour; `0` = unlimited |
 | `before_connect` | bool | `true` | allow `REGISTER` before connection registration completes (the cap's `before-connect` key); `false` answers it with `FAIL REGISTER COMPLETE_CONNECTION_REQUIRED` |
 | `command` | list of strings | `[]` | `verification = "command"`: argv of the delivery program; gets `FERRIXD_ACCOUNT`, `FERRIXD_EMAIL`, `FERRIXD_CODE`, `FERRIXD_NETWORK`, `FERRIXD_VERIFY_URL` in its environment; must exit 0 within 30 s |
 

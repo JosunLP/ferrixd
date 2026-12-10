@@ -119,6 +119,7 @@ pub const RPL_ENDOFHELP: u16 = 706;
 // --- KNOCK ---
 pub const RPL_KNOCK: u16 = 710;
 pub const RPL_KNOCKDLVR: u16 = 711;
+pub const ERR_TOOMANYKNOCK: u16 = 712;
 pub const ERR_CHANOPEN: u16 = 713;
 pub const ERR_KNOCKONCHAN: u16 = 714;
 

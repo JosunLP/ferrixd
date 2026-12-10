@@ -89,6 +89,33 @@ for every public server.
 - Login-failure tables are bounded and pruned, and admin sessions are capped
   ([#90](https://github.com/josunlp/ferrixd/issues/90)).
 - CI runs with a read-only token ([#93](https://github.com/josunlp/ferrixd/issues/93)).
+- **A new channel does not inherit the history of an earlier one with the
+  same name.** With persistence, whoever created a channel after its last
+  member had left (or after a restart) could read the earlier channel's
+  messages with `SEARCH` and `CHATHISTORY`, a `+s`/`+k` channel's included.
+  An unregistered channel now starts with an empty history; registered
+  channels keep theirs. `RENAME` onto a name clears what an earlier channel
+  left there, and is refused for a registered channel's name (it handed the
+  renamer that registration and its stored history).
+- **Secret and private channels stay hidden from outsiders** in `TOPIC`,
+  `MODE` (modes and ban lists), `METADATA GET|LIST` and `KNOCK`, which
+  answered with the channel's data even though `NAMES`, `WHO` and `LIST`
+  hide it.
+- **A ban silences a member.** A user matching a `+b` mask (and no `+e`)
+  can no longer send `PRIVMSG`, `NOTICE` or `TAGMSG` to the channel unless
+  voiced or opped; before, a ban only stopped the next `JOIN`.
+- **`KNOCK` is limited to one per channel every 30 seconds**
+  (`ERR_TOOMANYKNOCK`), so many connections cannot flood its operators.
+- **The S2S link port bounds unauthenticated connections:** at most 64 may
+  be in the TLS handshake at once, for at most 10 seconds each. Silent
+  connections used to stay open forever.
+- **`REGISTER` hashes the password off the async workers** and through the
+  bounded hashing gate, like logins; the per-IP registration limit counts an
+  IPv6 /64 as one source; and an empty password is refused
+  (`FAIL REGISTER WEAK_PASSWORD`). `ACCOUNT SET PASSWORD` hashes the same
+  way.
+- A `WEBIRC` host name that is not a plain DNS name (with `!`, `@` or `*`,
+  say) is replaced by the client's address instead of going into hostmasks.
 
 ### Fixed
 

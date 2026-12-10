@@ -330,6 +330,10 @@ fn write_batch(connection: &Connection, batch: &[PersistItem]) -> rusqlite::Resu
                     tx.prepare_cached("UPDATE history SET folded = ?2 WHERE folded = ?1")?
                         .execute(params![old, new])?;
                 }
+                PersistOp::EraseTarget { folded } => {
+                    tx.prepare_cached("DELETE FROM history WHERE folded = ?1")?
+                        .execute(params![folded])?;
+                }
                 PersistOp::EraseAccountDms { account } => {
                     tx.prepare_cached(
                         "DELETE FROM history WHERE lower(account) = lower(?1)

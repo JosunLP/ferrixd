@@ -4996,6 +4996,8 @@ impl Server {
                 // A registered channel is re-seeded with its saved topic + modes.
                 if let Some(record) = self.registered_channels.get(folded) {
                     seed_from_registration(&channel, &record);
+                } else {
+                    self.history.erase_target(folded);
                 }
                 v.insert(channel.clone());
                 (channel, true)
@@ -5025,6 +5027,13 @@ impl Server {
                 let channel = Arc::new(ChannelEntry::new(display_name));
                 if let Some(record) = self.registered_channels.get(folded) {
                     seed_from_registration(&channel, &record);
+                } else {
+                    // A new channel, not the one that used this name before:
+                    // its history (persisted rows, or a ring reloaded at
+                    // start) belongs to that channel's members, not to
+                    // whoever happens to create the name next. Registered
+                    // channels keep their history across empty periods.
+                    self.history.erase_target(folded);
                 }
                 channel.joining.fetch_add(1, Ordering::AcqRel);
                 v.insert(channel.clone());
@@ -5080,6 +5089,9 @@ impl Server {
                 }
             }
             self.channels.remove(old_folded);
+            // History an earlier channel left under the new name is not this
+            // channel's (the rename below moves this channel's own rows).
+            self.history.erase_target(&new_folded);
         }
         let (local_ids, remote_uids) = {
             let mut d = channel.data.lock();
@@ -7321,6 +7333,7 @@ impl ChannelEntry {
                 invited: HashSet::new(),
                 metadata: HashMap::new(),
                 created_at: now_unix(),
+                last_knock_ms: 0,
             }),
             joining: AtomicU32::new(0),
         }
@@ -7382,6 +7395,8 @@ pub struct ChannelData {
     pub metadata: HashMap<String, String>,
     /// Creation time (Unix seconds).
     pub created_at: u64,
+    /// When the last `KNOCK` on this channel was delivered (epoch ms).
+    pub last_knock_ms: u64,
 }
 
 impl ChannelData {

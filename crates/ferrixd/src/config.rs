@@ -175,7 +175,8 @@ pub struct RegistrationConfig {
     /// Subject line of the verification mail (`{network}` substituted).
     #[serde(default = "default_verify_subject")]
     pub subject: String,
-    /// Registrations allowed per source IP per hour; `0` disables the limit.
+    /// Registrations allowed per source IP (IPv6: per /64) per hour; `0`
+    /// disables the limit.
     #[serde(default = "default_registrations_per_ip")]
     pub max_per_ip_per_hour: u32,
     /// Allow `REGISTER` before connection registration completes (advertised

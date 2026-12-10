@@ -70,6 +70,17 @@ impl Session {
             );
             return;
         }
+        // Same rule as `ACCOUNT SET PASSWORD`: an empty password (`REGISTER
+        // a * :`) would make an account anyone can log into.
+        if password.is_empty() || password.len() > 512 {
+            self.fail(
+                "REGISTER",
+                "WEAK_PASSWORD",
+                &[&name],
+                "Unacceptable password",
+            );
+            return;
+        }
         let email = (email != "*").then(|| email.to_owned());
         let policy = self.server.registration.config();
         let verifying = self.server.registration.email_required();
@@ -141,10 +152,10 @@ impl Session {
                 .saturating_add(policy.code_ttl_secs.saturating_mul(1000)),
             new_email: None,
         });
-        if self
-            .server
-            .accounts
-            .register(&name, password, email.clone(), pending)
+        // Argon2 + SCRAM derivation: off the async worker and through the
+        // same bounded gate as password checks.
+        let accounts = &self.server.accounts;
+        if crate::authlimit::blocking(|| accounts.register(&name, password, email.clone(), pending))
             .is_err()
         {
             self.fail(
@@ -715,7 +726,8 @@ impl Session {
             );
             return;
         }
-        if self.server.accounts.change_password(account, new).is_err() {
+        let accounts = &self.server.accounts;
+        if crate::authlimit::blocking(|| accounts.change_password(account, new)).is_err() {
             self.fail(
                 "ACCOUNT",
                 "TEMPORARILY_UNAVAILABLE",

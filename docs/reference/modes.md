@@ -57,7 +57,7 @@ querying without a parameter returns the list (`367/368`, `348/349`,
 
 | Mode | List | Effect |
 | --- | --- | --- |
-| `b` | bans | matching users cannot join |
+| `b` | bans | matching users cannot join, and members who match cannot speak unless voiced or opped |
 | `e` | ban exceptions | overrides `+b` |
 | `I` | invite exceptions | may join through `+i` without an `INVITE` |
 

@@ -134,6 +134,9 @@ limit to SQLite. From then on:
 
 - the channel's topic and modes are **restored after a server restart**,
   even if the channel was empty;
+- its **history is kept** while the channel is empty and across restarts
+  (an unregistered channel's history ends with the channel, so whoever
+  creates the name next does not read it);
 - the founder is **auto-opped** on join — identity-based, via their account.
 
 Requirements: you must be logged in (any [SASL mechanism](/guide/accounts))

@@ -52,6 +52,10 @@ const TS6_LIMITS: Limits = Limits {
     max_body_bytes: TS6_MAX_LINE,
 };
 const RECONNECT_DELAY: Duration = Duration::from_secs(30);
+/// How long an inbound link connection may take to complete TLS.
+const LINK_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Inbound link connections that may be in the TLS handshake at once.
+pub const MAX_PENDING_LINK_HANDSHAKES: usize = 64;
 pub(crate) const LINK_SENDQ: usize = 4096;
 
 /// Attempt a single outbound link to `peer` (operator `CONNECT`). Unlike
@@ -173,6 +177,11 @@ pub async fn run_link_listener(
         .local_addr()
         .context("reading link listener address")?;
     info!(%addr, "S2S link listener accepting");
+    // Until a peer has shown a pinned certificate it is anyone on the
+    // internet: bound how many may sit in the TLS handshake, and for how
+    // long, so silent connections cannot pile up tasks and descriptors
+    // (which the client listeners share).
+    let pending = Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_LINK_HANDSHAKES));
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(pair) => pair,
@@ -181,16 +190,26 @@ pub async fn run_link_listener(
                 continue;
             }
         };
+        let Ok(slot) = pending.clone().try_acquire_owned() else {
+            debug!(%peer, "too many pending link handshakes; dropping connection");
+            drop(stream);
+            continue;
+        };
         let acceptor = tls.acceptor();
         let server = server.clone();
         tokio::spawn(async move {
-            let tls = match acceptor.accept(stream).await {
-                Ok(tls) => tls,
-                Err(err) => {
-                    debug!(%peer, %err, "link TLS handshake failed");
-                    return;
-                }
-            };
+            let tls =
+                match tokio::time::timeout(LINK_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
+                    Ok(Ok(tls)) => tls,
+                    Ok(Err(err)) => {
+                        debug!(%peer, %err, "link TLS handshake failed");
+                        return;
+                    }
+                    Err(_) => {
+                        debug!(%peer, "link TLS handshake timed out");
+                        return;
+                    }
+                };
             let fingerprint = tls
                 .get_ref()
                 .1
@@ -211,6 +230,8 @@ pub async fn run_link_listener(
                 }
                 return;
             };
+            // A configured peer: it no longer counts as pending.
+            drop(slot);
             if link.next_fingerprint.as_deref() == Some(fingerprint.as_str()) {
                 info!(event = "link.pin_rotation", peer = %link.name, "inbound peer presented its successor certificate (next_fingerprint)");
             }

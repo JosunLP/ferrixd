@@ -23,11 +23,15 @@ use crate::config::{RegistrationConfig, VerificationMode};
 /// `0`/`O`, `1`/`I`/`L` — codes are typed by hand.
 const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 
+/// Most source networks whose registrations are tracked at once.
+const MAX_SOURCES: usize = 100_000;
+
 /// The live registration policy plus its rate-limit state.
 #[derive(Debug, Default)]
 pub struct Registration {
     config: RwLock<RegistrationConfig>,
-    /// Recent registration times (epoch secs) per source address.
+    /// Recent registration times (epoch secs) per source network (the IPv4
+    /// address or the IPv6 /64, see [`crate::authlimit::source_key`]).
     recent: DashMap<IpAddr, VecDeque<u64>>,
 }
 
@@ -51,13 +55,25 @@ impl Registration {
 
     /// Count a registration attempt from `ip`; `false` when it exceeds the
     /// hourly limit (the attempt is then not counted).
+    ///
+    /// The limit is per source network, like the login throttle: one IPv6
+    /// /64 is a single subscriber, and counting its addresses one by one
+    /// would let it register without limit (and grow this table without
+    /// bound within the hour).
     pub fn allow(&self, ip: IpAddr) -> bool {
         let limit = self.config.read().max_per_ip_per_hour;
         if limit == 0 {
             return true;
         }
         let now = crate::state::now_unix();
-        let mut recent = self.recent.entry(ip).or_default();
+        let key = crate::authlimit::source_key(ip);
+        if self.recent.len() >= MAX_SOURCES && !self.recent.contains_key(&key) {
+            self.purge();
+            if self.recent.len() >= MAX_SOURCES {
+                return false;
+            }
+        }
+        let mut recent = self.recent.entry(key).or_default();
         while recent
             .front()
             .is_some_and(|&t| now.saturating_sub(t) >= 3600)
@@ -276,6 +292,21 @@ mod tests {
         assert!(reg.allow(ip));
         assert!(!reg.allow(ip));
         assert!(reg.allow("192.0.2.2".parse().unwrap()));
+    }
+
+    #[test]
+    fn registrations_are_counted_per_ipv6_prefix() {
+        let reg = Registration::default();
+        reg.set_config(RegistrationConfig {
+            max_per_ip_per_hour: 2,
+            ..RegistrationConfig::default()
+        });
+        assert!(reg.allow("2001:db8:1:2::1".parse().unwrap()));
+        assert!(reg.allow("2001:db8:1:2::2".parse().unwrap()));
+        // A third address in the same /64 is the same subscriber.
+        assert!(!reg.allow("2001:db8:1:2:ffff::3".parse().unwrap()));
+        assert!(reg.allow("2001:db8:1:3::1".parse().unwrap()));
+        assert_eq!(reg.recent.len(), 2);
     }
 
     #[tokio::test]

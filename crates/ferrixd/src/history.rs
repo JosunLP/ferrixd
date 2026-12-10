@@ -39,6 +39,13 @@ pub enum PersistOp {
         /// The account name, matched case-insensitively.
         account: String,
     },
+    /// Delete every row of a target. A channel that is created afresh (no
+    /// registration) starts with an empty history: rows left by an earlier
+    /// channel of the same name belong to people who are not its members.
+    EraseTarget {
+        /// The folded target.
+        folded: String,
+    },
     /// A shutdown barrier: the writer acknowledges it once every operation
     /// queued *before* it has been committed. The queue is FIFO, so this is a
     /// complete drain of everything accepted so far.
@@ -422,6 +429,17 @@ impl History {
             });
         }
         removed
+    }
+
+    /// Erase a target's history in memory and on disk (see
+    /// [`PersistOp::EraseTarget`]).
+    pub fn erase_target(&self, folded_target: &str) {
+        self.log.remove(folded_target);
+        if let Some(sink) = self.persist.get() {
+            sink.send(PersistOp::EraseTarget {
+                folded: folded_target.to_owned(),
+            });
+        }
     }
 
     /// Drop a target's ring entirely (e.g. a channel that has been reaped and

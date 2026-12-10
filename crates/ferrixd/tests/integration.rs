@@ -648,6 +648,40 @@ async fn channel_ban_blocks_join() {
 }
 
 #[tokio::test]
+async fn a_banned_member_cannot_speak_until_voiced() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 8203);
+    let mut b = Conn::spawn(ctx.clone(), 8204);
+    a.register("alice").await;
+    b.register("bob").await;
+    a.send("JOIN #r").await;
+    a.expect("End of /NAMES").await;
+    b.send("JOIN #r").await;
+    b.expect("End of /NAMES").await;
+    a.expect("JOIN").await;
+    a.send("MODE #r +b bob!*@*").await;
+    b.expect("MODE #r +b").await;
+
+    b.send("PRIVMSG #r :still here").await;
+    let denied = b.expect("404").await;
+    assert!(denied.contains("(+b)"), "{denied}");
+    b.send("@+typing=active TAGMSG #r").await;
+    b.expect("404").await;
+
+    // Voice lifts it; so does an exception.
+    a.send("MODE #r +v bob").await;
+    b.expect("MODE #r +v").await;
+    b.send("PRIVMSG #r :voiced").await;
+    a.expect("voiced").await;
+    a.send("MODE #r -v bob").await;
+    b.expect("MODE #r -v").await;
+    a.send("MODE #r +e bob!*@*").await;
+    b.expect("MODE #r +e").await;
+    b.send("PRIVMSG #r :excepted").await;
+    a.expect("excepted").await;
+}
+
+#[tokio::test]
 async fn oper_can_kill_a_user() {
     let ctx = test_context_with_oper("admin", "secret");
     let mut a = Conn::spawn(ctx.clone(), 8301);
@@ -810,6 +844,46 @@ async fn metadata_on_channel_requires_op() {
     assert!(
         denied.contains("KEY_NO_PERMISSION"),
         "non-op should be denied: {denied}"
+    );
+
+    // A secret channel's metadata is not shown to outsiders, who must not
+    // even learn that it exists.
+    a.send("JOIN #hidden").await;
+    a.expect("End of /NAMES").await;
+    a.send("MODE #hidden +s").await;
+    a.expect("MODE").await;
+    a.send("METADATA #hidden SET url :https://secret.example")
+        .await;
+    a.send("METADATA #hidden GET url").await;
+    a.expect("secret.example").await;
+    b.send("METADATA #hidden GET url").await;
+    let hidden = b.expect("FAIL").await;
+    assert!(
+        hidden.contains("INVALID_TARGET") && !hidden.contains("secret.example"),
+        "{hidden}"
+    );
+    b.send("METADATA #hidden LIST").await;
+    let listed = b.expect("FAIL").await;
+    assert!(listed.contains("INVALID_TARGET"), "{listed}");
+    // Nor its modes or ban list.
+    a.send("MODE #hidden +b evil!*@*").await;
+    a.expect("MODE #hidden +b").await;
+    for query in ["MODE #hidden", "MODE #hidden b", "MODE #hidden +o bob"] {
+        b.send(query).await;
+        let reply = b.expect("#hidden").await;
+        assert!(
+            reply.contains(" 403 ") && !reply.contains("evil"),
+            "{query}: {reply}"
+        );
+    }
+    // Nor its topic.
+    a.send("TOPIC #hidden :plans for the heist").await;
+    a.expect("TOPIC #hidden").await;
+    b.send("TOPIC #hidden").await;
+    let topic = b.expect("#hidden").await;
+    assert!(
+        topic.contains(" 403 ") && !topic.contains("heist"),
+        "{topic}"
     );
 }
 
@@ -1275,6 +1349,10 @@ async fn multiline_batch_is_delivered() {
 async fn register_creates_and_logs_in_account() {
     let mut a = Conn::spawn(test_context(), 9901);
     a.register("alice").await;
+    // An empty password would make an account anyone can log into.
+    a.send("REGISTER * * :").await;
+    let refused = a.expect("REGISTER").await;
+    assert!(refused.contains("FAIL REGISTER WEAK_PASSWORD"), "{refused}");
     a.send("REGISTER * * s3cret").await;
     let reply = a.expect("REGISTER").await;
     assert!(
@@ -1410,6 +1488,18 @@ async fn knock_notifies_channel_ops() {
         knock.contains("bob") && knock.contains("asked for an invite"),
         "op did not see the knock: {knock}"
     );
+
+    // A second knock right after is throttled, from anyone.
+    let mut c = Conn::spawn(ctx.clone(), 9953);
+    c.register("carol").await;
+    c.send("KNOCK #priv").await;
+    c.expect(" 712 ").await;
+
+    // A secret channel does not answer outsiders' knocks at all.
+    a.send("MODE #priv +s").await;
+    a.expect("+s").await;
+    c.send("KNOCK #priv").await;
+    c.expect(" 403 ").await;
 }
 
 #[tokio::test]
@@ -1783,6 +1873,74 @@ async fn rename_moves_channel_and_resyncs_noncap_members() {
     bob.expect("End of /NAMES").await;
     op.send("RENAME #after #taken").await;
     op.expect("CHANNEL_NAME_IN_USE").await;
+
+    // …and so is a rename onto a registered name nobody is in right now:
+    // it would take over that channel's registration and stored history.
+    assert!(ctx.server.register_channel("#founded", "someone"));
+    op.send("RENAME #after #founded").await;
+    op.expect("CHANNEL_NAME_IN_USE").await;
+    assert!(ctx.server.find_channel("#founded").is_none());
+}
+
+#[tokio::test]
+async fn a_recreated_channel_does_not_inherit_the_old_channels_history() {
+    let ctx = test_context();
+    let path = std::env::temp_dir().join(format!("ferrixd-it-recreate-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let (_, sink) = ferrixd::persist::open(&path.display().to_string(), 100).unwrap();
+    ctx.server.history.attach_persistence(sink);
+    ctx.server
+        .attach_search(ferrixd::search::SearchIndex::open(&path, 50).unwrap());
+
+    let mut alice = Conn::spawn(ctx.clone(), 9963);
+    alice.register("alice").await;
+    alice.send("JOIN #private").await;
+    alice.expect("End of /NAMES").await;
+    alice.send("MODE #private +sk hunter2").await;
+    alice.expect("MODE").await;
+    alice.send("PRIVMSG #private :the vault code is 0451").await;
+    alice.send("PART #private").await;
+    alice.expect("PART").await;
+    assert!(ctx.server.find_channel("#private").is_none());
+    ctx.server.history.flush_barrier().unwrap().await.unwrap();
+    // A restart reloads the persisted rows into memory.
+    ctx.server.history.load(
+        "#private",
+        std::sync::Arc::new(ferrixd::history::StoredMessage {
+            msgid: "reloaded".to_owned(),
+            time_ms: 1,
+            source: "alice!a@h".to_owned(),
+            account: None,
+            kind: ferrixd::history::MessageKind::PrivMsg,
+            target: "#private".to_owned(),
+            text: "the vault code is 0451".to_owned(),
+        }),
+    );
+
+    // The channel is gone; mallory creates a new one under the same name.
+    let mut mallory = Conn::spawn(ctx.clone(), 9964);
+    mallory
+        .register_caps("mallory", "soju.im/search batch draft/chathistory")
+        .await;
+    mallory.send("JOIN #private").await;
+    mallory.expect("End of /NAMES").await;
+    mallory.send("CHATHISTORY LATEST #private * 100").await;
+    let replay = mallory.expect("BATCH -").await;
+    assert!(!replay.contains("0451"), "{replay}");
+    ctx.server.history.flush_barrier().unwrap().await.unwrap();
+    mallory.send("SEARCH text=vault").await;
+    let found = mallory.expect("BATCH -").await;
+    assert!(!found.contains("0451"), "{found}");
+
+    // The new channel's own history works as before.
+    mallory.send("PRIVMSG #private :fresh").await;
+    mallory.send("PING sync").await;
+    mallory.expect("PONG").await;
+    ctx.server.history.flush_barrier().unwrap().await.unwrap();
+    mallory.send("SEARCH text=fresh").await;
+    let own = mallory.expect("BATCH -").await;
+    assert!(own.contains(":fresh"), "{own}");
+    let _ = std::fs::remove_file(&path);
 }
 
 // ------------------------------------------------- audit-backlog fixes ---
@@ -2208,6 +2366,22 @@ async fn webirc_rewrites_apparent_host() {
         whois.contains("198.51.100.7"),
         "WEBIRC IP was not applied: {whois}"
     );
+}
+
+#[tokio::test]
+async fn webirc_host_that_would_break_hostmasks_falls_back_to_the_ip() {
+    let ctx = test_context();
+    ctx.server
+        .set_webirc_gateways(vec![ferrixd::config::WebircConfig {
+            name: "gw".to_owned(),
+            password: "s3cret".to_owned(),
+            hosts: vec!["127.0.0.1".to_owned()],
+        }]);
+    let mut bob = Conn::spawn(ctx, 9651);
+    bob.send("WEBIRC s3cret gw evil!x@trusted.example 198.51.100.8")
+        .await;
+    let welcome = bob.register("bob").await;
+    assert!(welcome.contains("bob!~bob@198.51.100.8"), "{welcome}");
 }
 
 #[tokio::test]
@@ -4968,6 +5142,40 @@ async fn inbound_links_follow_rehashed_link_config() {
     assert!(hub.server.direct_link("leaf.test").is_none());
 }
 
+#[tokio::test]
+async fn silent_connections_cannot_pile_up_on_the_link_port() {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::{TcpListener, TcpStream};
+
+    let hub = LinkNode::new("hub.test", "1HB", "pending");
+    hub.write_config_and_rehash("");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hub_tls = ferrixd::tls::SharedServerTls::new(
+        ferrixd::tls::build_server_config(&hub.tls_config()).unwrap(),
+    );
+    tokio::spawn(ferrixd::link::run_link_listener(
+        listener,
+        hub_tls,
+        hub.server.clone(),
+    ));
+
+    // Connections that never speak TLS hold every pending slot…
+    let mut silent = Vec::new();
+    for _ in 0..ferrixd::link::MAX_PENDING_LINK_HANDSHAKES {
+        silent.push(TcpStream::connect(addr).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // …so the next one is closed at once instead of waiting forever.
+    let mut extra = TcpStream::connect(addr).await.unwrap();
+    let mut buf = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(2), extra.read(&mut buf))
+        .await
+        .expect("an excess link connection must be closed promptly");
+    assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+    drop(silent);
+}
+
 /// Two linked servers with calls on: `hub` (1HB, accepting) and `leaf`
 /// (2LF, dialling), plus a client context for each.
 async fn linked_call_servers(tag: &str) -> (LinkNode, LinkNode, ConnContext, ConnContext) {
@@ -5518,17 +5726,20 @@ async fn drain_waits_for_persistence_and_the_last_message_survives_a_restart() {
     assert_eq!(done["persistence"]["pending"], 0, "{done}");
     assert_eq!(done["persistence"]["failed_during_drain"], 0, "{done}");
 
-    // "Restart": a new server on the same database.
+    // "Restart": a new server on the same database. The message is back in
+    // memory, with its msgid. (Nobody joins: #d is not registered, so a new
+    // #d would start with an empty history.)
     let restarted = persistent_context(&db);
-    let mut bob = Conn::spawn(restarted.clone(), 11012);
-    bob.register_caps("bob", "batch draft/chathistory message-tags")
-        .await;
-    bob.send("JOIN #d").await;
-    bob.expect("366").await;
-    bob.send("CHATHISTORY LATEST #d * 10").await;
-    let history = bob.expect("BATCH -").await;
-    assert!(history.contains("last words"), "{history}");
-    assert_eq!(msgid_of(&history, "last words"), msgid);
+    let history =
+        restarted
+            .server
+            .history
+            .latest("#d", &ferrixd::history::Selector::Latest, 10, false);
+    let last = history
+        .iter()
+        .find(|m| m.text == "last words")
+        .unwrap_or_else(|| panic!("last words lost: {history:?}"));
+    assert_eq!(last.msgid, msgid);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -5842,6 +6053,12 @@ async fn search_and_chathistory_share_one_visibility_rule() {
     .await;
 
     // The same rule after a restart, from the persisted history and index.
+    // (Registered channels keep their history across a restart; an
+    // unregistered one would start empty when it is created again.)
+    for chan in ["#pub", "#sec"] {
+        alice.send(&format!("REGISTER {chan}")).await;
+        alice.expect("Channel registered to alice").await;
+    }
     let restarted = persistent_context(&db);
     assert!(restarted.server.search_index().is_some());
     let mut alice = login(11111, &restarted);
