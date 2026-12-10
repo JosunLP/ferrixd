@@ -42,11 +42,15 @@ function wantedBy(): string | null {
  * then lasts for this page only, but the page still honours it. */
 let pageWanted: string | null | undefined;
 
+/** Written with a fresh value on every change of the choice: removing an
+ * absent key fires no `storage` event in other tabs, a new stamp does. */
+const CHANGED_KEY = 'ferrix.push.changed';
+
 // Another tab changed (or cleared) the shared choice: it supersedes this
 // page's fallback.
 if (typeof window !== 'undefined') {
   window.addEventListener('storage', (event) => {
-    if (event.key === STORAGE_KEY || event.key === null) pageWanted = undefined;
+    if (event.key === STORAGE_KEY || event.key === CHANGED_KEY || event.key === null) pageWanted = undefined;
   });
 }
 
@@ -72,6 +76,11 @@ function setWanted(account: string | null): void {
     pageWanted = undefined;
   } catch {
     pageWanted = value;
+  }
+  try {
+    localStorage.setItem(CHANGED_KEY, `${Date.now()} ${Math.random()}`);
+  } catch {
+    /* other tabs then learn of it at their next load */
   }
 }
 

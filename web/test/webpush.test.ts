@@ -275,13 +275,20 @@ describe('push subscription lifecycle', () => {
       });
       expect(await enablePush(client)).toBe(true);
       expect(pushWanted('alice')).toBe(true);
-      // Another tab turns push off: this page's fallback gives way.
-      window.dispatchEvent(new StorageEvent('storage', { key: 'ferrix.push', newValue: null }));
+      // Another tab turns push off. `ferrix.push` is absent, so removing it
+      // fires nothing; the turn-off's new change stamp is what this tab
+      // hears (as the event the browser fires for that write).
+      window.dispatchEvent(new StorageEvent('storage', { key: 'ferrix.push.changed', newValue: '1 0.5' }));
       expect(pushWanted('alice')).toBe(false);
     } finally {
       setItem.mockRestore();
-      await disablePush(pushClient(() => undefined)).catch(() => undefined);
     }
+    // A turn-off with the key absent still writes a fresh stamp (the write
+    // other tabs are told about).
+    const before = localStorage.getItem('ferrix.push.changed');
+    await disablePush(pushClient(() => undefined)).catch(() => undefined);
+    expect(localStorage.getItem('ferrix.push')).toBeNull();
+    expect(localStorage.getItem('ferrix.push.changed')).not.toBe(before);
     expect(pushWanted('alice')).toBe(false);
   });
 

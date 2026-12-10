@@ -146,18 +146,34 @@ function whenVisible(el: HTMLElement, load: () => void, scope?: Scope): void {
     return;
   }
   // The scope's clean-up holds the observer only while it still waits:
-  // once it fired, the observer (and the preview it loads) can go.
-  const waiting: { observer: IntersectionObserver | null } = { observer: null };
-  const observer = new IntersectionObserver((entries) => {
-    if (entries.some((e) => e.isIntersecting)) {
-      observer.disconnect();
-      waiting.observer = null;
-      load();
-    }
+  // once it fired, the observer (and the preview it loads) can go. Both
+  // live in `waiting` alone, and the clean-up is made in another function,
+  // so its closure cannot keep this one's variables alive.
+  const waiting: Waiting = { observer: null, load };
+  waiting.observer = new IntersectionObserver((entries) => {
+    if (!entries.some((e) => e.isIntersecting)) return;
+    const run = waiting.load;
+    waiting.observer?.disconnect();
+    waiting.observer = null;
+    waiting.load = null;
+    run?.();
   }, { rootMargin: '200px' });
-  waiting.observer = observer;
-  observer.observe(el);
-  scope?.onCleanup(() => waiting.observer?.disconnect());
+  waiting.observer.observe(el);
+  if (scope) scope.onCleanup(disconnectLater(waiting));
+}
+
+interface Waiting {
+  observer: IntersectionObserver | null;
+  load: (() => void) | null;
+}
+
+/** The pane's clean-up for a lazy preview: it sees only `waiting`. */
+function disconnectLater(waiting: Waiting): () => void {
+  return () => {
+    waiting.observer?.disconnect();
+    waiting.observer = null;
+    waiting.load = null;
+  };
 }
 
 /** Decrypt an encrypted image into `img` when it becomes visible. */
