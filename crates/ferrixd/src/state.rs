@@ -4767,10 +4767,17 @@ impl Server {
         // A credential the peer removed or replaced takes the upload tokens
         // this server issued with it along, as it does on the server where
         // the change was made (a passkey rename keeps them).
-        let after = self.accounts.record(account).map(|r| Credentials::of(&r));
-        if let (Some(before), Some(after)) = (before, after)
-            && before.lost_any(&after)
-        {
+        // A merged token generation bump does the same, also when it came
+        // with a record older than ours: the peer invalidated credentials
+        // (password change, certificate or passkey removal) and this server
+        // must not keep honouring what was issued before that.
+        let gen_before = current.as_ref().map(|r| r.tokens_gen);
+        let after = self.accounts.record(account);
+        let gen_after = after.as_ref().map(|r| r.tokens_gen);
+        let after = after.map(|r| Credentials::of(&r));
+        let lost = matches!((&before, &after), (Some(b), Some(a)) if b.lost_any(a));
+        let invalidated = matches!((gen_before, gen_after), (Some(b), Some(a)) if a > b);
+        if lost || invalidated {
             self.revoke_web_tokens(account);
         }
         self.persist_account(account);
@@ -9892,6 +9899,30 @@ mod tests {
         // ...a new password from a linked server ends it.
         let other = crate::account::AccountStore::hash_password_random("other").unwrap();
         sync(&|r| r.password_hash = Some(other.clone()));
+        assert!(server.web_tokens.check(&token).is_none());
+    }
+
+    #[test]
+    fn an_older_record_with_a_newer_token_generation_revokes_upload_tokens() {
+        let server = test_server();
+        server.accounts.register("alice", "pw", None, None).unwrap();
+        let created = server.accounts.info("alice").unwrap().created_ms;
+        let stale = server.accounts.record("alice").unwrap();
+        // A local edit makes this server's record the newer one.
+        let mut local = stale.clone();
+        local.email = Some("a@example.org".to_owned());
+        local.updated_ms += 10;
+        assert!(server.accounts.apply_record_with(local, true, true));
+        let (token, _) = server
+            .web_tokens
+            .issue("alice", created, now_millis())
+            .unwrap();
+        // The peer removed a credential before our edit; its record is
+        // older but carries the bumped token generation.
+        let mut removal = stale;
+        crate::account::void_login_tokens(&mut removal);
+        removal.updated_ms += 1;
+        assert!(server.apply_remote_account("alice", removal.updated_ms, &removal.encode_fields()));
         assert!(server.web_tokens.check(&token).is_none());
     }
 
