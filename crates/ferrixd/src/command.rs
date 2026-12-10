@@ -39,6 +39,10 @@ mod rfc2812;
 mod search;
 mod webpush;
 
+/// How long `REGISTER`/`RENAME` wait for an earlier channel's history
+/// erasure (queued when the channel was created) before refusing.
+const ERASE_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Uppercase a short ASCII command verb into a stack buffer, avoiding a heap
 /// allocation on every inbound message. A verb longer than the buffer is never
 /// a valid IRC command, so `None` falls through to `ERR_UNKNOWNCOMMAND`.
@@ -2142,7 +2146,7 @@ impl Session {
         // An earlier channel's history under this name is not erased on
         // disk yet: a registration now would keep it (and a restart would
         // hand it to this channel's members).
-        if self.server.history.erase_pending(&folded) {
+        if !self.server.history.wait_erased(&folded, ERASE_WAIT) {
             self.fail(
                 "REGISTER",
                 "TEMPORARILY_UNAVAILABLE",
@@ -7023,7 +7027,7 @@ impl Session {
         }
         // An earlier channel's history under the old name is not erased on
         // disk yet: it must not move along with this channel's.
-        if new_folded != old_folded && self.server.history.erase_pending(&old_folded) {
+        if new_folded != old_folded && !self.server.history.wait_erased(&old_folded, ERASE_WAIT) {
             self.fail(
                 "RENAME",
                 "CANNOT_RENAME",

@@ -486,6 +486,24 @@ impl History {
         self.erasing.contains_key(folded_target)
     }
 
+    /// Wait up to `limit` for a pending erasure of `folded_target` to
+    /// commit; `true` once none is pending. The writer runs on its own
+    /// thread, and a channel created a moment ago queued its erasure just
+    /// before: a short wait spares `REGISTER`/`RENAME` right after `JOIN` a
+    /// spurious refusal. A failed erasure stays pending, so this gives up
+    /// after `limit`.
+    #[must_use]
+    pub fn wait_erased(&self, folded_target: &str, limit: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + limit;
+        while self.erase_pending(folded_target) {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        true
+    }
+
     /// Drop a target's ring entirely (e.g. a channel that has been reaped and
     /// whose history is no longer wanted in memory). Persisted rows are
     /// unaffected.

@@ -159,8 +159,8 @@ for every public server.
   linked server issued that this one has not seen yet.
 - **`SEARCH` hides a conversation whose erasure is still pending**, until
   the deletion is committed; `REGISTER` and `RENAME` of such a channel
-  answer "try again later" meanwhile, so an earlier channel's history can
-  never become the new one's.
+  wait up to a second for it and otherwise answer "try again later", so an
+  earlier channel's history can never become the new one's.
 - **`ferrixd ctl` and the dashboard refuse arguments with CR, LF or NUL.**
   Notice and announcement texts, kill and ban reasons and modes go into
   protocol lines to users and linked servers, where a line break would have
