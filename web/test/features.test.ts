@@ -121,6 +121,25 @@ describe('profiles', () => {
     expect(chat.profiles.peek('#chan')).toEqual({});
   });
 
+  it('treats KEY_NOT_SET for a fetched profile as an empty field, not an error', () => {
+    const { chat, feed, sent } = fakeChat();
+    (chat.client as unknown as { caps: Set<string> }).caps.add('draft/metadata-2');
+    feed(':srv 001 me :Welcome');
+    feed(':srv METADATA bot pronouns * :it/its');
+    const before = chat.server.lines.peek().length;
+    chat.profiles.fetch('bot');
+    expect(sent.at(-1)?.trim()).toBe('METADATA bot GET display-name pronouns status bio homepage location timezone avatar color');
+    for (const key of ['display-name', 'pronouns', 'status', 'bio', 'homepage', 'location', 'timezone', 'avatar', 'color']) {
+      feed(`:srv FAIL METADATA KEY_NOT_SET bot ${key} :Key not set`);
+    }
+    expect(chat.profiles.peek('bot')).toEqual({});
+    expect(chat.toasts.peek()).toEqual([]);
+    expect(chat.server.lines.peek().slice(before).some((l) => l.kind === 'error')).toBe(false);
+    // Other METADATA failures still surface.
+    feed(':srv FAIL METADATA RATE_LIMITED bot * :Slow down');
+    expect(chat.toasts.peek().map((t) => t.kind)).toEqual(['error']);
+  });
+
   it('sets and clears my keys', async () => {
     const { chat, feed, sent } = fakeChat();
     (chat.client as unknown as { caps: Set<string> }).caps.add('labeled-response');

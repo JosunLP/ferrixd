@@ -8,7 +8,7 @@ members = ["crates/ferrix-protocol", "crates/ferrixd"]
 exclude = ["fuzz", "loadtest"]
 
 [workspace.package]
-version = "1.7.0"
+version = "1.7.1"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
@@ -102,7 +102,7 @@ thiserror = "2"
 anyhow = "1"
 
 # --- internal ---
-ferrix-protocol = { path = "crates/ferrix-protocol", version = "1.7.0" }
+ferrix-protocol = { path = "crates/ferrix-protocol", version = "1.7.1" }
 
 [profile.release]
 opt-level = 3
