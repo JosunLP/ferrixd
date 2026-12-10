@@ -392,6 +392,12 @@ impl ChanRegStore {
             "DELETE FROM webpush_subscriptions WHERE account = ?1 AND updated_ms < ?2",
             params![account, expired_before as i64],
         )?;
+        // One browser subscription belongs to one account: the account
+        // that registered it last (a shared browser after a re-login).
+        tx.execute(
+            "DELETE FROM webpush_subscriptions WHERE endpoint = ?1 AND account <> ?2",
+            params![sub.endpoint, account],
+        )?;
         tx.execute(
             "INSERT OR REPLACE INTO webpush_subscriptions (account, endpoint, p256dh, auth, updated_ms, account_created) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
@@ -434,6 +440,19 @@ impl ChanRegStore {
             ),
         }
         .map(|_| ())
+    }
+
+    /// Delete every push subscription last renewed before `before` (epoch
+    /// ms): ones no client renewed within their lifetime.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error; nothing is deleted then.
+    pub fn delete_expired_pushes(&self, before: u64) -> rusqlite::Result<usize> {
+        self.connection.lock().execute(
+            "DELETE FROM webpush_subscriptions WHERE updated_ms < ?1",
+            params![before as i64],
+        )
     }
 
     /// Every stored push subscription: (account, subscription).

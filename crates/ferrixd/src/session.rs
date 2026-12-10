@@ -138,6 +138,9 @@ pub struct MultilineSend {
     pub msgid_pending: bool,
     /// The batch's client-only tags, repeated on every fallback line.
     pub client_tags: Option<String>,
+    /// Clients already sent a Web Push for this batch: one per batch, not
+    /// one per line.
+    pub pushed: std::collections::HashSet<u64>,
 }
 
 impl Session {

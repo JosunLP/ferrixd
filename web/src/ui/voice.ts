@@ -37,6 +37,9 @@ export function voicePlayer(url: string, meta: VoiceMeta | null, source?: () => 
     );
     return loading;
   };
+  // The decrypted source went away (its object URL was revoked while this
+  // player was off screen): the next play or seek decrypts it again.
+  if (source) audio.addEventListener('error', () => { loading = null; });
   const peaks = meta?.peaks.length ? meta.peaks : placeholderPeaks(url);
   let duration = meta?.duration ? meta.duration / 1000 : 0;
 

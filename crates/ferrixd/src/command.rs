@@ -1645,6 +1645,7 @@ impl Session {
             time_ms: state::now_millis(),
             msgid_pending: true,
             client_tags: batch.client_tags.clone(),
+            pushed: std::collections::HashSet::new(),
         };
         self.multiline_send = Some(send.clone());
         self.multiline_frame(&batch.target, &send, true);
@@ -2772,12 +2773,19 @@ impl Session {
             // Web Push: members this message mentions (never STATUSMSG).
             if status.is_none() && !is_notice && !blank_batch_line && crate::webpush::pushable(text)
             {
+                // One push per multiline batch, not one per line.
+                let once = self
+                    .multiline_send
+                    .as_mut()
+                    .filter(|_| batch_ref.is_some())
+                    .map(|ml| &mut ml.pushed);
                 self.server.push_mentions(
                     &channel,
                     &event,
                     text,
                     Some(self.entry.id),
                     push_account.as_deref(),
+                    once,
                 );
             }
             // The sender's own copy goes through the session, so a labeled
@@ -2919,10 +2927,17 @@ impl Session {
                 && !(blank_batch_line && !dest.caps().has(Cap::Multiline))
             {
                 deliver::to_client(&dest, &event);
+                // One push per multiline batch, not one per line: the
+                // first line that would push uses it.
                 if !is_notice
                     && !blank_batch_line
                     && dest.id != self.entry.id
                     && crate::webpush::pushable(text)
+                    && self
+                        .multiline_send
+                        .as_mut()
+                        .filter(|_| batch_ref.is_some())
+                        .is_none_or(|ml| ml.pushed.insert(dest.id))
                 {
                     self.server
                         .push_to(&dest, &event, self.account().as_deref());

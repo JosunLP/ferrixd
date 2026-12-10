@@ -64,8 +64,8 @@ Push, so mentions and direct messages reach a closed tab.
 - **Web Push** (`[webpush]`): the `draft/webpush` capability (also
   advertised as `soju.im/webpush`, so goguma and gamja work unchanged),
   `ISUPPORT VAPID` and the `WEBPUSH REGISTER`/`UNREGISTER` command. Direct
-  messages and whole-word mentions are pushed to every registered browser
-  of the account (not notices, CTCP other than `ACTION`, or the account's
+  messages and whole-word mentions (one push per multiline batch) are
+  pushed to every registered browser of the account (not notices, CTCP other than `ACTION`, or the account's
   own messages), encrypted for the browser per RFC 8291 and signed with a
   VAPID key (RFC 8292) the server generates and persists. Endpoints must be
   `https://` and resolve to public addresses only (SSRF protection);
@@ -75,8 +75,10 @@ Push, so mentions and direct messages reach a closed tab.
   `ferrixd_webpush_total{outcome}`
   ([guide](https://josunlp.github.io/ferrixd/guide/web-push)).
 - The web client offers opt-in push notifications (Settings →
-  Notifications); its service worker shows them when no ferrix window is
-  focused and opens the conversation on click.
+  Notifications), per account; logging out turns them off, so a shared
+  browser never shows another account's messages. Its service worker
+  shows them when no ferrix window is focused and opens the conversation
+  on click.
 
 ### Changed
 

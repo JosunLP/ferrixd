@@ -377,7 +377,22 @@ pub fn pushable(text: &str) -> bool {
 /// Whether `text` mentions `nick` as a whole word (case-insensitive).
 #[must_use]
 pub fn mentions(text: &str, nick: &str) -> bool {
-    if nick.is_empty() {
+    mentions_folded(&mention_text(text).to_lowercase(), &nick.to_lowercase())
+}
+
+/// What a message says, for mention matching: the text of a `/me` without
+/// its CTCP framing.
+#[must_use]
+pub fn mention_text(text: &str) -> &str {
+    text.strip_prefix("\u{1}ACTION ")
+        .map_or(text, |t| t.strip_suffix('\u{1}').unwrap_or(t))
+}
+
+/// Whether `hay` contains `needle` as a whole word; both already folded
+/// the same way (the server's casemapping).
+#[must_use]
+pub fn mentions_folded(hay: &str, needle: &str) -> bool {
+    if needle.is_empty() {
         return false;
     }
     let is_nick_char = |c: char| {
@@ -387,14 +402,8 @@ pub fn mentions(text: &str, nick: &str) -> bool {
                 '[' | ']' | '\\' | '`' | '_' | '^' | '{' | '|' | '}' | '-'
             )
     };
-    // Match against what was said, not the CTCP framing of a `/me`.
-    let text = text
-        .strip_prefix("\u{1}ACTION ")
-        .map_or(text, |t| t.strip_suffix('\u{1}').unwrap_or(t));
-    let hay = text.to_lowercase();
-    let needle = nick.to_lowercase();
     let mut start = 0;
-    while let Some(pos) = hay[start..].find(&needle) {
+    while let Some(pos) = hay[start..].find(needle) {
         let at = start + pos;
         let end = at + needle.len();
         let before_ok = hay[..at]
@@ -530,6 +539,17 @@ impl WebPush {
     /// subscriptions of the account go with it.
     pub fn commit(&self, account: &str, sub: Subscription) {
         let now_ms = sub.updated_ms;
+        // The endpoint moves to `account`: one browser subscription
+        // belongs to the account that registered it last.
+        let others: Vec<String> = self
+            .subs
+            .iter()
+            .filter(|e| e.key() != account && e.value().iter().any(|s| s.endpoint == sub.endpoint))
+            .map(|e| e.key().clone())
+            .collect();
+        for other in others {
+            self.remove(&other, &sub.endpoint, None);
+        }
         let mut list = self.subs.entry(account.to_owned()).or_default();
         list.retain(|s| s.endpoint != sub.endpoint && !expired(s, now_ms));
         list.push(sub);
@@ -885,6 +905,10 @@ mod tests {
         // A `/me` is matched on its text, not on the CTCP verb.
         assert!(!mentions("\u{1}ACTION waves\u{1}", "action"));
         assert!(mentions("\u{1}ACTION waves at alice\u{1}", "alice"));
+        // Folded with the server's casemapping, `{m}` is the nick `[m]`.
+        let fold = |s: &str| crate::casemap::CaseMapping::Rfc1459.fold(s);
+        assert!(mentions_folded(&fold("hey {m}"), &fold("[m]")));
+        assert!(mentions_folded(&fold("hey [M]"), &fold("[m]")));
     }
 
     #[test]

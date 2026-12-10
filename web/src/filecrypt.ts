@@ -206,9 +206,21 @@ export function openEncrypted(link: EncryptedLink): Promise<OpenedFile> {
   while (opened.size > CACHE_SIZE) {
     const [oldest, entry] = opened.entries().next().value as [string, Promise<OpenedFile>];
     opened.delete(oldest);
-    void entry.then((f) => URL.revokeObjectURL(f.objectUrl)).catch(() => undefined);
+    void entry.then((f) => revokeUnlessShown(f.objectUrl)).catch(() => undefined);
   }
   return promise;
+}
+
+/** Revoke an evicted object URL, unless a media element still shows it
+ * (a playing voice message or video, an image still on screen): revoking
+ * it would break seeking and replay there for good. */
+function revokeUnlessShown(url: string): void {
+  if (typeof document !== 'undefined') {
+    for (const media of document.querySelectorAll<HTMLImageElement | HTMLMediaElement>('img, audio, video')) {
+      if (media.src === url) return;
+    }
+  }
+  URL.revokeObjectURL(url);
 }
 
 /** Save a decrypted file under its real name. */

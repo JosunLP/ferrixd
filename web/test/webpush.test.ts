@@ -42,9 +42,12 @@ describe('web push', () => {
 
   it('is opt-in', () => {
     localStorage.removeItem('ferrix.push');
-    expect(pushWanted()).toBe(false);
-    localStorage.setItem('ferrix.push', 'on');
-    expect(pushWanted()).toBe(true);
+    expect(pushWanted('alice')).toBe(false);
+    localStorage.setItem('ferrix.push', 'alice');
+    // Per account: another account (or none) has not opted in.
+    expect(pushWanted('Alice')).toBe(true);
+    expect(pushWanted('bob')).toBe(false);
+    expect(pushWanted(null)).toBe(false);
     localStorage.removeItem('ferrix.push');
   });
 
@@ -135,13 +138,14 @@ describe('push opt-in failure', () => {
     const client = {
       available: new Map([['draft/webpush', '']]),
       isupport: new Map([['VAPID', vapid]]),
+      account: { peek: () => 'alice' },
       onMessage: () => () => undefined,
       send: (command: string, params: string[]) => sent.push([command, ...params]),
     } as unknown as IrcClient;
     const result = enablePush(client);
     await vi.advanceTimersByTimeAsync(16_000);
     expect(await result).toBe(false);
-    expect(pushWanted()).toBe(false);
+    expect(pushWanted('alice')).toBe(false);
     expect(sent).toContainEqual(['WEBPUSH', 'REGISTER', sub.endpoint, expect.any(String)]);
     expect(sent).toContainEqual(['WEBPUSH', 'UNREGISTER', sub.endpoint]);
     expect(unsubscribed).toBe(true);
@@ -175,6 +179,7 @@ describe('push opt-in failure', () => {
     const client = {
       available: new Map([['draft/webpush', '']]),
       isupport: new Map([['VAPID', vapid]]),
+      account: { peek: () => 'alice' },
       onMessage: () => () => undefined,
       send: (command: string, params: string[]) => sent.push([command, ...params]),
     } as unknown as IrcClient;
@@ -185,7 +190,7 @@ describe('push opt-in failure', () => {
     await vi.advanceTimersByTimeAsync(15_000);
     // Push is on (the settings switch stays on), and nothing is revoked.
     expect(await result).toBe(true);
-    expect(pushWanted()).toBe(true);
+    expect(pushWanted('alice')).toBe(true);
     expect(unsubscribed).toBe(false);
     expect(sent.some((m) => m[1] === 'UNREGISTER')).toBe(false);
     Reflect.deleteProperty(navigator, 'serviceWorker');
@@ -221,7 +226,7 @@ describe('push subscription lifecycle', () => {
     vi.stubGlobal('Notification', { permission: 'granted' });
     vi.stubGlobal('PushManager', function PushManager() {});
     vi.useFakeTimers();
-    localStorage.setItem('ferrix.push', 'on');
+    localStorage.setItem('ferrix.push', 'alice');
     const unsubscribeFromIrc = vi.fn();
     const onMessage = vi.fn((_receive: (message: { command: string; params: string[] }) => void) => unsubscribeFromIrc);
     const send = vi.fn();
@@ -244,7 +249,7 @@ describe('push subscription lifecycle', () => {
     expect(send.mock.calls).toEqual([['WEBPUSH', ['REGISTER', endpoint, subscriptionKeys(vapidKey.buffer, auth.buffer)]]]);
     expect(subscribe).not.toHaveBeenCalled();
     expect(sub.unsubscribe).not.toHaveBeenCalled();
-    expect(pushWanted()).toBe(false);
+    expect(pushWanted('alice')).toBe(false);
 
     receive({ command: 'WEBPUSH', params: ['REGISTER', endpoint] });
     await Promise.all([renewal, turnOff]);
@@ -281,3 +286,41 @@ describe('opening a clicked notification', () => {
 function toB64(bytes: Uint8Array): string {
   return btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
+
+describe('push on a shared browser', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    Reflect.deleteProperty(navigator, 'serviceWorker');
+    localStorage.removeItem('ferrix.push');
+  });
+
+  it("drops another account's subscription instead of registering it", async () => {
+    const unsubscribe = vi.fn(async () => true);
+    const sub = { endpoint: 'https://push.example/shared', options: { applicationServerKey: null }, getKey: () => null, unsubscribe };
+    const subscribe = vi.fn();
+    const reg = { pushManager: { getSubscription: async () => sub, subscribe } };
+    Object.defineProperty(navigator, 'serviceWorker', {
+      configurable: true,
+      value: { getRegistration: async () => reg, ready: Promise.resolve(reg) },
+    });
+    vi.stubGlobal('Notification', { permission: 'granted' });
+    vi.stubGlobal('PushManager', function PushManager() {});
+    localStorage.setItem('ferrix.push', 'alice');
+    const send = vi.fn();
+    const client = {
+      available: new Map([['draft/webpush', '']]),
+      isupport: new Map([['VAPID', toB64(new Uint8Array(65).fill(4))]]),
+      account: { peek: () => 'bob' },
+      onMessage: () => () => undefined,
+      send,
+    } as unknown as IrcClient;
+
+    await syncPush(client);
+
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+    expect(subscribe).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    expect(pushWanted('alice')).toBe(false);
+    expect(pushWanted('bob')).toBe(false);
+  });
+});

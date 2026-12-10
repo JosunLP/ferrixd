@@ -25,12 +25,9 @@ impl Session {
             .map(|s| s.to_ascii_uppercase())
             .unwrap_or_default();
         let endpoint = params.get(1).copied().unwrap_or("*");
-        // The endpoint is echoed as a middle parameter: it must be one token.
-        let echoed = if endpoint.is_empty() || endpoint.starts_with(':') || endpoint.contains(' ') {
-            "*"
-        } else {
-            endpoint
-        };
+        // Echoed as middle parameters: each must be one token.
+        let token = |p: &str| !p.is_empty() && !p.starts_with(':') && !p.contains(' ');
+        let echoed = if token(endpoint) { endpoint } else { "*" };
         let arity = match sub.as_str() {
             "REGISTER" => 3,
             "UNREGISTER" => 2,
@@ -38,7 +35,7 @@ impl Session {
                 self.fail(
                     "WEBPUSH",
                     "INVALID_PARAMS",
-                    &[if sub.is_empty() { "*" } else { &sub }, echoed],
+                    &[if token(&sub) { &sub } else { "*" }, echoed],
                     "Unknown WEBPUSH subcommand",
                 );
                 return;

@@ -199,7 +199,7 @@ function notificationsSection(options: SettingsOptions): HTMLElement {
 
   // Web Push: notifications while the tab is closed, if the server offers it.
   if (pushSupported() && serverVapidKey(client) && client.account.peek()) {
-    const toggle = h('input', { id: 'set-push', type: 'checkbox', role: 'switch', checked: pushWanted() }) as HTMLInputElement;
+    const toggle = h('input', { id: 'set-push', type: 'checkbox', role: 'switch', checked: pushWanted(client.account.peek()) }) as HTMLInputElement;
     const status = h('p', { class: 'muted', role: 'status' });
     toggle.addEventListener('change', async () => {
       toggle.disabled = true;

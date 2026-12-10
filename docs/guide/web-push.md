@@ -42,11 +42,12 @@ The feature is off by default. `REHASH` turns it on or off; clients with
 | Event | Pushed |
 | --- | --- |
 | `PRIVMSG` to the account (a direct message), including `/me` | yes |
-| `PRIVMSG` to a channel that mentions the account's nick as a whole word (case-insensitive) | yes |
+| `PRIVMSG` to a channel that mentions the account's nick as a whole word (case-insensitive, by the server's `CASEMAPPING`) | yes |
 | Other channel messages | no |
 | `NOTICE`, CTCP requests other than `ACTION`, `STATUSMSG` (`@#chan`) | no |
 | Messages sent by the same account (from another device) | no |
 | Messages from federated users | yes — like local ones |
+| A `draft/multiline` batch | once per batch, not once per line |
 
 At most `pushes_per_minute` pushes per account are sent per minute; the
 rest are skipped (they are still in the history). At most 256 pushes wait
@@ -66,9 +67,13 @@ ferrix window is focused, and clicking it opens the conversation.
 
 Settings → Notifications → **Notify me even when this tab is closed**. The
 switch appears when the server offers Web Push, the browser supports it,
-and you are logged in. It is **opt-in per browser**; turning it off
-unregisters the subscription at the server and at the push service. The
-client renews its subscription on every connect.
+and you are logged in. It is **opt-in per account and browser**; turning
+it off unregisters the subscription at the server and at the push service.
+The client renews its subscription on every connect. Logging out turns
+push off for that account in this browser, and when another account logs
+in on a browser where push was left on, the client drops the old
+subscription instead of handing it over, so a shared browser never shows
+another account's messages.
 
 ## Privacy and security
 
@@ -112,8 +117,10 @@ client renews its subscription on every connect.
   Push stays off unless the VAPID key is stored, since a key a restart
   would replace invalidates every subscription.
 - **Clean-up.** A subscription the push service reports gone (`404`/`410`)
-  is dropped; one not renewed for 30 days expires. Dropping an account
-  removes its subscriptions.
+  is dropped; one not renewed for 30 days expires and is deleted from the
+  database at the next start. Dropping an account removes its
+  subscriptions. A browser subscription (endpoint) belongs to one account:
+  registering it for another account moves it there.
 
 ## Protocol
 

@@ -27,18 +27,24 @@ export function serverVapidKey(client: Pick<IrcClient, 'available' | 'isupport'>
   return key ? key : null;
 }
 
-/** Whether the user turned push on (opt-in, per browser). */
-export function pushWanted(): boolean {
+/** Who turned push on in this browser: the account name (lowercased), or
+ * null. The opt-in belongs to one account, as the subscription does. */
+function wantedBy(): string | null {
   try {
-    return localStorage.getItem(STORAGE_KEY) === 'on';
+    return localStorage.getItem(STORAGE_KEY);
   } catch {
-    return false;
+    return null;
   }
 }
 
-function setWanted(on: boolean): void {
+/** Whether `account` turned push on in this browser (opt-in, per account). */
+export function pushWanted(account: string | null | undefined): boolean {
+  return Boolean(account) && wantedBy() === account!.toLowerCase();
+}
+
+function setWanted(account: string | null): void {
   try {
-    if (on) localStorage.setItem(STORAGE_KEY, 'on');
+    if (account) localStorage.setItem(STORAGE_KEY, account.toLowerCase());
     else localStorage.removeItem(STORAGE_KEY);
   } catch {
     // Private mode: the choice lasts for this page only.
@@ -125,7 +131,23 @@ function serial<T>(task: () => Promise<T>): Promise<T> {
 export function syncPush(client: IrcClient): Promise<void> {
   return serial(async () => {
     const vapid = serverVapidKey(client);
-    if (!vapid || !client.account.peek() || !pushWanted() || Notification.permission !== 'granted') return;
+    const account = client.account.peek();
+    if (!vapid || !account) return;
+    const owner = wantedBy();
+    if (owner && owner !== account.toLowerCase()) {
+      // Another account turned push on in this (shared) browser and did not
+      // log out: drop the browser subscription, so its messages stop showing
+      // up here (its server forgets the endpoint at the next push).
+      setWanted(null);
+      try {
+        const sub = await (await registration())?.pushManager.getSubscription();
+        await sub?.unsubscribe();
+      } catch {
+        // Nothing subscribed, or no service worker.
+      }
+      return;
+    }
+    if (!pushWanted(account) || Notification.permission !== 'granted') return;
     try {
       if (await subscribe(client, vapid)) markSuccess();
     } catch {
@@ -141,8 +163,10 @@ export async function enablePush(client: IrcClient): Promise<boolean> {
   if (!vapid || !pushSupported()) return false;
   if (Notification.permission === 'default') await Notification.requestPermission();
   if (Notification.permission !== 'granted') return false;
+  const account = client.account.peek();
+  if (!account) return false;
   const started = Date.now();
-  setWanted(true);
+  setWanted(account);
   return serial(async () => {
     const ok = await subscribe(client, vapid).catch(() => false);
     if (ok) {
@@ -155,7 +179,7 @@ export async function enablePush(client: IrcClient): Promise<boolean> {
     // Refused (limit reached), failed, or the answer was lost (the server
     // may still have stored it): stay opted out and undo both sides, so
     // nothing keeps pushing while the switch reads "off".
-    setWanted(false);
+    setWanted(null);
     await revoke(client).catch(() => undefined);
     return false;
   });
@@ -192,7 +216,7 @@ async function revoke(client: IrcClient): Promise<void> {
 
 /** Turn push off: unregister at the server, then unsubscribe the browser. */
 export function disablePush(client: IrcClient): Promise<void> {
-  setWanted(false);
+  setWanted(null);
   return serial(() => revoke(client));
 }
 

@@ -1169,8 +1169,10 @@ impl Server {
         };
         for user in self.clients_snapshot() {
             for conn in user.connections() {
+                // A connection still registering gets the current state
+                // in its welcome burst; a 005 before 001 would confuse it.
                 let nick = conn.nick();
-                if nick.is_empty() {
+                if nick.is_empty() || !conn.data.lock().registered {
                     continue;
                 }
                 conn.send_direct(
@@ -1526,7 +1528,9 @@ impl Server {
     }
 
     /// Push a channel message to the local members it mentions (except the
-    /// sender `except`). Cheap when nobody has a push subscription.
+    /// sender `except`). Cheap when nobody has a push subscription. With
+    /// `once` (a multiline batch), a member already pushed for the batch is
+    /// skipped, and pushed members are added.
     pub fn push_mentions(
         &self,
         channel: &ChannelEntry,
@@ -1534,19 +1538,32 @@ impl Server {
         text: &str,
         except: Option<u64>,
         sender_account: Option<&str>,
+        mut once: Option<&mut HashSet<u64>>,
     ) {
         if !self.webpush.available() || !self.webpush.any() {
             return;
         }
+        // Folded once, with the casemapping nicks are compared by.
+        let hay = self.fold(crate::webpush::mention_text(text));
         let members: Vec<u64> = channel.data.lock().members.keys().copied().collect();
         for id in members {
-            if Some(id) == except {
+            if Some(id) == except || once.as_ref().is_some_and(|seen| seen.contains(&id)) {
                 continue;
             }
             let Some(member) = self.client_by_id(id) else {
                 continue;
             };
-            if crate::webpush::mentions(text, &member.nick()) {
+            // Only members whose account has a subscription are scanned.
+            let Some(account) = member.data.lock().account.clone() else {
+                continue;
+            };
+            if !self.webpush.has(&self.fold(&account)) {
+                continue;
+            }
+            if crate::webpush::mentions_folded(&hay, &self.fold(&member.nick())) {
+                if let Some(seen) = once.as_deref_mut() {
+                    seen.insert(id);
+                }
                 self.push_to(&member, event, sender_account);
             }
         }
@@ -5101,6 +5118,10 @@ impl Server {
             self.account_channels.insert(account, channels);
         }
         let now = now_millis();
+        let expired_before = now.saturating_sub(crate::webpush::SUBSCRIPTION_TTL_MS);
+        if let Err(err) = store.delete_expired_pushes(expired_before) {
+            tracing::warn!(%err, "webpush: deleting expired push subscriptions failed");
+        }
         for (account, sub) in store.load_pushes() {
             if now.saturating_sub(sub.updated_ms) < crate::webpush::SUBSCRIPTION_TTL_MS {
                 self.webpush.restore(&account, sub);
@@ -6399,7 +6420,7 @@ impl Server {
             None => crate::deliver::to_channel(&channel, &event, None),
         }
         if status.is_none() && !notice && crate::webpush::pushable(text) {
-            self.push_mentions(&channel, &event, text, None, push_account.as_deref());
+            self.push_mentions(&channel, &event, text, None, push_account.as_deref(), None);
         }
         self.relay_channel_message(
             source,

@@ -6951,6 +6951,23 @@ async fn webpush_registers_and_pushes_dms_and_mentions_only() {
     assert_eq!(subs.len(), 1);
     assert_eq!(subs[0].account_created, created);
 
+    // A multiline message is one push, not one per line.
+    let mut erin = Conn::spawn(ctx.clone(), 9935);
+    erin.register_caps("erin", "draft/multiline batch").await;
+    erin.send("BATCH +ml draft/multiline dave").await;
+    for line in ["one", "two", "three"] {
+        erin.send(&format!("@batch=ml PRIVMSG dave :{line}")).await;
+    }
+    erin.send("BATCH -ml").await;
+    dave.expect("three").await;
+    settle().await;
+    assert_eq!(pushes(&ctx), 3);
+
+    // An unknown subcommand is echoed only as one token.
+    dave.send("WEBPUSH :foo bar").await;
+    let fail = dave.expect("Unknown WEBPUSH subcommand").await;
+    assert!(fail.contains("INVALID_PARAMS * *"), "{fail}");
+
     // FAIL is structured even without standard-replies.
     let mut carol = Conn::spawn(ctx.clone(), 9933);
     carol.register("carol").await;

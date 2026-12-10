@@ -149,6 +149,25 @@ describe('opening encrypted downloads', () => {
     expect(await first.blob.text()).toBe('hello');
   });
 
+  it('keeps an evicted object URL that a media element still plays', async () => {
+    const revoke = vi.spyOn(URL, 'revokeObjectURL');
+    const { body, key } = await encryptFile(new Blob(['voice']), 'voice.ogg', 'audio/ogg');
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(body)));
+    const playing = await openEncrypted({ url: 'https://chat.example.org/files/playing/encrypted', key, kind: 'audio' });
+    const audio = document.createElement('audio');
+    audio.src = playing.objectUrl;
+    document.body.append(audio);
+    const others = [];
+    for (let i = 0; i < 60; i++) {
+      others.push(await openEncrypted({ url: `https://chat.example.org/files/other${i}/encrypted`, key, kind: 'file' }));
+    }
+    await new Promise((r) => setTimeout(r, 0));
+    expect(revoke).not.toHaveBeenCalledWith(playing.objectUrl);
+    expect(revoke).toHaveBeenCalledWith(others[0]!.objectUrl);
+    audio.remove();
+    revoke.mockRestore();
+  });
+
   it('allows retrying after an HTTP failure', async () => {
     const { body, key } = await encryptFile(new Blob(['recovered']), 'recovered.txt', 'text/plain');
     const link = { url: 'https://chat.example.org/files/retry/encrypted', key, kind: 'file' } as const;
