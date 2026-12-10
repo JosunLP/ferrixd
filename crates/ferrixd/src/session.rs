@@ -102,7 +102,8 @@ pub struct Session {
     pub multiline: Option<MultilineBatch>,
     /// References of client batches the server refused (or let expire):
     /// their messages are dropped until they close. Bounded by
-    /// [`MAX_IGNORED_BATCHES`]; the oldest is forgotten first.
+    /// [`MAX_IGNORED_BATCHES`]: when full, no new batch is opened until a
+    /// close frees room (none is forgotten early).
     pub ignored_batches: std::collections::VecDeque<String>,
     /// The multiline batch currently being delivered, if any.
     pub multiline_send: Option<MultilineSend>,
@@ -255,10 +256,11 @@ impl Session {
         {
             return;
         }
-        if self.ignored_batches.len() >= MAX_IGNORED_BATCHES {
-            self.ignored_batches.pop_front();
+        // Full: the opener refuses new batches until closes free room, so a
+        // reference is never forgotten while its close may still come.
+        if self.ignored_batches.len() < MAX_IGNORED_BATCHES {
+            self.ignored_batches.push_back(reference.to_owned());
         }
-        self.ignored_batches.push_back(reference.to_owned());
     }
 
     /// If `msg` is a PRIVMSG/NOTICE tagged for the open multiline batch, absorb
@@ -524,6 +526,55 @@ impl Session {
         } else {
             self.conn.send_direct(bytes);
         }
+    }
+
+    /// Send a long reply in the background, waiting for room in the
+    /// connection's queue line by line, instead of queueing it at once and
+    /// overflowing the SendQ. Framed as one `kind` batch (for a client with
+    /// `batch`), which carries the command's label; the reply is complete,
+    /// only later than other replies.
+    pub fn stream_reply(&self, kind: &str, params: &[&str], lines: Vec<Bytes>) {
+        let label = self.label.borrow_mut().take();
+        // Whatever this command queued already goes first.
+        if let Some(buffer) = self.label_buffer.borrow_mut().take() {
+            for line in buffer {
+                self.conn.send_direct(line);
+            }
+        }
+        let mut out = Vec::with_capacity(lines.len() + 2);
+        if self.caps().has(Cap::Batch) {
+            let reference = self.server.history.next_msgid();
+            let mut open = Line::server(self.server_name())
+                .command("BATCH")
+                .param(&format!("+{reference}"))
+                .param(kind);
+            for param in params {
+                open = open.param(param);
+            }
+            let open = open.build();
+            out.push(match &label {
+                Some(label) => prepend_tag(&open, &format!("label={label}")),
+                None => open,
+            });
+            let tag = format!("batch={reference}");
+            out.extend(lines.iter().map(|line| prepend_tag(line, &tag)));
+            out.push(
+                Line::server(self.server_name())
+                    .command("BATCH")
+                    .param(&format!("-{reference}"))
+                    .build(),
+            );
+        } else {
+            out.extend(lines);
+        }
+        let conn = self.conn.clone();
+        tokio::spawn(async move {
+            for line in out {
+                if !conn.send_direct_wait(line).await {
+                    break;
+                }
+            }
+        });
     }
 
     /// Open a reply batch of `kind` (with `params`) around the replies that

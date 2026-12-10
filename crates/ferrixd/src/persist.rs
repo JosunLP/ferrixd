@@ -216,6 +216,9 @@ fn writer_loop(
     mut rx: mpsc::UnboundedReceiver<PersistItem>,
     progress: &PersistProgress,
 ) {
+    // Targets whose last erasure failed: rows of an earlier channel are
+    // still stored under them (see `PersistOp::Rename`'s fence).
+    let mut stuck: std::collections::HashSet<String> = std::collections::HashSet::new();
     while let Some(first) = rx.blocking_recv() {
         let mut batch = vec![first];
         while batch.len() < BATCH {
@@ -229,19 +232,7 @@ fn writer_loop(
             .filter(|op| !matches!(op, PersistOp::Flush(_)))
             .count() as u64;
         let committed = write_with_retry(&connection, &batch, progress);
-        if committed.is_ok() {
-            // Erasures are done: the rows are gone, SEARCH may read the
-            // target again. A failed one stays pending (fail closed).
-            for op in &batch {
-                if let PersistOp::EraseTarget {
-                    folded,
-                    pending: Some((pending, seq)),
-                } = op
-                {
-                    crate::history::erase_committed(pending, folded, *seq);
-                }
-            }
-        }
+        settle_erasures(&batch, committed.is_ok(), &mut stuck);
         match committed {
             Ok(last_row) => {
                 if let Some(row) = last_row {
@@ -260,6 +251,39 @@ fn writer_loop(
             if let PersistOp::Flush(ack) = op {
                 let _ = ack.send(());
             }
+        }
+    }
+}
+
+/// After a batch commits (or fails), clear the marks of erasures that are
+/// done, so SEARCH may read the target again; a failed one stays pending
+/// (fail closed). A rename moves rows of an earlier channel whose erasure
+/// failed: its new name stays marked until an erasure of it commits.
+fn settle_erasures(
+    batch: &[PersistItem],
+    committed: bool,
+    stuck: &mut std::collections::HashSet<String>,
+) {
+    for op in batch {
+        match op {
+            PersistOp::EraseTarget { folded, pending } => {
+                if committed {
+                    stuck.remove(folded);
+                    if let Some((pending, seq)) = pending {
+                        crate::history::erase_committed(pending, folded, *seq);
+                    }
+                } else {
+                    stuck.insert(folded.clone());
+                }
+            }
+            PersistOp::Rename { old, new, fence } if committed => {
+                if stuck.remove(old) {
+                    stuck.insert(new.clone());
+                } else if let Some((pending, seq)) = fence {
+                    crate::history::erase_committed(pending, new, *seq);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -340,7 +364,7 @@ fn write_batch(connection: &Connection, batch: &[PersistItem]) -> rusqlite::Resu
                     tx.prepare_cached("DELETE FROM history WHERE folded = ?1 AND msgid = ?2")?
                         .execute(params![folded, msgid])?;
                 }
-                PersistOp::Rename { old, new } => {
+                PersistOp::Rename { old, new, .. } => {
                     tx.prepare_cached("UPDATE history SET folded = ?2 WHERE folded = ?1")?
                         .execute(params![old, new])?;
                 }
@@ -362,4 +386,49 @@ fn write_batch(connection: &Connection, batch: &[PersistItem]) -> rusqlite::Resu
     }
     tx.commit()?;
     Ok(last_row)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::history::ErasePending;
+
+    fn erase(map: &ErasePending, folded: &str, seq: u64) -> PersistOp {
+        map.insert(folded.to_owned(), seq);
+        PersistOp::EraseTarget {
+            folded: folded.to_owned(),
+            pending: Some((map.clone(), seq)),
+        }
+    }
+
+    fn rename(map: &ErasePending, old: &str, new: &str, seq: u64) -> PersistOp {
+        map.insert(new.to_owned(), seq);
+        PersistOp::Rename {
+            old: old.to_owned(),
+            new: new.to_owned(),
+            fence: Some((map.clone(), seq)),
+        }
+    }
+
+    #[test]
+    fn a_rename_behind_a_committed_erasure_clears_its_fence() {
+        let map = ErasePending::default();
+        let mut stuck = std::collections::HashSet::new();
+        let batch = [erase(&map, "#a", 1), rename(&map, "#a", "#b", 2)];
+        settle_erasures(&batch, true, &mut stuck);
+        assert!(!map.contains_key("#a"));
+        assert!(!map.contains_key("#b"), "the moved name is readable again");
+    }
+
+    #[test]
+    fn a_rename_behind_a_failed_erasure_keeps_its_fence_until_an_erasure_commits() {
+        let map = ErasePending::default();
+        let mut stuck = std::collections::HashSet::new();
+        settle_erasures(&[erase(&map, "#a", 1)], false, &mut stuck);
+        settle_erasures(&[rename(&map, "#a", "#b", 2)], true, &mut stuck);
+        assert!(map.contains_key("#b"), "old rows moved under the new name");
+        settle_erasures(&[erase(&map, "#b", 3)], true, &mut stuck);
+        assert!(!map.contains_key("#b"));
+        assert!(stuck.is_empty());
+    }
 }

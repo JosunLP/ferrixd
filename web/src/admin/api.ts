@@ -30,6 +30,12 @@ export function setUnauthorisedHandler(fn: () => void): void {
  * late 401 from a request of an earlier session ends nothing. */
 let generation = 0;
 
+/** The current session's number: compare it before and after an awaited
+ * request to tell whether the session that made it is still the one shown. */
+export function sessionGeneration(): number {
+  return generation;
+}
+
 export async function api(method: 'GET' | 'POST', path: string, body?: unknown): Promise<Json> {
   const started = generation;
   let response: Response;
@@ -45,6 +51,11 @@ export async function api(method: 'GET' | 'POST', path: string, body?: unknown):
     throw new ApiError('the server is unreachable', 0);
   }
   const data = (await response.json().catch(() => ({}))) as Json;
+  // The session that made the request has ended meanwhile (a logout, or an
+  // expiry another request noticed): its reply must not reach the next one.
+  if (started !== generation && path !== '/api/login' && path !== '/api/session') {
+    throw new ApiError('your session has ended', 401);
+  }
   if (response.status === 401) {
     const err = new ApiError(path === '/api/login' ? String(data.error ?? 'invalid credentials') : 'your session has ended', 401);
     if (path !== '/api/login' && path !== '/api/session' && started === generation) {
@@ -54,8 +65,14 @@ export async function api(method: 'GET' | 'POST', path: string, body?: unknown):
     throw err;
   }
   if (!response.ok) throw new ApiError(String(data.error ?? response.statusText), response.status);
-  if (path === '/api/login' || path === '/api/logout') generation++;
+  if (path === '/api/login') generation++;
   return data;
+}
+
+/** End the current session on this side (a logout): requests it started
+ * that are still on their way are dropped when they come back. */
+export function endSession(): void {
+  generation++;
 }
 
 /** Run a control command; throws its error message. */

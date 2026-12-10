@@ -33,6 +33,12 @@ recommended for every public server.
   overrides and other format characters) are refused for new channels;
   uploaded file names lose them. A channel already registered under such a
   name stays joinable and can be renamed.
+- **The dashboard checks the operator block's `hosts` on every request**,
+  against the address the request comes from. Reached through an SSH
+  tunnel, that is the loopback address: add `127.0.0.1` (and `::1`) to the
+  dashboard operator's `hosts`, or connect over TLS from an allowed address.
+  `ferrixd check` cannot tell, so log in to the dashboard once after the
+  upgrade.
 - **`max-password-length` is now 256** in the `draft/account-registration`
   value, so a `REGISTER` line with a long account name and address still
   fits 512 bytes.
@@ -143,7 +149,8 @@ for every public server.
   buffers a body once the route has accepted the credentials in the request
   head, grows the buffer with the bytes that actually arrive, checks the
   account, bearer token or Basic login token again once the body is in (a
-  Basic password is checked once, before the body), and limits open HTTP connections
+  Basic password is checked once, before the body, and the upload is
+  refused if the password changed meanwhile), and limits open HTTP connections
   (8,192 per listener; per source 64, plus `max_clients_per_ip` on the web
   listener with `irc = true`, so raising that limit behind a reverse proxy
   covers its WebSocket sessions too).
@@ -155,12 +162,20 @@ for every public server.
   others.
 - **Login-token revocations sync between servers**, so a token revoked on
   one server cannot come back from a linked server's older copy. A password
-  change, a removed passkey or certificate and `REVOKE *` also end tokens a
-  linked server issued that this one has not seen yet.
+  change, a removed passkey or certificate and `REVOKE *` start a new token
+  generation, which also ends tokens a linked server issued that this one
+  has not seen yet, whatever the servers' clocks say; a certificate removed
+  on a 1.7 server ends them too. Tokens issued on either side of a split
+  are kept on both when the password is the same.
 - **`SEARCH` hides a conversation whose erasure is still pending**, until
   the deletion is committed; `REGISTER` and `RENAME` of such a channel
-  wait up to a second for it and otherwise answer "try again later", so an
-  earlier channel's history can never become the new one's.
+  wait up to a second for it (without holding a server thread, and checking
+  the requester's rights after the wait) and otherwise answer "try again
+  later", so an earlier channel's history can never become the new one's.
+- **The audit log never shows a password typed into the dashboard
+  console**, whatever its capitalization; `account set-password` refuses a
+  password that the console split at a space instead of setting its first
+  word.
 - **`ferrixd ctl` and the dashboard refuse arguments with CR, LF or NUL.**
   Notice and announcement texts, kill and ban reasons and modes go into
   protocol lines to users and linked servers, where a line break would have
@@ -268,6 +283,20 @@ for every public server.
   the next remote guest with the same UID does not inherit a conversation.
 
 ### Fixed
+
+- **`METADATA SYNC` of a large channel** is streamed when it is larger than
+  the room left in the SendQ, instead of disconnecting the requester.
+- **`bans purge` removes only the chosen setter's bans**; another setter's
+  ban on the same mask stays in force. `bans add dline` refuses a CIDR range
+  (the server matches D-lines as wildcards).
+- **The dashboard** stops a bulk action, and drops replies and messages,
+  when its session ends; selects users afresh after a refresh (a nick may
+  belong to someone else by then); reports bans another operator removed
+  first; shows whether the server accepts connections while draining; and
+  links to the web client's own address.
+- **`KNOCK`** answers "passed on" rather than "delivered" when no operator
+  is on this server, and a moderator's call mute is told apart from a
+  listen-only seat when a participant moves to another server.
 
 - **`SCRAM-SHA-256` works with every GS2 header**
   ([#86](https://github.com/josunlp/ferrixd/issues/86)). The server signed a

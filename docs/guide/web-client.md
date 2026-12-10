@@ -169,7 +169,8 @@ credential.
   new connections (live chart with current, average and peak values),
   uptime, certificate expiry (with a warning banner when it runs low, and a
   drain banner), quick actions and the busiest commands with their mean
-  latency. The stat cards open the matching section.
+  latency. The cards for users, channels, servers, accounts and the
+  certificate open the matching section.
 - **Runtime switches**: open/close account registration, calls, E2EE and
   multiclient without editing the config. A switch overrides the file across
   `REHASH`; with `overrides` set it also survives restarts. The same switches
@@ -184,14 +185,16 @@ credential.
 - **Bans**: all K/G/D-lines in one table with who set them and when, how many
   local users each matches now, bulk removal, and purging everything a
   plugin set. D-lines match the IP address with wildcards (`203.0.113.*`);
-  CIDR ranges are refused because the server does not evaluate them.
+  CIDR ranges are refused (by the form, the console and `ferrixd ctl`
+  alike) because the server does not evaluate them.
 - **Links**: the server tree, connect, SQUIT. **Plugins**: counters, revoke
   grants, jump to a plugin's bans.
 - **Server**: rehash, certificate reload, log filter, announcements to every
   user, a console for `ferrixd ctl` commands (all but `drain` and `backup`,
   which need the local control socket; passwords given to `account create`
-  and `account set-password` are not kept in its history or in Activity)
-  and the command reference.
+  and `account set-password` are not kept in its history or in Activity;
+  the console splits on spaces, so a password with spaces is refused there:
+  set it with `ferrixd ctl`, quoted) and the command reference.
 - **Activity**: what this browser did through the dashboard (kept locally,
   exportable as CSV).
 

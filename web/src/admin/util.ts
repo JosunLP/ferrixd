@@ -99,10 +99,17 @@ export function toCsv(header: readonly string[], rows: readonly (readonly Sortab
   return [header, ...rows].map((row) => row.map(csvField).join(',')).join('\r\n') + '\r\n';
 }
 
-/** Case-insensitive IRC glob match (`*` any run, `?` one character). */
+/** Fold ASCII letters only, as the server's mask matching does
+ * (`crates/ferrixd/src/mask.rs`): the Kelvin sign is not a `k` there. */
+function asciiLower(s: string): string {
+  return s.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32));
+}
+
+/** ASCII-case-insensitive IRC glob match (`*` any run, `?` one character,
+ * by code point), the server's rule. */
 export function globMatch(pattern: string, text: string): boolean {
-  const p = pattern.toLowerCase();
-  const t = text.toLowerCase();
+  const p = [...asciiLower(pattern)];
+  const t = [...asciiLower(text)];
   let pi = 0;
   let ti = 0;
   let star = -1;
@@ -274,7 +281,9 @@ export function redactConsole(cmd: string, args: string[]): string {
   const command = cmd.toLowerCase();
   const sub = args[0]?.toLowerCase();
   const secret = command === 'account' && (sub === 'create' || sub === 'set-password') ? 2 : -1;
+  // A set-password with spaces arrives split into several words: redact them all.
+  const secretRest = command === 'account' && sub === 'set-password';
   // `channel set-modes <#chan> <modes> [args…]`: with k (any case) in the modes, the arguments may include a channel key.
   const keyed = command === 'channel' && sub === 'set-modes' && /k/i.test(args[2] ?? '');
-  return [cmd, ...args.map((a, i) => (i === secret || (keyed && i >= 3) ? '<redacted>' : a))].join(' ');
+  return [cmd, ...args.map((a, i) => (i === secret || (secretRest && i > secret) || (keyed && i >= 3) ? '<redacted>' : a))].join(' ');
 }

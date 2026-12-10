@@ -226,6 +226,8 @@ function linkAt(s: string, i: number, budget: ScanBudget): { label: string; url:
   let parens = 0;
   let k = j + 2;
   for (; k < s.length; k++) {
+    // The URL scan counts too: many `[x](` would rescan the rest each.
+    if (--budget.left < 0) return null;
     const c = s[k];
     if (c === '(') parens++;
     else if (c === ')' && parens-- === 0) break;

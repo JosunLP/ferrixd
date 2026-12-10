@@ -146,21 +146,29 @@ fn rest(args: &[String], from: usize, default: &str) -> String {
 }
 
 /// Arguments safe to log (passwords redacted).
+///
+/// Matched without regard to case, so a mistyped `Account SET-PASSWORD`
+/// (which dispatch then refuses) still keeps its password out of the log;
+/// for `set-password` everything from the secret on is redacted (a password
+/// with spaces arrives split into several arguments).
 fn loggable(cmd: &str, args: &[String]) -> String {
-    let secret_from = match (cmd, args.first().map(String::as_str)) {
-        ("account", Some("create")) => Some(2),
-        ("account", Some("set-password")) => Some(2),
+    let cmd = cmd.to_ascii_lowercase();
+    let sub = args.first().map(|a| a.to_ascii_lowercase());
+    // (index of the secret, whether every later argument is part of it)
+    let secret = match (cmd.as_str(), sub.as_deref()) {
+        ("account", Some("create")) => Some((2, false)),
+        ("account", Some("set-password")) => Some((2, true)),
         _ => None,
     };
     // `channel set-modes <#chan> <modes> [args…]`: with `k` in the modes,
     // the arguments include a channel key.
     let keyed = cmd == "channel"
-        && args.first().map(String::as_str) == Some("set-modes")
+        && sub.as_deref() == Some("set-modes")
         && args.get(2).is_some_and(|m| m.contains('k'));
     args.iter()
         .enumerate()
         .map(|(i, a)| {
-            if secret_from == Some(i) || (keyed && i >= 3) {
+            if secret.is_some_and(|(at, rest)| i == at || (rest && i > at)) || (keyed && i >= 3) {
                 "<redacted>"
             } else {
                 a.as_str()
@@ -492,6 +500,14 @@ fn account(server: &Arc<Server>, args: &[String]) -> Result<Value, String> {
         "set-password" => {
             let name = arg(args, 1, "account set-password <name> <password>")?;
             let password = arg(args, 2, "account set-password <name> <password>")?;
+            // More words: a password with spaces that a console split (it
+            // would otherwise be cut to its first word).
+            if args.len() > 3 {
+                return Err(
+                    "account set-password <name> <password>: give the password as one argument"
+                        .to_owned(),
+                );
+            }
             server
                 .accounts
                 .change_password(name, password)
@@ -593,6 +609,12 @@ fn bans(server: &Server, args: &[String]) -> Result<Value, String> {
                     }
                     Ok(json!({"removed": removed, "mask": mask}))
                 }
+                // The server matches D-lines as wildcards; a CIDR range
+                // would be stored and never match.
+                ("dline", true) if raw.contains('/') => Err(
+                    "CIDR ranges are not supported in D-lines; use wildcards (203.0.113.*)"
+                        .to_owned(),
+                ),
                 ("dline", true) => {
                     server.add_dline(raw.to_owned(), reason.clone(), by);
                     let affected = server.kill_matching_ip(raw, &format!("Banned: {reason}"));
@@ -604,18 +626,28 @@ fn bans(server: &Server, args: &[String]) -> Result<Value, String> {
         }
         "purge" => {
             let setter = arg(args, 1, "bans purge <set-by>")?;
-            let masks: Vec<String> = server
+            let mut masks: Vec<String> = server
                 .klines_snapshot()
                 .into_iter()
                 .filter(|b| b.set_by == setter)
                 .map(|b| b.mask)
                 .collect();
+            masks.sort();
+            masks.dedup();
+            let mut removed = 0;
             for mask in &masks {
-                server.remove_kline(mask);
-                // Bulk removal of plugin G-Lines must reach the network too.
-                server.propagate_gline(false, mask, "server administrator", "");
+                // Only this setter's entries: another setter's ban on the
+                // same mask stays, and so does its effect on the network.
+                let (gone, still_banned) = server.remove_kline_by(mask, setter);
+                if gone {
+                    removed += 1;
+                }
+                if gone && !still_banned {
+                    // Bulk removal of plugin G-Lines must reach the network too.
+                    server.propagate_gline(false, mask, "server administrator", "");
+                }
             }
-            Ok(json!({"removed": masks.len(), "set_by": setter}))
+            Ok(json!({"removed": removed, "set_by": setter}))
         }
         _ => Err(format!("usage: {usage}")),
     }
@@ -1111,6 +1143,18 @@ mod tests {
             "set-password bob <redacted>"
         );
         assert_eq!(loggable("kill", &args(&["eve", "spam"])), "eve spam");
+        // Any capitalization, and every word of a password with spaces.
+        assert_eq!(
+            loggable(
+                "Account",
+                &args(&["SET-PASSWORD", "bob", "correct", "horse"])
+            ),
+            "SET-PASSWORD bob <redacted> <redacted>"
+        );
+        assert_eq!(
+            loggable("ACCOUNT", &args(&["Create", "bob", "s3cret"])),
+            "Create bob <redacted>"
+        );
     }
 
     #[cfg(unix)]

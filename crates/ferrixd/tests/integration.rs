@@ -3537,6 +3537,12 @@ async fn plugin_network_actions_are_audited_to_operators() {
     .await
     .unwrap();
     assert_eq!(bans["klines"][0]["set_by"], "plugin:netguard");
+    // An administrator's ban on the same mask is not the plugin's to lift.
+    ctx.server.add_kline(
+        "*!*@botnet.example".to_owned(),
+        "manual".to_owned(),
+        "server administrator".to_owned(),
+    );
     // Everything one plugin set can be removed in one go.
     let purged = ferrixd::control::execute(
         &ctx.server,
@@ -3547,6 +3553,9 @@ async fn plugin_network_actions_are_audited_to_operators() {
     .await
     .unwrap();
     assert_eq!(purged["removed"], 1);
+    let left = ctx.server.klines_snapshot();
+    assert_eq!(left.len(), 1, "the other setter's ban stays");
+    assert_eq!(left[0].set_by, "server administrator");
 }
 
 // ---------------------------------------------------------------------------
@@ -4847,7 +4856,13 @@ async fn admin_api_requires_an_operator_session() {
     tokio::spawn(ferrixd::httpd::serve(
         listener,
         None,
-        ferrixd::admin::AdminService::new(ctx.server.clone(), std::env::temp_dir(), false, 3600),
+        ferrixd::admin::AdminService::new(
+            ctx.server.clone(),
+            std::env::temp_dir(),
+            false,
+            3600,
+            None,
+        ),
     ));
     let csrf = ("X-Ferrixd-Admin", "1");
     let json = ("Content-Type", "application/json");
@@ -7807,16 +7822,46 @@ async fn refused_batches_stay_suppressed_and_cannot_steal_a_close() {
     a.send("BATCH +m2 draft/multiline bob").await;
     a.expect("Another batch is still open").await;
     a.send("@batch=m2 PRIVMSG bob :dropped two").await;
-    // A refused duplicate of the open reference does not take over its close.
+    // A duplicate of the open reference, whatever its type, fails that
+    // batch (ambiguous) instead of being refused on its own: its close
+    // then ends it, and nothing of it is delivered.
     a.send("BATCH +m1 example.org/unknown bob").await;
-    a.expect("UNKNOWN_TYPE").await;
-    a.send("@batch=m1 PRIVMSG bob :kept").await;
+    a.expect("opened twice").await;
+    a.send("@batch=m1 PRIVMSG bob :dropped three").await;
     a.send("BATCH -m1").await;
-    let seen = b.expect("kept").await;
-    assert!(!seen.contains("dropped"), "{seen}");
     a.send("PRIVMSG bob :after").await;
     let seen = b.expect("after").await;
     assert!(!seen.contains("dropped"), "{seen}");
+}
+
+#[tokio::test]
+async fn refused_batch_references_are_never_forgotten_early() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 12202);
+    let mut b = Conn::spawn(ctx.clone(), 12203);
+    a.register_caps(
+        "alice",
+        "batch draft/multiline message-tags standard-replies",
+    )
+    .await;
+    b.register("bob").await;
+    // Fill the list of refused references that are still open...
+    for i in 0..8 {
+        a.send(&format!("BATCH +r{i} example.org/unknown bob"))
+            .await;
+        a.expect("UNKNOWN_TYPE").await;
+    }
+    // ...then a new batch is refused rather than the first one forgotten.
+    a.send("BATCH +r0x draft/multiline bob").await;
+    a.expect("Too many unfinished batches").await;
+    a.send("BATCH +r0 draft/multiline bob").await;
+    a.expect("still in use").await;
+    // A close frees room.
+    a.send("BATCH -r0").await;
+    a.send("BATCH +ok draft/multiline bob").await;
+    a.send("@batch=ok PRIVMSG bob :fine").await;
+    a.send("BATCH -ok").await;
+    b.expect("fine").await;
 }
 
 #[tokio::test]
@@ -7829,6 +7874,11 @@ async fn multiline_without_the_cap_is_an_unknown_batch_type() {
             .await
             .contains("UNKNOWN_TYPE m1 draft/multiline")
     );
+    // A missing or malformed type is not echoed as one.
+    a.send("BATCH +m2").await;
+    assert!(a.expect("FAIL").await.contains("UNKNOWN_TYPE m2 * :"));
+    a.send("BATCH +m3 :two words").await;
+    assert!(a.expect("FAIL").await.contains("UNKNOWN_TYPE m3 * :"));
 }
 
 #[tokio::test]
@@ -7994,6 +8044,48 @@ async fn metadata_replies_follow_the_spec() {
             .await
             .contains("SUBCOMMAND_INVALID EXPLODE")
     );
+}
+
+#[tokio::test]
+async fn a_metadata_sync_larger_than_the_sendq_room_is_streamed_whole() {
+    // A small SendQ: every SYNC reply is larger than the room it leaves.
+    let mut ctx = test_context();
+    ctx.sendq_lines = 60;
+    let mut a = Conn::spawn(ctx.clone(), 12016);
+    a.register_caps("alice", "draft/metadata-2 batch labeled-response")
+        .await;
+    let mut b = Conn::spawn(ctx.clone(), 12017);
+    b.register("bob").await;
+    for key in ["k1", "k2", "k3"] {
+        a.send(&format!("METADATA * SUB {key}")).await;
+        a.expect(" 770 ").await;
+        b.send(&format!("METADATA * SET {key} :bob-{key}")).await;
+        b.sync().await;
+    }
+    a.send("JOIN #big").await;
+    a.expect("366").await;
+    b.send("JOIN #big").await;
+    a.expect("JOIN").await;
+    a.send("@label=s1 METADATA #big SYNC").await;
+    let sync = a.expect("BATCH -").await;
+    let open = sync
+        .lines()
+        .find(|l| l.contains("BATCH +"))
+        .expect("a batch");
+    assert!(
+        open.starts_with("@label=s1 ") && open.contains(" metadata #big"),
+        "{sync}"
+    );
+    for key in ["k1", "k2", "k3"] {
+        assert!(
+            sync.contains(&format!("METADATA bob {key} * :bob-{key}")),
+            "{sync}"
+        );
+    }
+    // No ACK for the label: the batch answered it.
+    a.send("PING :after").await;
+    let rest = a.expect("PONG").await;
+    assert!(!rest.contains("ACK"), "{rest}");
 }
 
 #[tokio::test]

@@ -314,16 +314,23 @@ impl Gate {
         let work = || -> Result<T, Busy> {
             let deadline = std::time::Instant::now() + wait;
             let mut state = self.lock();
+            let mut waited = false;
             while state.1 >= limit {
                 let left = deadline.saturating_duration_since(std::time::Instant::now());
                 if left.is_zero() {
                     return Err(Busy);
                 }
+                waited = true;
                 state = self
                     .freed
                     .wait_timeout(state, left)
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .0;
+            }
+            // A waiter woken after its deadline gives up even if a slot just
+            // came free: its caller was promised an answer by then.
+            if waited && std::time::Instant::now() >= deadline {
+                return Err(Busy);
             }
             state.1 += 1;
             drop(state);
@@ -397,28 +404,34 @@ mod tests {
 
     #[test]
     fn password_checks_run_a_bounded_number_at_once() {
-        use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Condvar, Mutex};
         static GATE: Gate = Gate::new();
         let limit = 3;
         let running = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
         let refused = Arc::new(AtomicUsize::new(0));
-        let barrier = Arc::new(std::sync::Barrier::new(limit * 4));
+        // Running checks hold their slot until released, so the refusals are
+        // seen while the gate is full, however the threads are scheduled.
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
         let threads: Vec<_> = (0..limit * 4)
             .map(|_| {
-                let (running, peak, refused, barrier) = (
+                let (running, peak, refused, release) = (
                     running.clone(),
                     peak.clone(),
                     refused.clone(),
-                    barrier.clone(),
+                    release.clone(),
                 );
                 std::thread::spawn(move || {
-                    barrier.wait();
-                    let result = GATE.run(limit, std::time::Duration::from_secs(5), || {
+                    let result = GATE.run(limit, std::time::Duration::from_secs(30), || {
                         let now = running.fetch_add(1, Ordering::SeqCst) + 1;
                         peak.fetch_max(now, Ordering::SeqCst);
-                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        let (lock, cvar) = &*release;
+                        let mut go = lock.lock().unwrap();
+                        while !*go {
+                            go = cvar.wait(go).unwrap();
+                        }
+                        drop(go);
                         running.fetch_sub(1, Ordering::SeqCst);
                     });
                     if result.is_err() {
@@ -427,20 +440,26 @@ mod tests {
                 })
             })
             .collect();
+        // At most `limit` run and `limit` wait: the rest are refused at
+        // once instead of holding a thread.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while refused.load(Ordering::SeqCst) < limit * 2 || running.load(Ordering::SeqCst) < limit {
+            assert!(
+                std::time::Instant::now() < until,
+                "queue unbounded or stalled"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(refused.load(Ordering::SeqCst), limit * 2, "queue unbounded");
+        assert_eq!(*GATE.lock(), (limit * 2, limit));
+        let (lock, cvar) = &*release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
         for t in threads {
             t.join().unwrap();
         }
-        assert!(peak.load(Ordering::SeqCst) <= limit, "gate exceeded");
-        assert!(
-            peak.load(Ordering::SeqCst) >= 2,
-            "checks still run in parallel"
-        );
-        // At most `limit` run and `limit` wait: the rest are refused at
-        // once instead of holding a thread.
-        assert!(
-            refused.load(Ordering::SeqCst) >= limit * 2,
-            "queue unbounded"
-        );
+        assert_eq!(peak.load(Ordering::SeqCst), limit, "gate exceeded");
+        assert_eq!(refused.load(Ordering::SeqCst), limit * 2);
         assert_eq!(*GATE.lock(), (0, 0), "every place given back");
     }
 

@@ -263,7 +263,9 @@ async function main(): Promise<void> {
         // connection that failed before the server checked it (or was told
         // to try again) keeps it, and so does a newer token another tab
         // saved meanwhile.
-        const used = client.credentials?.password ?? login.password;
+        // The token SASL actually rejected: another tab may have renewed the
+        // stored one (and this tab's credentials) meanwhile.
+        const used = client.submittedSecret;
         if (client.authRejected && usingToken && used && savedTokenFor(login.url, login.account) === used) {
           saveLogin({ url: login.url, nick: login.nick, ...(login.account ? { account: login.account } : {}) });
         }

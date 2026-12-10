@@ -554,17 +554,29 @@ mod tests {
             .unwrap_or(0);
         assert_eq!(n, 0);
 
-        // Once the silent ones go away, scrapes work again.
+        // Once the silent ones go away, scrapes work again: polled (bounded)
+        // until their handlers have given back their places.
         drop(silent);
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        let mut scrape = tokio::net::TcpStream::connect(addr).await.unwrap();
-        scrape
-            .write_all(b"GET /metrics HTTP/1.1\r\n\r\n")
-            .await
-            .unwrap();
-        let mut out = String::new();
-        scrape.read_to_string(&mut out).await.unwrap();
-        assert!(out.starts_with("HTTP/1.1 200 OK"), "{out}");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let mut scrape = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let mut out = String::new();
+            if scrape
+                .write_all(b"GET /metrics HTTP/1.1\r\n\r\n")
+                .await
+                .is_ok()
+            {
+                let _ = scrape.read_to_string(&mut out).await;
+            }
+            if out.starts_with("HTTP/1.1 200 OK") {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "scrapes never recovered: {out}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
     }
 
     #[test]

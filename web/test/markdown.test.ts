@@ -124,6 +124,8 @@ describe('Markdown safety', () => {
     md('> '.repeat(2000) + 'x');
     // Unclosed stars, each rescanning later backtick runs of distinct lengths.
     md('x ' + '*a '.repeat(500) + Array.from({ length: 70 }, (_, n) => '`'.repeat(n + 1)).join('b'));
+    // Unclosed link URLs, each rescanning the rest of the text.
+    md('[x]('.repeat(1024));
     expect(performance.now() - start).toBeLessThan(2000);
   });
 });

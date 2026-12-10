@@ -638,6 +638,11 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
             std::path::PathBuf::from(root),
             admin.tls,
             admin.session_secs,
+            config
+                .web
+                .as_ref()
+                .filter(|w| w.client)
+                .map(|w| w.base_url(&config.server.name)),
         );
         info!(%addr, tls = admin.tls, "admin dashboard listening");
         tokio::spawn(async move {

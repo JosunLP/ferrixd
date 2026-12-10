@@ -307,7 +307,10 @@ systemctl restart ferrixd
 ```
 
 The installer replaces the binary atomically (safe while running), the
-restart picks it up.
+restart picks it up. Afterwards, log in to the dashboard once: `check`
+validates the configuration, not whether your operator block's `hosts`
+admits the address you reach the dashboard from (over an SSH tunnel that
+is `127.0.0.1` or `::1`).
 
 For a **rolling restart** of one server in a network, drain it first.
 

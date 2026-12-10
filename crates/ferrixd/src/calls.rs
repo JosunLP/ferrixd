@@ -227,6 +227,9 @@ impl Participant {
         let mut value = self.to_json();
         value["party"] = json!(self.key);
         value["joined"] = json!(self.joined_ms);
+        // Why it is muted: a moderator's mute follows the identity to
+        // another server, a listen-only seat (a channel ban, say) does not.
+        value["mod_muted"] = json!(self.mod_muted);
         value
     }
 
@@ -254,8 +257,12 @@ impl Participant {
             video: flag("video"),
             screen: flag("screen"),
             muted: flag("muted"),
-            // Another server decides; treat its mute as one that lasts.
-            mod_muted: flag("muted"),
+            // A moderator's mute, sent apart from the effective one; an older
+            // peer sends only the latter, treated as one that lasts.
+            mod_muted: value
+                .get("mod_muted")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| flag("muted")),
             conn,
             lost_since: None,
             pubkey: text("key").filter(|k| valid_pubkey(k)),
@@ -3173,6 +3180,21 @@ mod tests {
         let mut remote = y;
         remote.remote = true;
         assert!(moderated_seat(&[remote], true, "KICK", "1AA2", "n:alice").is_none());
+    }
+
+    #[test]
+    fn a_listen_only_seat_is_not_a_moderator_mute_on_another_server() {
+        let mut seat = participant("n:alice", 1);
+        seat.muted = true;
+        let moved = Participant::from_link_json("1AA1", &seat.to_link_json()).unwrap();
+        assert!(moved.muted && !moved.mod_muted);
+        seat.mod_muted = true;
+        let moved = Participant::from_link_json("1AA1", &seat.to_link_json()).unwrap();
+        assert!(moved.mod_muted);
+        // An older peer sends only the effective mute.
+        let mut old = seat.to_link_json();
+        old.as_object_mut().unwrap().remove("mod_muted");
+        assert!(Participant::from_link_json("1AA1", &old).unwrap().mod_muted);
     }
 
     fn participant(key: &str, conn: u64) -> Participant {

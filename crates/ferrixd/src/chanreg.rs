@@ -324,6 +324,75 @@ impl ChanRegStore {
         }
     }
 
+    /// Update the stored row of a registration that must still exist: the
+    /// same name and `created_ms`. Unlike [`Self::upsert_account`] this never
+    /// inserts, so a snapshot taken before `ACCOUNT DROP` deleted the row
+    /// cannot bring the account back. A row with a newer `updated_ms` is kept
+    /// (and counts as success). Returns `false` when the registration is gone
+    /// or the write failed.
+    pub fn update_existing_account(&self, folded: &str, record: &AccountRecord) -> bool {
+        let (salt, iterations, stored_key, server_key) = match &record.scram {
+            Some(creds) => (
+                Some(creds.salt.clone()),
+                Some(i64::from(creds.iterations)),
+                Some(creds.stored_key.to_vec()),
+                Some(creds.server_key.to_vec()),
+            ),
+            None => (None, None, None, None),
+        };
+        let pending = record.pending.as_ref();
+        let connection = self.connection.lock();
+        let result = connection
+            .execute(
+                "UPDATE accounts SET
+                    display = ?2, password_hash = ?3, scram_salt = ?4,
+                    scram_iterations = ?5, scram_stored_key = ?6, scram_server_key = ?7,
+                    email = ?8, verified = ?9, fingerprints = ?10, pending_code = ?11,
+                    pending_expires = ?12, pending_email = ?13, updated_ms = ?15, extra = ?16
+                 WHERE folded = ?1 AND created_ms = ?14 AND updated_ms <= ?15",
+                params![
+                    folded,
+                    record.display,
+                    record.password_hash,
+                    salt,
+                    iterations,
+                    stored_key,
+                    server_key,
+                    record.email,
+                    i64::from(record.verified),
+                    record.fingerprints.join(","),
+                    pending.map(|p| p.code_hash.clone()),
+                    pending.map(|p| p.expires_ms as i64),
+                    pending.and_then(|p| p.new_email.clone()),
+                    record.created_ms as i64,
+                    record.updated_ms as i64,
+                    record.encode_extra(),
+                ],
+            )
+            .and_then(|changed| {
+                if changed > 0 {
+                    return Ok(true);
+                }
+                // Nothing written: a newer revision of the same registration
+                // is kept, or the registration is gone.
+                connection
+                    .query_row(
+                        "SELECT 1 FROM accounts WHERE folded = ?1 AND created_ms = ?2",
+                        params![folded, record.created_ms as i64],
+                        |_| Ok(()),
+                    )
+                    .optional()
+                    .map(|row| row.is_some())
+            });
+        match result {
+            Ok(written) => written,
+            Err(err) => {
+                warn!(%err, account = %record.display, "account write failed");
+                false
+            }
+        }
+    }
+
     /// Store (or with an empty list, clear) the channels an account was in,
     /// for `[multiclient] rejoin` (best-effort; logs on failure).
     pub fn save_account_channels(&self, folded: &str, channels: &[String]) {
@@ -617,6 +686,7 @@ impl ChanRegStore {
                 login_tokens: Vec::new(),
                 revoked_tokens: Vec::new(),
                 tokens_floor_ms: 0,
+                tokens_gen: 0,
             };
             record.apply_extra(&extra);
             Ok(record)
@@ -739,12 +809,14 @@ mod tests {
                 hash: "ab".repeat(32),
                 created_ms: 7,
                 expires_ms: 8,
+                generation: 2,
             }],
             revoked_tokens: vec![crate::account::RevokedToken {
                 id: "cd".repeat(8),
                 expires_ms: u64::MAX,
             }],
             tokens_floor_ms: 5,
+            tokens_gen: 2,
         };
 
         {
@@ -764,6 +836,8 @@ mod tests {
         assert_eq!(got.login_tokens, record.login_tokens);
         assert_eq!(got.revoked_tokens, record.revoked_tokens);
         assert_eq!(got.tokens_floor_ms, 5);
+        assert_eq!(got.tokens_gen, 2);
+        assert_eq!(got.login_tokens[0].generation, 2);
         assert_eq!(got.password_hash.as_deref(), Some("$argon2id$fake"));
         let got_scram = got.scram.as_ref().unwrap();
         assert_eq!(got_scram.salt, creds.salt);
@@ -787,7 +861,19 @@ mod tests {
         assert!(got.passkeys.is_empty());
         assert_eq!(got.updated_ms, 3);
 
+        // An update of the same registration writes; a stale one is kept
+        // out but still counts as stored.
+        let mut later = newer.clone();
+        later.updated_ms = 4;
+        assert!(store.update_existing_account("alice", &later));
+        assert!(store.update_existing_account("alice", &newer));
+        assert_eq!(store.load_accounts()[0].updated_ms, 4);
+
         store.delete_account("alice");
+        assert!(store.load_accounts().is_empty());
+        // A snapshot taken before the drop never brings the account back.
+        later.updated_ms = 5;
+        assert!(!store.update_existing_account("alice", &later));
         assert!(store.load_accounts().is_empty());
         let _ = std::fs::remove_file(&path);
     }

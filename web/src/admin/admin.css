@@ -19,7 +19,10 @@
 
 /* Layout: side navigation on wide screens, a scrolling strip on narrow ones. */
 .admin-body { display: grid; grid-template-columns: 220px minmax(0, 1fr); flex: 1; width: 100%; max-width: 1480px; margin: 0 auto; }
-.admin-nav { position: sticky; top: 58px; align-self: start; display: flex; flex-direction: column; gap: 2px; padding: 16px 10px; max-height: calc(100dvh - 58px); overflow-y: auto; }
+/* The top bar is 58px plus whatever the safe area adds beyond its 6px top
+   padding (styles.css): the sticky navigation sits right below it. */
+.admin { --admin-top: calc(58px + max(0px, env(safe-area-inset-top) - 6px)); }
+.admin-nav { position: sticky; top: var(--admin-top); align-self: start; display: flex; flex-direction: column; gap: 2px; padding: 16px 10px; max-height: calc(100dvh - var(--admin-top)); overflow-y: auto; }
 .admin-nav button { justify-content: flex-start; background: none; border: none; color: var(--text-2); font-weight: 560; padding: 8px 12px; min-height: 38px; gap: 10px; width: 100%; }
 .admin-nav button:hover { background: var(--surface-2); }
 .admin-nav button[aria-current='page'] { background: var(--surface); color: var(--text); box-shadow: var(--shadow-1); }
@@ -40,7 +43,7 @@
 
 @media (max-width: 900px) {
   .admin-body { grid-template-columns: minmax(0, 1fr); }
-  .admin-nav { position: sticky; top: 58px; z-index: 5; flex-direction: row; overflow-x: auto; max-height: none; padding: 8px 12px; background: color-mix(in srgb, var(--bg) 92%, transparent); backdrop-filter: blur(8px); border-bottom: 1px solid var(--border); scrollbar-width: none; }
+  .admin-nav { position: sticky; top: var(--admin-top); z-index: 5; flex-direction: row; overflow-x: auto; max-height: none; padding: 8px 12px; background: color-mix(in srgb, var(--bg) 92%, transparent); backdrop-filter: blur(8px); border-bottom: 1px solid var(--border); scrollbar-width: none; }
   .admin-nav button { width: auto; flex: none; padding: 6px 12px; min-height: 36px; }
   .admin-nav .nav-count { display: none; }
   .admin-main { padding: 0 12px max(24px, env(safe-area-inset-bottom)); }
@@ -164,6 +167,9 @@ code.wrap { word-break: break-all; }
   .table-wrap { border: none; background: none; box-shadow: none; overflow: visible; }
   .table-wrap table, .table-wrap tbody, .table-wrap tr, .table-wrap td { display: block; width: auto; }
   .table-wrap thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  /* Clipped out of sight, so out of the tab order too: the toolbar's sort
+     select and select-all stand in for them here. */
+  .table-wrap thead button, .table-wrap thead input { visibility: hidden; }
   .table-wrap tbody tr { border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); margin-bottom: 8px; padding: 6px 0; box-shadow: var(--shadow-1); }
   .table-wrap td { border: none; padding: 4px 14px; display: flex; gap: 12px; justify-content: space-between; text-align: right; }
   .table-wrap td[data-label]::before { content: attr(data-label); color: var(--muted); font-weight: 600; font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: 0.04em; text-align: left; }

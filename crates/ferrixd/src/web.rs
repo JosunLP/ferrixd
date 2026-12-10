@@ -199,15 +199,45 @@ impl WebService {
         }
     }
 
+    /// A short digest of `account`'s current password hash, for Basic
+    /// credentials checked before an upload body was read: a password change
+    /// meanwhile changes it. Empty for a request without Basic credentials
+    /// (a bearer token is checked again by itself).
+    fn credential_stamp(&self, request: &Request, account: &str) -> String {
+        use sha2::Digest as _;
+        let basic = request.header("authorization").is_some_and(|v| {
+            v.get(..6)
+                .is_some_and(|scheme| scheme.eq_ignore_ascii_case("basic "))
+        });
+        if !basic {
+            return String::new();
+        }
+        let hash = self
+            .server
+            .accounts
+            .password_hash(account)
+            .unwrap_or_default();
+        let digest = sha2::Sha256::digest(hash.as_bytes());
+        digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+    }
+
     /// Whether credentials checked earlier for `account` (created at
     /// `created_ms`) still hold: the same account is still there and
-    /// verified, and a bearer token has not been revoked.
-    fn still_authorized(&self, request: &Request, account: &str, created_ms: u64) -> bool {
+    /// verified, its password unchanged (`stamp`, see
+    /// [`Self::credential_stamp`]), and a token has not been revoked.
+    fn still_authorized(
+        &self,
+        request: &Request,
+        account: &str,
+        created_ms: u64,
+        stamp: &str,
+    ) -> bool {
         let same_account = self
             .server
             .accounts
             .info(account)
-            .is_some_and(|i| i.verified && i.created_ms == created_ms);
+            .is_some_and(|i| i.verified && i.created_ms == created_ms)
+            && self.credential_stamp(request, account) == stamp;
         let token = request.header("authorization").and_then(|v| {
             v.strip_prefix("Bearer ")
                 .or_else(|| v.strip_prefix("bearer "))
@@ -273,16 +303,19 @@ impl WebService {
             "POST" => {
                 let authenticated = match request.principal.as_deref().and_then(parse_principal) {
                     Some(principal) => Ok(principal),
-                    None => self.authenticate(&request),
+                    None => self.authenticate(&request).map(|(account, created_ms)| {
+                        let stamp = self.credential_stamp(&request, &account);
+                        (account, created_ms, stamp)
+                    }),
                 };
-                let (account, created_ms) = match authenticated {
+                let (account, created_ms, stamp) = match authenticated {
                     Ok(principal) => principal,
                     Err(response) => return response,
                 };
                 // The body can arrive long after the credentials were checked:
                 // the token or the account may have ended meanwhile (and its
                 // files been purged), so check again before storing.
-                if !self.still_authorized(&request, &account, created_ms) {
+                if !self.still_authorized(&request, &account, created_ms, &stamp) {
                     return cors(Response::text(401, "authentication required"));
                 }
                 let Some(mime) = request.header("content-type").map(str::to_owned) else {
@@ -401,9 +434,10 @@ impl Service for WebService {
             if self.server.filehost.get().is_none() {
                 return Err(Response::text(404, "not found"));
             }
-            return self
-                .authenticate(request)
-                .map(|(account, created_ms)| Some(format!("{created_ms}:{account}")));
+            return self.authenticate(request).map(|(account, created_ms)| {
+                let stamp = self.credential_stamp(request, &account);
+                Some(format!("{created_ms}:{stamp}:{account}"))
+            });
         }
         Ok(None)
     }
@@ -510,8 +544,13 @@ fn encrypted_download(body: Vec<u8>) -> Response {
 }
 
 /// Split the principal [`WebService::authorize_body`] recorded:
-/// `<created_ms>:<folded account>`.
-fn parse_principal(principal: &str) -> Option<(String, u64)> {
-    let (created_ms, account) = principal.split_once(':')?;
-    Some((account.to_owned(), created_ms.parse().ok()?))
+/// `<created_ms>:<credential stamp>:<folded account>`.
+fn parse_principal(principal: &str) -> Option<(String, u64, String)> {
+    let (created_ms, rest) = principal.split_once(':')?;
+    let (stamp, account) = rest.split_once(':')?;
+    Some((
+        account.to_owned(),
+        created_ms.parse().ok()?,
+        stamp.to_owned(),
+    ))
 }

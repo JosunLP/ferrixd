@@ -1795,8 +1795,10 @@ fn register_host_api(linker: &mut Linker<HostState>) -> Result<()> {
                 if !state.require_cap(Capability::Kick, "kick") {
                     return 1;
                 }
+                // An existing channel (KICK cannot create one): a name
+                // registered before 1.8 stays reachable.
                 if !valid_target(&channel)
-                    || !crate::casemap::is_valid_channel(&channel)
+                    || !crate::casemap::is_valid_existing_channel(&channel)
                     || !valid_target(&nick)
                 {
                     return 1;
@@ -1842,7 +1844,7 @@ fn register_host_api(linker: &mut Linker<HostState>) -> Result<()> {
                 if !state.require_cap(Capability::Mode, "set_mode") {
                     return 1;
                 }
-                if !valid_target(&channel) || !crate::casemap::is_valid_channel(&channel) {
+                if !valid_target(&channel) || !crate::casemap::is_valid_existing_channel(&channel) {
                     return 1;
                 }
                 let Some((flags, args)) = parse_mode_string(&modes) else {
@@ -1881,7 +1883,7 @@ fn register_host_api(linker: &mut Linker<HostState>) -> Result<()> {
                 if !state.require_cap(Capability::Topic, "set_topic") {
                     return 1;
                 }
-                if !valid_target(&channel) || !crate::casemap::is_valid_channel(&channel) {
+                if !valid_target(&channel) || !crate::casemap::is_valid_existing_channel(&channel) {
                     return 1;
                 }
                 // TOPICLEN is advertised in characters and enforced that way
@@ -2489,7 +2491,7 @@ fn register_bot_api(linker: &mut Linker<HostState>) -> Result<()> {
                 let reason = read_plugin_string(&caller, rptr, rlen, 1024).unwrap_or_default();
                 let state = caller.data_mut();
                 if !state.require_cap(Capability::Bot, "bot_part")
-                    || !crate::casemap::is_valid_channel(&channel)
+                    || !crate::casemap::is_valid_existing_channel(&channel)
                     || !state.take_action_slot()
                 {
                     return 1;

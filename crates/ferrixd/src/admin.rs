@@ -55,6 +55,9 @@ pub struct AdminService {
     root: PathBuf,
     secure: bool,
     session_ms: u64,
+    /// The web client's address (`[web]` with `client = true`), for the
+    /// dashboard's link to it.
+    web_client: Option<String>,
     sessions: DashMap<String, AdminSession>,
     /// Serialises the session cap check with the insertion it admits.
     admission: parking_lot::Mutex<()>,
@@ -63,12 +66,19 @@ pub struct AdminService {
 impl AdminService {
     /// Build the application.
     #[must_use]
-    pub fn new(server: Arc<Server>, root: PathBuf, secure: bool, session_secs: u64) -> Arc<Self> {
+    pub fn new(
+        server: Arc<Server>,
+        root: PathBuf,
+        secure: bool,
+        session_secs: u64,
+        web_client: Option<String>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             server,
             root,
             secure,
             session_ms: session_secs.max(60).saturating_mul(1000),
+            web_client,
             sessions: DashMap::new(),
             admission: parking_lot::Mutex::new(()),
         })
@@ -154,7 +164,10 @@ impl AdminService {
             return Response::json(401, &json!({"error": "not logged in"}));
         };
         match (request.method.as_str(), request.path.as_str()) {
-            ("GET", "/api/session") => Response::json(200, &json!({"name": session.name})),
+            ("GET", "/api/session") => Response::json(
+                200,
+                &json!({"name": session.name, "web_client": self.web_client}),
+            ),
             ("GET", "/api/overview") => Response::json(200, &self.overview()),
             ("POST", "/api/control") => self.control(&request, &session).await,
             _ => Response::json(404, &json!({"error": "no such endpoint"})),

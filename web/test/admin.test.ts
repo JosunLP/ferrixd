@@ -67,6 +67,7 @@ describe('admin helpers', () => {
 
   it('keeps console passwords out of history', () => {
     expect(redactConsole('account', ['set-password', 'alice', 'hunter2'])).toBe('account set-password alice <redacted>');
+    expect(redactConsole('account', ['set-password', 'alice', 'correct', 'horse'])).toBe('account set-password alice <redacted> <redacted>');
     expect(redactConsole('account', ['create', 'bob', 'pw', 'b@example.org'])).toBe('account create bob <redacted> b@example.org');
     expect(redactConsole('clients', [])).toBe('clients');
     expect(redactConsole('channel', ['set-modes', '#c', '+k', 'hunter2'])).toBe('channel set-modes #c +k <redacted>');
@@ -79,6 +80,9 @@ describe('admin helpers', () => {
   it('matches ban masks like the server', () => {
     expect(globMatch('*@*.example.org', 'u@host.example.org')).toBe(true);
     expect(globMatch('a?c', 'ABC')).toBe(true);
+    // ASCII folding only, as on the server; `?` is one code point.
+    expect(globMatch('\u212Aate!*@*', 'kate!u@h')).toBe(false);
+    expect(globMatch('?!*@*', '\u{1F600}!u@h')).toBe(true);
     expect(globMatch('a*', 'b')).toBe(false);
     // The server matches D-lines as globs, so CIDR ranges hit nobody.
     expect(ipMatches('203.0.113.0/24', '203.0.113.77')).toBe(false);
@@ -478,11 +482,13 @@ describe('admin sections', () => {
     const calls = fakeApi((cmd) => {
       if (cmd === 'help') return [{ command: 'status', description: 'server summary' }];
       if (cmd === 'status') return { name: 'irc.test', sid: '1AA', clients: 1, tls_cert_not_after: 0, log_filter: 'info' };
-      if (cmd === 'drain-status') return { accepting: true };
+      if (cmd === 'drain-status') return { accepting_connections: false };
       throw new Error('unknown command');
     });
     const el = await serverSection(context());
     document.body.replaceChildren(el);
+    // The server's drain status: draining, so not accepting.
+    expect(el.textContent).toContain('no, draining');
     const input = el.querySelector<HTMLInputElement>('#console-input');
     if (!input) throw new Error('no console');
     input.value = 'frobnicate now';

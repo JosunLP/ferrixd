@@ -107,6 +107,14 @@ impl Registration {
         true
     }
 
+    /// Give back the registration [`Self::allow`] just counted for `ip`
+    /// (the server was too busy to try it).
+    pub fn refund(&self, ip: IpAddr) {
+        if let Some(mut recent) = self.recent.get_mut(&crate::authlimit::source_key(ip)) {
+            recent.pop_back();
+        }
+    }
+
     /// Forget rate-limit windows that have fully elapsed (housekeeping).
     pub fn purge(&self) {
         let now = crate::state::now_unix();

@@ -25,7 +25,7 @@ use ferrix_protocol::{Command, Message};
 use crate::cap::{self, Cap, CapSet, ReqParse};
 use crate::casemap;
 use crate::deliver::{self, Event};
-use crate::history::{MessageKind, Selector, StoredMessage};
+use crate::history::{History, MessageKind, Selector, StoredMessage};
 use crate::numeric::*;
 use crate::sasl::{self, ChunkResult, Mechanism, ScramPhase};
 use crate::scram;
@@ -38,6 +38,10 @@ mod calls;
 mod rfc2812;
 mod search;
 mod webpush;
+
+/// Room a `METADATA SYNC` leaves in the SendQ when it queues its reply at
+/// once (batch markers, labels, and whatever else is on the way).
+const SYNC_HEADROOM: usize = 64;
 
 /// How long `REGISTER`/`RENAME` wait for an earlier channel's history
 /// erasure (queued when the channel was created) before refusing.
@@ -155,6 +159,30 @@ pub fn metric_label(msg: &Message<'_>) -> &'static str {
 }
 
 /// Route a parsed message to its handler.
+/// Work a command must await before [`dispatch`] runs it: `REGISTER` and
+/// `RENAME` of a channel wait (briefly, without blocking a runtime thread)
+/// for an erasure of that name's earlier history that is still queued.
+/// Every check of the command runs after this, in [`dispatch`].
+pub async fn settle(server: &state::Server, msg: &Message<'_>) {
+    let Command::Named(name) = msg.command else {
+        return;
+    };
+    let mut buf = [0u8; 32];
+    if !matches!(upper_verb(name, &mut buf), Some("REGISTER" | "RENAME")) {
+        return;
+    }
+    let Some(&target) = msg.params.as_slice().first() else {
+        return;
+    };
+    if !server.is_channel(target) {
+        return;
+    }
+    let folded = server.fold(target);
+    if server.history.erase_pending(&folded) {
+        server.history.settle_erasure(&folded, ERASE_WAIT).await;
+    }
+}
+
 pub fn dispatch(session: &mut Session, msg: &Message<'_>) {
     let Command::Named(name) = msg.command else {
         // Clients do not send numerics — but receiving one still counts as
@@ -198,10 +226,12 @@ pub fn dispatch(session: &mut Session, msg: &Message<'_>) {
         Some("AWAY") if session.entry.caps().has(Cap::PreAway) => {
             return session.cmd_away(params);
         }
-        // draft/extended-isupport: the `ISUPPORT` list on request, also
-        // during the handshake for a client that negotiated the cap.
+        // draft/extended-isupport: the `ISUPPORT` list on request during
+        // the handshake for a client that negotiated the cap (once
+        // registered, it goes through batch validation below like any
+        // other command).
         Some("ISUPPORT")
-            if session.registered || session.entry.caps().has(Cap::ExtendedIsupport) =>
+            if !session.registered && session.entry.caps().has(Cap::ExtendedIsupport) =>
         {
             session.send_isupport();
             session.isupport_sent = true;
@@ -231,6 +261,10 @@ pub fn dispatch(session: &mut Session, msg: &Message<'_>) {
     }
 
     match upper {
+        Some("ISUPPORT") => {
+            session.send_isupport();
+            session.isupport_sent = true;
+        }
         Some("BATCH") => session.cmd_batch(params, client_tag_string(msg)),
         Some("ACCOUNT") => session.cmd_account(params),
         Some("SEARCH") => session.cmd_search(params),
@@ -1568,17 +1602,12 @@ impl Session {
         self.numeric(ERR_SASLFAIL, &[], Some("SASL authentication failed"));
     }
 
-    /// Run `check`, which may verify a secret, holding a place in the
-    /// source's failure window for its whole duration, so that parallel
-    /// connections from one network cannot all pass the throttle before the
-    /// first failure is recorded. A failure reported with
-    /// [`Session::note_auth_failure`] keeps the place; otherwise it is given
-    /// back. Returns `false` (and runs nothing) when the source is locked out.
-    /// The address failed secrets are counted under: the client's own, which
-    /// behind a trusted WEBIRC gateway is the address the gateway reported
-    /// (so one client's failures do not lock out everyone behind it).
+    /// The address failed secrets are counted under: this connection's own,
+    /// which behind a trusted WEBIRC gateway is the address the gateway
+    /// reported (so one client's failures do not lock out everyone behind
+    /// it), never that of the user an attached device became (multiclient).
     pub(crate) fn auth_source(&self) -> std::net::IpAddr {
-        self.entry
+        self.conn
             .data
             .lock()
             .real_ip
@@ -1586,6 +1615,12 @@ impl Session {
             .unwrap_or_else(|_| self.peer.ip())
     }
 
+    /// Run `check`, which may verify a secret, holding a place in the
+    /// source's failure window for its whole duration, so that parallel
+    /// connections from one network cannot all pass the throttle before the
+    /// first failure is recorded. A failure reported with
+    /// [`Session::note_auth_failure`] keeps the place; otherwise it is given
+    /// back. Returns `false` (and runs nothing) when the source is locked out.
     pub(crate) fn with_auth_slot(&mut self, check: impl FnOnce(&mut Self)) -> bool {
         let Some(slot) = self.server.auth_throttle.reserve(self.auth_source()) else {
             return false;
@@ -1807,39 +1842,7 @@ impl Session {
                 self.ignore_batch(name);
                 return;
             }
-            let caps = self.caps();
-            let multiline_ok =
-                kind == "draft/multiline" && caps.has(Cap::Multiline) && caps.has(Cap::Batch);
-            if !multiline_ok {
-                self.fail(
-                    "BATCH",
-                    "UNKNOWN_TYPE",
-                    &[name, kind],
-                    "Unknown or not negotiated batch type",
-                );
-                self.ignore_batch(name);
-                return;
-            }
-            // A batch left open past its deadline frees the slot; its late
-            // lines stay suppressed.
-            if let Some(expired) = self
-                .multiline
-                .take_if(|m| m.opened.elapsed() > crate::session::CLIENT_BATCH_TIMEOUT)
-            {
-                if !expired.failed {
-                    // Under the expired batch's own label, not this request's.
-                    self.under_label(expired.label.clone(), |this| {
-                        this.fail(
-                            "BATCH",
-                            "TIMEOUT",
-                            &[&expired.reference],
-                            "Batch was left open for too long",
-                        );
-                    });
-                }
-                self.ignore_batch(&expired.reference);
-            }
-            // A reference whose close has not arrived yet (a refused or
+            // Whatever its type: a reference whose close has not arrived yet (a refused or
             // expired batch) stays taken: a late close or line must not land
             // in a new batch of the same name.
             if self.ignored_batches.iter().any(|r| r == name) {
@@ -1867,6 +1870,59 @@ impl Session {
                     );
                 });
                 return;
+            }
+            // Every refused reference is remembered until its close: with no
+            // room left to remember another, no new batch is opened (a
+            // forgotten one could otherwise be reused and closed early).
+            if self.ignored_batches.len() >= crate::session::MAX_IGNORED_BATCHES {
+                self.fail(
+                    "BATCH",
+                    "MULTILINE_INVALID",
+                    &[],
+                    "Too many unfinished batches; close them first",
+                );
+                return;
+            }
+            let caps = self.caps();
+            let multiline_ok =
+                kind == "draft/multiline" && caps.has(Cap::Multiline) && caps.has(Cap::Batch);
+            if !multiline_ok {
+                // The type is echoed only as a single valid token.
+                let shown = if !kind.is_empty()
+                    && !kind.starts_with(':')
+                    && !kind.contains([' ', '\r', '\n', '\0'])
+                {
+                    kind
+                } else {
+                    "*"
+                };
+                self.fail(
+                    "BATCH",
+                    "UNKNOWN_TYPE",
+                    &[name, shown],
+                    "Unknown or not negotiated batch type",
+                );
+                self.ignore_batch(name);
+                return;
+            }
+            // A batch left open past its deadline frees the slot; its late
+            // lines stay suppressed.
+            if let Some(expired) = self
+                .multiline
+                .take_if(|m| m.opened.elapsed() > crate::session::CLIENT_BATCH_TIMEOUT)
+            {
+                if !expired.failed {
+                    // Under the expired batch's own label, not this request's.
+                    self.under_label(expired.label.clone(), |this| {
+                        this.fail(
+                            "BATCH",
+                            "TIMEOUT",
+                            &[&expired.reference],
+                            "Batch was left open for too long",
+                        );
+                    });
+                }
+                self.ignore_batch(&expired.reference);
             }
             if self.multiline.is_some() {
                 // Batches do not nest, and only one may be open. The refused
@@ -2146,7 +2202,7 @@ impl Session {
         // An earlier channel's history under this name is not erased on
         // disk yet: a registration now would keep it (and a restart would
         // hand it to this channel's members).
-        if !self.server.history.wait_erased(&folded, ERASE_WAIT) {
+        if self.server.history.erase_pending(&folded) {
             self.fail(
                 "REGISTER",
                 "TEMPORARILY_UNAVAILABLE",
@@ -2685,7 +2741,7 @@ impl Session {
         self.entry.data.lock().channels.insert(folded);
 
         // Broadcast JOIN, with the `extended-join` suffix for capable recipients.
-        let (nick, user, host, account, realname) = {
+        let (nick, user, host, account, realname, oper) = {
             let d = self.entry.data.lock();
             (
                 d.nick.clone(),
@@ -2693,6 +2749,7 @@ impl Session {
                 d.host.clone(),
                 d.account.clone(),
                 d.realname.clone(),
+                d.oper,
             )
         };
         let account_token = account.clone().unwrap_or_else(|| "*".to_owned());
@@ -2700,9 +2757,12 @@ impl Session {
             .command("JOIN")
             .param(&display)
             .body();
+        // draft/oper-tag, as a linked operator's JOIN carries it (an
+        // anonymous `+a` channel gets the anonymous event below instead).
         let event = Event::new(body)
             .with_time(self.now_time())
             .with_account(account)
+            .with_oper(oper)
             .with_suffix(Cap::ExtendedJoin, format!(" {account_token} :{realname}"));
         // The joiner's own echo goes through the session so a labeled JOIN is
         // answered with a labeled echo (labeled-response).
@@ -5345,10 +5405,12 @@ impl Session {
                 .unwrap_or(50)
                 .clamp(1, 100)
         };
-        let history = &self.server.history;
         // draft/event-playback: only capable clients get JOIN/PART/… events
         // replayed; everyone else sees pure PRIVMSG/NOTICE history.
         let events = self.caps().has(Cap::EventPlayback);
+        // One snapshot for resolving the cursor and selecting the page: a
+        // message appended between the two must not evict the cursor.
+        let view = self.server.history.view(&folded, events);
         let mut limit = 0;
         let mut limit_at = |idx: usize| {
             limit = limit_at(idx);
@@ -5358,7 +5420,7 @@ impl Session {
         // not the end of the history.
         let mut resolved = true;
         let mut resolve = |sel: &Selector| {
-            resolved &= history.resolves(&folded, sel, events);
+            resolved &= History::resolves_in(&view, sel);
         };
         let messages = match sub.as_str() {
             "LATEST" => {
@@ -5367,7 +5429,7 @@ impl Session {
                     .and_then(|s| parse_selector(s))
                     .unwrap_or(Selector::Latest);
                 resolve(&sel);
-                history.latest(&folded, &sel, limit_at(1), events)
+                History::latest_in(&view, &sel, limit_at(1))
             }
             "BEFORE" | "AFTER" | "AROUND" => {
                 let Some(sel) = rest.first().and_then(|s| parse_selector(s)) else {
@@ -5376,9 +5438,9 @@ impl Session {
                 };
                 resolve(&sel);
                 match sub.as_str() {
-                    "BEFORE" => history.before(&folded, &sel, limit_at(1), events),
-                    "AFTER" => history.after(&folded, &sel, limit_at(1), events),
-                    _ => history.around(&folded, &sel, limit_at(1), events),
+                    "BEFORE" => History::before_in(&view, &sel, limit_at(1)),
+                    "AFTER" => History::after_in(&view, &sel, limit_at(1)),
+                    _ => History::around_in(&view, &sel, limit_at(1)),
                 }
             }
             "BETWEEN" => {
@@ -5396,7 +5458,7 @@ impl Session {
                 };
                 resolve(&a);
                 resolve(&b);
-                history.between(&folded, &a, &b, limit_at(2), events)
+                History::between_in(&view, &a, &b, limit_at(2))
             }
             _ => {
                 self.fail(
@@ -6271,16 +6333,27 @@ impl Session {
             };
             add(&who, &map);
         }
-        self.open_reply_batch("metadata", &[target]);
-        for (who, key, value) in &out {
-            self.send(
+        let lines: Vec<Bytes> = out
+            .iter()
+            .map(|(who, key, value)| {
                 Line::server(self.server_name())
                     .command("METADATA")
                     .param(who)
                     .param(key)
                     .param("*")
-                    .trailing(value),
-            );
+                    .trailing(value)
+                    .build()
+            })
+            .collect();
+        // A large channel can yield more rows than the SendQ holds at once:
+        // stream those instead of overflowing it (and dropping the client).
+        if lines.len() + SYNC_HEADROOM > self.conn.send_room() {
+            self.stream_reply("metadata", &[target], lines);
+            return;
+        }
+        self.open_reply_batch("metadata", &[target]);
+        for line in lines {
+            self.send_bytes(line);
         }
         self.close_reply_batch();
     }
@@ -6769,10 +6842,12 @@ impl Session {
         // per recipient), then confirm delivery to the requester.
         let (nick, user, host) = self.identity();
         let mask = format!("{nick}!{user}@{host}");
+        let mut told_here = 0usize;
         for (member, prefix) in channel.member_snapshot() {
             if !prefix.op {
                 continue;
             }
+            told_here += 1;
             let target_nick = member.nick();
             member.send_line(
                 Line::server(self.server_name())
@@ -6787,10 +6862,16 @@ impl Session {
         // to cross the link too — otherwise the "delivered" below is a lie.
         self.server
             .propagate_knock(&self.server.local_uid(self.entry.id), &display, &mask);
+        // Delivered only where this server told an operator itself; a linked
+        // server may still drop a forwarded knock under its own rate limit.
         self.numeric(
             RPL_KNOCKDLVR,
             &[&display],
-            Some("Your KNOCK has been delivered"),
+            Some(if told_here > 0 {
+                "Your KNOCK has been delivered"
+            } else {
+                "Your KNOCK has been passed on to the channel's servers"
+            }),
         );
     }
 
@@ -7027,7 +7108,7 @@ impl Session {
         }
         // An earlier channel's history under the old name is not erased on
         // disk yet: it must not move along with this channel's.
-        if new_folded != old_folded && !self.server.history.wait_erased(&old_folded, ERASE_WAIT) {
+        if new_folded != old_folded && self.server.history.erase_pending(&old_folded) {
             self.fail(
                 "RENAME",
                 "CANNOT_RENAME",

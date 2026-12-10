@@ -6,7 +6,7 @@
 import type { Computed, Signal } from '@bquery/bquery/reactive';
 
 import { h, icon } from '../ui/dom';
-import { ApiError, control, errorText } from './api';
+import { ApiError, control, errorText, sessionGeneration } from './api';
 import {
   type Column,
   act,
@@ -66,14 +66,20 @@ const str = (v: unknown): string => (v === null || v === undefined ? '' : String
 const num = (v: unknown): number => Number(v ?? 0) || 0;
 
 /** Run `fn` for every item, then report one summary toast and log entry. */
-async function bulk<T>(action: string, items: T[], label: (item: T) => string, fn: (item: T) => Promise<unknown>, after: () => void): Promise<void> {
+async function bulk<T>(action: string, items: T[], label: (item: T) => string, fn: (item: T) => Promise<unknown | false>, after: () => void): Promise<void> {
+  // Bound to the session that started it: once that ends (even if another
+  // login follows at once), nothing more is sent and nothing reported.
+  const session = sessionGeneration();
   const failed: string[] = [];
+  const unchanged: string[] = [];
   let done = 0;
   let skipped = 0;
   for (const [index, item] of items.entries()) {
+    if (session !== sessionGeneration()) return;
     try {
-      await fn(item);
-      done++;
+      // `false`: the server had nothing to do for this item.
+      if ((await fn(item)) === false) unchanged.push(label(item));
+      else done++;
     } catch (err) {
       // Signed out: stop here instead of sending the rest without a session.
       if (err instanceof ApiError && err.unauthorised) {
@@ -83,7 +89,9 @@ async function bulk<T>(action: string, items: T[], label: (item: T) => string, f
       failed.push(`${label(item)} (${errorText(err)})`);
     }
   }
+  if (session !== sessionGeneration()) return;
   const parts = [`${done} done`];
+  if (unchanged.length) parts.push(`${unchanged.length} not set any more: ${unchanged.join(', ')}`);
   if (failed.length) parts.push(`${failed.length} failed: ${failed.join(', ')}`);
   if (skipped) parts.push(`${skipped} not attempted (session ended)`);
   const detail = parts.join(', ');
@@ -425,6 +433,9 @@ export async function usersSection(ctx: SectionContext): Promise<HTMLElement> {
       id: 'users',
       rows: clients,
       rowKey: (u) => u.nick,
+      // A nick is not a connection: after a refresh it may belong to
+      // someone else, who must not inherit a pending kill.
+      freshSelection: true,
       query: ctx.query,
       onQuery: ctx.setQuery,
       columns,
@@ -684,7 +695,10 @@ export async function bansSection(ctx: SectionContext): Promise<HTMLElement> {
   const clients = clientRows ? clientRows.map(toClient) : null;
   const toBan = (kind: Ban['kind']) => (b: Json): Ban => ({ kind, mask: str(b.mask), reason: str(b.reason), setBy: str(b.set_by), setAt: num(b.set_at) });
   const rows = [...(data.klines ?? []).map(toBan('kline')), ...(data.dlines ?? []).map(toBan('dline'))];
-  const setters = [...new Set(rows.map((b) => b.setBy).filter((s) => s && s !== 'config'))].sort();
+  // Purging covers K-/G-lines only (as the server does): D-lines neither
+  // offer a setter nor count.
+  const purgeable = rows.filter((b) => b.kind === 'kline');
+  const setters = [...new Set(purgeable.map((b) => b.setBy).filter((s) => s && s !== 'config'))].sort();
 
   const remove = async (bans: Ban[]) => {
     const removable = bans.filter((b) => b.setBy !== 'config');
@@ -702,14 +716,15 @@ export async function bansSection(ctx: SectionContext): Promise<HTMLElement> {
       const b = removable[0];
       await act(`unban ${b.mask}`, () => control<Json>('bans', 'del', kindOf(b), b.mask), ctx.refresh, (r) => (r.removed === false ? 'was not set' : 'removed'));
     } else {
-      await bulk('unban', removable, (b) => b.mask, (b) => control('bans', 'del', kindOf(b), b.mask), ctx.refresh);
+      // `removed: false`: another operator lifted it first; reported apart.
+      await bulk('unban', removable, (b) => b.mask, async (b) => (await control<Json>('bans', 'del', kindOf(b), b.mask)).removed !== false, ctx.refresh);
     }
   };
   const purge = async () => {
     const values = await formDialog({
       title: 'Purge bans by setter',
       description: 'Removes every K-/G-line set by one source, e.g. a misbehaving plugin.',
-      fields: [{ name: 'setter', label: 'Set by', type: 'select', options: setters.map((s) => [s, `${s} (${rows.filter((b) => b.setBy === s).length})`]) }],
+      fields: [{ name: 'setter', label: 'Set by', type: 'select', options: setters.map((s) => [s, `${s} (${purgeable.filter((b) => b.setBy === s).length})`]) }],
       confirmLabel: 'Purge',
       danger: true,
     });
@@ -919,6 +934,9 @@ export async function serverSection(ctx: SectionContext): Promise<HTMLElement> {
     const shown = redactConsole(cmd, args);
     const shownArgs = shown.slice(cmd.length + 1);
     const generation = consoleGeneration;
+    // Cleared now, not when the reply comes: the next command may be typed
+    // meanwhile.
+    input.value = '';
     try {
       const result = await control(cmd, ...args);
       // The session ended meanwhile (logout): its reply is not kept.
@@ -930,7 +948,6 @@ export async function serverSection(ctx: SectionContext): Promise<HTMLElement> {
       rememberConsole({ cmd: shown, ok: false, output: errorText(err), time: Date.now() });
       record(`console: ${cmd}`, false, errorText(err));
     }
-    input.value = '';
     renderOutput();
   };
 
@@ -948,7 +965,7 @@ export async function serverSection(ctx: SectionContext): Promise<HTMLElement> {
           ['Uptime', fmtDuration(num(status.uptime_secs))],
           ['Log filter', h('span', { class: 'row' }, h('code', {}, str(status.log_filter)), h('button', { type: 'button', class: 'link', onclick: () => void logLevelDialog(str(status.log_filter), ctx.refresh) }, 'Change'))],
           ['TLS certificate', cert.days === null ? 'not configured' : h('span', { class: `level-text ${cert.level}` }, `${cert.days < 0 ? 'expired' : `${fmtDaysLeft(cert.days)} left`} (until ${fmtDate(num(status.tls_cert_not_after))})`)],
-          ['Accepting connections', drain ? (drain.accepting === false ? badge('no, draining', 'danger') : badge('yes', 'ok')) : '—'],
+          ['Accepting connections', typeof drain?.accepting_connections === 'boolean' ? (drain.accepting_connections ? badge('yes', 'ok') : badge('no, draining', 'danger')) : '—'],
         ])),
     ),
     section(

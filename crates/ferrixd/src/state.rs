@@ -4701,7 +4701,9 @@ impl Server {
             return false;
         }
         match self.chanreg.get() {
-            Some(store) => store.upsert_account(&self.fold(name), &record),
+            // Never an insert: an `ACCOUNT DROP` that deletes the row after
+            // the check above must not be undone by this snapshot.
+            Some(store) => store.update_existing_account(&self.fold(name), &record),
             None => true,
         }
     }
@@ -4920,6 +4922,17 @@ impl Server {
         let before = bans.len();
         bans.retain(|b| b.mask != mask);
         bans.len() != before
+    }
+
+    /// Remove the server bans on `mask` that `set_by` set, leaving other
+    /// setters' entries on the same mask. Returns (whether one was removed,
+    /// whether the mask is still banned by another entry).
+    pub fn remove_kline_by(&self, mask: &str, set_by: &str) -> (bool, bool) {
+        let mut bans = self.server_bans.lock();
+        let before = bans.len();
+        bans.retain(|b| !(b.mask == mask && b.set_by == set_by));
+        let still = bans.iter().any(|b| b.mask == mask);
+        (bans.len() != before, still)
     }
 
     /// The ban reason if `hostmask` (`nick!user@host`) matches any K-Line.
@@ -7409,6 +7422,19 @@ impl ClientEntry {
     /// Record that the last connection just left.
     pub fn mark_detached(&self) {
         self.detached_at.store(now_unix(), Ordering::SeqCst);
+    }
+
+    /// How many more lines this connection's queue takes right now.
+    #[must_use]
+    pub fn send_room(&self) -> usize {
+        self.mailbox.capacity()
+    }
+
+    /// Queue bytes on this connection only, waiting for room instead of
+    /// counting a full queue as a stalled client: for a long reply streamed
+    /// in the background. `false` once the connection is gone.
+    pub async fn send_direct_wait(&self, bytes: Bytes) -> bool {
+        self.mailbox.send(Outbound::Line(bytes)).await.is_ok()
     }
 
     /// Queue bytes on *this connection only* (direct replies: numerics,

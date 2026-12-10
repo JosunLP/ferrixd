@@ -14,7 +14,7 @@ import '../styles.css';
 import './admin.css';
 import { applyTheme, theme } from '../ui/app';
 import { Scope, h, icon } from '../ui/dom';
-import { ApiError, api, errorText, setUnauthorisedHandler } from './api';
+import { ApiError, api, endSession, errorText, setUnauthorisedHandler } from './api';
 import {
   type SectionContext,
   accountsSection,
@@ -119,7 +119,7 @@ const SLOTS = 120;
 const POLL_MS = 3000;
 const AUTO_REFRESH_MS = 10_000;
 
-function dashboard(scope: Scope, admin: string): HTMLElement {
+function dashboard(scope: Scope, admin: string, webClient: string | null): HTMLElement {
   const initial = parseHash(location.hash);
   const tab = signal<Tab>(initial.tab);
   let query = initial.query;
@@ -132,17 +132,26 @@ function dashboard(scope: Scope, admin: string): HTMLElement {
   const now = signal(Date.now());
   const content = h('section', { class: 'content', id: 'content', tabindex: -1, 'aria-live': 'polite', 'aria-busy': 'false' });
 
-  const poll = async () => {
+  // Polls can overlap (the timer, an action's poll): only the latest one
+  // started may publish, success or failure, and none once the dashboard
+  // has closed.
+  let pollSeq = 0;
+  const poll = async (): Promise<boolean> => {
+    const seq = ++pollSeq;
     try {
       const data = await api('GET', '/api/overview');
+      if (seq !== pollSeq) return false;
       overview.value = data;
       online.value = true;
       const s = data.status as Json;
       const sample: Sample = { time: Number(data.time_ms), messages: Number(s.messages_total), commands: Number(s.commands_total), connections: Number(s.connections_total) };
       samples.value = [...samples.peek(), sample].slice(-(SLOTS + 1));
       document.title = `${String(s.name)} · ferrixd admin`;
+      return true;
     } catch (err) {
+      if (seq !== pollSeq) return false;
       if (!(err instanceof ApiError && err.unauthorised)) online.value = false;
+      return false;
     }
   };
   void poll();
@@ -153,6 +162,7 @@ function dashboard(scope: Scope, admin: string): HTMLElement {
   scope.onCleanup(() => {
     clearInterval(pollTimer);
     clearInterval(clock);
+    pollSeq++;
   });
 
   // ----- section rendering -----
@@ -195,6 +205,10 @@ function dashboard(scope: Scope, admin: string): HTMLElement {
     content.setAttribute('aria-busy', 'true');
     if (!soft) content.replaceChildren(h('p', { class: 'muted loading' }, h('span', { class: 'spinner' }), ' Loading…'));
     try {
+      // The overview is drawn from the polled data: a refresh fetches it
+      // anew, and "Updated" moves only when that worked.
+      const fresh = which !== 'overview' || (await poll());
+      if (seq !== renderSeq) return nextScope.dispose();
       const view = await TABS[which].load(ctx);
       if (seq !== renderSeq) return nextScope.dispose();
       sectionScope.dispose();
@@ -203,7 +217,7 @@ function dashboard(scope: Scope, admin: string): HTMLElement {
       // moved on while the refresh was loading.
       const searchStillFocused = restoreSearch && document.activeElement === focused;
       content.replaceChildren(view);
-      updated.value = Date.now();
+      if (fresh) updated.value = Date.now();
       if (searchStillFocused) content.querySelector<HTMLInputElement>('[data-admin-search]')?.focus();
     } catch (err) {
       nextScope.dispose();
@@ -219,7 +233,11 @@ function dashboard(scope: Scope, admin: string): HTMLElement {
       }
     }
   };
-  scope.onCleanup(() => sectionScope.dispose());
+  scope.onCleanup(() => {
+    // A load still on its way belongs to a closed dashboard.
+    renderSeq++;
+    sectionScope.dispose();
+  });
 
   scope.effect(() => {
     const which = tab.value;
@@ -345,7 +363,9 @@ function dashboard(scope: Scope, admin: string): HTMLElement {
       status,
       h('button', { type: 'button', class: 'icon-button', title: 'Keyboard shortcuts (?)', 'aria-label': 'Keyboard shortcuts', onclick: () => void showShortcuts() }, h('span', { class: 'kbd-icon', 'aria-hidden': 'true' }, '?')),
       themeButton,
-      h('a', { class: 'icon-button', href: '/', title: 'Open the web client', 'aria-label': 'Open the web client', target: '_blank', rel: 'noopener' }, icon('send')),
+      // The web client is served by `[web]`, not by this listener (whose
+      // root is the dashboard): linked only when one is configured.
+      webClient ? h('a', { class: 'icon-button', href: `${webClient}/`, title: 'Open the web client', 'aria-label': 'Open the web client', target: '_blank', rel: 'noopener' }, icon('send')) : null,
       h('button', {
         type: 'button',
         class: 'ghost',
@@ -353,6 +373,7 @@ function dashboard(scope: Scope, admin: string): HTMLElement {
         'aria-label': 'Log out',
         onclick: async () => {
           await api('POST', '/api/logout').catch(() => undefined);
+          endSession();
           closeAllDialogs();
           resetTableState();
           clearConsoleHistory();
@@ -406,7 +427,8 @@ async function boot(): Promise<void> {
   });
   try {
     const session = await api('GET', '/api/session');
-    show((scope) => dashboard(scope, String(session.name)));
+    const webClient = typeof session.web_client === 'string' && /^https?:\/\//.test(session.web_client) ? session.web_client : null;
+    show((scope) => dashboard(scope, String(session.name), webClient));
   } catch {
     show(() => loginScreen());
   }

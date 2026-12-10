@@ -7,7 +7,7 @@
 import { persistedSignal, signal } from '@bquery/bquery/reactive';
 
 import { h, icon } from '../ui/dom';
-import { errorText } from './api';
+import { errorText, sessionGeneration } from './api';
 import { type Level, type Rate, type Sortable, csvField, fmtRate, generatePassword, linePath, matchesQuery, sortRows, toCsv } from './util';
 
 // ----- toasts and activity -----------------------------------------------------
@@ -50,14 +50,19 @@ export function record(action: string, ok: boolean, detail: string): void {
  * success, `after` (usually a refresh). Resolves to whether it worked.
  */
 export async function act<T>(action: string, fn: () => Promise<T>, after?: (result: T) => void, describe?: (result: T) => string): Promise<boolean> {
+  // Feedback belongs to the session that started the operation: once it has
+  // ended (the login screen is the notice), nothing is shown to the next one.
+  const session = sessionGeneration();
   try {
     const result = await fn();
+    if (session !== sessionGeneration()) return true;
     const detail = describe?.(result) ?? 'done';
     record(action, true, detail);
     notify(`${action}: ${detail}`);
     after?.(result);
     return true;
   } catch (err) {
+    if (session !== sessionGeneration()) return false;
     record(action, false, errorText(err));
     notify(`${action}: ${errorText(err)}`, 'error');
     return false;
@@ -309,6 +314,9 @@ export interface TableOptions<T> {
   columns: Column<T>[];
   rows: T[];
   rowKey: (row: T) => string;
+  /** Drop the selection when fresh rows arrive: for rows whose key may pass
+   * to another object between loads (a nick taken by another connection). */
+  freshSelection?: boolean;
   empty?: string;
   query?: string;
   onQuery?: (query: string) => void;
@@ -363,7 +371,9 @@ export function dataTable<T>(options: TableOptions<T>): HTMLElement {
   };
   if (options.query !== undefined && options.query !== '') state.query = options.query;
   tableStates.set(options.id, state);
-  // A refresh keeps the selection, minus rows that are gone.
+  // A refresh keeps the selection, minus rows that are gone (or all of it,
+  // where a key may now name another row).
+  if (options.freshSelection) state.selected.clear();
   const selected = state.selected;
   const present = new Set(options.rows.map(options.rowKey));
   for (const key of [...selected]) if (!present.has(key)) selected.delete(key);
@@ -387,6 +397,9 @@ export function dataTable<T>(options: TableOptions<T>): HTMLElement {
     ? h(
         'select',
         { class: 'table-sort mobile-only', 'aria-label': 'Sort by' },
+        // Without a default sort the rows come in the server's order: the
+        // control says so instead of naming a sort that did not happen.
+        ...(options.defaultSort ? [] : [h('option', { value: '' }, 'Server order')]),
         ...sortable.flatMap((c) => [
           h('option', { value: `${c.key}:asc` }, `${c.label} ↑`),
           h('option', { value: `${c.key}:desc` }, `${c.label} ↓`),
@@ -394,7 +407,7 @@ export function dataTable<T>(options: TableOptions<T>): HTMLElement {
       )
     : null;
   const syncSortSelect = () => {
-    if (sortSelect && state.sort) sortSelect.value = `${state.sort.key}:${state.sort.desc ? 'desc' : 'asc'}`;
+    if (sortSelect) sortSelect.value = state.sort ? `${state.sort.key}:${state.sort.desc ? 'desc' : 'asc'}` : '';
   };
 
   const visible = (): T[] => {
@@ -502,8 +515,8 @@ export function dataTable<T>(options: TableOptions<T>): HTMLElement {
   }
   sortSelect?.addEventListener('change', () => {
     const [key, dir] = sortSelect.value.split(':');
-    if (!key) return;
-    state.sort = { key, desc: dir === 'desc' };
+    if (key) state.sort = { key, desc: dir === 'desc' };
+    else delete state.sort;
     renderHead();
     render();
   });

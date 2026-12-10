@@ -105,6 +105,15 @@ pub fn is_valid_channel(name: &str) -> bool {
     is_valid_channel_with(name, SUPPORTED_CHANTYPES)
 }
 
+/// [`is_valid_legacy_channel_with`] for the supported prefixes: the check
+/// for a name that must already exist (an action on a live channel), so a
+/// channel registered before 1.8 under an invisible character stays
+/// reachable.
+#[must_use]
+pub fn is_valid_existing_channel(name: &str) -> bool {
+    is_valid_legacy_channel_with(name, SUPPORTED_CHANTYPES)
+}
+
 /// A `&` channel: local to this server, never propagated to linked peers.
 #[must_use]
 pub fn is_local_channel(name: &str) -> bool {

@@ -252,6 +252,7 @@ pub async fn serve<S>(
                     Ok(message) => {
                         Metrics::incr(&ctx.server.metrics.commands_total);
                         session.entry.data.lock().last_active = crate::state::now_unix();
+                        command::settle(&ctx.server, &message).await;
                         session.begin_label(&message);
                         let label = command::metric_label(&message);
                         let started = Instant::now();

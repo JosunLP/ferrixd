@@ -93,6 +93,10 @@ export class IrcClient {
    * connection that failed before they were checked.
    */
   authRejected = false;
+  /** The secret the last SASL attempt sent as its PLAIN password (a
+   * password or a login token): what a 904 rejected, even if the stored
+   * credentials changed meanwhile. */
+  submittedSecret: string | null = null;
   /** Acknowledged capabilities. */
   readonly caps = new Set<string>();
   /** Offered capabilities with their values. */
@@ -242,6 +246,7 @@ export class IrcClient {
     this.isupport.clear();
     this.openBatches.clear();
     this.triedPlain = false;
+    this.submittedSecret = null;
     this.state.value = 'connecting';
     let ws: WebSocket;
     try {
@@ -579,6 +584,7 @@ export class IrcClient {
         }
       }
     } else if (!this.scram) {
+      this.submittedSecret = creds.password ?? null;
       reply = plainPayload(creds.account, creds.password ?? '');
     } else if (payload === '') {
       reply = this.scram.first();

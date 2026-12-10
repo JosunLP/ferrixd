@@ -340,7 +340,8 @@ instead. The web client renews it automatically.
 
 A client that wants to log in again later without asking for the password
 keeps a **login token** instead of the password. Only a verified,
-self-registered account can get one; an account defined in the server
+self-managed account can get one (registered with `REGISTER` or created
+with `ferrixd ctl account create`); an account defined in the server
 configuration (`[[accounts]]`) answers `FAIL ACCOUNT ACCOUNT_READONLY`, so
 "Remember me" cannot keep its login:
 
