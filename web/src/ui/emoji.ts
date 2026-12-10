@@ -153,10 +153,10 @@ export function openEmojiPicker(anchor: HTMLElement, onPick: (emoji: string, kee
     picker.style.left = `${Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8))}px`;
     if (above) {
       picker.style.top = '';
-      picker.style.bottom = `${Math.max(8, window.innerHeight - rect.top + 6)}px`;
+      picker.style.bottom = `${Math.max(8, Math.min(window.innerHeight - rect.top + 6, window.innerHeight - height - 8))}px`;
     } else {
       picker.style.bottom = '';
-      picker.style.top = `${Math.min(rect.bottom + 6, window.innerHeight - height - 8)}px`;
+      picker.style.top = `${Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - height - 8))}px`;
     }
   };
 

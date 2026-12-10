@@ -1871,16 +1871,18 @@ impl Session {
                 });
                 return;
             }
-            // Every refused reference is remembered until its close: with no
-            // room left to remember another, no new batch is opened (a
-            // forgotten one could otherwise be reused and closed early).
+            // Every refused reference is remembered until its close. With no
+            // room left to remember this one, the connection ends: a
+            // reference the server can no longer tell apart could open a
+            // batch later whose close then comes early.
             if self.ignored_batches.len() >= crate::session::MAX_IGNORED_BATCHES {
                 self.fail(
                     "BATCH",
                     "MULTILINE_INVALID",
                     &[],
-                    "Too many unfinished batches; close them first",
+                    "Too many unfinished batches",
                 );
+                self.quit = Some("Too many unfinished batches".to_owned());
                 return;
             }
             let caps = self.caps();
@@ -2211,7 +2213,22 @@ impl Session {
             );
             return;
         }
-        if !self.server.register_channel(&folded, &account) {
+        let founder = self
+            .account_created_ms
+            .map(|created_ms| (account.as_str(), created_ms));
+        let Some(registered) =
+            founder.and_then(|founder| self.server.register_channel_for(&folded, founder))
+        else {
+            // The account was dropped meanwhile (its logout is on its way).
+            self.fail(
+                "REGISTER",
+                "ACCOUNT_REQUIRED",
+                &[&display],
+                "You must be logged in to register a channel",
+            );
+            return;
+        };
+        if !registered {
             self.fail(
                 "REGISTER",
                 "ALREADY_REGISTERED",
@@ -3604,6 +3621,22 @@ impl Session {
             let Some(dest) = self.server.find_client(&folded) else {
                 // Not local: route it to the user's server over S2S.
                 if let Some(remote) = self.server.find_remote_user(&folded) {
+                    // Kept on this side as for a local DM (the target's
+                    // server keeps its own copy).
+                    if persist {
+                        self.server.history.record(
+                            &self.server.dm_key(&nick, &folded),
+                            Arc::new(StoredMessage {
+                                msgid: msgid.clone(),
+                                time_ms: now_ms,
+                                source: source_mask.clone(),
+                                account: self.account(),
+                                kind: MessageKind::Tagmsg,
+                                target: remote.nick.clone(),
+                                text: tagstr.clone(),
+                            }),
+                        );
+                    }
                     self.server.send_tagmsg_towards(
                         &remote.server_sid,
                         &source_mask,
@@ -5233,7 +5266,7 @@ impl Session {
         let reason = params.get(1).copied().unwrap_or("G-Lined").to_owned();
         let set_by = self.entry.nick();
         self.server
-            .add_kline(mask.clone(), reason.clone(), set_by.clone());
+            .add_gline(mask.clone(), reason.clone(), set_by.clone());
         let affected = self
             .server
             .kill_matching(&mask, &format!("G-Lined: {reason}"));
@@ -7330,7 +7363,9 @@ impl Session {
                                     "Maximum size for WATCH-list is {MONITOR_LIMIT} entries"
                                 )),
                             );
-                            break;
+                            // Only this addition is refused: removals and
+                            // the rest of the line still apply.
+                            continue;
                         }
                         d.monitor.insert(folded.clone());
                     }

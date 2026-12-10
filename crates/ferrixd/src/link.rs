@@ -785,8 +785,9 @@ where
                 reason,
             } => {
                 if link_source_authorized(server, peer_sid, &source) {
-                    server.remote_rename(&source, &old, &new, &reason);
-                    server.forward_to_links(peer_sid, &raw);
+                    if server.remote_rename(&source, &old, &new, &reason) {
+                        server.forward_to_links(peer_sid, &raw);
+                    }
                 } else {
                     warn!(%peer_sid, %source, "rejecting SRENAME with unauthorised origin");
                 }

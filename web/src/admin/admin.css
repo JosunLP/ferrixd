@@ -35,7 +35,8 @@
 .section-bar .auto-refresh { margin: 0; font-size: var(--fs-sm); }
 .section-bar .updated { font-variant-numeric: tabular-nums; }
 .content { padding: 8px 0; animation: fade var(--normal) var(--ease); }
-.content:focus { outline: none; }
+.content:focus:not(:focus-visible) { outline: none; }
+.content:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: var(--radius-sm, 6px); }
 .content .loading { display: flex; gap: 8px; align-items: center; }
 .admin-section { margin-top: 26px; }
 .admin-section h2 { font-size: var(--fs-md); margin: 0 0 10px; letter-spacing: -0.01em; }
@@ -50,6 +51,8 @@
   .admin .topbar .nav-label, .admin .topbar .topic { display: none; }
   .conn-state { font-size: 0; padding: 6px; }
   .conn-state::before { width: 9px; height: 9px; }
+  /* Without the label, the shape tells the states apart, not only the colour. */
+  .conn-state[data-state='offline']::before { background: transparent; border: 2px solid currentColor; border-radius: 2px; box-sizing: border-box; }
 }
 
 /* Stats */

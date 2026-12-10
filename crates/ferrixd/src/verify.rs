@@ -30,9 +30,12 @@ const MAX_SOURCES: usize = 100_000;
 #[derive(Debug, Default)]
 pub struct Registration {
     config: RwLock<RegistrationConfig>,
-    /// Recent registration times (epoch secs) per source network (the IPv4
-    /// address or the IPv6 /64, see [`crate::authlimit::source_key`]).
-    recent: DashMap<IpAddr, VecDeque<u64>>,
+    /// Recent registrations per source network (the IPv4 address or the
+    /// IPv6 /64, see [`crate::authlimit::source_key`]): their time (epoch
+    /// secs) and the [`Reservation`] that counted them.
+    recent: DashMap<IpAddr, VecDeque<(u64, u64)>>,
+    /// Numbers [`Reservation`]s.
+    next_reservation: std::sync::atomic::AtomicU64,
     /// When a full table was last swept on demand (epoch secs), so refused
     /// sources cannot make every request scan the whole table.
     last_full_purge: std::sync::atomic::AtomicU64,
@@ -64,9 +67,15 @@ impl Registration {
     /// would let it register without limit (and grow this table without
     /// bound within the hour).
     pub fn allow(&self, ip: IpAddr) -> bool {
+        self.reserve(ip).is_some()
+    }
+
+    /// [`Self::allow`], returning the place it counted, for
+    /// [`Self::refund`].
+    pub fn reserve(&self, ip: IpAddr) -> Option<Reservation> {
         let limit = self.config.read().max_per_ip_per_hour;
         if limit == 0 {
-            return true;
+            return Some(Reservation(0));
         }
         let now = crate::state::now_unix();
         let key = crate::authlimit::source_key(ip);
@@ -90,38 +99,49 @@ impl Registration {
                 self.purge();
             }
             if self.recent.len() >= MAX_SOURCES {
-                return false;
+                return None;
             }
         }
         let mut recent = self.recent.entry(key).or_default();
         while recent
             .front()
-            .is_some_and(|&t| now.saturating_sub(t) >= 3600)
+            .is_some_and(|&(t, _)| now.saturating_sub(t) >= 3600)
         {
             recent.pop_front();
         }
         if recent.len() >= limit as usize {
-            return false;
+            return None;
         }
-        recent.push_back(now);
-        true
+        let id = self
+            .next_reservation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        recent.push_back((now, id));
+        Some(Reservation(id))
     }
 
-    /// Give back the registration [`Self::allow`] just counted for `ip`
-    /// (the server was too busy to try it).
-    pub fn refund(&self, ip: IpAddr) {
+    /// Give back the registration `reservation` counted for `ip` (the
+    /// server was too busy to try it): that one, not a later request's.
+    pub fn refund(&self, ip: IpAddr, reservation: Reservation) {
         if let Some(mut recent) = self.recent.get_mut(&crate::authlimit::source_key(ip)) {
-            recent.pop_back();
+            recent.retain(|&(_, id)| id != reservation.0);
         }
     }
 
     /// Forget rate-limit windows that have fully elapsed (housekeeping).
     pub fn purge(&self) {
         let now = crate::state::now_unix();
-        self.recent
-            .retain(|_, times| times.back().is_some_and(|&t| now.saturating_sub(t) < 3600));
+        self.recent.retain(|_, times| {
+            times
+                .back()
+                .is_some_and(|&(t, _)| now.saturating_sub(t) < 3600)
+        });
     }
 }
+
+/// A registration [`Registration::reserve`] counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reservation(u64);
 
 /// A fresh verification code of `len` characters.
 ///
@@ -320,6 +340,32 @@ mod tests {
         assert!(reg.allow(ip));
         assert!(!reg.allow(ip));
         assert!(reg.allow("192.0.2.2".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_refund_gives_back_the_callers_own_place() {
+        let reg = Registration::default();
+        reg.set_config(RegistrationConfig {
+            max_per_ip_per_hour: 2,
+            ..RegistrationConfig::default()
+        });
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let first = reg.reserve(ip).unwrap();
+        let second = reg.reserve(ip).unwrap();
+        // The first finishes last (busy): its place is given back, the
+        // second's (a registration that went through) stays counted.
+        reg.refund(ip, first);
+        let key = crate::authlimit::source_key(ip);
+        let left: Vec<u64> = reg
+            .recent
+            .get(&key)
+            .unwrap()
+            .iter()
+            .map(|&(_, id)| id)
+            .collect();
+        assert_eq!(left, vec![second.0]);
+        assert!(reg.reserve(ip).is_some());
+        assert!(reg.reserve(ip).is_none());
     }
 
     #[test]

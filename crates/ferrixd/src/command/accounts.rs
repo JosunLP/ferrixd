@@ -120,7 +120,7 @@ impl Session {
             );
             return;
         }
-        if !self.server.registration.allow(self.peer.ip()) {
+        let Some(reservation) = self.server.registration.reserve(self.peer.ip()) else {
             self.fail(
                 "REGISTER",
                 "TEMPORARILY_UNAVAILABLE",
@@ -128,7 +128,7 @@ impl Session {
                 "Too many registrations from your address; try again later",
             );
             return;
-        }
+        };
 
         let code = if verifying {
             match verify::new_code(policy.code_length) {
@@ -160,7 +160,7 @@ impl Session {
         });
         if registered.is_err() {
             // Too busy to try: not a registration, so it costs no quota.
-            self.server.registration.refund(self.peer.ip());
+            self.server.registration.refund(self.peer.ip(), reservation);
             self.fail(
                 "REGISTER",
                 "TEMPORARILY_UNAVAILABLE",
@@ -423,7 +423,9 @@ impl Session {
             match self
                 .server
                 .web_tokens
-                .issue(&account, created_ms, state::now_millis())
+                // Keyed by the folded name: a case-only rename of the
+                // account must not open a second quota.
+                .issue(&self.server.fold(&account), created_ms, state::now_millis())
             {
                 Ok((token, expires)) => {
                     // Without standard-replies the NOTE becomes a NOTICE
@@ -572,6 +574,21 @@ impl Session {
                             return;
                         }
                         self.server.announce_account(account);
+                        // A revocation that came in meanwhile (here or from a
+                        // linked server) already ended it: say so.
+                        let held = self.server.accounts.record(account).is_some_and(|r| {
+                            r.created_ms == created_ms
+                                && r.login_tokens.iter().any(|t| t.hash == issued.entry.hash)
+                        });
+                        if !held {
+                            self.fail(
+                                "ACCOUNT",
+                                "TEMPORARILY_UNAVAILABLE",
+                                &[account],
+                                "The login token was revoked meanwhile; try again",
+                            );
+                            return;
+                        }
                         let (token, expires) = (issued.token, issued.expires_ms);
                         // Without standard-replies the NOTE becomes a NOTICE
                         // that carries only its text: put the token there.
@@ -1127,7 +1144,7 @@ impl Session {
                 let mut old_name: Option<String> = None;
                 let mut removed: Option<passkey::Credential> = None;
                 let mut cleared_tokens: Vec<crate::account::LoginToken> = Vec::new();
-                let mut prev_floor = (0, 0);
+                let mut prev_floor = (0, 0, Vec::new());
                 let revision = self.server.accounts.update_managed_rev(account, |r| {
                     if login != Some(r.created_ms) {
                         other_account = true;
@@ -1151,7 +1168,7 @@ impl Session {
                         // Removing a credential ends every "stay logged in"
                         // session (on every server), saved in the same write.
                         cleared_tokens = r.login_tokens.clone();
-                        prev_floor = (r.tokens_floor_ms, r.tokens_gen);
+                        prev_floor = (r.tokens_floor_ms, r.tokens_gen, r.revoked_tokens.clone());
                         crate::account::void_login_tokens(r);
                         found = true;
                     }
@@ -1177,10 +1194,10 @@ impl Session {
                 // Acknowledge only a change that is stored: if the database
                 // write fails, restore the passkeys so a retry works.
                 if !self.server.persist_account(account) {
-                    self.server.accounts.update_managed(account, |r| {
+                    self.server.accounts.update_managed_at(account, |r, rev| {
                         // Only into the registration it came from.
                         if login != Some(r.created_ms) {
-                            return;
+                            return false;
                         }
                         if let Some(name) = old_name {
                             // Not over a later rename of the same passkey.
@@ -1193,8 +1210,9 @@ impl Session {
                             && !r.passkeys.iter().any(|p| p.id == c.id)
                         {
                             r.passkeys.push(c);
-                            restore_tokens(r, cleared_tokens, prev_floor, revision);
+                            restore_tokens(r, cleared_tokens, prev_floor, revision, rev);
                         }
+                        true
                     });
                     self.fail(
                         "ACCOUNT",
@@ -1316,7 +1334,7 @@ impl Session {
                 };
                 let mut found = false;
                 let mut cleared_tokens: Vec<crate::account::LoginToken> = Vec::new();
-                let (mut prev_floor, mut registration) = ((0, 0), 0);
+                let (mut prev_floor, mut registration) = ((0, 0, Vec::new()), 0);
                 let revision = self.server.accounts.update_managed_rev(account, |r| {
                     let before = r.fingerprints.len();
                     r.fingerprints.retain(|f| *f != fp);
@@ -1325,7 +1343,7 @@ impl Session {
                         // Saved in the same write as the removal; ends the
                         // tokens on every server.
                         cleared_tokens = r.login_tokens.clone();
-                        prev_floor = (r.tokens_floor_ms, r.tokens_gen);
+                        prev_floor = (r.tokens_floor_ms, r.tokens_gen, r.revoked_tokens.clone());
                         registration = r.created_ms;
                         crate::account::void_login_tokens(r);
                     }
@@ -1340,12 +1358,13 @@ impl Session {
                     return;
                 }
                 if !self.server.persist_account(account) {
-                    self.server.accounts.update_managed(account, |r| {
+                    self.server.accounts.update_managed_at(account, |r, rev| {
                         // Only into the registration it came from.
                         if r.created_ms == registration && !r.fingerprints.contains(&fp) {
                             r.fingerprints.push(fp.clone());
-                            restore_tokens(r, cleared_tokens, prev_floor, revision);
+                            restore_tokens(r, cleared_tokens, prev_floor, revision, rev);
                         }
+                        true
                     });
                     self.fail(
                         "ACCOUNT",
@@ -1462,20 +1481,23 @@ impl Session {
 }
 
 /// Put back login tokens a failed save took away with a credential (only
-/// those still valid, and not beyond the limit), unless the account changed
-/// after the removal (`revision`): a revocation or password change made in
-/// between must not be undone.
+/// those still valid, and not beyond the limit), with the floor, generation
+/// and revocations from before the removal, unless the account changed after
+/// the removal (`revision`, compared to its revision `current` now): a
+/// revocation or password change made in between must not be undone.
 fn restore_tokens(
     record: &mut crate::account::AccountRecord,
     tokens: Vec<crate::account::LoginToken>,
-    (floor_ms, generation): (u64, u64),
+    (floor_ms, generation, revoked): (u64, u64, Vec<crate::account::RevokedToken>),
     revision: Option<u64>,
+    current: u64,
 ) {
-    if revision != Some(record.updated_ms) {
+    if revision != Some(current) {
         return;
     }
     record.tokens_floor_ms = floor_ms;
     record.tokens_gen = generation;
+    record.revoked_tokens = revoked;
     let now = state::now_millis();
     for token in tokens {
         if token.expires_ms > now

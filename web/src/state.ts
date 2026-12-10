@@ -705,7 +705,8 @@ export class Chat {
     const line = buffer.lines.peek().find((l) => l.msgid === msgid);
     const mine = (line && Object.hasOwn(line.reactions, emoji) ? line.reactions[emoji] : undefined)?.some((n) => this.client.fold(n) === this.client.fold(me)) ?? false;
     const tag = mine ? '+draft/unreact' : '+draft/react';
-    this.client.send('TAGMSG', [buffer.name.peek()], { [tag]: emoji, ...replyTags(msgid) });
+    // Not sent (no connection): leave the line as it is.
+    if (!this.client.send('TAGMSG', [buffer.name.peek()], { [tag]: emoji, ...replyTags(msgid) })) return;
     // No echo without echo-message: show the change right away, an
     // addition as well as a removal (so the next click takes it back).
     if (!this.client.has('echo-message')) {

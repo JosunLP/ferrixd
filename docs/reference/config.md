@@ -99,7 +99,7 @@ SASL seed accounts. See [Accounts & SASL](/guide/accounts).
 | `name` | string | **required** | account name |
 | `password` | string | *unset* | plaintext password, Argon2id-hashed at startup — development convenience |
 | `password_hash` | string | *unset* | precomputed Argon2 PHC string (`ferrixd hash-password`) — production |
-| `scram` | string | *unset* | precomputed SCRAM-SHA-256 credential (`<iterations>:<b64 salt>:<b64 stored_key>:<b64 server_key>`). **Required for SCRAM logins on a `password_hash` account** — the server never sees that account's plaintext and cannot derive them. `ferrixd hash-password --toml` prints `password_hash` and `scram` together; an account seeded with plaintext `password` gets SCRAM credentials automatically |
+| `scram` | string | *unset* | precomputed SCRAM-SHA-256 credential (`<iterations>:<b64 salt>:<b64 stored_key>:<b64 server_key>`). **Required for SCRAM logins on a `password_hash` account** — the server never sees that account's plaintext and cannot derive them. `ferrixd hash-password --toml` prints `password_hash` and `scram` together; an account seeded with plaintext `password` gets SCRAM credentials automatically. Keep the default profile (4096 iterations, 16-byte salt) that `hash-password` prints: a credential with another iteration count or salt length shows in the SCRAM challenge and tells that account apart from an unknown name |
 | `fingerprints` | array of string | `[]` | permitted TLS client-cert SHA-256 fingerprints (lowercase hex) for SASL EXTERNAL |
 
 `REHASH`-reloadable. Self-registered accounts (via `REGISTER`) are stored
@@ -380,7 +380,7 @@ The local administration endpoint for [`ferrixd ctl`](/reference/cli#ferrixd-ctl
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `socket` | path | *unset* | Unix domain socket, created mode `0600` — anyone who can open it can administer the server, so keep it in a directory only the service user can reach. It is created in a private directory next to it (`.fxNNNN/s`) and then moved into place, so on macOS and BSD the directory part of the path must stay under 94 bytes (Linux has no such limit). Unix only |
+| `socket` | path | *unset* | Unix domain socket, created mode `0600` — anyone who can open it can administer the server, so keep it in a directory only the service user can reach. It is created in a private directory next to it (`.fxNNNN/s`) and then moved into place, so on macOS and BSD the directory part of the path must stay under 94 bytes. The whole path may be at most 107 bytes on Linux and 103 elsewhere (what `ferrixd ctl` can connect to); a longer one is refused at startup. Unix only |
 | `bind` | socket address | *unset* | loopback-only TCP endpoint (Windows, containers); requires `token_env` |
 | `token_env` | string | *unset* | name of the environment variable holding the TCP token (≥ 16 characters), compared in constant time |
 | `shutdown_grace_secs` | int | `30` | how long `drain` waits for clients to leave |

@@ -68,7 +68,9 @@ describe('admin helpers', () => {
   it('keeps console passwords out of history', () => {
     expect(redactConsole('account', ['set-password', 'alice', 'hunter2'])).toBe('account set-password alice <redacted>');
     expect(redactConsole('account', ['set-password', 'alice', 'correct', 'horse'])).toBe('account set-password alice <redacted> <redacted>');
-    expect(redactConsole('account', ['create', 'bob', 'pw', 'b@example.org'])).toBe('account create bob <redacted> b@example.org');
+    // The e-mail may be the rest of a password with spaces: hidden too.
+    expect(redactConsole('account', ['create', 'bob', 'pw', 'b@example.org'])).toBe('account create bob <redacted> <redacted>');
+    expect(redactConsole('account', ['create', 'bob', 'correct', 'horse@example.com'])).toBe('account create bob <redacted> <redacted>');
     expect(redactConsole('clients', [])).toBe('clients');
     expect(redactConsole('channel', ['set-modes', '#c', '+k', 'hunter2'])).toBe('channel set-modes #c +k <redacted>');
     expect(redactConsole('channel', ['set-modes', '#c', '+o', 'bob'])).toBe('channel set-modes #c +o bob');
@@ -134,6 +136,13 @@ describe('admin helpers', () => {
     expect(rates).toEqual([{ time: 2000, messages: 5, commands: 2, connections: 30 }]);
     expect(linePath([], 100, 50, 1, 10)).toBe('M0,48 L100,48');
     expect(linePath([0, 1], 100, 50, 1, 2)).toBe('M0.0,47.0 L100.0,3.0');
+  });
+
+  it('places timed points by age and breaks the line at a gap', () => {
+    // 5 slots of 1 s: points 0 s, 1 s, then a 3 s gap to 4 s.
+    expect(linePath([0, 1, 1], 100, 50, 1, 5, [0, 1000, 4000], 1000)).toBe('M0.0,47.0 L25.0,3.0 M100.0,3.0');
+    // A point older than the window is left out.
+    expect(linePath([1, 0], 100, 50, 1, 2, [0, 5000], 1000)).toBe('M100.0,47.0');
   });
 
   it('round-trips the address bar', () => {

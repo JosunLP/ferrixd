@@ -31,7 +31,7 @@ const flush = () => new Promise((r) => setTimeout(r, 0));
 describe('login tokens ("stay logged in")', () => {
   it('are sent as PLAIN passwords, never through SCRAM', () => {
     const { raw, client, sent } = wiredClient();
-    raw.options = { url: 'wss://x/irc', nick: 'alice', credentials: { account: 'alice', password: 'fxlt1.abc' } };
+    raw.options = { url: 'wss://x/irc', nick: 'alice', credentials: { account: 'alice', password: 'fxlt1.abc', token: true } };
     raw.caps.add('sasl');
     client.available.set('sasl', 'PLAIN,SCRAM-SHA-256');
     raw.finishCap();
@@ -43,6 +43,15 @@ describe('login tokens ("stay logged in")', () => {
     password.client.available.set('sasl', 'PLAIN,SCRAM-SHA-256');
     password.raw.finishCap();
     expect(password.sent.at(-1)).toBe('AUTHENTICATE SCRAM-SHA-256');
+
+    // A typed password that merely looks like a token still uses SCRAM:
+    // only a token the client saved itself is marked as one.
+    const lookalike = wiredClient();
+    lookalike.raw.options = { url: 'wss://x/irc', nick: 'alice', credentials: { account: 'alice', password: 'fxlt1.typed' } };
+    lookalike.raw.caps.add('sasl');
+    lookalike.client.available.set('sasl', 'PLAIN,SCRAM-SHA-256');
+    lookalike.raw.finishCap();
+    expect(lookalike.sent.at(-1)).toBe('AUTHENTICATE SCRAM-SHA-256');
   });
 });
 

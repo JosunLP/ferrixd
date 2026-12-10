@@ -653,6 +653,8 @@ pub struct ServerBan {
     pub reason: String,
     /// Who set the ban.
     pub set_by: String,
+    /// A network-wide ban (G-Line), as opposed to one of this server only.
+    pub network: bool,
     /// When it was set (Unix seconds).
     pub set_at: u64,
 }
@@ -803,6 +805,15 @@ pub struct Server {
     registered_channels: DashMap<String, RegisteredChannel>,
     /// Persistent store for channel registrations (attached if configured).
     chanreg: OnceLock<ChanRegStore>,
+    /// Serializes account saves with each other and with `drop_account`: a
+    /// record is read and written under it, so saves reach the store in the
+    /// order their snapshots were taken, and none can bring back an account
+    /// dropped after its snapshot.
+    account_io: parking_lot::Mutex<()>,
+    /// Held (write) by a channel rename from moving the history to the new
+    /// name until the old name is gone; held (read) while a channel message
+    /// is recorded, so none lands under the old name after its history moved.
+    history_move: RwLock<()>,
     /// WebAssembly plugin host (attached if configured).
     plugins: OnceLock<crate::plugin::PluginHost>,
     /// Hot-swappable server-side TLS config, so `REHASH` can reload the
@@ -947,6 +958,8 @@ impl Server {
             remote_channels: DashMap::new(),
             registered_channels: DashMap::new(),
             chanreg: OnceLock::new(),
+            account_io: parking_lot::Mutex::new(()),
+            history_move: RwLock::new(()),
             plugins: OnceLock::new(),
             tls: OnceLock::new(),
             next_id: AtomicU64::new(1),
@@ -1872,6 +1885,8 @@ impl Server {
         channel: Option<&Arc<ChannelEntry>>,
         message: Arc<crate::history::StoredMessage>,
     ) {
+        // Before the registry: a rename takes them in the same order.
+        let _moving = self.history_move.read();
         let live = self.channels.get(folded);
         let current = match (&live, channel) {
             (Some(live), Some(expected)) => Arc::ptr_eq(live.value(), expected),
@@ -2197,7 +2212,7 @@ impl Server {
                     set_by,
                 } => {
                     let plugin = set_by.trim_start_matches("plugin:").to_owned();
-                    self.add_kline(mask.clone(), reason.clone(), set_by.clone());
+                    self.add_gline(mask.clone(), reason.clone(), set_by.clone());
                     let affected = self.kill_matching(&mask, &format!("G-Lined: {reason}"));
                     self.propagate_gline(true, &mask, &set_by, &reason);
                     self.audit_plugin_action(
@@ -2348,21 +2363,24 @@ impl Server {
             let budget = 512usize
                 .saturating_sub(self.info.name.len() + nick.len() + 14)
                 .max(64);
-            // Counted only if some connection took the whole notice: a
-            // SendQ that overflows drops it (and closes that connection).
-            let connections = entry.connections();
-            if connections.iter().all(|c| c.overflowed()) {
-                continue;
-            }
-            for chunk in split_utf8(text, budget) {
-                entry.send_line(
+            let lines: Vec<Bytes> = split_utf8(text, budget)
+                .into_iter()
+                .map(|chunk| {
                     Line::server(&self.info.name)
                         .command("NOTICE")
                         .param(&nick)
-                        .trailing(chunk),
-                );
+                        .trailing(chunk)
+                        .build()
+                })
+                .collect();
+            // Counted only if some connection queued the whole notice: one
+            // that closed meanwhile takes nothing, and a SendQ that
+            // overflows drops it (and closes that connection).
+            let mut took = false;
+            for conn in entry.connections() {
+                took |= lines.iter().all(|line| conn.try_send_direct(line.clone()));
             }
-            if connections.iter().any(|c| !c.overflowed()) {
+            if took {
                 sent += 1;
             }
         }
@@ -4352,12 +4370,37 @@ impl Server {
             }
             self.relay_tagmsg(source, &display, tags, Some(origin_sid));
         } else if let Some(client) = self.find_client(&self.fold(target)) {
+            let msgid = self.history.next_msgid();
+            let now_ms = now_millis();
+            // Kept like a local DM's: reactions, their withdrawal and
+            // `+draft/persist` replay here too (typing does not).
+            let persist = tags.split(';').any(|t| {
+                matches!(
+                    t.split('=').next(),
+                    Some("+draft/persist" | "+draft/react" | "+draft/unreact")
+                )
+            });
+            if persist {
+                let source_nick = source.split('!').next().unwrap_or(source);
+                self.history.record(
+                    &self.dm_key(source_nick, &self.fold(target)),
+                    Arc::new(crate::history::StoredMessage {
+                        msgid: msgid.clone(),
+                        time_ms: now_ms,
+                        source: source.to_owned(),
+                        account: account.clone(),
+                        kind: crate::history::MessageKind::Tagmsg,
+                        target: client.nick(),
+                        text: tags.to_owned(),
+                    }),
+                );
+            }
             if client.caps().has(crate::cap::Cap::MessageTags) {
                 let event =
                     crate::deliver::Event::new(format!(":{source} TAGMSG {}", client.nick()))
                         .with_client_tags(tags.to_owned())
-                        .with_time(format_server_time(now_millis()))
-                        .with_msgid(self.history.next_msgid())
+                        .with_time(format_server_time(now_ms))
+                        .with_msgid(msgid)
                         .with_account(account)
                         .with_bot(bot)
                         .with_oper(oper);
@@ -4430,6 +4473,7 @@ impl Server {
             mask,
             reason,
             set_by,
+            network: false,
             set_at: now_unix(),
         });
     }
@@ -4616,6 +4660,7 @@ impl Server {
                     mask: ban.mask.clone(),
                     reason: ban.reason.clone(),
                     set_by: "config".to_owned(),
+                    network: false,
                     set_at: now_unix(),
                 });
             }
@@ -4680,6 +4725,7 @@ impl Server {
         let Some(store) = self.chanreg.get() else {
             return true;
         };
+        let _io = self.account_io.lock();
         // A record that vanished meanwhile (a concurrent REHASH or drop)
         // was not written: the caller must not report it as saved.
         match self.accounts.record(name) {
@@ -4692,6 +4738,7 @@ impl Server {
     /// registration created at `created_ms` and still holds the login token
     /// `token_hash`: what is saved is what the caller is about to hand out.
     pub fn persist_account_holding(&self, name: &str, created_ms: u64, token_hash: &str) -> bool {
+        let _io = self.account_io.lock();
         let Some(record) = self.accounts.record(name) else {
             return false;
         };
@@ -4829,13 +4876,18 @@ impl Server {
             .record(name)
             .map_or(0, |r| r.updated_ms)
             .max(now_millis());
-        if !self.accounts.remove_managed(name, older_than) {
-            return false;
+        {
+            // Removed and deleted under the save lock: a save that read the
+            // record before finishes first, one after finds it gone.
+            let _io = self.account_io.lock();
+            if !self.accounts.remove_managed(name, older_than) {
+                return false;
+            }
+            if let Some(store) = self.chanreg.get() {
+                store.delete_account(&folded);
+            }
         }
         self.web_tokens.revoke_account(&folded, |a| self.fold(a));
-        if let Some(store) = self.chanreg.get() {
-            store.delete_account(&folded);
-        }
         let founded: Vec<String> = self
             .registered_channels
             .iter()
@@ -4919,6 +4971,19 @@ impl Server {
             mask,
             reason,
             set_by,
+            network: false,
+            set_at: now_unix(),
+        });
+    }
+
+    /// Add a network-wide ban (G-Line) here; propagating it is up to the
+    /// caller.
+    pub fn add_gline(&self, mask: String, reason: String, set_by: String) {
+        self.server_bans.lock().push(ServerBan {
+            mask,
+            reason,
+            set_by,
+            network: true,
             set_at: now_unix(),
         });
     }
@@ -4933,13 +4998,20 @@ impl Server {
 
     /// Remove the server bans on `mask` that `set_by` set, leaving other
     /// setters' entries on the same mask. Returns (whether one was removed,
-    /// whether the mask is still banned by another entry).
+    /// whether the network-wide ban on the mask ended: a G-Line of this
+    /// setter was removed and no other G-Line on the mask remains; a local
+    /// K-Line that stays does not keep it on the network).
     pub fn remove_kline_by(&self, mask: &str, set_by: &str) -> (bool, bool) {
         let mut bans = self.server_bans.lock();
         let before = bans.len();
-        bans.retain(|b| !(b.mask == mask && b.set_by == set_by));
-        let still = bans.iter().any(|b| b.mask == mask);
-        (bans.len() != before, still)
+        let mut network_removed = false;
+        bans.retain(|b| {
+            let ours = b.mask == mask && b.set_by == set_by;
+            network_removed |= ours && b.network;
+            !ours
+        });
+        let network_left = bans.iter().any(|b| b.mask == mask && b.network);
+        (bans.len() != before, network_removed && !network_left)
     }
 
     /// The ban reason if `hostmask` (`nick!user@host`) matches any K-Line.
@@ -5419,6 +5491,9 @@ impl Server {
             return Err(RenameError::NoSuchChannel);
         };
         let mut moved_registration = false;
+        // Until the old name is gone (below), no message is recorded under
+        // it: its history is on the way to the new name.
+        let moving = self.history_move.write();
         if new_folded != old_folded {
             // Claim the new key atomically; refuse if any channel holds it,
             // or if it is registered to another channel (live or not: the
@@ -5454,6 +5529,7 @@ impl Server {
             }
             self.channels.remove(old_folded);
         }
+        drop(moving);
         let (local_ids, remote_uids) = {
             let mut d = channel.data.lock();
             d.name = new_name.to_owned();
@@ -5624,10 +5700,35 @@ impl Server {
 
     /// Apply a channel rename arriving over a link: move the local state and
     /// resync local members.
-    pub fn remote_rename(&self, source: &str, old: &str, new: &str, reason: &str) {
+    ///
+    /// Returns whether the frame goes on to the other links. A rename this
+    /// server must refuse (the new name is registered or taken here) is not
+    /// passed on: the network is told to undo it instead (an `SRENAME` back
+    /// from this server), so every server keeps the same name. An undo that
+    /// is itself refused is not answered again.
+    pub fn remote_rename(&self, source: &str, old: &str, new: &str, reason: &str) -> bool {
         let old_folded = self.fold(old);
-        if let Ok(channel) = self.rename_channel(&old_folded, new) {
-            self.broadcast_rename(&channel, old, &self.remote_source_mask(source), reason);
+        match self.rename_channel(&old_folded, new) {
+            Ok(channel) => {
+                self.broadcast_rename(&channel, old, &self.remote_source_mask(source), reason);
+                true
+            }
+            Err(RenameError::NameInUse) => {
+                // A server (not a user) as the source: an undo.
+                if !source.contains('.') {
+                    let msg = crate::s2s::LinkMessage::Srename {
+                        source: self.info.name.clone(),
+                        old: new.to_owned(),
+                        new: old.to_owned(),
+                        reason: format!("{new} is already in use on {}", self.info.name),
+                    };
+                    self.propagate_to_links(&msg.to_line());
+                } else {
+                    tracing::warn!(%old, %new, %source, "channel rename undo refused");
+                }
+                false
+            }
+            Err(RenameError::NoSuchChannel) => true,
         }
     }
 
@@ -5643,6 +5744,13 @@ impl Server {
         store: ChanRegStore,
         records: Vec<RegisteredChannel>,
     ) -> anyhow::Result<()> {
+        // Fake SCRAM salts of unknown accounts stay the same across
+        // restarts, as the stored real ones do (a cloak key, when set,
+        // already seeded them).
+        match store.server_secret("scram-fake-salt") {
+            Ok(secret) => crate::scram::seed_fake_salts_from(&secret),
+            Err(err) => tracing::warn!(%err, "scram: no stored secret for fake salts"),
+        }
         let pushes = store
             .load_pushes()
             .map_err(|err| anyhow::anyhow!("loading Web Push subscriptions: {err}"))?;
@@ -5726,6 +5834,24 @@ impl Server {
         }
         self.registered_channels.insert(folded.to_owned(), record);
         true
+    }
+
+    /// [`Server::register_channel`] for the account `founder` (its name and
+    /// `created_ms`), only while that registration still exists: checked
+    /// under the lock `drop_account` removes accounts with, so a channel is
+    /// never registered to an account that a drop already swept. `None`
+    /// when the account is gone, else whether the channel was registered.
+    pub fn register_channel_for(&self, folded: &str, founder: (&str, u64)) -> Option<bool> {
+        let _io = self.account_io.lock();
+        let (name, created_ms) = founder;
+        if !self
+            .accounts
+            .info(name)
+            .is_some_and(|i| i.created_ms == created_ms)
+        {
+            return None;
+        }
+        Some(self.register_channel(folded, name))
     }
 
     /// Drop a channel registration entirely.
@@ -6191,7 +6317,7 @@ impl Server {
     /// Apply a network-wide ban (G-Line) arriving over a link.
     pub fn remote_gline(&self, add: bool, mask: &str, set_by: &str, reason: &str) {
         if add {
-            self.add_kline(mask.to_owned(), reason.to_owned(), set_by.to_owned());
+            self.add_gline(mask.to_owned(), reason.to_owned(), set_by.to_owned());
             self.kill_matching(mask, &format!("G-Lined: {reason}"));
         } else {
             self.remove_kline(mask);
@@ -7442,6 +7568,20 @@ impl ClientEntry {
     /// in the background. `false` once the connection is gone.
     pub async fn send_direct_wait(&self, bytes: Bytes) -> bool {
         self.mailbox.send(Outbound::Line(bytes)).await.is_ok()
+    }
+
+    /// [`ClientEntry::send_direct`], saying whether the bytes were queued
+    /// (not when the connection is closed or its SendQ overflowed).
+    pub fn try_send_direct(&self, bytes: Bytes) -> bool {
+        match self.mailbox.try_send(Outbound::Line(bytes)) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.overflow.store(true, Ordering::Relaxed);
+                self.signal_kill("SendQ exceeded");
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
     }
 
     /// Queue bytes on *this connection only* (direct replies: numerics,

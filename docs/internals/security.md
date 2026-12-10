@@ -118,7 +118,7 @@ consequence and a metric:
 | TLS handshake       | `handshake_timeout_secs`                 | abort                       | —                                     |
 | Idle                | `ping_interval_secs` ×2                  | disconnect `Ping timeout`   | —                                     |
 | Per-source connections (IPv4 address, IPv6 /64) | `max_clients_per_ip` | refuse | —                         |
-| Failed logins (SASL, OPER, VERIFY, web, admin) | 10 per source per 10 min (shared); per connection 3 for SASL/OPER, 5 for VERIFY | refuse the source; SASL/OPER close the connection, VERIFY refuses further codes | — |
+| Failed logins (SASL, OPER, VERIFY, web, admin) | 10 per source per 10 min (shared); per connection 3 for SASL/OPER, 5 for VERIFY | refuse the source; SASL/OPER close the connection, VERIFY refuses further codes. A check still running counts until it passes, so ten at once from one source also get a temporary refusal (HTTP 429) | — |
 | Channels per client | `max_channels`                           | `405`                       | —                                     |
 | History memory      | `history_len` × `history_max_targets`    | LRU eviction                | —                                     |
 | Frame length        | `max_line_bytes`                         | disconnect                  | —                                     |

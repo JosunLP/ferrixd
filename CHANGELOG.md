@@ -284,6 +284,14 @@ for every public server.
 
 ### Fixed
 
+- **A `RENAME` that collides on another server is undone** there and on the
+  network, instead of leaving the channel under two names.
+- **`GLINE` removal ends the network-wide ban** only for a G-line; a local
+  K-line on the same mask stays local.
+- **A client that keeps too many unfinished batches is disconnected** with
+  "Too many unfinished batches" instead of having old batches forgotten.
+- **`control.socket` paths longer than the OS limit** are refused at start-up.
+- **The dashboard console redacts both passwords** of `account create`.
 - **`METADATA SYNC` of a large channel** is streamed when it is larger than
   the room left in the SendQ, instead of disconnecting the requester.
 - **`bans purge` removes only the chosen setter's bans**; another setter's

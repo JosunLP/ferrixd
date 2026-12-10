@@ -22,6 +22,8 @@ export interface LoginResult {
   remember: boolean;
   /** `password` is a saved login token, not something the user typed. */
   fromToken?: boolean;
+  /** Already a retry with a token another tab saved (tried only once). */
+  retried?: boolean;
 }
 
 export interface SavedLogin {

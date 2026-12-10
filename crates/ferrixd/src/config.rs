@@ -1952,6 +1952,25 @@ impl Config {
                     ));
                 }
             }
+            // `ferrixd ctl` connects to the configured path itself (the
+            // server binds a short staged one and moves it there): a path
+            // the platform's socket address cannot hold would start a
+            // listener nobody can reach.
+            #[cfg(unix)]
+            if let Some(path) = &control.socket {
+                use std::os::unix::ffi::OsStrExt as _;
+                let max = if cfg!(any(target_os = "linux", target_os = "android")) {
+                    107
+                } else {
+                    103
+                };
+                if path.as_os_str().as_bytes().len() > max {
+                    return Err(ConfigError::Invalid(format!(
+                        "control.socket {} is longer than {max} bytes, which `ferrixd ctl` cannot connect to",
+                        path.display()
+                    )));
+                }
+            }
             #[cfg(not(unix))]
             if control.socket.is_some() {
                 return Err(ConfigError::Invalid(

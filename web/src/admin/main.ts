@@ -14,7 +14,7 @@ import '../styles.css';
 import './admin.css';
 import { applyTheme, theme } from '../ui/app';
 import { Scope, h, icon } from '../ui/dom';
-import { ApiError, api, endSession, errorText, setUnauthorisedHandler } from './api';
+import { ApiError, api, endSession, errorText, sessionGeneration, setUnauthorisedHandler } from './api';
 import {
   type SectionContext,
   accountsSection,
@@ -29,7 +29,7 @@ import {
   usersSection,
 } from './sections';
 import { closeAllDialogs, dismissToast, infoDialog, resetTableState, setTableQuery, toasts } from './ui';
-import { type Json, type Rate, type Sample, type Tab, TAB_IDS, fmtAgo, formatHash, parseHash, ratesOf } from './util';
+import { type Json, POLL_MS, type Rate, type Sample, type Tab, TAB_IDS, fmtAgo, formatHash, parseHash, ratesOf } from './util';
 
 const root = document.getElementById('app') ?? document.body;
 let screen = new Scope();
@@ -64,6 +64,9 @@ function loginScreen(notice = ''): HTMLElement {
           submit.disabled = true;
           submit.textContent = 'Logging in…';
           try {
+            // A logout still on its way would clear the cookie this login
+            // sets: it settles first.
+            await pendingLogout;
             await api('POST', '/api/login', { name: name.value.trim(), password: password.value });
             lastOperator.value = name.value.trim();
             void boot();
@@ -116,8 +119,10 @@ const SHORTCUTS: [string, string][] = [
 
 /** How many overview samples the chart keeps (3 s apart: 6 minutes). */
 const SLOTS = 120;
-const POLL_MS = 3000;
 const AUTO_REFRESH_MS = 10_000;
+
+/** A logout request still on its way (see the login form). */
+let pendingLogout: Promise<unknown> | null = null;
 
 function dashboard(scope: Scope, admin: string, webClient: string | null): HTMLElement {
   const initial = parseHash(location.hash);
@@ -132,15 +137,19 @@ function dashboard(scope: Scope, admin: string, webClient: string | null): HTMLE
   const now = signal(Date.now());
   const content = h('section', { class: 'content', id: 'content', tabindex: -1, 'aria-live': 'polite', 'aria-busy': 'false' });
 
-  // Polls can overlap (the timer, an action's poll): only the latest one
-  // started may publish, success or failure, and none once the dashboard
-  // has closed.
-  let pollSeq = 0;
-  const poll = async (): Promise<boolean> => {
-    const seq = ++pollSeq;
+  // One poll at a time: the timer, a refresh and an action's poll share the
+  // one on its way (so a slow server still gets its answers shown), and
+  // none publishes once the dashboard has closed.
+  let closed = false;
+  let inflight: Promise<boolean> | null = null;
+  const poll = (): Promise<boolean> => {
+    inflight ??= pollOnce().finally(() => (inflight = null));
+    return inflight;
+  };
+  const pollOnce = async (): Promise<boolean> => {
     try {
       const data = await api('GET', '/api/overview');
-      if (seq !== pollSeq) return false;
+      if (closed) return false;
       overview.value = data;
       online.value = true;
       const s = data.status as Json;
@@ -149,7 +158,7 @@ function dashboard(scope: Scope, admin: string, webClient: string | null): HTMLE
       document.title = `${String(s.name)} · ferrixd admin`;
       return true;
     } catch (err) {
-      if (seq !== pollSeq) return false;
+      if (closed) return false;
       if (!(err instanceof ApiError && err.unauthorised)) online.value = false;
       return false;
     }
@@ -162,12 +171,16 @@ function dashboard(scope: Scope, admin: string, webClient: string | null): HTMLE
   scope.onCleanup(() => {
     clearInterval(pollTimer);
     clearInterval(clock);
-    pollSeq++;
+    closed = true;
   });
 
   // ----- section rendering -----
   let sectionScope = new Scope();
   let renderSeq = 0;
+  // A section's load builds its table on shared state (selection, sort):
+  // loads of one section run one after the other, and a load no longer
+  // current by its turn does not run at all.
+  const loads = new Map<Tab, Promise<unknown>>();
   const setQuery = (q: string) => {
     query = q;
     history.replaceState(null, '', formatHash(tab.peek(), q));
@@ -209,8 +222,16 @@ function dashboard(scope: Scope, admin: string, webClient: string | null): HTMLE
       // anew, and "Updated" moves only when that worked.
       const fresh = which !== 'overview' || (await poll());
       if (seq !== renderSeq) return nextScope.dispose();
-      const view = await TABS[which].load(ctx);
-      if (seq !== renderSeq) return nextScope.dispose();
+      const previous = loads.get(which);
+      const load = (async () => {
+        if (previous) await previous.catch(() => undefined);
+        return seq === renderSeq ? TABS[which].load(ctx) : null;
+      })();
+      loads.set(which, load);
+      const view = await load.finally(() => {
+        if (loads.get(which) === load) loads.delete(which);
+      });
+      if (view === null || seq !== renderSeq) return nextScope.dispose();
       sectionScope.dispose();
       sectionScope = nextScope;
       // Only if the search still has the focus: the operator may have
@@ -264,6 +285,10 @@ function dashboard(scope: Scope, admin: string, webClient: string | null): HTMLE
     if (document.querySelector('dialog[open]')) return;
     // A slow load still running is not superseded by the next tick.
     if (loading.peek()) return;
+    // Nor is a control the operator is on (a row action, a checkbox, a
+    // filter): only the search keeps its focus across a refresh.
+    const active = document.activeElement;
+    if (active && active !== content && content.contains(active) && !(active instanceof HTMLInputElement && active.hasAttribute('data-admin-search'))) return;
     void renderTab(true);
   }, AUTO_REFRESH_MS);
   scope.onCleanup(() => clearInterval(autoTimer));
@@ -293,6 +318,8 @@ function dashboard(scope: Scope, admin: string, webClient: string | null): HTMLE
   scope.effect(() => {
     status.dataset.state = online.value ? 'online' : 'offline';
     status.textContent = online.value ? 'Live' : 'Connection lost, retrying…';
+    // Narrow screens hide the text; the tooltip still names the state.
+    status.title = status.textContent;
   });
   const updatedLabel = h('span', { class: 'muted small updated' });
   scope.text(updatedLabel, () => {
@@ -371,8 +398,17 @@ function dashboard(scope: Scope, admin: string, webClient: string | null): HTMLE
         class: 'ghost',
         // On narrow screens only the icon shows: keep the name for readers.
         'aria-label': 'Log out',
-        onclick: async () => {
-          await api('POST', '/api/logout').catch(() => undefined);
+        onclick: async (e: Event) => {
+          // One logout at a time; and if the session ended some other way
+          // meanwhile (an expiry), a later login's dashboard is not this
+          // logout's to close.
+          if (pendingLogout) return;
+          (e.currentTarget as HTMLButtonElement).disabled = true;
+          const session = sessionGeneration();
+          pendingLogout = api('POST', '/api/logout').catch(() => undefined);
+          await pendingLogout;
+          pendingLogout = null;
+          if (sessionGeneration() !== session) return;
           endSession();
           closeAllDialogs();
           resetTableState();

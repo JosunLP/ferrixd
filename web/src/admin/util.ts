@@ -234,15 +234,41 @@ export function ratesOf(samples: readonly Sample[]): Rate[] {
   return out;
 }
 
-/** An SVG path through `values` scaled into a `width`×`height` box. */
-export function linePath(values: readonly number[], width: number, height: number, max: number, slots: number): string {
+/** How often the dashboard samples the server's counters. */
+export const POLL_MS = 3000;
+
+/** An SVG path through `values` scaled into a `width`×`height` box.
+ *
+ * Without `times` the values sit in evenly spaced slots, newest on the
+ * right. With `times` (one per value, in ms) each point is placed by its
+ * age relative to the newest one over `slots - 1` steps of `stepMs`, and
+ * a gap of more than 2.5 steps (a stalled poll, a sleeping tab) breaks
+ * the line instead of drawing a straight segment across it. */
+export function linePath(values: readonly number[], width: number, height: number, max: number, slots: number, times?: readonly number[], stepMs = POLL_MS): string {
   if (!values.length) return `M0,${height - 2} L${width},${height - 2}`;
   const step = width / Math.max(1, slots - 1);
   const offset = (slots - values.length) * step;
   const top = Math.max(max, 1e-9);
-  return values
-    .map((v, i) => `${i ? 'L' : 'M'}${(offset + i * step).toFixed(1)},${(height - (v / top) * (height - 6) - 3).toFixed(1)}`)
-    .join(' ');
+  const y = (v: number) => (height - (v / top) * (height - 6) - 3).toFixed(1);
+  if (!times || times.length !== values.length) {
+    return values.map((v, i) => `${i ? 'L' : 'M'}${(offset + i * step).toFixed(1)},${y(v)}`).join(' ');
+  }
+  const newest = times.at(-1) ?? 0;
+  const span = Math.max(1, slots - 1) * stepMs;
+  const parts: string[] = [];
+  let prev: number | undefined;
+  values.forEach((v, i) => {
+    const t = times[i] ?? newest;
+    const x = width - ((newest - t) / span) * width;
+    if (x < 0) {
+      prev = undefined;
+      return;
+    }
+    const jump = prev === undefined || t - prev > stepMs * 2.5;
+    parts.push(`${jump ? 'M' : 'L'}${x.toFixed(1)},${y(v)}`);
+    prev = t;
+  });
+  return parts.length ? parts.join(' ') : `M0,${height - 2} L${width},${height - 2}`;
 }
 
 export type Tab = 'overview' | 'users' | 'channels' | 'accounts' | 'bans' | 'network' | 'plugins' | 'server' | 'activity';
@@ -272,7 +298,8 @@ export function splitModes(input: string): { flags: string; args: string[] } | n
 }
 
 /** A console command line safe to keep in history and the Activity log:
- * the password argument of `account create` / `account set-password` and the
+ * the password (and anything after it) of `account create` /
+ * `account set-password` and the
  * arguments of a `channel set-modes` with `k` are replaced, mirroring the
  * server's own log redaction. */
 export function redactConsole(cmd: string, args: string[]): string {
@@ -281,8 +308,10 @@ export function redactConsole(cmd: string, args: string[]): string {
   const command = cmd.toLowerCase();
   const sub = args[0]?.toLowerCase();
   const secret = command === 'account' && (sub === 'create' || sub === 'set-password') ? 2 : -1;
-  // A set-password with spaces arrives split into several words: redact them all.
-  const secretRest = command === 'account' && sub === 'set-password';
+  // A password with spaces arrives split into several words, and for
+  // `account create` a word after it may still be part of it rather than
+  // the e-mail: redact everything after the account name.
+  const secretRest = command === 'account' && (sub === 'set-password' || sub === 'create');
   // `channel set-modes <#chan> <modes> [args…]`: with k (any case) in the modes, the arguments may include a channel key.
   const keyed = command === 'channel' && sub === 'set-modes' && /k/i.test(args[2] ?? '');
   return [cmd, ...args.map((a, i) => (i === secret || (secretRest && i > secret) || (keyed && i >= 3) ? '<redacted>' : a))].join(' ');

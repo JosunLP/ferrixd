@@ -254,8 +254,8 @@ const MAX_WEB_TOKENS: usize = 100_000;
 pub const MAX_TOKENS_PER_ACCOUNT: usize = 8;
 
 impl WebTokens {
-    /// Issue a token for `account`, created at `created_ms`: (token, expiry
-    /// ms).
+    /// Issue a token for `account` (its folded name: the per-account limit
+    /// counts by it), created at `created_ms`: (token, expiry ms).
     ///
     /// # Errors
     ///

@@ -191,10 +191,14 @@ credential.
   grants, jump to a plugin's bans.
 - **Server**: rehash, certificate reload, log filter, announcements to every
   user, a console for `ferrixd ctl` commands (all but `drain` and `backup`,
-  which need the local control socket; passwords given to `account create`
-  and `account set-password` are not kept in its history or in Activity;
-  the console splits on spaces, so a password with spaces is refused there:
-  set it with `ferrixd ctl`, quoted) and the command reference.
+  which need the local control socket; for `account create` and
+  `account set-password` everything after the account name is kept out of
+  its history and Activity). The console splits on spaces, so a password
+  is one word there: a password with spaces is refused (`set-password`,
+  or `account create` with more than a password and an e-mail), but a
+  two-word password given to `account create` without an e-mail is taken
+  as password and e-mail. Set such passwords with `ferrixd ctl`, quoted.
+  Also there: the command reference.
 - **Activity**: what this browser did through the dashboard (kept locally,
   exportable as CSV).
 

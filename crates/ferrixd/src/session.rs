@@ -111,6 +111,9 @@ pub struct Session {
     /// the direct replies so they can be tagged/batched (labeled-response).
     label: RefCell<Option<String>>,
     label_buffer: RefCell<Option<Vec<Bytes>>>,
+    /// A reply too large for the SendQ, sent with backpressure once the
+    /// command is done ([`Session::stream_reply`]).
+    stream: RefCell<Option<Vec<Bytes>>>,
     /// The reference of a reply batch this connection's handler has open
     /// (see [`Session::open_reply_batch`]): every reply sent meanwhile is
     /// tagged with it.
@@ -240,6 +243,7 @@ impl Session {
             multiline_send: None,
             label: RefCell::new(None),
             label_buffer: RefCell::new(None),
+            stream: RefCell::new(None),
             reply_batch: RefCell::new(None),
         }
     }
@@ -256,8 +260,8 @@ impl Session {
         {
             return;
         }
-        // Full: the opener refuses new batches until closes free room, so a
-        // reference is never forgotten while its close may still come.
+        // Full: the opener ends the connection instead of opening anything,
+        // so a reference is never forgotten while its close may still come.
         if self.ignored_batches.len() < MAX_IGNORED_BATCHES {
             self.ignored_batches.push_back(reference.to_owned());
         }
@@ -528,11 +532,12 @@ impl Session {
         }
     }
 
-    /// Send a long reply in the background, waiting for room in the
-    /// connection's queue line by line, instead of queueing it at once and
-    /// overflowing the SendQ. Framed as one `kind` batch (for a client with
-    /// `batch`), which carries the command's label; the reply is complete,
-    /// only later than other replies.
+    /// Send a long reply waiting for room in the connection's queue line by
+    /// line, instead of queueing it at once and overflowing the SendQ: the
+    /// connection sends it once the command is done, before it reads its
+    /// next line, so at most one such reply is ever pending. Framed as one
+    /// `kind` batch (for a client with `batch`), which carries the command's
+    /// label.
     pub fn stream_reply(&self, kind: &str, params: &[&str], lines: Vec<Bytes>) {
         let label = self.label.borrow_mut().take();
         // Whatever this command queued already goes first.
@@ -567,14 +572,19 @@ impl Session {
         } else {
             out.extend(lines);
         }
-        let conn = self.conn.clone();
-        tokio::spawn(async move {
-            for line in out {
-                if !conn.send_direct_wait(line).await {
-                    break;
-                }
-            }
-        });
+        // Sent by the connection before it reads its next line (see
+        // [`Session::take_stream`]): one streamed reply at a time, and none
+        // waiting in the background.
+        self.stream
+            .borrow_mut()
+            .get_or_insert_with(Vec::new)
+            .extend(out);
+    }
+
+    /// The streamed reply [`Session::stream_reply`] left for the
+    /// connection to send, waiting for room, before it reads on.
+    pub fn take_stream(&self) -> Option<Vec<Bytes>> {
+        self.stream.borrow_mut().take()
     }
 
     /// Open a reply batch of `kind` (with `params`) around the replies that

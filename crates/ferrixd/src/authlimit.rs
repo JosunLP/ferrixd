@@ -467,14 +467,18 @@ mod tests {
     fn a_waiting_check_gives_up_after_its_wait() {
         static GATE: Gate = Gate::new();
         let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let holder = std::thread::spawn(move || {
             GATE.run(1, std::time::Duration::from_secs(5), || {
                 started_tx.send(()).unwrap();
-                std::thread::sleep(std::time::Duration::from_millis(300));
+                // Holds the place until the waiting check has returned.
+                let _ = release_rx.recv();
             })
         });
         started_rx.recv().unwrap();
         let waited = GATE.run(1, std::time::Duration::from_millis(20), || ());
+        // Released before asserting, so a failure cannot leave it hanging.
+        release_tx.send(()).unwrap();
         assert_eq!(waited, Err(Busy));
         assert!(holder.join().unwrap().is_ok());
         assert_eq!(*GATE.lock(), (0, 0));

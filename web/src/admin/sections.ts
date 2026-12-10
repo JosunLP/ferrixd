@@ -254,6 +254,8 @@ export async function overviewSection(ctx: SectionContext): Promise<HTMLElement>
     const s = data.status as Json;
     const r = rates.at(-1);
     const cert = certStatus(num(s.tls_cert_not_after));
+    // A card that has the keyboard focus keeps it across the refresh.
+    const focusedCard = [...stats.children].findIndex((c) => c === document.activeElement || c.contains(document.activeElement));
     stats.replaceChildren(
       stat('Users here', fmtNumber(num(s.clients)), { iconName: 'user', hint: `${fmtNumber(num(s.opers))} operator(s)`, onClick: () => ctx.go('users') }),
       stat('Users network-wide', fmtNumber(num(s.clients) + num(s.remote_users)), { iconName: 'users', hint: `${fmtNumber(num(s.remote_users))} on other servers` }),
@@ -266,6 +268,7 @@ export async function overviewSection(ctx: SectionContext): Promise<HTMLElement>
       stat('Uptime', fmtDuration(num(s.uptime_secs)), { iconName: 'clock', hint: str(s.version) }),
       stat('Certificate', cert.days === null ? 'no TLS' : fmtDaysLeft(cert.days), { iconName: 'lock', level: cert.level === 'unknown' ? undefined : cert.level, hint: cert.days === null ? undefined : `until ${fmtDate(num(s.tls_cert_not_after))}`, onClick: () => ctx.go('server') }),
     );
+    if (focusedCard >= 0) (stats.children[focusedCard] as HTMLElement | undefined)?.focus();
     chartBox.replaceChildren(
       rateChart(rates, [
         { key: 'messages', label: 'Messages', unit: '/s' },
@@ -487,7 +490,16 @@ interface Channel {
 }
 
 export async function channelsSection(ctx: SectionContext): Promise<HTMLElement> {
-  const [live, registered] = await Promise.all([control<Json[]>('channels'), control<Json[]>('channel', 'list').catch(() => [] as Json[])]);
+  // A failed registration list must not look like "nothing registered":
+  // keep the live rows and say so, with a way to try again.
+  let registrationError: string | null = null;
+  const [live, registered] = await Promise.all([
+    control<Json[]>('channels'),
+    control<Json[]>('channel', 'list').catch((err: unknown) => {
+      registrationError = errorText(err);
+      return [] as Json[];
+    }),
+  ]);
   const rows: Channel[] = (live ?? []).map((c) => ({
     name: str(c.name),
     members: num(c.members),
@@ -541,7 +553,7 @@ export async function channelsSection(ctx: SectionContext): Promise<HTMLElement>
     }
   };
 
-  return dataTable({
+  const table = dataTable({
     id: 'channels',
     rows,
     rowKey: (c) => c.name,
@@ -578,6 +590,13 @@ export async function channelsSection(ctx: SectionContext): Promise<HTMLElement>
     ],
     toolbar: [h('button', { type: 'button', class: 'primary', onclick: () => void registerDialog() }, icon('plus'), 'Register channel')],
   });
+  if (registrationError === null) return table;
+  return h(
+    'div',
+    {},
+    h('div', { class: 'banner warn', role: 'alert' }, icon('alert'), h('span', {}, h('strong', {}, 'Registrations unavailable. '), `Only live channels are shown; registered channels without members are missing (${registrationError}).`), h('button', { type: 'button', onclick: ctx.refresh }, 'Try again')),
+    table,
+  );
 }
 
 // ----- accounts --------------------------------------------------------------------
@@ -687,25 +706,40 @@ interface Ban {
   reason: string;
   setBy: string;
   setAt: number;
+  /** Every setter of a ban on this mask (the server removes them together). */
+  setters: string[];
 }
 
 export async function bansSection(ctx: SectionContext): Promise<HTMLElement> {
   // Without the user list the bans still show, but who they hit is unknown.
   const [data, clientRows] = await Promise.all([control<Record<string, Json[]>>('bans', 'list'), control<Json[]>('clients').catch(() => null)]);
   const clients = clientRows ? clientRows.map(toClient) : null;
-  const toBan = (kind: Ban['kind']) => (b: Json): Ban => ({ kind, mask: str(b.mask), reason: str(b.reason), setBy: str(b.set_by), setAt: num(b.set_at) });
-  const rows = [...(data.klines ?? []).map(toBan('kline')), ...(data.dlines ?? []).map(toBan('dline'))];
+  const toBan = (kind: Ban['kind']) => (b: Json): Ban => ({ kind, mask: str(b.mask), reason: str(b.reason), setBy: str(b.set_by), setAt: num(b.set_at), setters: [str(b.set_by)] });
+  const entries = [...(data.klines ?? []).map(toBan('kline')), ...(data.dlines ?? []).map(toBan('dline'))];
+  // One row per mask: removing a ban removes every entry on its mask (that
+  // is what the server does), so the row shows them all, newest first.
+  const byMask = new Map<string, Ban>();
+  for (const b of [...entries].sort((x, y) => y.setAt - x.setAt)) {
+    const key = `${b.kind}:${b.mask}`;
+    const row = byMask.get(key);
+    if (!row) byMask.set(key, b);
+    else if (!row.setters.includes(b.setBy)) row.setters.push(b.setBy);
+  }
+  const rows = [...byMask.values()];
   // Purging covers K-/G-lines only (as the server does): D-lines neither
   // offer a setter nor count.
-  const purgeable = rows.filter((b) => b.kind === 'kline');
+  const purgeable = entries.filter((b) => b.kind === 'kline');
   const setters = [...new Set(purgeable.map((b) => b.setBy).filter((s) => s && s !== 'config'))].sort();
 
   const remove = async (bans: Ban[]) => {
-    const removable = bans.filter((b) => b.setBy !== 'config');
+    const removable = bans.filter((b) => !b.setters.includes('config'));
     if (!removable.length) return notify('Bans from the config file are removed by editing the file.', 'error');
+    // Several setters on one mask: all their entries go, and the dialog says so.
+    const shared = removable.filter((b) => b.setters.length > 1);
+    const sharedNote = shared.length ? ` Every entry on ${shared.length === 1 ? 'this mask' : 'these masks'} is removed, also those set by ${[...new Set(shared.flatMap((b) => b.setters))].join(', ')}.` : '';
     const values = await formDialog({
       title: removable.length === 1 ? `Remove ban on ${removable[0]?.mask}` : `Remove ${removable.length} bans`,
-      description: removable.length > 1 ? removable.map((b) => b.mask).join(', ') : undefined,
+      description: ((removable.length > 1 ? removable.map((b) => b.mask).join(', ') + '.' : '') + sharedNote).trim() || undefined,
       fields: removable.some((b) => b.kind === 'kline') ? [{ name: 'network', label: 'Also lift it network-wide (G-line)', type: 'checkbox', hint: 'Use this for G-lines.' }] : [],
       confirmLabel: 'Remove',
       danger: true,
@@ -731,7 +765,13 @@ export async function bansSection(ctx: SectionContext): Promise<HTMLElement> {
     if (values?.setter) await act(`purge ${values.setter}`, () => control<Json>('bans', 'purge', values.setter ?? ''), ctx.refresh, (r) => `${num(r.removed)} removed`);
   };
 
-  const hits = (b: Ban) => (clients ? clients.filter((c) => banHits(b.kind, b.mask, c)).length : null);
+  // Counted once per row for this load (sorting, searching and the cell
+  // all ask): the snapshot does not change until the next refresh.
+  const hitCache = new Map<Ban, number | null>();
+  const hits = (b: Ban) => {
+    if (!hitCache.has(b)) hitCache.set(b, clients ? clients.filter((c) => banHits(b.kind, b.mask, c)).length : null);
+    return hitCache.get(b) ?? null;
+  };
   return dataTable({
     id: 'bans',
     rows,
@@ -747,16 +787,22 @@ export async function bansSection(ctx: SectionContext): Promise<HTMLElement> {
         ['all', 'All bans', () => true],
         ['kline', 'K-/G-lines', (b) => b.kind === 'kline'],
         ['dline', 'D-lines', (b) => b.kind === 'dline'],
-        ['config', 'From config', (b) => b.setBy === 'config'],
-        ['runtime', 'Set at runtime', (b) => b.setBy !== 'config'],
-        ['plugins', 'Set by plugins', (b) => b.setBy.startsWith('plugin:')],
+        ['config', 'From config', (b) => b.setters.includes('config')],
+        ['runtime', 'Set at runtime', (b) => b.setters.some((by) => by !== 'config')],
+        ['plugins', 'Set by plugins', (b) => b.setters.some((by) => by.startsWith('plugin:'))],
       ],
     },
     columns: [
       { key: 'kind', label: 'Type', value: (b) => (b.kind === 'dline' ? 'D-line' : 'K/G-line'), cell: (b) => badge(b.kind === 'dline' ? 'D-line' : 'K/G-line', b.kind === 'dline' ? 'danger' : 'warn') },
       { key: 'mask', label: 'Mask', value: (b) => b.mask, cell: (b) => h('code', { class: 'wrap' }, b.mask) },
       { key: 'reason', label: 'Reason', value: (b) => b.reason },
-      { key: 'setBy', label: 'Set by', value: (b) => b.setBy, cell: (b) => (b.setBy.startsWith('plugin:') ? linkButton(b.setBy, () => ctx.go('plugins', b.setBy.slice(7))) : b.setBy || '—') },
+      {
+        key: 'setBy',
+        label: 'Set by',
+        value: (b) => b.setters.join(', '),
+        cell: (b) =>
+          h('span', {}, ...b.setters.flatMap((by, i) => [i ? ', ' : '', by.startsWith('plugin:') ? linkButton(by, () => ctx.go('plugins', by.slice(7))) : by || '—'])),
+      },
       { key: 'setAt', label: 'Set', numeric: true, value: (b) => b.setAt || null, cell: (b) => h('span', { title: fmtDate(b.setAt) }, fmtAgo(b.setAt)) },
       {
         key: 'hits',
@@ -770,7 +816,7 @@ export async function bansSection(ctx: SectionContext): Promise<HTMLElement> {
         },
       },
     ],
-    actions: (b) => [b.setBy === 'config' ? h('span', { class: 'muted small', title: 'Remove it from the config file' }, 'config') : h('button', { type: 'button', class: 'ghost', onclick: () => void remove([b]) }, 'Remove')],
+    actions: (b) => [b.setters.includes('config') ? h('span', { class: 'muted small', title: 'Remove it from the config file' }, 'config') : h('button', { type: 'button', class: 'ghost', onclick: () => void remove([b]) }, 'Remove')],
     bulk: [{ label: 'Remove', danger: true, run: (list) => remove(list) }],
     toolbar: [
       setters.length ? h('button', { type: 'button', class: 'ghost', onclick: () => void purge() }, 'Purge by setter') : null,
@@ -908,9 +954,13 @@ export function clearConsoleHistory(): void {
 let consoleGeneration = 0;
 /** Console entries kept (and shown): older replies are dropped from memory. */
 const CONSOLE_KEEP = 10;
+/** The consoles mounted now: a reply redraws whichever is shown when it
+ * comes, also one a refresh built while the command was running. */
+const consoleViews = new Set<() => void>();
 function rememberConsole(entry: (typeof consoleHistory)[number]): void {
   consoleHistory.push(entry);
   if (consoleHistory.length > CONSOLE_KEEP) consoleHistory.splice(0, consoleHistory.length - CONSOLE_KEEP);
+  for (const redraw of consoleViews) redraw();
 }
 
 export async function serverSection(ctx: SectionContext): Promise<HTMLElement> {
@@ -926,6 +976,8 @@ export async function serverSection(ctx: SectionContext): Promise<HTMLElement> {
         h('div', { class: `console-entry ${entry.ok ? '' : 'failed'}` }, h('div', { class: 'console-cmd' }, h('code', {}, `› ${entry.cmd}`), h('span', { class: 'muted small' }, new Date(entry.time).toLocaleTimeString())), entry.ok ? jsonBlock(entry.output) : h('p', { class: 'error' }, String(entry.output)))),
     );
   renderOutput();
+  consoleViews.add(renderOutput);
+  ctx.onCleanup(() => consoleViews.delete(renderOutput));
   const run = async () => {
     const parts = input.value.trim().split(/\s+/).filter(Boolean);
     const [cmd, ...args] = parts;
@@ -937,6 +989,14 @@ export async function serverSection(ctx: SectionContext): Promise<HTMLElement> {
     // Cleared now, not when the reply comes: the next command may be typed
     // meanwhile.
     input.value = '';
+    // `account create <name> <password> [email]`: more words than that is a
+    // password with spaces, which the console cannot pass as one argument.
+    if (cmd.toLowerCase() === 'account' && args[0]?.toLowerCase() === 'create' && args.length > 4) {
+      const why = 'A password with spaces cannot be given in the console; use `ferrixd ctl` with the password quoted.';
+      rememberConsole({ cmd: shown, ok: false, output: why, time: Date.now() });
+      record(`console: ${cmd}`, false, why);
+      return;
+    }
     try {
       const result = await control(cmd, ...args);
       // The session ended meanwhile (logout): its reply is not kept.
@@ -948,7 +1008,6 @@ export async function serverSection(ctx: SectionContext): Promise<HTMLElement> {
       rememberConsole({ cmd: shown, ok: false, output: errorText(err), time: Date.now() });
       record(`console: ${cmd}`, false, errorText(err));
     }
-    renderOutput();
   };
 
   return h(

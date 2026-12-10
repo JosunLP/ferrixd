@@ -861,15 +861,20 @@ async fn metadata_on_channel_requires_op() {
         .await;
     a.send("METADATA #hidden GET url").await;
     a.expect("secret.example").await;
+    // Each reply read whole (through a PONG): a denial followed by the
+    // value would still leak it.
     b.send("METADATA #hidden GET url").await;
-    let hidden = b.expect("FAIL").await;
+    let hidden = b.expect("FAIL").await + &b.sync().await;
     assert!(
         hidden.contains("INVALID_TARGET") && !hidden.contains("secret.example"),
         "{hidden}"
     );
     b.send("METADATA #hidden LIST").await;
-    let listed = b.expect("FAIL").await;
-    assert!(listed.contains("INVALID_TARGET"), "{listed}");
+    let listed = b.expect("FAIL").await + &b.sync().await;
+    assert!(
+        listed.contains("INVALID_TARGET") && !listed.contains("secret.example"),
+        "{listed}"
+    );
     // Nor its modes or ban list.
     a.send("MODE #hidden +b evil!*@*").await;
     a.expect("MODE #hidden +b").await;
@@ -1947,6 +1952,18 @@ async fn a_recreated_channel_does_not_inherit_the_old_channels_history() {
     alice.expect("PART").await;
     assert!(ctx.server.find_channel("#private").is_none());
     ctx.server.history.flush_barrier().unwrap().await.unwrap();
+    // The old message is on disk (so the clean-up below is exercised).
+    let rows_with = |needle: &str| -> i64 {
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM history WHERE folded = '#private' AND body LIKE ?1",
+                [format!("%{needle}%")],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(rows_with("0451"), 1);
     // A restart reloads the persisted rows into memory.
     ctx.server.history.load(
         "#private",
@@ -1975,6 +1992,7 @@ async fn a_recreated_channel_does_not_inherit_the_old_channels_history() {
     mallory.send("SEARCH text=vault").await;
     let found = mallory.expect("BATCH -").await;
     assert!(!found.contains("0451"), "{found}");
+    assert_eq!(rows_with("0451"), 0, "the old row is erased on disk");
 
     // The new channel's own history works as before.
     mallory.send("PRIVMSG #private :fresh").await;
@@ -7851,17 +7869,22 @@ async fn refused_batch_references_are_never_forgotten_early() {
             .await;
         a.expect("UNKNOWN_TYPE").await;
     }
-    // ...then a new batch is refused rather than the first one forgotten.
-    a.send("BATCH +r0x draft/multiline bob").await;
-    a.expect("Too many unfinished batches").await;
+    // ...a reference still open is refused as in use...
     a.send("BATCH +r0 draft/multiline bob").await;
     a.expect("still in use").await;
-    // A close frees room.
+    // ...a close frees room...
     a.send("BATCH -r0").await;
     a.send("BATCH +ok draft/multiline bob").await;
     a.send("@batch=ok PRIVMSG bob :fine").await;
     a.send("BATCH -ok").await;
     b.expect("fine").await;
+    // ...and a refusal there is no room to remember ends the connection
+    // rather than forgetting a reference whose close may still come.
+    a.send("BATCH +r0 example.org/unknown bob").await;
+    a.expect("UNKNOWN_TYPE").await;
+    a.send("BATCH +r8 example.org/unknown bob").await;
+    a.expect("Too many unfinished batches").await;
+    a.expect("ERROR").await;
 }
 
 #[tokio::test]
@@ -8219,6 +8242,11 @@ async fn a_withdrawn_reaction_stays_withdrawn_in_history() {
         .find("+draft/unreact=x")
         .unwrap_or_else(|| panic!("the unreact is lost: {hist}"));
     assert!(react < unreact, "{hist}");
+    // Both still name the message they react to.
+    for tag in ["+draft/react=x", "+draft/unreact=x"] {
+        let line = hist.lines().find(|l| l.contains(tag)).unwrap();
+        assert!(line.contains("+reply=m1"), "{line}");
+    }
 }
 
 #[tokio::test]

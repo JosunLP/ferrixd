@@ -19,6 +19,10 @@ export interface Credentials {
   /** Log in with a passkey (SASL `WEBAUTHN`); `account` may then be empty
    * to pick any passkey for this site. */
   passkey?: boolean;
+  /** `password` is a login token (`ACCOUNT LOGINTOKEN`): sent with PLAIN,
+   * the only mechanism that checks one. A typed password goes by SCRAM where
+   * offered, even one that happens to start like a token. */
+  token?: boolean;
 }
 
 /** How a login token from `ACCOUNT LOGINTOKEN` starts. */
@@ -125,7 +129,7 @@ export class IrcClient {
   /** SCRAM failed once this connection: PLAIN was tried as a fallback. */
   private triedPlain = false;
   private saslBuffer = '';
-  private readonly openBatches = new Map<string, Batch & { parent?: string }>();
+  private readonly openBatches = new Map<string, Batch & { parent?: string; live?: Set<string> }>();
   private readonly messageListeners = new Set<Listener<Message>>();
   private readonly batchListeners = new Set<Listener<Batch>>();
   private labelSeq = 0;
@@ -212,9 +216,11 @@ export class IrcClient {
     }
   }
 
-  send(command: string, params: readonly string[] = [], tags: Tags = {}): void {
-    if (this.ws?.readyState !== WebSocket.OPEN) return;
+  /** Send a line; false when there is no open connection to send it on. */
+  send(command: string, params: readonly string[] = [], tags: Tags = {}): boolean {
+    if (this.ws?.readyState !== WebSocket.OPEN) return false;
     this.ws.send(serialize(command, params, tags));
+    return true;
   }
 
   /** Send with a `label` and resolve with the labelled response (or after
@@ -327,6 +333,12 @@ export class IrcClient {
       return;
     }
     const open = batchRef ? this.openBatches.get(batchRef) : undefined;
+    // A live metadata change that arrives while a metadata reply is still
+    // open is newer than that reply's snapshot of the same key.
+    if (!open && msg.command === 'METADATA' && msg.params.length >= 2) {
+      const key = `${this.fold(msg.params[0] ?? '')}\0${msg.params[1]}`;
+      for (const b of this.openBatches.values()) if (b.type === 'metadata') (b.live ??= new Set()).add(key);
+    }
     if (open) {
       // Netjoin/netsplit lines take effect as they arrive, in order with
       // unbatched lines around them (a KICK inside a netjoin's span must
@@ -461,7 +473,10 @@ export class IrcClient {
         this.openBatches.get(batch.parent)?.messages.push(...batch.messages);
         return;
       }
+      const live = (batch as { live?: Set<string> }).live;
       for (const m of batch.messages) {
+        // Not over a newer live value of the same key.
+        if (live && m.command === 'METADATA' && live.has(`${this.fold(m.params[0] ?? '')}\0${m.params[1]}`)) continue;
         const { batch: _ref, ...tags } = m.tags;
         this.handle({ ...m, tags });
       }
@@ -541,8 +556,7 @@ export class IrcClient {
         return;
       }
       // A login token ("stay logged in") is checked as a PLAIN password.
-      const loginToken = (creds.password ?? '').startsWith(LOGIN_TOKEN_PREFIX);
-      if (!loginToken && mechs.includes('SCRAM-SHA-256') && typeof crypto !== 'undefined' && crypto.subtle) {
+      if (!creds.token && mechs.includes('SCRAM-SHA-256') && typeof crypto !== 'undefined' && crypto.subtle) {
         this.scram = new ScramSha256(creds.account, creds.password ?? '');
         this.send('AUTHENTICATE', ['SCRAM-SHA-256']);
       } else {

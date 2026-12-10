@@ -412,7 +412,9 @@ export function dataTable<T>(options: TableOptions<T>): HTMLElement {
 
   const visible = (): T[] => {
     const filterFn = options.filter?.options.find(([value]) => value === state.filter)?.[2];
-    let rows = options.rows.filter((row) => (!filterFn || filterFn(row)) && matchesQuery([...options.columns.map((c) => c.value(row)), ...(options.searchExtra?.(row) ?? [])], state.query));
+    // Search values are only gathered for a query (some cost a scan).
+    const query = state.query.trim();
+    let rows = options.rows.filter((row) => (!filterFn || filterFn(row)) && (!query || matchesQuery([...options.columns.map((c) => c.value(row)), ...(options.searchExtra?.(row) ?? [])], state.query)));
     const sortCol = state.sort && options.columns.find((c) => c.key === state.sort?.key);
     if (sortCol && state.sort) rows = sortRows(rows, sortCol.value, state.sort.desc);
     return rows;
@@ -605,7 +607,7 @@ export function rateChart(rates: readonly Rate[], series: readonly Series[], slo
     const avg = values.length ? values.reduce((a, b) => a + b, 0) / values.length : 0;
     const now = values.at(-1) ?? 0;
     const path = document.createElementNS(ns, 'path');
-    path.setAttribute('d', linePath(values, width, height, max, slots));
+    path.setAttribute('d', linePath(values, width, height, max, slots, rates.map((r) => r.time)));
     path.setAttribute('class', `series s${i}`);
     svg.append(path);
     labels.push(`${s.label} now ${fmtRate(now)}, peak ${fmtRate(max)}`);

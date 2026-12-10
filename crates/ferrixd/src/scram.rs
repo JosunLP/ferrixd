@@ -162,11 +162,19 @@ fn decode_saslname(name: &str) -> Option<String> {
 static FAKE_SECRET: std::sync::OnceLock<[u8; LEN]> = std::sync::OnceLock::new();
 
 /// Derive the fake salts of unknown accounts from a long-lived server secret
-/// (the cloak key), so they stay the same across restarts like the salts of
-/// real accounts. Call once at startup, before the first exchange; without
-/// it the secret is random per process.
+/// (the cloak key, or else a secret the persistence store keeps), so they
+/// stay the same across restarts like the salts of real accounts. Call once
+/// at startup, before the first exchange; without it the secret is random
+/// per process (and so are the fake salts: fine for a server that keeps no
+/// accounts across restarts either).
 pub fn seed_fake_salts(secret: &str) {
-    let _ = FAKE_SECRET.set(hmac(secret.as_bytes(), b"ferrixd scram fake salt"));
+    seed_fake_salts_from(secret.as_bytes());
+}
+
+/// [`seed_fake_salts`] from raw secret bytes (a secret the persistence store
+/// keeps, for a server without a cloak key). The first seed wins.
+pub fn seed_fake_salts_from(secret: &[u8]) {
+    let _ = FAKE_SECRET.set(hmac(secret, b"ferrixd scram fake salt"));
 }
 
 /// The secret that derives stable fake salts for unknown accounts.

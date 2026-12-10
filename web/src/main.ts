@@ -113,7 +113,7 @@ async function main(): Promise<void> {
     // Another tab that logs in with the shared token renews it and revokes
     // the old one: follow it, so this tab's next reconnect uses the token
     // that still works (the storage event arrives before any reconnect).
-    window.addEventListener('storage', (event) => {
+    const onStorage = (event: StorageEvent) => {
       if (event.key !== 'ferrix.login') return;
       const creds = client.credentials;
       const saved = savedLogin();
@@ -126,9 +126,13 @@ async function main(): Promise<void> {
         creds.password !== saved.token &&
         saved.account?.toLowerCase() === creds.account.toLowerCase()
       ) {
-        client.setCredentials({ account: creds.account, password: saved.token });
+        client.setCredentials({ account: creds.account, password: saved.token, token: true });
       }
-    });
+    };
+    // Bound to this login: an attempt that is given up (back to the login
+    // screen) takes it along, a reconnect keeps it.
+    window.addEventListener('storage', onStorage);
+    const abandon = () => window.removeEventListener('storage', onStorage);
     // Requested on this connection / received at all: a request whose
     // answer a disconnect swallowed is sent again after the next welcome.
     let tokenRequested = false;
@@ -153,6 +157,7 @@ async function main(): Promise<void> {
         const token = savedTokenFor(login.url, account);
         if (token) client.send('ACCOUNT', ['LOGINTOKEN', 'REVOKE', token]);
       }
+      abandon();
       client.disconnect();
       saveLogin({ url: login.url, nick: login.nick });
       location.reload();
@@ -199,7 +204,6 @@ async function main(): Promise<void> {
       }
       if (msg.command === 'NOTE' && msg.params[0] === 'ACCOUNT' && msg.params[1] === 'LOGINTOKEN' && msg.params[3]) {
         const token = msg.params[3];
-        tokenReceived = true;
         // A token asked for by hand (`/quote`) without "Remember me" is the
         // user's to keep: it is neither stored nor used here.
         if (login.remember) {
@@ -208,13 +212,18 @@ async function main(): Promise<void> {
           // The new token is stored first; only then does the old one end,
           // so a failed write leaves the working token in place.
           if (saveLogin({ url: login.url, nick: login.nick, account, token, ...passkey })) {
+            // Done only once it is saved: a failed write asks again after
+            // the next welcome.
+            tokenReceived = true;
             // Reconnects use the new token from now on.
-            if (usingToken) client.setCredentials({ account, password: token });
+            if (usingToken) client.setCredentials({ account, password: token, token: true });
             if (previous && previous !== token) client.send('ACCOUNT', ['LOGINTOKEN', 'REVOKE', previous]);
           } else {
             client.send('ACCOUNT', ['LOGINTOKEN', 'REVOKE', token]);
             chat.toast(t('login.tokenNotSaved'));
           }
+        } else {
+          tokenReceived = true;
         }
       }
       if (msg.command === '001') {
@@ -266,8 +275,16 @@ async function main(): Promise<void> {
         // The token SASL actually rejected: another tab may have renewed the
         // stored one (and this tab's credentials) meanwhile.
         const used = client.submittedSecret;
-        if (client.authRejected && usingToken && used && savedTokenFor(login.url, login.account) === used) {
+        const saved = savedTokenFor(login.url, login.account);
+        abandon();
+        if (client.authRejected && usingToken && used && saved === used) {
           saveLogin({ url: login.url, nick: login.nick, ...(login.account ? { account: login.account } : {}) });
+        } else if (client.authRejected && usingToken && used && saved && saved !== used && !login.retried) {
+          // Another tab renewed the token after this one was sent: try
+          // once more with the one it saved, instead of asking for a
+          // password that is not needed.
+          start({ ...login, password: saved, fromToken: true, retried: true });
+          return;
         }
         loginError = error;
         showLogin();
@@ -299,7 +316,7 @@ async function main(): Promise<void> {
     const credentials = login.passkey
       ? { account: login.account ?? '', passkey: true }
       : login.account && login.password && !login.register
-        ? { account: login.account, password: login.password }
+        ? { account: login.account, password: login.password, ...(usingToken ? { token: true } : {}) }
         : undefined;
     client.connect({ url: login.url, nick: login.nick, ...(credentials ? { credentials } : {}) });
     loginError = null;

@@ -135,6 +135,14 @@ impl ChanRegStore {
                  );",
             )
             .context("initialising the Web Push tables")?;
+        connection
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS server_secrets (
+                    name  TEXT PRIMARY KEY,
+                    value BLOB NOT NULL
+                 );",
+            )
+            .context("initialising the server secrets table")?;
         // Tables made by a pre-release build lack the account incarnation;
         // their rows read as 0 and no longer match a managed account.
         Self::migrate_pushes(&connection).context("migrating the Web Push table")?;
@@ -327,9 +335,10 @@ impl ChanRegStore {
     /// Update the stored row of a registration that must still exist: the
     /// same name and `created_ms`. Unlike [`Self::upsert_account`] this never
     /// inserts, so a snapshot taken before `ACCOUNT DROP` deleted the row
-    /// cannot bring the account back. A row with a newer `updated_ms` is kept
-    /// (and counts as success). Returns `false` when the registration is gone
-    /// or the write failed.
+    /// cannot bring the account back. A row with a newer `updated_ms` is kept,
+    /// and so is not this record: only a written row counts as stored.
+    /// Returns `false` when the registration is gone, a newer row was kept or
+    /// the write failed.
     pub fn update_existing_account(&self, folded: &str, record: &AccountRecord) -> bool {
         let (salt, iterations, stored_key, server_key) = match &record.scram {
             Some(creds) => (
@@ -369,21 +378,7 @@ impl ChanRegStore {
                     record.encode_extra(),
                 ],
             )
-            .and_then(|changed| {
-                if changed > 0 {
-                    return Ok(true);
-                }
-                // Nothing written: a newer revision of the same registration
-                // is kept, or the registration is gone.
-                connection
-                    .query_row(
-                        "SELECT 1 FROM accounts WHERE folded = ?1 AND created_ms = ?2",
-                        params![folded, record.created_ms as i64],
-                        |_| Ok(()),
-                    )
-                    .optional()
-                    .map(|row| row.is_some())
-            });
+            .map(|changed| changed > 0);
         match result {
             Ok(written) => written,
             Err(err) => {
@@ -439,6 +434,34 @@ impl ChanRegStore {
                 row.get(0)
             })
             .optional()
+    }
+
+    /// The server secret `name` (32 random bytes), created and stored on
+    /// first use, so it stays the same across restarts.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error when it could not be read or stored, or
+    /// a failure to gather entropy for a new one.
+    pub fn server_secret(&self, name: &str) -> anyhow::Result<Vec<u8>> {
+        let connection = self.connection.lock();
+        let stored: Option<Vec<u8>> = connection
+            .query_row(
+                "SELECT value FROM server_secrets WHERE name = ?1",
+                params![name],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(value) = stored {
+            return Ok(value);
+        }
+        let mut value = vec![0u8; 32];
+        getrandom::fill(&mut value).map_err(|e| anyhow::anyhow!("gathering entropy: {e}"))?;
+        connection.execute(
+            "INSERT INTO server_secrets (name, value) VALUES (?1, ?2)",
+            params![name, value],
+        )?;
+        Ok(value)
     }
 
     /// Store the VAPID key (PKCS#8).
@@ -862,11 +885,11 @@ mod tests {
         assert_eq!(got.updated_ms, 3);
 
         // An update of the same registration writes; a stale one is kept
-        // out but still counts as stored.
+        // out and does not count as stored (its content is not on disk).
         let mut later = newer.clone();
         later.updated_ms = 4;
         assert!(store.update_existing_account("alice", &later));
-        assert!(store.update_existing_account("alice", &newer));
+        assert!(!store.update_existing_account("alice", &newer));
         assert_eq!(store.load_accounts()[0].updated_ms, 4);
 
         store.delete_account("alice");

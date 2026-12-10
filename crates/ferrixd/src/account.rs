@@ -66,6 +66,16 @@ struct Account {
     tokens_floor_ms: u64,
     /// Login tokens of an earlier generation are void.
     tokens_gen: u64,
+    /// This process's revision of the entry: new on every change, also on
+    /// a merge that leaves `updated_ms` (the order of account edits) alone.
+    /// Rollbacks compare it to tell whether anything changed in between.
+    rev: u64,
+}
+
+/// The next entry revision ([`Account::rev`]).
+fn next_rev() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl Account {
@@ -88,6 +98,7 @@ impl Account {
             revoked_tokens: Vec::new(),
             tokens_floor_ms: 0,
             tokens_gen: 0,
+            rev: next_rev(),
         }
     }
 
@@ -131,6 +142,7 @@ impl Account {
             revoked_tokens: record.revoked_tokens,
             tokens_floor_ms: record.tokens_floor_ms,
             tokens_gen: record.tokens_gen,
+            rev: next_rev(),
         }
     }
 }
@@ -322,12 +334,14 @@ fn note_revocations(before: &[LoginToken], record: &mut AccountRecord, now_ms: u
     for token in before {
         if token.expires_ms > now_ms
             && token.created_ms > record.tokens_floor_ms
-            && token.generation >= record.tokens_gen
+            && generation_current(token.generation, record.tokens_gen)
             && !record.login_tokens.iter().any(|t| t.hash == token.hash)
         {
             record.revoked_tokens.push(RevokedToken {
                 id: token_id(&token.hash).to_owned(),
-                expires_ms: token.expires_ms,
+                // Issue time + lifetime, which pruning reads the issue time
+                // back from (a token moved past a floor expires earlier).
+                expires_ms: token.expires_ms.max(token.created_ms + LOGIN_TOKEN_TTL_MS),
             });
         }
     }
@@ -336,12 +350,18 @@ fn note_revocations(before: &[LoginToken], record: &mut AccountRecord, now_ms: u
         &mut record.tokens_floor_ms,
         now_ms,
     );
+    drop_void_tokens(record);
+}
+
+/// Drop the tokens of `record` that its floor, generation or revocations
+/// void.
+fn drop_void_tokens(record: &mut AccountRecord) {
     let revoked = &record.revoked_tokens;
     let floor = record.tokens_floor_ms;
     let generation = record.tokens_gen;
     record.login_tokens.retain(|t| {
         t.created_ms > floor
-            && t.generation >= generation
+            && generation_current(t.generation, generation)
             && !revoked.iter().any(|r| r.id == token_id(&t.hash))
     });
 }
@@ -355,12 +375,46 @@ fn cap_login_tokens(tokens: &mut Vec<LoginToken>) {
     tokens.drain(..excess);
 }
 
+/// A token generation counts invalidations in its high 32 bits; the low 32
+/// bits (random) tell apart invalidations two servers made independently,
+/// during a split, from the same generation.
+fn next_generation(generation: u64) -> u64 {
+    let mut low = [0u8; 4];
+    // Without entropy the generation still moves on; only telling apart a
+    // concurrent invalidation elsewhere then falls back to the counter.
+    let _ = getrandom::fill(&mut low);
+    (((generation >> 32) + 1) << 32) | u64::from(u32::from_le_bytes(low))
+}
+
+/// The generation two records' generations merge to, the same on every
+/// server: the later one, or, for two independent invalidations of the same
+/// generation, one past both, so a token either side issued after only its
+/// own invalidation ends too.
+fn merge_generation(a: u64, b: u64) -> u64 {
+    if a == b || a >> 32 != b >> 32 {
+        return a.max(b);
+    }
+    let (lo, hi) = (a.min(b) & 0xffff_ffff, a.max(b) & 0xffff_ffff);
+    // A fixed mix of both (splitmix64), so each server lands on the same one.
+    let mut z = (lo << 32 | hi).wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    (((a >> 32) + 1) << 32) | (z & 0xffff_ffff)
+}
+
+/// Whether a token of generation `token` is still of the account's current
+/// generation `current` (or a later one a merge has not caught up with).
+fn generation_current(token: u64, current: u64) -> bool {
+    token == current || token >> 32 > current >> 32
+}
+
 /// End every login token of `record`, including any a linked server issued
 /// that this one has not seen yet: a new token generation starts (and the
 /// floor moves to now).
 pub fn void_login_tokens(record: &mut AccountRecord) {
     record.login_tokens.clear();
-    record.tokens_gen += 1;
+    record.tokens_gen = next_generation(record.tokens_gen);
     record.tokens_floor_ms = record.tokens_floor_ms.max(crate::state::now_millis());
 }
 
@@ -908,7 +962,7 @@ impl AccountStore {
                     let before = merged.login_tokens.clone();
                     merged.revoked_tokens.extend(record.revoked_tokens);
                     merged.tokens_floor_ms = merged.tokens_floor_ms.max(record.tokens_floor_ms);
-                    merged.tokens_gen = merged.tokens_gen.max(record.tokens_gen);
+                    merged.tokens_gen = merge_generation(merged.tokens_gen, record.tokens_gen);
                     // ...and tokens the peer issued that this server has not
                     // seen: the email or another field may be older there,
                     // but with the same password both sides keep the same
@@ -921,6 +975,9 @@ impl AccountStore {
                                 merged.login_tokens.push(token);
                             }
                         }
+                        // Void ones first: they must not push valid ones
+                        // out of the cap.
+                        drop_void_tokens(&mut merged);
                         cap_login_tokens(&mut merged.login_tokens);
                     }
                     note_revocations(&before, &mut merged, now);
@@ -931,10 +988,12 @@ impl AccountStore {
                     {
                         return false;
                     }
-                    // A new revision: a save of the record as it was before
-                    // this merge (read earlier, written later) must not put
-                    // a revoked token back on disk.
-                    merged.updated_ms = now.max(current.updated_ms + 1);
+                    // `updated_ms` orders account edits and stays: only the
+                    // token state changed (a peer's later edit still wins).
+                    // The entry gets a new revision, and saves are written in
+                    // the order they are read, so neither a rollback nor an
+                    // earlier snapshot puts a revoked token back.
+                    merged.updated_ms = current.updated_ms;
                     o.insert(Account::from_record(merged));
                     return true;
                 }
@@ -958,7 +1017,7 @@ impl AccountStore {
                         .revoked_tokens
                         .extend(current.revoked_tokens.iter().cloned());
                     record.tokens_floor_ms = record.tokens_floor_ms.max(current.tokens_floor_ms);
-                    record.tokens_gen = record.tokens_gen.max(current.tokens_gen);
+                    record.tokens_gen = merge_generation(record.tokens_gen, current.tokens_gen);
                     record.login_tokens.retain(|t| t.expires_ms > now);
                     note_revocations(&[], &mut record, now);
                     cap_login_tokens(&mut record.login_tokens);
@@ -1078,8 +1137,8 @@ impl AccountStore {
     }
 
     /// Like [`AccountStore::update_managed`], returning the account's new
-    /// revision (`updated_ms`), so a later rollback can tell whether anything
-    /// else changed the account in between.
+    /// revision, so a later rollback can tell whether anything else changed
+    /// the account in between (see [`AccountStore::update_managed_at`]).
     pub fn update_managed_rev(
         &self,
         name: &str,
@@ -1091,12 +1150,23 @@ impl AccountStore {
         })
     }
 
-    /// The account's current revision (`updated_ms`).
+    /// The account's current revision (changes with every change, merges
+    /// from linked servers included).
     #[must_use]
     pub fn revision(&self, name: &str) -> Option<u64> {
         self.accounts
             .get(&self.casemapping.fold(name))
-            .map(|a| a.updated_ms)
+            .map(|a| a.rev)
+    }
+
+    /// [`AccountStore::update_managed`], handing `change` the revision the
+    /// account has before it (read under the account's lock).
+    pub fn update_managed_at(
+        &self,
+        name: &str,
+        change: impl FnOnce(&mut AccountRecord, u64) -> bool,
+    ) -> bool {
+        self.update_inner_at(name, change).is_some()
     }
 
     fn update_inner(
@@ -1104,22 +1174,29 @@ impl AccountStore {
         name: &str,
         change: impl FnOnce(&mut AccountRecord) -> bool,
     ) -> Option<u64> {
+        self.update_inner_at(name, |r, _| change(r))
+    }
+
+    fn update_inner_at(
+        &self,
+        name: &str,
+        change: impl FnOnce(&mut AccountRecord, u64) -> bool,
+    ) -> Option<u64> {
         let mut entry = self.accounts.get_mut(&self.casemapping.fold(name))?;
         if !entry.managed {
             return None;
         }
         let mut record = entry.to_record();
         let before = record.login_tokens.clone();
-        if !change(&mut record) {
+        if !change(&mut record, entry.rev) {
             return None;
         }
         let now = crate::state::now_millis();
         // Tokens the change took away stay revoked on every server.
         note_revocations(&before, &mut record, now);
         record.updated_ms = now.max(entry.updated_ms + 1);
-        let revision = record.updated_ms;
         *entry = Account::from_record(record);
-        Some(revision)
+        Some(entry.rev)
     }
 
     /// Set a self-managed account's password (Argon2id + fresh SCRAM).
@@ -1185,10 +1262,11 @@ impl AccountStore {
                 r.tokens_floor_ms,
             );
             entry.generation = r.tokens_gen;
-            // Issued after the floor (set in this very millisecond, say).
+            // Issued after the floor (set in this very millisecond, say, or
+            // by a linked server whose clock runs ahead). It still expires
+            // a lifetime after it was actually issued.
             if entry.created_ms <= r.tokens_floor_ms {
                 entry.created_ms = r.tokens_floor_ms + 1;
-                entry.expires_ms = entry.created_ms + LOGIN_TOKEN_TTL_MS;
             }
             r.login_tokens.retain(|t| t.expires_ms > now_ms);
             r.login_tokens.sort_by_key(|t| t.created_ms);
@@ -1196,7 +1274,11 @@ impl AccountStore {
                 evicted.push(r.login_tokens.remove(0));
             }
             r.login_tokens.push(entry.clone());
-            too_big = !fits_sync_line_now(r);
+            // Checked as it will be stored: with the revocations the
+            // evicted tokens leave behind.
+            let mut stored = r.clone();
+            note_revocations(&prior.0, &mut stored, now_ms);
+            too_big = !fits_sync_line_now(&stored);
             !too_big
         });
         if let Some(revision) = issued {
@@ -1225,7 +1307,7 @@ impl AccountStore {
         // as it was, revocations and floor included.
         if let Some(mut account) = self.accounts.get_mut(&self.casemapping.fold(name))
             && account.managed
-            && account.updated_ms == issued.revision
+            && account.rev == issued.revision
         {
             let now = crate::state::now_millis();
             let (tokens, revoked, floor) = issued.prior.clone();
@@ -1233,6 +1315,7 @@ impl AccountStore {
             account.revoked_tokens = revoked;
             account.tokens_floor_ms = floor;
             account.updated_ms = now.max(account.updated_ms + 1);
+            account.rev = next_rev();
             return;
         }
         self.update_managed(name, |r| {
@@ -1318,7 +1401,7 @@ impl AccountStore {
                 a.login_tokens.iter().any(|t| {
                     t.expires_ms > now
                         && t.created_ms > a.tokens_floor_ms
-                        && t.generation >= a.tokens_gen
+                        && generation_current(t.generation, a.tokens_gen)
                         && !a.revoked_tokens.iter().any(|r| r.id == token_id(&t.hash))
                         && bool::from(t.hash.as_bytes().ct_eq(hash.as_bytes()))
                 })
@@ -1958,6 +2041,61 @@ mod tests {
         // Tokens issued afterwards belong to the new generation.
         let fresh = store.issue_login_token("ivy", created, ahead + 1).unwrap();
         assert!(store.login_token_holder("ivy", &fresh.token).is_some());
+    }
+
+    #[test]
+    fn independent_revocations_in_a_split_end_tokens_issued_between_them() {
+        let store = AccountStore::new(CaseMapping::Ascii);
+        store.register("kim", "pw", None, None).unwrap();
+        let created = store.info("kim").unwrap().created_ms;
+        let base = store.record("kim").unwrap();
+        // This side revokes everything, then issues a token with a clock
+        // ahead of the peer's...
+        store.update_managed("kim", void_login_tokens);
+        let ahead = crate::state::now_millis() + 60_000;
+        let token = store.issue_login_token("kim", created, ahead).unwrap();
+        // ...while the peer revokes everything on its own.
+        let mut peer = base;
+        void_login_tokens(&mut peer);
+        peer.updated_ms = store.record("kim").unwrap().updated_ms + 1;
+        assert!(store.apply_record_with(peer.clone(), true, true));
+        assert!(store.login_token_holder("kim", &token.token).is_none());
+        // Both sides land on the same generation, and a token issued once
+        // both revocations are known stays valid.
+        let merged = store.record("kim").unwrap().tokens_gen;
+        assert_eq!(merged >> 32, 2);
+        let mut back = peer;
+        back.tokens_gen = merge_generation(back.tokens_gen, merged);
+        assert_eq!(back.tokens_gen, merged);
+        let fresh = store.issue_login_token("kim", created, ahead + 1).unwrap();
+        assert!(store.login_token_holder("kim", &fresh.token).is_some());
+    }
+
+    #[test]
+    fn void_tokens_do_not_push_a_valid_one_out_of_an_older_merge() {
+        let store = AccountStore::new(CaseMapping::Ascii);
+        store.register("max", "pw", None, None).unwrap();
+        let created = store.info("max").unwrap().created_ms;
+        let older = store.record("max").unwrap();
+        let now = crate::state::now_millis();
+        for i in 0..MAX_LOGIN_TOKENS as u64 {
+            store
+                .issue_login_token("max", created, now + 1_000 + i)
+                .unwrap();
+        }
+        // The peer's record is older, but it voided every token and then
+        // issued one of the new generation (earlier than ours).
+        let mut peer = older;
+        void_login_tokens(&mut peer);
+        let token = format!("{LOGIN_TOKEN_PREFIX}from-the-peer");
+        peer.login_tokens.push(LoginToken {
+            hash: token_hash(&token),
+            created_ms: peer.tokens_floor_ms + 1,
+            expires_ms: peer.tokens_floor_ms + 1 + LOGIN_TOKEN_TTL_MS,
+            generation: peer.tokens_gen,
+        });
+        assert!(store.apply_record_with(peer, true, true));
+        assert!(store.login_token_holder("max", &token).is_some());
     }
 
     #[test]

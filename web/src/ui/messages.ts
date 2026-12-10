@@ -292,7 +292,9 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     const focused = document.activeElement;
     const focusedKey = focused instanceof HTMLElement && focused.classList.contains('react-toggle') && list.contains(focused) ? focused.closest<HTMLElement>('li[data-key]')?.dataset.key : undefined;
     list.replaceChildren(...nodes);
-    if (focusedKey && focused instanceof HTMLElement && !focused.isConnected) focusReactToggle(focusedKey);
+    // The focus is lost when the old row left the list (focus fell back
+    // to the body); a focus still on the same node needs no restore.
+    if (focusedKey && document.activeElement !== focused) focusReactToggle(focusedKey);
     if (stick) {
       scroller.scrollTop = scroller.scrollHeight;
     } else if (firstBefore && list.firstElementChild !== firstBefore) {

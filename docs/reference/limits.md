@@ -22,7 +22,7 @@ in `[limits]` (see the [configuration reference](/reference/config));
 | Registration time | 30 s | `registration_timeout_secs` | disconnect (`Registration timeout`) |
 | Idle ping interval | 120 s | `ping_interval_secs` | server PINGs; second miss disconnects (`Ping timeout`) |
 | Connections per source | 10 | `max_clients_per_ip` | further connections refused; an IPv6 /64 counts as one source |
-| Failed logins | 10 per source per 10 min; 3 per connection for SASL and `OPER` | fixed | the source (IPv4 address, IPv6 /64) is refused for the rest of the window — shared by SASL, `OPER`, `VERIFY`, `ACCOUNT PASSWORD`, web uploads and the admin dashboard. SASL and `OPER` close the connection after its third failure; `VERIFY` refuses further codes on a connection after five wrong ones, without closing it |
+| Failed logins | 10 per source per 10 min; 3 per connection for SASL and `OPER` | fixed | the source (IPv4 address, IPv6 /64) is refused for the rest of the window — a check still running counts until it passes, so ten requests from one source being checked at once also get a temporary refusal (HTTP 429) without any having failed — shared by SASL, `OPER`, `VERIFY`, `ACCOUNT PASSWORD`, web uploads and the admin dashboard. SASL and `OPER` close the connection after its third failure; `VERIFY` refuses further codes on a connection after five wrong ones, without closing it |
 | HTTP connections (web, admin) | 64 per source (64 + `max_clients_per_ip` on a web listener with `irc = true`), 8,192 per listener | fixed | further connections are closed at once |
 
 ## Flood & queue controls

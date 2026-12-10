@@ -120,7 +120,10 @@ impl WebService {
     /// Authenticate HTTP Basic credentials or a bearer upload token.
     /// `Ok((folded account, its creation time))`, or the error response to
     /// send.
-    fn authenticate(&self, request: &Request) -> Result<(String, u64), Response> {
+    /// Check the request's credentials: the (folded) account, its
+    /// `created_ms`, and a stamp of the credential that was checked (see
+    /// [`Self::still_authorized`]).
+    fn authenticate(&self, request: &Request) -> Result<(String, u64, String), Response> {
         let ip = request.peer.ip();
         let unauthorized = || {
             cors(Response::text(401, "authentication required")).with(
@@ -140,6 +143,7 @@ impl WebService {
         let Some(attempt) = self.server.auth_throttle.begin(ip) else {
             return Err(cors(Response::text(429, "too many failed logins")));
         };
+        let busy = || cors(Response::text(503, "busy, try again shortly"));
         if let Some(token) = request.header("authorization").and_then(|v| {
             v.strip_prefix("Bearer ")
                 .or_else(|| v.strip_prefix("bearer "))
@@ -160,7 +164,7 @@ impl WebService {
             return match live {
                 Some((account, created_ms)) => {
                     attempt.passed();
-                    Ok((self.server.fold(&account), created_ms))
+                    Ok((self.server.fold(&account), created_ms, String::new()))
                 }
                 None => Err(unauthorized()),
             };
@@ -179,17 +183,38 @@ impl WebService {
             return Err(unauthorized());
         };
         let accounts = &self.server.accounts;
-        let Ok(checked) = crate::authlimit::blocking(|| accounts.verify_login(user, password))
+        // A live login token needs no password check (and is stamped as one).
+        if password.starts_with(crate::account::LOGIN_TOKEN_PREFIX)
+            && let Some(account) = accounts.login_token_holder(user, password)
+        {
+            attempt.passed();
+            let created_ms = accounts.info(&account).map_or(0, |i| i.created_ms);
+            return Ok((
+                self.server.fold(&account),
+                created_ms,
+                TOKEN_STAMP.to_owned(),
+            ));
+        }
+        // The stamp is of the hash the password is checked against: a
+        // change during the check fails it rather than stamping the new one.
+        let checked_hash = accounts.password_hash(user);
+        let Ok(checked) = crate::authlimit::blocking(|| accounts.verify_password(user, password))
         else {
             // Too many password checks at once: not a failed login.
             attempt.passed();
-            return Err(Response::text(503, "busy, try again shortly"));
+            return Err(busy());
         };
         match checked {
-            Ok(account) => {
+            Ok(account) if accounts.password_hash(&account) == checked_hash => {
                 attempt.passed();
                 let created_ms = accounts.info(&account).map_or(0, |i| i.created_ms);
-                Ok((self.server.fold(&account), created_ms))
+                let stamp = password_stamp(checked_hash.as_deref().unwrap_or_default());
+                Ok((self.server.fold(&account), created_ms, stamp))
+            }
+            Ok(_) => {
+                // The password changed while it was checked.
+                attempt.passed();
+                Err(unauthorized())
             }
             Err(_) => {
                 drop(attempt);
@@ -199,32 +224,13 @@ impl WebService {
         }
     }
 
-    /// A short digest of `account`'s current password hash, for Basic
-    /// credentials checked before an upload body was read: a password change
-    /// meanwhile changes it. Empty for a request without Basic credentials
-    /// (a bearer token is checked again by itself).
-    fn credential_stamp(&self, request: &Request, account: &str) -> String {
-        use sha2::Digest as _;
-        let basic = request.header("authorization").is_some_and(|v| {
-            v.get(..6)
-                .is_some_and(|scheme| scheme.eq_ignore_ascii_case("basic "))
-        });
-        if !basic {
-            return String::new();
-        }
-        let hash = self
-            .server
-            .accounts
-            .password_hash(account)
-            .unwrap_or_default();
-        let digest = sha2::Sha256::digest(hash.as_bytes());
-        digest[..8].iter().map(|b| format!("{b:02x}")).collect()
-    }
-
     /// Whether credentials checked earlier for `account` (created at
     /// `created_ms`) still hold: the same account is still there and
-    /// verified, its password unchanged (`stamp`, see
-    /// [`Self::credential_stamp`]), and a token has not been revoked.
+    /// verified, and the credential that was checked (`stamp`) still stands:
+    /// a bearer token not revoked (empty stamp), a login token given as the
+    /// Basic password still live ([`TOKEN_STAMP`]), or a Basic password still
+    /// the account's (a stamp of its hash). Nothing here checks a password
+    /// again, so a busy password gate cannot fail an upload.
     fn still_authorized(
         &self,
         request: &Request,
@@ -232,49 +238,33 @@ impl WebService {
         created_ms: u64,
         stamp: &str,
     ) -> bool {
-        let same_account = self
-            .server
-            .accounts
+        let accounts = &self.server.accounts;
+        if !accounts
             .info(account)
             .is_some_and(|i| i.verified && i.created_ms == created_ms)
-            && self.credential_stamp(request, account) == stamp;
-        let token = request.header("authorization").and_then(|v| {
-            v.strip_prefix("Bearer ")
-                .or_else(|| v.strip_prefix("bearer "))
-        });
-        // A login token given as the Basic password may have been revoked or
-        // expired meanwhile (checking one is a hash, not a password check).
-        let basic_token_ok = || {
-            let Some(encoded) = request.header("authorization").and_then(|v| {
-                v.strip_prefix("Basic ")
-                    .or_else(|| v.strip_prefix("basic "))
-            }) else {
-                return true;
-            };
-            let decoded = base64::engine::general_purpose::STANDARD
-                .decode(encoded.trim())
-                .ok()
-                .and_then(|b| String::from_utf8(b).ok());
-            match decoded.as_deref().and_then(|d| d.split_once(':')) {
-                Some((user, secret)) if secret.starts_with(crate::account::LOGIN_TOKEN_PREFIX) => {
-                    let accounts = &self.server.accounts;
-                    // Not a live token: it may still be a password that
-                    // merely looks like one (checked as at login).
-                    accounts.login_token_holder(user, secret).is_some()
-                        || crate::authlimit::blocking(|| accounts.verify_password(user, secret))
-                            .is_ok_and(|r| r.is_ok())
-                }
-                _ => true,
-            }
-        };
-        same_account
-            && basic_token_ok()
-            && token.is_none_or(|token| {
-                self.server
-                    .web_tokens
-                    .check(token.trim())
-                    .is_some_and(|(a, c)| self.server.fold(&a) == account && c == created_ms)
-            })
+        {
+            return false;
+        }
+        match stamp {
+            "" => request
+                .header("authorization")
+                .and_then(|v| {
+                    v.strip_prefix("Bearer ")
+                        .or_else(|| v.strip_prefix("bearer "))
+                })
+                .is_some_and(|token| {
+                    self.server
+                        .web_tokens
+                        .check(token.trim())
+                        .is_some_and(|(a, c)| self.server.fold(&a) == account && c == created_ms)
+                }),
+            TOKEN_STAMP => basic_credentials(request).is_some_and(|(user, secret)| {
+                accounts.login_token_holder(&user, &secret).is_some()
+            }),
+            stamp => accounts
+                .password_hash(account)
+                .is_some_and(|hash| password_stamp(&hash) == stamp),
+        }
     }
 
     async fn route(self: Arc<Self>, request: Request) -> Response {
@@ -303,10 +293,7 @@ impl WebService {
             "POST" => {
                 let authenticated = match request.principal.as_deref().and_then(parse_principal) {
                     Some(principal) => Ok(principal),
-                    None => self.authenticate(&request).map(|(account, created_ms)| {
-                        let stamp = self.credential_stamp(&request, &account);
-                        (account, created_ms, stamp)
-                    }),
+                    None => self.authenticate(&request),
                 };
                 let (account, created_ms, stamp) = match authenticated {
                     Ok(principal) => principal,
@@ -405,7 +392,7 @@ impl WebService {
             return Response::text(404, "not found");
         };
         let account = match self.authenticate(request) {
-            Ok((account, _)) => account,
+            Ok((account, _, _)) => account,
             Err(response) => return response,
         };
         if host.delete(id, &account, false).await {
@@ -434,10 +421,11 @@ impl Service for WebService {
             if self.server.filehost.get().is_none() {
                 return Err(Response::text(404, "not found"));
             }
-            return self.authenticate(request).map(|(account, created_ms)| {
-                let stamp = self.credential_stamp(request, &account);
-                Some(format!("{created_ms}:{stamp}:{account}"))
-            });
+            return self
+                .authenticate(request)
+                .map(|(account, created_ms, stamp)| {
+                    Some(format!("{created_ms}:{stamp}:{account}"))
+                });
         }
         Ok(None)
     }
@@ -545,6 +533,31 @@ fn encrypted_download(body: Vec<u8>) -> Response {
 
 /// Split the principal [`WebService::authorize_body`] recorded:
 /// `<created_ms>:<credential stamp>:<folded account>`.
+/// The stamp of Basic credentials that were a live login token.
+const TOKEN_STAMP: &str = "t";
+
+/// A short digest of a password hash: the stamp of Basic credentials that
+/// were checked against it (a password change changes it).
+fn password_stamp(hash: &str) -> String {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(hash.as_bytes());
+    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The user and secret of a request's Basic credentials.
+fn basic_credentials(request: &Request) -> Option<(String, String)> {
+    let encoded = request.header("authorization").and_then(|v| {
+        v.strip_prefix("Basic ")
+            .or_else(|| v.strip_prefix("basic "))
+    })?;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())?;
+    let (user, secret) = decoded.split_once(':')?;
+    Some((user.to_owned(), secret.to_owned()))
+}
+
 fn parse_principal(principal: &str) -> Option<(String, u64, String)> {
     let (created_ms, rest) = principal.split_once(':')?;
     let (stamp, account) = rest.split_once(':')?;

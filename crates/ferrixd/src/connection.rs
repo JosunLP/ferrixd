@@ -30,6 +30,10 @@ use crate::session::Session;
 use crate::state::{ClientEntry, MailboxRx, Outbound, Server};
 use crate::wire::Line;
 
+/// How long a streamed reply (see `Session::stream_reply`) may take to
+/// drain into a client's SendQ before the connection is closed.
+const STREAM_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Shared context handed to every connection.
 #[derive(Debug, Clone)]
 pub struct ConnContext {
@@ -253,6 +257,11 @@ pub async fn serve<S>(
                         Metrics::incr(&ctx.server.metrics.commands_total);
                         session.entry.data.lock().last_active = crate::state::now_unix();
                         command::settle(&ctx.server, &message).await;
+                        // A logout forced while the command waited (its
+                        // account was dropped, say) applies before it runs.
+                        if session.entry.take_forced_logout() {
+                            session.apply_forced_logout();
+                        }
                         session.begin_label(&message);
                         let label = command::metric_label(&message);
                         let started = Instant::now();
@@ -260,6 +269,24 @@ pub async fn serve<S>(
                         let micros = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
                         ctx.server.metrics.commands.observe(label, micros);
                         session.end_label();
+                        // A reply larger than the SendQ goes out as the
+                        // client reads it; one that cannot drain in time
+                        // ends the connection like any SendQ overflow.
+                        if let Some(lines) = session.take_stream() {
+                            let conn = session.conn.clone();
+                            let sent = tokio::time::timeout(STREAM_TIMEOUT, async move {
+                                for line in lines {
+                                    if !conn.send_direct_wait(line).await {
+                                        return false;
+                                    }
+                                }
+                                true
+                            })
+                            .await;
+                            if !matches!(sent, Ok(true)) {
+                                break "SendQ exceeded".to_owned();
+                            }
+                        }
                     }
                     Err(
                         ferrix_protocol::parser::ParseError::TagsTooLong { .. }

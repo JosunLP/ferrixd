@@ -594,7 +594,11 @@ fn bans(server: &Server, args: &[String]) -> Result<Value, String> {
             match (kind, adding) {
                 ("kline" | "gline", true) => {
                     let mask = crate::command::normalize_ban_mask(raw);
-                    server.add_kline(mask.clone(), reason.clone(), by.clone());
+                    if kind == "gline" {
+                        server.add_gline(mask.clone(), reason.clone(), by.clone());
+                    } else {
+                        server.add_kline(mask.clone(), reason.clone(), by.clone());
+                    }
                     let affected = server.kill_matching(&mask, &format!("Banned: {reason}"));
                     if kind == "gline" {
                         server.propagate_gline(true, &mask, &by, &reason);
@@ -638,11 +642,11 @@ fn bans(server: &Server, args: &[String]) -> Result<Value, String> {
             for mask in &masks {
                 // Only this setter's entries: another setter's ban on the
                 // same mask stays, and so does its effect on the network.
-                let (gone, still_banned) = server.remove_kline_by(mask, setter);
+                let (gone, network_ended) = server.remove_kline_by(mask, setter);
                 if gone {
                     removed += 1;
                 }
-                if gone && !still_banned {
+                if network_ended {
                     // Bulk removal of plugin G-Lines must reach the network too.
                     server.propagate_gline(false, mask, "server administrator", "");
                 }

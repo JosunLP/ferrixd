@@ -227,15 +227,19 @@ impl AdminService {
         if self.sessions.len() >= MAX_SESSIONS {
             return Response::json(503, &json!({"error": "too many open sessions, try later"}));
         }
-        self.sessions.insert(
-            token.clone(),
-            AdminSession {
-                name: name.to_owned(),
-                password_hash: checked_hash,
-                login_ip: peer_ip,
-                expires_ms: now.saturating_add(self.session_ms),
-            },
-        );
+        let session = AdminSession {
+            name: name.to_owned(),
+            password_hash: checked_hash,
+            login_ip: peer_ip,
+            expires_ms: now.saturating_add(self.session_ms),
+        };
+        // Checked as every request will check it: a REHASH during the
+        // password check (a new hash, a narrowed host list) admits nothing.
+        if !self.still_valid(&session, now) {
+            warn!(event = "admin.login_failed", peer = %request.peer, name = %name.escape_debug(), "operator changed during the admin login");
+            return Response::json(401, &json!({"error": "invalid credentials"}));
+        }
+        self.sessions.insert(token.clone(), session);
         info!(event = "admin.login", peer = %request.peer, %name, "admin logged in");
         Response::json(200, &json!({"name": name}))
             .with("Set-Cookie", &self.cookie(&token, self.session_ms / 1000))
