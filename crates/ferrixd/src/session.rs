@@ -138,6 +138,29 @@ pub struct MultilineSend {
     pub msgid_pending: bool,
     /// The batch's client-only tags, repeated on every fallback line.
     pub client_tags: Option<String>,
+    /// Clients already sent a Web Push for this batch's direct message:
+    /// one per batch, not one per line.
+    pub pushed: std::collections::HashSet<u64>,
+    /// Whether the line being delivered continues the previous one
+    /// (`draft/multiline-concat`).
+    pub concat: bool,
+    /// A channel batch's mention push, made once when the batch ends, from
+    /// the reassembled text (a nick split over concatenated lines still
+    /// counts).
+    pub channel_push: Option<ChannelPush>,
+}
+
+/// The Web Push a multiline channel batch makes once it is complete.
+#[derive(Debug, Clone)]
+pub struct ChannelPush {
+    /// Folded channel name.
+    pub channel: String,
+    /// The first pushable line, as the payload.
+    pub event: crate::deliver::Event,
+    /// The sender's real account.
+    pub account: Option<String>,
+    /// The batch's text so far, lines joined as clients join them.
+    pub text: String,
 }
 
 impl Session {
@@ -465,6 +488,7 @@ impl Session {
                 | "RENAME"
                 | "METADATA"
                 | "SEARCH"
+                | "WEBPUSH"
         );
         if caps.has(Cap::StandardReplies) || spec_mandated {
             let mut line = Line::server(self.server_name())
@@ -777,8 +801,39 @@ impl Session {
         // soju.im/filehost: where to upload files.
         if let Some(host) = self.server.filehost.get() {
             tokens.push(format!("soju.im/FILEHOST={}", host.upload_url()));
+            // Whether uploads must be end-to-end encrypted (zero knowledge).
+            tokens.push(format!(
+                "ferrix.chat/FILEHOST-E2EE={}",
+                host.config().encryption.as_str()
+            ));
         }
-        for chunk in tokens.chunks(13) {
+        // draft/webpush: the VAPID public key pushes are signed with.
+        if self.server.cap_available(Cap::WebPush)
+            && let Some(vapid) = self.server.webpush.vapid()
+        {
+            tokens.push(format!("VAPID={}", vapid.public_key()));
+        }
+        // At most 13 tokens and 512 bytes per line.
+        let overhead = format!(
+            ":{} 005 {} :are supported by this server\r\n",
+            self.server_name(),
+            self.nick_or_star()
+        )
+        .len();
+        let budget = crate::cap::MAX_LINE.saturating_sub(overhead);
+        // A token that cannot fit any line (say, a huge `draft/ICON` URL)
+        // is left out rather than sent over the limit.
+        tokens.retain(|token| {
+            let fits = token.len() < budget;
+            if !fits {
+                tracing::warn!(
+                    len = token.len(),
+                    "ISUPPORT token too long for a line; omitted"
+                );
+            }
+            fits
+        });
+        for chunk in crate::cap::group_tokens(&tokens, 13, budget) {
             let refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
             self.numeric(RPL_ISUPPORT, &refs, Some("are supported by this server"));
         }

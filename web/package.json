@@ -1,6 +1,6 @@
 {
   "name": "ferrixd-web",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "private": true,
   "description": "The first-party ferrixd web client and admin dashboard",
   "license": "MIT OR Apache-2.0",

@@ -53,7 +53,8 @@ features:
     title: Web client included
     details: >-
       One HTTPS port serves an installable, mobile-first web client, IRC
-      over WebSocket and file uploads (local or S3) — plus a loopback admin
+      over WebSocket and zero-knowledge file uploads (encrypted in the
+      browser, stored locally or in S3) — plus a loopback admin
       dashboard — with passkey login, profiles and voice messages.
       Voice/video calls with post-quantum E2EE media and an E2EE key
       directory are opt-in.

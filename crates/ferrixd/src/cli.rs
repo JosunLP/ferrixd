@@ -1482,7 +1482,14 @@ fn print_summary(config: &Config, style: &Style) {
                 crate::config::StorageConfig::Local { path } => path.clone(),
                 crate::config::StorageConfig::S3 { bucket, .. } => format!("s3://{bucket}"),
             };
-            value.push_str(&format!(" · uploads → {storage}"));
+            let encryption = match config.filehost.encryption {
+                crate::config::UploadEncryption::Required => "end-to-end encrypted only",
+                crate::config::UploadEncryption::Optional => "encryption optional",
+            };
+            value.push_str(&format!(" · uploads → {storage} ({encryption})"));
+        }
+        if config.webpush.enabled {
+            value.push_str(" · web push");
         }
         banner_row(style, "web", &value);
     }

@@ -67,6 +67,7 @@ export const WANTED_CAPS = [
   'soju.im/search',
   'ferrix.chat/calls',
   'draft/metadata-2',
+  'draft/webpush',
 ];
 
 type Listener<T> = (value: T) => void;

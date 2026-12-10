@@ -17,6 +17,8 @@
 # changelog, and drop the `draft/` name after one minor release.
 #
 # kind: cap | isupport | tag
+# status: draft | ratified | proposed (implemented from an open upstream pull
+# request; the watcher reports when its file lands upstream)
 
 [[spec]]
 name = "draft/chathistory"
@@ -116,3 +118,12 @@ kind = "tag"
 path = "client-tags/react.md"
 status = "draft"
 pinned = "1dca2dec12976746a5e74a30243f7c41cce0a9eb"
+
+[[spec]]
+name = "draft/webpush"
+kind = "cap"
+path = "extensions/webpush.md"
+# https://github.com/ircv3/ircv3-specifications/pull/471 (open); also
+# offered as `soju.im/webpush`, the name soju, gamja and Goguma use.
+status = "proposed"
+pinned = ""

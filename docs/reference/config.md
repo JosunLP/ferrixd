@@ -271,11 +271,12 @@ File uploads (`soju.im/FILEHOST`); needs `[web]`. Limits are
 | --- | --- | --- | --- |
 | `enabled` | bool | `false` | accept uploads and advertise the endpoint |
 | `max_bytes` | int | `26214400` | largest upload (25 MiB) |
-| `allowed_types` | string list | images, audio, video, PDF, text/plain | accepted MIME types; `type/*` wildcards |
+| `allowed_types` | string list | images, audio, video, PDF, text/plain | accepted MIME types of plain uploads (`encryption = "optional"`); `type/*` wildcards |
 | `quota_bytes` | int | `524288000` | stored bytes per account (0 = unlimited) |
 | `uploads_per_hour` | int | `60` | uploads per account per hour |
 | `retention_days` | int | `30` | purge uploads older than this (0 = never) |
-| `voice_max_secs` | int | `300` | longest Ogg/Opus voice message (0 = no limit) |
+| `voice_max_secs` | int | `300` | longest Ogg/Opus voice message (0 = no limit); plain uploads only |
+| `encryption` | `"required"` \| `"optional"` | `"required"` | `required`: only end-to-end encrypted uploads (zero knowledge — the server never holds a key, name, type or content); `optional`: plain files from other clients too, under `allowed_types` — [guide](/guide/uploads#end-to-end-encryption) |
 | `index` | path | `<local dir>/index.db` | SQLite upload index; required for S3 |
 | `storage.kind` | `"local"` \| `"s3"` | `"local"` | backend |
 | `storage.path` | path | `/var/lib/ferrixd/uploads` | local: directory |
@@ -338,6 +339,22 @@ The experimental end-to-end encryption key directory (`ferrix.chat/e2ee`).
 | `max_devices` | int | `10` | devices per account |
 | `max_prekeys` | int | `100` | one-time prekeys per device |
 | `fetches_per_minute` | int | `30` | bundle fetches per user per minute |
+
+## `[webpush]` — optional {#webpush-optional}
+
+Web Push notifications for direct messages and mentions
+(`draft/webpush`, alias `soju.im/webpush`). `REHASH`-reloadable. See
+[Web Push](/guide/web-push).
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `enabled` | bool | `false` | offer the capability, `ISUPPORT VAPID` and the `WEBPUSH` command, and send pushes |
+| `subject` | string | `https://<server name>` | VAPID contact sent to push services: a `mailto:` or `https://` URL |
+| `max_subscriptions` | int | `10` | push subscriptions (browsers) per account |
+| `pushes_per_minute` | int | `30` | messages per account per minute that trigger a push (each is sent to every subscription of the account); further messages are not pushed |
+
+The VAPID key is generated on first use and stored with `[persistence]`
+(without it, key and subscriptions last until restart).
 
 ## `[passkeys]` — optional {#passkeys-optional}
 
@@ -468,7 +485,7 @@ S2S peer definitions. See [Federation](/guide/federation).
 
 | Reloadable at runtime | Restart required |
 | --- | --- |
-| `[[accounts]]`, `[[operators]]`, `[[bans]]`, `[[webirc]]`, `[[services]]`, `[nicks]`, `[dnsbl]`, `[account_registration]`, `[multiclient]`, `[calls]`, `[e2ee]`, `[passkeys]`, `[filehost]` limits, `[plugins.grants]`, `server.motd`, `server.password`, `[tls]` certificate/key and `post_quantum`, `[[links]]` definitions | listener bind addresses, `[limits]`, `[persistence]`, `[metrics]`, `[web]`, `[admin]`, `[control]`, `[filehost.storage]`, the rest of `[plugins]` (plugins are loaded at startup), `sid`, `cloak_key`, `casemapping` |
+| `[[accounts]]`, `[[operators]]`, `[[bans]]`, `[[webirc]]`, `[[services]]`, `[nicks]`, `[dnsbl]`, `[account_registration]`, `[multiclient]`, `[calls]`, `[e2ee]`, `[webpush]`, `[passkeys]`, `[filehost]` limits and `encryption`, `[plugins.grants]`, `server.motd`, `server.password`, `[tls]` certificate/key and `post_quantum`, `[[links]]` definitions | listener bind addresses, `[limits]`, `[persistence]`, `[metrics]`, `[web]`, `[admin]`, `[control]`, `[filehost.storage]`, the rest of `[plugins]` (plugins are loaded at startup), `sid`, `cloak_key`, `casemapping` |
 
 `[tls]` certificate/key reload is live for every TLS listener (no dropped
 connections; a bad PEM leaves the previous material armed). A changed

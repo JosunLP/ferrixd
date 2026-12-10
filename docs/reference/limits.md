@@ -107,11 +107,12 @@ All of these are off by default; values are the defaults when enabled.
 
 | Limit | Default | Adjustable | Notes |
 | --- | --- | --- | --- |
-| Upload size | 25 MiB | `[filehost] max_bytes` | larger uploads are refused (413) |
+| Upload size | 25 MiB | `[filehost] max_bytes` | larger uploads are refused (413); for encrypted uploads this counts the whole container: Padmé padding (up to ~12 % of the file) plus the encrypted name/type header, IV and tag; the web client uploads and opens encrypted files of at most 128 MiB, whatever `max_bytes` allows |
 | Upload quota | 500 MiB per account | `[filehost] quota_bytes` | `0` = unlimited |
 | Upload rate | 60 per account per hour | `[filehost] uploads_per_hour` | |
 | Upload retention | 30 days | `[filehost] retention_days` | `0` = keep forever |
-| Voice message length | 300 s | `[filehost] voice_max_secs` | Ogg/Opus only |
+| Voice message length | 300 s | `[filehost] voice_max_secs` | plain Ogg/Opus uploads only — the server cannot read encrypted ones; the web client stops recordings at 10 min |
+| Upload encryption | required | `[filehost] encryption` | `optional` also accepts plain files (415 otherwise) |
 | Call offers | 5 per user per minute | `[calls] offers_per_minute` | `FAIL TAGMSG RATE_LIMITED` |
 | Call duration | 4 h | `[calls] max_duration_secs` | the server hangs up |
 | Call ban decisions (local) | 6 KiB per call per server | fixed | counts only identities this server's moderators added (not replicated ones); `FAIL CALL CALL_LIMIT` for a new identity past it; changing a recorded decision takes no more of it, and fails only when no later decision time is left (the decision or the eviction floor is already at the latest time peers accept). A new decision on a full merged list is recorded just after the newest decision it pushes out, so it never evicts itself |
@@ -119,6 +120,13 @@ All of these are off by default; values are the defaults when enabled.
 | E2EE devices | 10 per account | `[e2ee] max_devices` | `FAIL KEYS TOO_MANY_DEVICES` |
 | One-time prekeys | 100 per device | `[e2ee] max_prekeys` | `FAIL KEYS TOO_MANY_PREKEYS` |
 | Key-bundle fetches | 30 per user per minute | `[e2ee] fetches_per_minute` | `FAIL KEYS RATE_LIMITED` |
+| Push subscriptions | 10 per account | `[webpush] max_subscriptions` | `FAIL WEBPUSH MAX_REGISTRATIONS` |
+| Pushes | 30 triggering messages per account per minute | `[webpush] pushes_per_minute` | further messages are not pushed; each admitted message goes to every subscription of the account |
+| Push endpoint | 1024 bytes, `https://`, public addresses only | fixed | `FAIL WEBPUSH INVALID_PARAMS`; a non-public address is refused when pushing |
+| Push payload | one 4096-byte record | fixed | tags other than `msgid`, then the text's tail, are dropped |
+| Idle push subscription | 30 days | fixed | expires unless the client renews it |
+| Concurrent push requests | 32 | fixed | further pushes wait |
+| Pending pushes | 256 (in flight or waiting) | fixed | further pushes are dropped (`ferrixd_webpush_total{outcome="dropped"}`) |
 | Devices per account | 4 | `[multiclient] max_connections` | multiclient only |
 | Self-registrations | 5 per IP per hour | `[account_registration] max_per_ip_per_hour` | `0` = unlimited |
 | Admin login failures | 5 per IP per 15 min | fixed | the IP is locked out for the rest of the window |

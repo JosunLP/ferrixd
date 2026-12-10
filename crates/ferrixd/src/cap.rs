@@ -57,6 +57,9 @@ pub enum Cap {
     Calls,
     /// `ferrix.chat/e2ee` — the E2EE key directory (`[e2ee] enabled`).
     E2ee,
+    /// `draft/webpush` (also offered as `soju.im/webpush`) — Web Push
+    /// notifications (`[webpush] enabled`).
+    WebPush,
 }
 
 impl Cap {
@@ -94,6 +97,7 @@ impl Cap {
         Cap::Search,
         Cap::Calls,
         Cap::E2ee,
+        Cap::WebPush,
     ];
 
     /// This capability's bit in a [`CapSet`].
@@ -138,6 +142,7 @@ impl Cap {
             Cap::Search => "soju.im/search",
             Cap::Calls => "ferrix.chat/calls",
             Cap::E2ee => "ferrix.chat/e2ee",
+            Cap::WebPush => "draft/webpush",
         }
     }
 
@@ -233,16 +238,33 @@ impl CapSet {
 /// release, announced in the changelog. Tracked by `ci/ircv3-drafts.toml`.
 pub const RATIFIED: &[(Cap, &str)] = &[];
 
+/// Vendor names of capabilities that implement the same specification and
+/// are offered alongside it, so clients written against either name work:
+/// `soju.im/webpush` is the name soju, gamja and Goguma use for what the
+/// IRCv3 draft calls `draft/webpush`. Listed, requested and dropped
+/// exactly like a ratified alias.
+pub const VENDOR_ALIASES: &[(Cap, &str)] = &[(Cap::WebPush, "soju.im/webpush")];
+
 fn resolve(name: &str, ratified: &[(Cap, &str)]) -> Option<Cap> {
     Cap::ALL
         .iter()
         .copied()
         .find(|c| c.name() == name)
         .or_else(|| ratified.iter().find(|(_, n)| *n == name).map(|(c, _)| *c))
+        .or_else(|| {
+            VENDOR_ALIASES
+                .iter()
+                .find(|(_, n)| *n == name)
+                .map(|(c, _)| *c)
+        })
 }
 
 fn alias_of(cap: Cap, ratified: &[(Cap, &'static str)]) -> Option<&'static str> {
-    ratified.iter().find(|(c, _)| *c == cap).map(|(_, n)| *n)
+    ratified
+        .iter()
+        .chain(VENDOR_ALIASES)
+        .find(|(c, _)| *c == cap)
+        .map(|(_, n)| *n)
 }
 
 /// The `CAP LS` tokens of `cap`: its own, plus its ratified alias (with the
@@ -359,6 +381,70 @@ pub fn parse_req(arg: &str) -> ReqParse {
     ReqParse::Ok(changes)
 }
 
+/// The IRC line limit, CRLF included.
+pub const MAX_LINE: usize = 512;
+
+/// Split a `CAP LS` token list into lines of at most `budget` bytes
+/// (CAP 302 continuation replies). A token longer than the budget gets a
+/// line of its own.
+#[must_use]
+pub fn split_ls(list: &str, budget: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for token in list.split(' ').filter(|t| !t.is_empty()) {
+        if !current.is_empty() && current.len() + 1 + token.len() > budget {
+            lines.push(std::mem::take(&mut current));
+        }
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(token);
+    }
+    lines.push(current);
+    lines
+}
+
+/// Group tokens into lines of at most `max_count` tokens and `budget`
+/// bytes (each token is preceded by a space).
+#[must_use]
+pub fn group_tokens(tokens: &[String], max_count: usize, budget: usize) -> Vec<Vec<String>> {
+    let mut groups: Vec<Vec<String>> = Vec::new();
+    let mut current: Vec<String> = Vec::new();
+    let mut used = 0;
+    for token in tokens {
+        if !current.is_empty() && (current.len() >= max_count || used + 1 + token.len() > budget) {
+            groups.push(std::mem::take(&mut current));
+            used = 0;
+        }
+        used += 1 + token.len();
+        current.push(token.clone());
+    }
+    if !current.is_empty() {
+        groups.push(current);
+    }
+    groups
+}
+
+/// Fit a `CAP LS` token list into one line of at most `budget` bytes for a
+/// client without CAP 302: vendor aliases go first, then trailing tokens.
+#[must_use]
+pub fn fit_ls(list: &str, budget: usize) -> String {
+    let aliases: Vec<&str> = VENDOR_ALIASES.iter().map(|(_, name)| *name).collect();
+    let mut tokens: Vec<&str> = list.split(' ').filter(|t| !t.is_empty()).collect();
+    let len = |tokens: &[&str]| {
+        tokens
+            .iter()
+            .map(|t| t.len() + 1)
+            .sum::<usize>()
+            .saturating_sub(1)
+    };
+    if len(&tokens) > budget {
+        tokens.retain(|t| !aliases.contains(&t.split('=').next().unwrap_or(t)));
+    }
+    while len(&tokens) > budget && tokens.pop().is_some() {}
+    tokens.join(" ")
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -433,6 +519,18 @@ mod tests {
     }
 
     #[test]
+    fn webpush_is_offered_under_both_names() {
+        assert_eq!(Cap::from_name("draft/webpush"), Some(Cap::WebPush));
+        assert_eq!(Cap::from_name("soju.im/webpush"), Some(Cap::WebPush));
+        assert_eq!(Cap::WebPush.ratified_alias(), Some("soju.im/webpush"));
+        let (new, del) = availability_change(&[], &[Cap::WebPush], false);
+        assert_eq!(new.as_deref(), Some("draft/webpush soju.im/webpush"));
+        assert_eq!(del, None);
+        let (_, del) = availability_change(&[Cap::WebPush], &[], false);
+        assert_eq!(del.as_deref(), Some("draft/webpush soju.im/webpush"));
+    }
+
+    #[test]
     fn every_draft_capability_is_tracked() {
         let tracked = include_str!("../../../ci/ircv3-drafts.toml");
         for cap in Cap::ALL {
@@ -453,5 +551,36 @@ mod tests {
             ReqParse::Ok(vec![(Cap::ServerTime, true), (Cap::EchoMessage, false)])
         );
         assert_eq!(parse_req("server-time bogus"), ReqParse::Unknown);
+    }
+
+    #[test]
+    fn long_ls_lists_are_split_or_fitted() {
+        let list = (0..60)
+            .map(|i| format!("vendor.example/cap-{i:02}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let lines = split_ls(&list, 100);
+        assert!(lines.len() > 1);
+        assert!(lines.iter().all(|l| l.len() <= 100));
+        assert_eq!(lines.join(" "), list);
+        let fitted = fit_ls(&format!("sasl soju.im/webpush {list}"), 100);
+        assert!(fitted.len() <= 100);
+        assert!(fitted.starts_with("sasl vendor.example/cap-00"), "{fitted}");
+        assert_eq!(fit_ls("a b", 100), "a b");
+    }
+
+    #[test]
+    fn isupport_tokens_respect_count_and_bytes() {
+        let tokens: Vec<String> = (0..30)
+            .map(|i| format!("TOKEN{i}={}", "x".repeat(40)))
+            .collect();
+        let groups = group_tokens(&tokens, 13, 300);
+        assert!(groups.iter().all(|g| g.len() <= 13));
+        assert!(
+            groups
+                .iter()
+                .all(|g| g.iter().map(|t| t.len() + 1).sum::<usize>() <= 300)
+        );
+        assert_eq!(groups.concat(), tokens);
     }
 }

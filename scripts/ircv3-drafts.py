@@ -89,6 +89,15 @@ def main() -> int:
         if path not in cache:
             cache[path] = latest_commit(path)
         latest = cache[path]
+        if spec.get("status") == "proposed":
+            # Implemented from an open upstream pull request: nothing to
+            # compare until the spec lands in the repository.
+            if latest is not None and not args.update:
+                findings.append(
+                    f"- **{name}**: `{path}` is now upstream — review it against the implementation,"
+                    ' set `status = "draft"` and pin it'
+                )
+            continue
         if latest is None:
             findings.append(f"- **{name}**: `{path}` not found upstream (moved, renamed or removed?)")
             continue

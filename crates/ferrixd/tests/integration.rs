@@ -344,7 +344,7 @@ async fn tls_registration_end_to_end() {
 async fn cap_negotiation_gates_registration() {
     let mut c = Conn::spawn(test_context(), 7001);
     c.send("CAP LS 302").await;
-    let ls = c.expect("LS").await;
+    let ls = c.expect(" LS :").await;
     assert!(ls.contains("sasl=PLAIN,EXTERNAL"), "no sasl in LS: {ls}");
     assert!(ls.contains("server-time"), "no server-time in LS: {ls}");
 
@@ -1568,13 +1568,13 @@ async fn sts_is_advertised_per_connection_security() {
     // A plaintext connection is told the TLS port to upgrade to.
     let mut plain = Conn::spawn(ctx.clone(), 9911);
     plain.send("CAP LS 302").await;
-    let ls = plain.expect("CAP").await;
+    let ls = plain.expect(" LS :").await;
     assert!(ls.contains("sts=port=6697"), "no sts upgrade token: {ls}");
 
     // A TLS connection is told to persist the policy.
     let mut secure = Conn::spawn_with(ctx.clone(), 9912, true);
     secure.send("CAP LS 302").await;
-    let ls = secure.expect("CAP").await;
+    let ls = secure.expect(" LS :").await;
     assert!(
         ls.contains("sts=duration=300,preload"),
         "no sts duration token: {ls}"
@@ -3002,7 +3002,7 @@ async fn registration_requires_email_verification_when_configured() {
 
     let mut c = Conn::spawn(ctx.clone(), 9944);
     c.send("CAP LS 302").await;
-    let ls = c.expect("CAP * LS").await;
+    let ls = c.expect(" LS :").await;
     assert!(ls.contains("email-required"), "{ls}");
     c.send("CAP REQ :standard-replies sasl").await;
     c.expect("ACK").await;
@@ -3054,7 +3054,7 @@ async fn search_finds_visible_messages_only() {
     // Without an index the cap is neither offered nor grantable.
     let mut plain = Conn::spawn(ctx.clone(), 9950);
     plain.send("CAP LS 302").await;
-    let ls = plain.expect("CAP * LS").await;
+    let ls = plain.expect(" LS :").await;
     assert!(!ls.contains("soju.im/search"), "{ls}");
     plain.send("CAP REQ :soju.im/search").await;
     plain.expect("NAK").await;
@@ -3496,7 +3496,7 @@ async fn call_signalling_is_policed() {
 
     // The cap is advertised.
     a.send("CAP LS 302").await;
-    let ls = a.expect("CAP alice LS").await;
+    let ls = a.expect(" LS :").await;
     assert!(
         ls.contains("ferrix.chat/calls") && ls.contains("ferrix.chat/e2ee"),
         "{ls}"
@@ -4173,6 +4173,8 @@ async fn filehost_uploads_over_http() {
         &ferrixd::config::FilehostConfig {
             enabled: true,
             max_bytes: 1024,
+            // The plain-upload path (third-party clients).
+            encryption: ferrixd::config::UploadEncryption::Optional,
             storage: ferrixd::config::StorageConfig::Local {
                 path: dir.display().to_string(),
             },
@@ -4348,6 +4350,161 @@ async fn filehost_uploads_over_http() {
         .unwrap();
     assert_eq!(gone.status, 404);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn filehost_is_zero_knowledge_by_default() {
+    use base64::Engine as _;
+    use ferrixd::netclient::{Limits, request};
+    let ctx = test_context_with_account("alice", "pw");
+    let tag = std::process::id();
+    let dir = std::env::temp_dir().join(format!("ferrixd-it-e2ee-uploads-{tag}"));
+    let root = std::env::temp_dir().join(format!("ferrixd-it-e2ee-root-{tag}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("index.html"), "<!doctype html><title>app</title>").unwrap();
+    std::fs::write(
+        root.join("view.html"),
+        "<!doctype html><title>viewer</title>",
+    )
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let host = ferrixd::filehost::FileHost::open(
+        &ferrixd::config::FilehostConfig {
+            enabled: true,
+            max_bytes: 4096,
+            storage: ferrixd::config::StorageConfig::Local {
+                path: dir.display().to_string(),
+            },
+            ..Default::default()
+        },
+        &base,
+    )
+    .unwrap();
+    ctx.server.filehost.set(host).unwrap();
+    tokio::spawn(ferrixd::httpd::serve(
+        listener,
+        None,
+        ferrixd::web::WebService::new(
+            ctx.clone(),
+            ferrixd::config::WebConfig {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                tls: false,
+                public_url: None,
+                irc: false,
+                client: true,
+                root: root.display().to_string(),
+            },
+        ),
+    ));
+
+    let mut c = Conn::spawn(ctx.clone(), 9997);
+    let welcome = c.register("carol").await;
+    let isupport = c.expect(" 422 ").await;
+    assert!(
+        format!("{welcome}{isupport}").contains("ferrix.chat/FILEHOST-E2EE=required"),
+        "{isupport}"
+    );
+
+    let auth = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode("alice:pw")
+    );
+    let upload = format!("{base}/upload");
+    let options = request("OPTIONS", &upload, &[], None, Limits::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        options.header("accept-post"),
+        Some(ferrixd::filehost::ENCRYPTED_MIME)
+    );
+
+    // A plain file is refused.
+    let plain = request(
+        "POST",
+        &upload,
+        &[("Authorization", &auth), ("Content-Type", "image/png")],
+        Some(b"\x89PNG fake"),
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(plain.status, 415);
+
+    // Ciphertext is accepted; the client's name never reaches the URL.
+    let mut sealed = ferrixd::filehost::ENCRYPTED_MAGIC.to_vec();
+    sealed.extend_from_slice(&[0x42; 300]);
+    let created = request(
+        "POST",
+        &upload,
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", ferrixd::filehost::ENCRYPTED_MIME),
+            (
+                "Content-Disposition",
+                "attachment; filename=\"holiday.jpg\"",
+            ),
+        ],
+        Some(&sealed),
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        created.status,
+        201,
+        "{}",
+        String::from_utf8_lossy(&created.body)
+    );
+    let location = created.header("location").unwrap().to_owned();
+    assert!(location.ends_with("/encrypted"), "{location}");
+    assert!(!location.contains("holiday"), "{location}");
+
+    // fetch() gets the opaque bytes, never inline.
+    let got = request(
+        "GET",
+        &location,
+        &[("Sec-Fetch-Dest", "empty")],
+        None,
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(got.status, 200);
+    assert_eq!(got.body, sealed);
+    assert_eq!(
+        got.header("content-type"),
+        Some(ferrixd::filehost::ENCRYPTED_MIME)
+    );
+    assert!(
+        got.header("content-disposition")
+            .unwrap()
+            .starts_with("attachment")
+    );
+    assert_eq!(got.header("x-content-type-options"), Some("nosniff"));
+
+    // A browser tab opening the link gets the decrypting viewer.
+    let page = request(
+        "GET",
+        &location,
+        &[("Sec-Fetch-Dest", "document")],
+        None,
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(page.status, 200);
+    assert!(String::from_utf8_lossy(&page.body).contains("viewer"));
+    assert!(
+        page.header("content-security-policy")
+            .unwrap()
+            .contains("default-src 'self'")
+    );
+    assert_eq!(page.header("vary"), Some("Sec-Fetch-Dest"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[tokio::test]
@@ -4566,7 +4723,7 @@ async fn runtime_switches_announce_cap_new_and_del() {
     let ctx = test_context();
     let mut c = Conn::spawn(ctx.clone(), 10_001);
     c.send("CAP LS 302").await;
-    c.expect("CAP * LS").await;
+    c.expect(" LS :").await;
     c.send("NICK notified").await;
     c.send("USER n 0 * :n").await;
     c.send("CAP END").await;
@@ -6033,7 +6190,7 @@ async fn passkey_login(
 ) -> String {
     let mut b = Conn::spawn(ctx, port);
     b.send("CAP LS 302").await;
-    let ls = b.expect("CAP").await;
+    let ls = b.expect(" LS :").await;
     assert!(ls.contains("WEBAUTHN"), "mechanism not advertised: {ls}");
     b.send("CAP REQ :sasl").await;
     b.expect("ACK").await;
@@ -6236,7 +6393,7 @@ async fn passkey_registration_rejects_a_wrong_challenge() {
 async fn webauthn_is_not_offered_without_passkeys() {
     let mut b = Conn::spawn(test_context(), 9721);
     b.send("CAP LS 302").await;
-    let ls = b.expect("CAP").await;
+    let ls = b.expect(" LS :").await;
     assert!(!ls.contains("WEBAUTHN"), "{ls}");
 }
 
@@ -6627,4 +6784,262 @@ async fn account_token_needs_a_login_and_names_the_account() {
         expires > now + 11 * 3600 && expires <= now + 12 * 3600 + 5,
         "{note}"
     );
+}
+
+#[tokio::test]
+async fn webpush_registers_and_pushes_dms_and_mentions_only() {
+    use base64::Engine as _;
+    let ctx = multiclient_context(true, false);
+    ctx.server
+        .webpush
+        .set_config(ferrixd::config::WebPushConfig {
+            enabled: true,
+            ..Default::default()
+        });
+    ctx.server.ensure_vapid();
+    let vapid = ctx.server.webpush.vapid().unwrap().public_key().to_owned();
+    let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+    // A real P-256 point, so encryption gets as far as the network.
+    let rng = ring::rand::SystemRandom::new();
+    let ua = ring::agreement::EphemeralPrivateKey::generate(&ring::agreement::ECDH_P256, &rng)
+        .unwrap()
+        .compute_public_key()
+        .unwrap();
+    let keys = format!("p256dh={};auth={}", b64(ua.as_ref()), b64(&[5; 16]));
+
+    let mut a = Conn::spawn(ctx.clone(), 9930);
+    a.send("CAP LS 302").await;
+    let ls = a.expect(" LS :").await;
+    assert!(
+        ls.contains("draft/webpush") && ls.contains("soju.im/webpush"),
+        "{ls}"
+    );
+    // Both names fit: the list continues over lines within the limit.
+    assert!(ls.lines().all(|l| l.len() + 2 <= 512), "{ls}");
+    a.send("CAP REQ :sasl standard-replies soju.im/webpush")
+        .await;
+    a.expect("ACK").await;
+    a.send("AUTHENTICATE PLAIN").await;
+    a.expect("AUTHENTICATE +").await;
+    a.send(&format!("AUTHENTICATE {}", plain_payload("alice", "pw")))
+        .await;
+    a.expect("903").await;
+    a.send("NICK alice").await;
+    a.send("USER alice 0 * :alice").await;
+    a.send("CAP END").await;
+    let isupport = a.expect(" 422 ").await;
+    assert!(isupport.contains(&format!("VAPID={vapid}")), "{isupport}");
+    a.send("JOIN #room").await;
+    a.expect("366").await;
+
+    // Only https endpoints, only well-formed keys.
+    a.send(&format!("WEBPUSH REGISTER http://push.example/x {keys}"))
+        .await;
+    a.expect("FAIL WEBPUSH INVALID_PARAMS REGISTER http://push.example/x")
+        .await;
+    a.send("WEBPUSH REGISTER https://push.example/x p256dh=AAAA;auth=BBBB")
+        .await;
+    a.expect("FAIL WEBPUSH INVALID_PARAMS REGISTER").await;
+    // A loopback endpoint registers (the address is checked when pushing).
+    let endpoint = "https://127.0.0.1:9/push/alice";
+    a.send(&format!("WEBPUSH REGISTER {endpoint} {keys}")).await;
+    let ok = a.expect("WEBPUSH REGISTER").await;
+    assert!(ok.contains(&format!("WEBPUSH REGISTER {endpoint}")), "{ok}");
+    assert_eq!(ctx.server.webpush.subscriptions("alice").len(), 1);
+
+    let mut bob = Conn::spawn(ctx.clone(), 9931);
+    bob.register_caps("bob", "standard-replies").await;
+    bob.send("WEBPUSH REGISTER https://push.example/b").await;
+    bob.expect("FAIL WEBPUSH INVALID_PARAMS REGISTER").await;
+    bob.send(&format!("WEBPUSH REGISTER https://push.example/b {keys}"))
+        .await;
+    bob.expect("FAIL WEBPUSH ACCOUNT_REQUIRED").await;
+    bob.send("JOIN #room").await;
+    bob.expect("366").await;
+
+    // alice closes her tab; her always-on user stays.
+    a.send("QUIT :closed").await;
+    a.expect("ERROR").await;
+
+    let pushes = |ctx: &ConnContext| {
+        ["delivered", "gone", "failed"]
+            .iter()
+            .map(|o| ctx.server.metrics.labelled.get("webpush_total", o))
+            .sum::<u64>()
+    };
+    // Deliveries run on their own tasks: wait (bounded) until the counter
+    // reaches the expected value, then make sure it stays there.
+    let settle = |ctx: ConnContext, expected: u64| async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while pushes(&ctx) < expected && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+
+    // Channel chatter without her nick: no push.
+    bob.send("PRIVMSG #room :just talking").await;
+    bob.send("PRIVMSG #room :\u{1}PING 1\u{1}").await;
+    bob.send("NOTICE alice :a notice").await;
+    settle(ctx.clone(), 0).await;
+    assert_eq!(pushes(&ctx), 0);
+
+    // A mention and a direct message each push; the loopback endpoint is
+    // refused at connect time (no SSRF), which counts as a failed push.
+    bob.send("PRIVMSG #room :alice: are you there?").await;
+    settle(ctx.clone(), 1).await;
+    assert_eq!(pushes(&ctx), 1);
+    bob.send("PRIVMSG alice :ping").await;
+    settle(ctx.clone(), 2).await;
+    assert_eq!(pushes(&ctx), 2);
+    assert_eq!(
+        ctx.server.metrics.labelled.get("webpush_total", "failed"),
+        2
+    );
+
+    // UNREGISTER removes it (and is silent for unknown endpoints).
+    let mut a2 = Conn::spawn(ctx.clone(), 9932);
+    sasl_register_caps(&mut a2, "alice", "pw", "standard-replies").await;
+    a2.send(&format!("WEBPUSH UNREGISTER {endpoint}")).await;
+    a2.expect(&format!("WEBPUSH UNREGISTER {endpoint}")).await;
+    a2.send("WEBPUSH UNREGISTER https://push.example/unknown")
+        .await;
+    a2.expect("WEBPUSH UNREGISTER https://push.example/unknown")
+        .await;
+    assert!(ctx.server.webpush.subscriptions("alice").is_empty());
+    bob.send("PRIVMSG alice :again").await;
+    settle(ctx.clone(), 2).await;
+    assert_eq!(pushes(&ctx), 2);
+
+    // A fresh subscription made for another account of the same name (a
+    // self-managed one this configured account replaced) is never used.
+    ctx.server.webpush.restore(
+        "alice",
+        ferrixd::webpush::Subscription {
+            endpoint: "https://push.example/stale".to_owned(),
+            p256dh: ua.as_ref().to_vec(),
+            auth: vec![5; 16],
+            updated_ms: ferrixd::state::now_millis(),
+            account_created: 12_345,
+        },
+    );
+    bob.send("PRIVMSG alice :stale?").await;
+    settle(ctx.clone(), 2).await;
+    assert_eq!(pushes(&ctx), 2);
+
+    // For a self-managed account, a subscription stamped with another
+    // incarnation is removed; one it registers itself carries its stamp.
+    ctx.server
+        .accounts
+        .register("dave", "pw", None, None)
+        .unwrap();
+    let created = ctx.server.accounts.info("dave").unwrap().created_ms;
+    ctx.server.webpush.restore(
+        "dave",
+        ferrixd::webpush::Subscription {
+            endpoint: "https://push.example/old-dave".to_owned(),
+            p256dh: ua.as_ref().to_vec(),
+            auth: vec![5; 16],
+            updated_ms: ferrixd::state::now_millis(),
+            account_created: created.wrapping_sub(1),
+        },
+    );
+    let mut dave = Conn::spawn(ctx.clone(), 9934);
+    sasl_register_caps(&mut dave, "dave", "pw", "standard-replies").await;
+    bob.send("PRIVMSG dave :hello").await;
+    settle(ctx.clone(), 2).await;
+    assert_eq!(pushes(&ctx), 2);
+    assert!(ctx.server.webpush.subscriptions("dave").is_empty());
+    let dave_endpoint = "https://127.0.0.1:9/push/dave";
+    dave.send(&format!("WEBPUSH REGISTER {dave_endpoint} {keys}"))
+        .await;
+    dave.expect(&format!("WEBPUSH REGISTER {dave_endpoint}"))
+        .await;
+    let subs = ctx.server.webpush.subscriptions("dave");
+    assert_eq!(subs.len(), 1);
+    assert_eq!(subs[0].account_created, created);
+
+    // A multiline message is one push, not one per line.
+    let mut erin = Conn::spawn(ctx.clone(), 9935);
+    erin.register_caps("erin", "draft/multiline batch").await;
+    erin.send("BATCH +ml draft/multiline dave").await;
+    for line in ["one", "two", "three"] {
+        erin.send(&format!("@batch=ml PRIVMSG dave :{line}")).await;
+    }
+    erin.send("BATCH -ml").await;
+    dave.expect("three").await;
+    settle(ctx.clone(), 3).await;
+    assert_eq!(pushes(&ctx), 3);
+
+    // In a channel, a batch's mentions are matched once, on the whole text:
+    // a nick split over concatenated lines counts, a concatenation that
+    // makes a longer word does not.
+    dave.send("JOIN #ml").await;
+    dave.expect("366").await;
+    erin.send("JOIN #ml").await;
+    erin.expect("366").await;
+    erin.send("BATCH +c1 draft/multiline #ml").await;
+    erin.send("@batch=c1 PRIVMSG #ml :hey da").await;
+    erin.send("@batch=c1;draft/multiline-concat PRIVMSG #ml :ve, look")
+        .await;
+    erin.send("@batch=c1 PRIVMSG #ml :and dave again").await;
+    erin.send("BATCH -c1").await;
+    dave.expect("and dave again").await;
+    settle(ctx.clone(), 4).await;
+    assert_eq!(pushes(&ctx), 4, "one push for the whole batch");
+    erin.send("BATCH +c2 draft/multiline #ml").await;
+    erin.send("@batch=c2 PRIVMSG #ml :dave").await;
+    erin.send("@batch=c2;draft/multiline-concat PRIVMSG #ml :x is a word")
+        .await;
+    erin.send("BATCH -c2").await;
+    dave.expect("x is a word").await;
+    settle(ctx.clone(), 4).await;
+    assert_eq!(pushes(&ctx), 4, "davex is not dave");
+    // A blank line between two fragments keeps them apart.
+    erin.send("BATCH +c3 draft/multiline #ml").await;
+    erin.send("@batch=c3 PRIVMSG #ml :da").await;
+    erin.send("@batch=c3 PRIVMSG #ml :").await;
+    erin.send("@batch=c3;draft/multiline-concat PRIVMSG #ml :ve split")
+        .await;
+    erin.send("BATCH -c3").await;
+    dave.expect("ve split").await;
+    settle(ctx.clone(), 4).await;
+    assert_eq!(pushes(&ctx), 4, "da / blank / ve is not dave");
+
+    // An unknown subcommand is echoed only as one token.
+    dave.send("WEBPUSH :foo bar").await;
+    let fail = dave.expect("Unknown WEBPUSH subcommand").await;
+    assert!(fail.contains("INVALID_PARAMS * *"), "{fail}");
+
+    // An endpoint too long to echo within a reply line is not echoed
+    // (nor accepted): every reply stays within 512 bytes.
+    let long = format!("https://push.example/{}", "e".repeat(460));
+    dave.send(&format!("WEBPUSH UNREGISTER {long}")).await;
+    let fail = dave
+        .expect("FAIL WEBPUSH INVALID_PARAMS UNREGISTER *")
+        .await;
+    assert!(fail.len() + 2 <= 512, "{fail}");
+
+    // FAIL is structured even without standard-replies.
+    let mut carol = Conn::spawn(ctx.clone(), 9933);
+    carol.register("carol").await;
+    carol.send("WEBPUSH REGISTER https://push.example/c").await;
+    carol.expect("FAIL WEBPUSH INVALID_PARAMS REGISTER").await;
+
+    // Switched off and on live: connected clients learn the key's fate.
+    let before = ctx.server.offered_caps();
+    ctx.server
+        .webpush
+        .set_config(ferrixd::config::WebPushConfig::default());
+    ctx.server.announce_cap_changes(&before);
+    bob.expect(" 005 bob -VAPID ").await;
+    let before = ctx.server.offered_caps();
+    ctx.server
+        .webpush
+        .set_config(ferrixd::config::WebPushConfig {
+            enabled: true,
+            ..Default::default()
+        });
+    ctx.server.announce_cap_changes(&before);
+    bob.expect(&format!(" 005 bob VAPID={vapid} ")).await;
 }

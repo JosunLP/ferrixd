@@ -14,7 +14,7 @@ TLS-first, federated over mutual TLS, and load-tested to
 [![CI](https://github.com/josunlp/ferrixd/actions/workflows/ci.yml/badge.svg)](https://github.com/josunlp/ferrixd/actions/workflows/ci.yml)
 ![Rust](https://img.shields.io/badge/rust-stable-d4581e?logo=rust&logoColor=white)
 ![unsafe_code](https://img.shields.io/badge/unsafe__code-forbid-1b1815)
-![IRCv3](https://img.shields.io/badge/IRCv3-32_capabilities-d4581e)
+![IRCv3](https://img.shields.io/badge/IRCv3-33_capabilities-d4581e)
 ![License](https://img.shields.io/badge/license-MIT_%2F_Apache--2.0-1b1815)
 
 **[📖 Documentation](https://josunlp.github.io/ferrixd/)** ·
@@ -33,7 +33,7 @@ afternoon. What it never had was a server built like it matters — memory-safe,
 spec-complete, hostile-input-proof, and honest about persistence. **ferrixd**
 is that server: element 26, oxidised into software.
 
-**Version 1.6.0** builds on the stable 1.0 line: a security-hardened, IRCv3
+**Version 1.7.0** builds on the stable 1.0 line: a security-hardened, IRCv3
 server with persistent message history, a federated server-to-server mesh, a
 sandboxed WASM plugin host, and a demonstrated density of ~100k concurrent
 connections per node. 1.4 was the platform release — a first-party
@@ -51,8 +51,15 @@ TR-02102) and **post-quantum call encryption** (ML-KEM-1024 + ECDH P-384);
 **passkeys** — passwordless login with WebAuthn (SASL `WEBAUTHN`);
 account-bound **profiles** with avatars; and in the web client **voice
 messages** with a waveform player, **screen sharing with sound** and a
-redesigned interface. Everything new is off by default, except that
-post-quantum key exchange is preferred (with a classical fallback). The
+redesigned interface. New in 1.7: **zero-knowledge file uploads** —
+attachments, voice messages and avatars are end-to-end encrypted in the
+browser (AES-256-GCM, the key only in the link's `#fragment`), so the
+upload store only ever holds ciphertext (the links, keys included, travel
+in chat messages: hiding files from the server operator also needs
+end-to-end encrypted messages). Optional features stay off by default;
+post-quantum key exchange is preferred (with a classical fallback) and
+uploads, when enabled, must be encrypted unless the operator allows plain
+files. The
 [documentation](https://josunlp.github.io/ferrixd/) (source in
 [`docs/`](docs/), deployed via GitHub Pages) covers installation, the full
 configuration and command reference, operators, federation, and the plugin API
@@ -75,9 +82,10 @@ constant time.
 </td>
 <td width="33%" valign="top">
 <b>📡 IRCv3-complete</b><br>
-32 negotiable capabilities, from <code>server-time</code> and
+33 negotiable capabilities, from <code>server-time</code> and
 <code>message-tags</code> to <code>draft/chathistory</code>,
-<code>soju.im/search</code> and live <code>CAP NEW/DEL</code>.
+<code>soju.im/search</code>, encrypted Web Push and live
+<code>CAP NEW/DEL</code>.
 </td>
 </tr>
 <tr>
@@ -183,7 +191,10 @@ One HTTPS port (`[web]`) serves a mobile-first, installable **web client**
 voice messages with waveform player, profiles with avatars, passkey login,
 light/dark, EN/DE), **IRC over WebSocket** at `/irc`, and
 **file uploads** (`soju.im/FILEHOST`) to a local directory or any S3-compatible
-store with quotas and retention. **Voice and video calls** — 1:1 across
+store with quotas and retention — **end-to-end encrypted by default**:
+files, voice messages and avatars are encrypted in the browser
+(AES-256-GCM, key only in the link's `#fragment`), so the server works on
+the zero-knowledge principle and its upload store only ever holds ciphertext. **Voice and video calls** — 1:1 across
 several devices and in channels, through a peer-to-peer mesh or a
 LiveKit-compatible SFU, with screen sharing (including the shared app's
 or window's sound), moderation and end-to-end
@@ -290,11 +301,12 @@ reload when they change, or come from the built-in **ACME** client.
 `draft/multiline` · `draft/account-registration` · `draft/read-marker` ·
 `draft/event-playback` · `draft/message-redaction` ·
 `draft/channel-rename` · `draft/pre-away` · `draft/extended-isupport` ·
-`soju.im/search` · `ferrix.chat/calls` · `ferrix.chat/e2ee`
+`soju.im/search` · `draft/webpush` (also as `soju.im/webpush`) ·
+`ferrix.chat/calls` · `ferrix.chat/e2ee`
 
 Plus `sts` (strict transport security): advertised per connection when a policy
-is configured, but never `REQ`able — so it is not counted among the 32. The
-last three are offered only when their feature is enabled.
+is configured, but never `REQ`able — so it is not counted among the 33. The
+last four are offered only when their feature is enabled.
 
 Beyond the negotiable set, ferrixd also implements the IRCv3 server features that
 are **not** capabilities: **bot-mode** (`ISUPPORT BOT=B`, umode `+B`, `RPL_WHOISBOT`,
@@ -340,7 +352,7 @@ irm https://raw.githubusercontent.com/josunlp/ferrixd/main/scripts/install.ps1 |
 Defaults: binaries land in `/usr/local/bin` (as root) or `~/.local/bin`
 (as user) — `$PREFIX/bin` on Termux, `%LOCALAPPDATA%\Programs\ferrixd` on
 Windows (added to the user `PATH`). Pin a version with
-`sh -s -- install --version v1.6.0` (PowerShell: `... install v1.6.0`);
+`sh -s -- install --version v1.7.0` (PowerShell: `... install v1.7.0`);
 override the directory with `--dir`/`-Dir` or `$FERRIXD_INSTALL_DIR`.
 
 Cutting a release: bump `version` in `Cargo.toml`, then publish a GitHub Release
@@ -404,7 +416,7 @@ docker compose up -d
 Prebuilt multi-arch images (amd64/arm64, with the web client bundled at
 `/usr/share/ferrixd/web`) are published for every release:
 `docker pull ghcr.io/josunlp/ferrixd:latest` (or a version tag such as
-`1.6.0`). Map `8443` as well when you enable the `[web]` listener.
+`1.7.0`). Map `8443` as well when you enable the `[web]` listener.
 
 Paths inside the container: the config is expected at `/etc/ferrixd/ferrixd.toml`
 (the image's workdir, so the default `./ferrixd.toml` resolves there), and

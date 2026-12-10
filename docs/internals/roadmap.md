@@ -14,7 +14,10 @@ recovery point and an isolated restore test, drain progress, and S2S
 certificate rotation through overlapping pins. **1.6.0** brings
 post-quantum key exchange to every TLS endpoint and to call encryption,
 passwordless login with passkeys, account-bound profiles, and voice
-messages and screen-share audio in a redesigned web client (see
+messages and screen-share audio in a redesigned web client. **1.7.0**
+makes file uploads zero-knowledge: attachments, voice messages and
+avatars are end-to-end encrypted in the browser, and the server stores
+only ciphertext (see
 [below](#since-1-0) and the
 [changelog](https://github.com/josunlp/ferrixd/blob/main/CHANGELOG.md)).
 This page records what the current release contains, what the stability promise
@@ -156,16 +159,31 @@ holding the 1.x stability promise:
   - in the web client: passkey login and management, profiles with
     avatars, **voice messages** with a waveform player, **screen sharing
     with sound**, and a redesigned interface.
+- **1.7 — zero-knowledge uploads and Web Push.**
+  - **end-to-end encrypted uploads** by default: the web client encrypts
+    files, voice messages and avatars (AES-256-GCM, a fresh key per file,
+    name and type inside the ciphertext, Padmé padding) and puts the key
+    only in the link's `#fragment`;
+  - `[filehost] encryption = "required" | "optional"`, advertised as
+    `ISUPPORT ferrix.chat/FILEHOST-E2EE`; the server discards client file
+    names and serves ciphertext as an opaque attachment;
+  - a decrypting **viewer page** for encrypted links opened in any
+    browser, so people on other IRC clients can open them too (served
+    with the web client, `[web] client = true`);
+  - **Web Push** (`draft/webpush`, alias `soju.im/webpush`): mentions and
+    direct messages reach a closed tab, encrypted for the browser
+    (RFC 8291, VAPID per RFC 8292); opt-in in the web client.
 
 ## Horizon
 
 Direction, not commitment:
 
-- **Web Push** for the web client, so mentions reach a closed tab.
 - **E2EE for messages**: calls can already encrypt their media end to end
   (where enabled — see [Calls & E2EE](/guide/calls-e2ee#end-to-end-encrypted-media));
   for text, ferrixd follows the IRCv3 end-to-end encryption work as it
-  stabilises, including group sessions for channels.
+  stabilises, including group sessions for channels. That would also keep
+  the keys of [encrypted uploads](/guide/uploads#end-to-end-encryption),
+  which travel inside messages, away from the server.
 - **Latency thresholds in CI**: `loadtest traffic` gates only on lost
   deliveries until repeated measurements on a comparable runner allow
   stable latency budgets.

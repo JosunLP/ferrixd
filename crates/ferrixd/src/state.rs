@@ -661,6 +661,8 @@ pub struct Server {
     pub calls: crate::calls::Calls,
     /// The E2EE key directory (`[e2ee]`).
     pub keys: crate::e2ee::KeyDirectory,
+    /// Web Push subscriptions and the VAPID key (`[webpush]`).
+    pub webpush: crate::webpush::WebPush,
     /// The passkey relying party (`[passkeys]`).
     pub passkeys: crate::passkey::Passkeys,
     /// Bearer tokens for the web upload endpoint (`ACCOUNT TOKEN`).
@@ -839,6 +841,7 @@ impl Server {
             multiclient: RwLock::new(crate::config::MulticlientConfig::default()),
             calls: crate::calls::Calls::default(),
             keys: crate::e2ee::KeyDirectory::default(),
+            webpush: crate::webpush::WebPush::default(),
             passkeys: crate::passkey::Passkeys::default(),
             web_tokens: crate::passkey::WebTokens::default(),
             filehost: std::sync::OnceLock::new(),
@@ -922,6 +925,7 @@ impl Server {
             crate::cap::Cap::Search => self.search.get().is_some(),
             crate::cap::Cap::Calls => self.calls.config().enabled,
             crate::cap::Cap::E2ee => self.keys.config().enabled,
+            crate::cap::Cap::WebPush => self.webpush.available(),
             _ => true,
         }
     }
@@ -1106,6 +1110,10 @@ impl Server {
     /// also switched off on every connection that had it.
     pub fn announce_cap_changes(&self, before: &[crate::cap::Cap]) {
         let after = self.offered_caps();
+        let push = crate::cap::Cap::WebPush;
+        if before.contains(&push) != after.contains(&push) {
+            self.announce_vapid(after.contains(&push));
+        }
         let (new, del) =
             crate::cap::availability_change(before, &after, self.registration.email_required());
         if new.is_none() && del.is_none() {
@@ -1148,6 +1156,34 @@ impl Server {
                 }
             }
             user.recompute_caps();
+        }
+    }
+
+    /// Tell registered connections that `ISUPPORT VAPID` appeared (with
+    /// the key) or went away, as Web Push is switched on or off live.
+    fn announce_vapid(&self, on: bool) {
+        let token = match (on, self.webpush.vapid()) {
+            (true, Some(vapid)) => format!("VAPID={}", vapid.public_key()),
+            (true, None) => return,
+            (false, _) => "-VAPID".to_owned(),
+        };
+        for user in self.clients_snapshot() {
+            for conn in user.connections() {
+                // A connection still registering gets the current state
+                // in its welcome burst; a 005 before 001 would confuse it.
+                let nick = conn.nick();
+                if nick.is_empty() || !conn.data.lock().registered {
+                    continue;
+                }
+                conn.send_direct(
+                    Line::server(&self.info.name)
+                        .command("005")
+                        .param(&nick)
+                        .param(&token)
+                        .trailing("are supported by this server")
+                        .build(),
+                );
+            }
         }
     }
 
@@ -1259,6 +1295,314 @@ impl Server {
                 record: json.unwrap_or_else(|| "*".to_owned()),
             };
             self.propagate_to_links(&msg.to_line());
+        }
+    }
+
+    /// Load or create the VAPID key once Web Push is enabled (saved with
+    /// persistence, so subscriptions stay valid across restarts). With
+    /// persistence, Web Push stays off unless the key is durably stored:
+    /// a key that a restart would replace invalidates every subscription.
+    pub fn ensure_vapid(&self) {
+        if !self.webpush.config().enabled || self.webpush.vapid().is_some() {
+            return;
+        }
+        let store = self.chanreg.get();
+        let stored = match store.map(ChanRegStore::load_vapid).transpose() {
+            Ok(stored) => stored.flatten(),
+            Err(err) => {
+                tracing::error!(%err, "webpush: reading the VAPID key failed, Web Push stays off");
+                return;
+            }
+        };
+        match crate::webpush::Vapid::load_or_generate(stored.as_deref()) {
+            Ok((vapid, generated)) => {
+                if let Some(pkcs8) = generated {
+                    match store {
+                        Some(store) => {
+                            if let Err(err) = store.save_vapid(&pkcs8) {
+                                tracing::error!(%err, "webpush: storing the VAPID key failed, Web Push stays off");
+                                return;
+                            }
+                        }
+                        None => tracing::warn!(
+                            "webpush: no persistence; the VAPID key and subscriptions last until restart"
+                        ),
+                    }
+                }
+                self.webpush.set_vapid(vapid);
+            }
+            Err(err) => tracing::error!(%err, "webpush: no VAPID key, Web Push stays off"),
+        }
+    }
+
+    /// Register (or renew) a push subscription for the account `entry` is
+    /// logged in as, persisted before it takes effect. Serialised with
+    /// every other subscription change, including account deletion: a
+    /// subscription is never stored for an account that is gone.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the subscription was refused; nothing changed then.
+    pub fn register_push(
+        &self,
+        entry: &ClientEntry,
+        endpoint: &str,
+        keys: &str,
+    ) -> Result<String, crate::webpush::RegisterError> {
+        use crate::webpush::RegisterError;
+        let _guard = self.webpush.lock();
+        // Checked under the lock: account deletion logs sessions out before
+        // it takes the lock to remove the account's subscriptions.
+        let (account, login) = {
+            let data = entry.data.lock();
+            (data.account.clone(), data.account_created_ms.unwrap_or(0))
+        };
+        let account = account
+            .filter(|_| !entry.logout_pending())
+            .map(|a| self.fold(&a))
+            .ok_or(RegisterError::NoAccount)?;
+        // The subscription belongs to the account this session logged in
+        // to; a session left over from a replaced account of the same name
+        // cannot register for its successor.
+        if login != self.account_incarnation(&account) {
+            return Err(RegisterError::NoAccount);
+        }
+        let now = now_millis();
+        let mut sub = self.webpush.prepare(&account, endpoint, keys, now)?;
+        sub.account_created = login;
+        if let Some(store) = self.chanreg.get() {
+            let expired_before = now.saturating_sub(crate::webpush::SUBSCRIPTION_TTL_MS);
+            if let Err(err) = store.save_push(&account, &sub, expired_before) {
+                tracing::warn!(%err, %account, "webpush: storing a push subscription failed");
+                return Err(RegisterError::Storage);
+            }
+        }
+        self.webpush.commit(&account, sub);
+        Ok(account)
+    }
+
+    /// Remove a push subscription of `account` (`WEBPUSH UNREGISTER`).
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error; the subscription stays then, so the
+    /// client can retry.
+    ///
+    /// Returns `Ok(false)`, changing nothing, when `entry` is not logged in
+    /// to the account of its name that exists now (the same check as
+    /// [`Self::register_push`]).
+    ///
+    /// # Errors
+    /// The database deletion failed; nothing changed then.
+    pub fn unregister_push(&self, entry: &ClientEntry, endpoint: &str) -> rusqlite::Result<bool> {
+        let _guard = self.webpush.lock();
+        let (account, login) = {
+            let data = entry.data.lock();
+            (data.account.clone(), data.account_created_ms.unwrap_or(0))
+        };
+        let Some(account) = account
+            .filter(|_| !entry.logout_pending())
+            .map(|a| self.fold(&a))
+        else {
+            return Ok(false);
+        };
+        if login != self.account_incarnation(&account) {
+            return Ok(false);
+        }
+        if let Some(store) = self.chanreg.get() {
+            store.delete_push(&account, Some(endpoint), None)?;
+        }
+        self.webpush.remove(&account, endpoint, None);
+        Ok(true)
+    }
+
+    /// Drop the registration of `endpoint` made at `generation` (expired,
+    /// or gone at the push service) unless it was renewed meanwhile.
+    fn expire_push(&self, account: &str, endpoint: &str, generation: u64) {
+        let _guard = self.webpush.lock();
+        if !self.webpush.is_current(account, endpoint, generation) {
+            return;
+        }
+        if let Some(store) = self.chanreg.get()
+            && let Err(err) = store.delete_push(account, Some(endpoint), Some(generation))
+        {
+            tracing::warn!(%err, %account, "webpush: deleting a push subscription failed");
+            return;
+        }
+        self.webpush.remove(account, endpoint, Some(generation));
+    }
+
+    /// Which account of this name exists now: its creation time, or 0 for
+    /// an account from the configuration (or none).
+    fn account_incarnation(&self, account: &str) -> u64 {
+        self.accounts.info(account).map_or(0, |i| i.created_ms)
+    }
+
+    /// Push `event` to the subscriptions of `dest`'s account (Web Push):
+    /// a direct message, or a channel message that mentions it. Nothing
+    /// for a user without an account, or for the account's own messages.
+    pub fn push_to(
+        &self,
+        dest: &ClientEntry,
+        event: &crate::deliver::Event,
+        sender_account: Option<&str>,
+    ) {
+        if !self.webpush.available() {
+            return;
+        }
+        let (account, login) = {
+            let data = dest.data.lock();
+            (data.account.clone(), data.account_created_ms.unwrap_or(0))
+        };
+        let Some(account) = account else {
+            return;
+        };
+        let folded = self.fold(&account);
+        if sender_account.is_some_and(|s| self.fold(s) == folded) || !self.webpush.has(&folded) {
+            return;
+        }
+        let incarnation = self.account_incarnation(&account);
+        // A session left over from a replaced account of the same name
+        // does not wake its successor's devices; their subscriptions stay.
+        if login != incarnation {
+            return;
+        }
+        let (mut targets, mut stale) = self.webpush.take_targets(&folded, now_millis());
+        // A subscription made for another account of the same name (one
+        // deleted since, whose clean-up failed to reach the database) is
+        // never used, and removed.
+        // While no self-managed account of the name is loaded (an account
+        // from the configuration, or the moment a REHASH reloads accounts)
+        // such a subscription is only skipped, not removed.
+        targets.retain(|sub| {
+            let current = sub.account_created == incarnation;
+            if !current && incarnation != 0 {
+                stale.push(sub.clone());
+            }
+            current
+        });
+        for sub in stale {
+            self.expire_push(&folded, &sub.endpoint, sub.updated_ms);
+        }
+        let (Some(vapid), false) = (self.webpush.vapid(), targets.is_empty()) else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let Some(server) = self.self_ref.upgrade() else {
+            return;
+        };
+        let rendered = event.render_for(dest.caps());
+        let payload = crate::webpush::fit_payload(&String::from_utf8_lossy(&rendered));
+        let subject = self
+            .webpush
+            .config()
+            .subject
+            .unwrap_or_else(|| format!("https://{}", self.info.name));
+        let permits = self.webpush.inflight();
+        for sub in targets {
+            // Bounded admission: a push that finds the queue full is
+            // dropped rather than piling up behind slow push services.
+            let Some(admitted) = self.webpush.admit() else {
+                self.metrics.labelled.incr(
+                    "webpush_total",
+                    "Web Push deliveries by outcome",
+                    "outcome",
+                    "dropped",
+                );
+                continue;
+            };
+            let (server, vapid, subject, payload, permits, folded) = (
+                server.clone(),
+                vapid.clone(),
+                subject.clone(),
+                payload.clone(),
+                permits.clone(),
+                folded.clone(),
+            );
+            runtime.spawn(async move {
+                // Bounded concurrency; a push that cannot get a slot within
+                // the timeout of the ones ahead of it waits its turn.
+                let _admitted = admitted;
+                let Ok(_permit) = permits.acquire_owned().await else {
+                    return;
+                };
+                // Web Push may have been switched off, or the subscription
+                // removed, while this push waited for a slot.
+                if !server.webpush.available()
+                    || !server
+                        .webpush
+                        .is_current(&folded, &sub.endpoint, sub.updated_ms)
+                {
+                    return;
+                }
+                let outcome = crate::webpush::deliver(&vapid, &subject, &sub, &payload).await;
+                if outcome == crate::webpush::Outcome::Gone {
+                    tracing::info!(event = "webpush.gone", account = %folded, "push subscription expired at the push service");
+                    server.expire_push(&folded, &sub.endpoint, sub.updated_ms);
+                }
+                server.metrics.labelled.incr(
+                    "webpush_total",
+                    "Web Push deliveries by outcome",
+                    "outcome",
+                    match outcome {
+                        crate::webpush::Outcome::Delivered => "delivered",
+                        crate::webpush::Outcome::Gone => "gone",
+                        crate::webpush::Outcome::Failed => "failed",
+                    },
+                );
+            });
+        }
+    }
+
+    /// Push a channel message to the local members it mentions (except the
+    /// sender `except`): one push per account, however many of its nicks
+    /// are mentioned. Cheap when nobody has a push subscription.
+    pub fn push_mentions(
+        &self,
+        channel: &ChannelEntry,
+        event: &crate::deliver::Event,
+        text: &str,
+        except: Option<u64>,
+        sender_account: Option<&str>,
+    ) {
+        if !self.webpush.available() || !self.webpush.any() {
+            return;
+        }
+        // Folded once, with the casemapping nicks are compared by.
+        let hay = self.fold(crate::webpush::mention_text(text));
+        let members: Vec<u64> = channel.data.lock().members.keys().copied().collect();
+        let mut pushed = HashSet::new();
+        for id in members {
+            if Some(id) == except {
+                continue;
+            }
+            let Some(member) = self.client_by_id(id) else {
+                continue;
+            };
+            // Only members whose account has a subscription are scanned.
+            let (account, login) = {
+                let data = member.data.lock();
+                (data.account.clone(), data.account_created_ms.unwrap_or(0))
+            };
+            let Some(account) = account else {
+                continue;
+            };
+            let folded = self.fold(&account);
+            if pushed.contains(&folded) || !self.webpush.has(&folded) {
+                continue;
+            }
+            // A session left over from a replaced account gets no push
+            // (see `push_to`), and must not use up the account's one push
+            // for a current session mentioned in the same message.
+            if login != self.account_incarnation(&account) {
+                continue;
+            }
+            if crate::webpush::mentions_folded(&hay, &self.fold(&member.nick())) {
+                self.push_to(&member, event, sender_account);
+                pushed.insert(folded);
+            }
         }
     }
 
@@ -3566,6 +3910,7 @@ impl Server {
         let source_nick = source.split('!').next().unwrap_or(source);
         if let Some(client) = self.find_client(&folded_target) {
             let (account, bot) = self.remote_source_meta(source_nick);
+            let push_account = account.clone();
             // Keep the origin's msgid/time when the wire carried them, so the
             // message is identical on every server (cross-server msgid refs).
             let msgid = msgid.unwrap_or_else(|| self.history.next_msgid());
@@ -3602,6 +3947,9 @@ impl Server {
                 return;
             }
             crate::deliver::to_client(&client, &event);
+            if !notice && crate::webpush::pushable(text) {
+                self.push_to(&client, &event, push_account.as_deref());
+            }
         } else if let Some(remote) = self.find_remote_user(&folded_target) {
             // Multi-hop: pass the message on towards the target's server,
             // keeping the origin msgid/time/tags intact.
@@ -3954,6 +4302,12 @@ impl Server {
         *self.multiclient.write() = config.multiclient.clone();
         self.calls.set_config(config.calls.clone());
         self.keys.set_config(config.e2ee.clone());
+        self.webpush.set_config(config.webpush.clone());
+        // With persistence, the key is loaded (or created and saved) once
+        // the store is attached; without, it is created here.
+        if config.persistence.is_none() || self.chanreg.get().is_some() {
+            self.ensure_vapid();
+        }
         self.passkeys.set(config.relying_party().ok().flatten());
         if let Some(host) = self.filehost.get() {
             host.set_config(config.filehost.clone());
@@ -4093,7 +4447,19 @@ impl Server {
                 store.save_device(&folded, &device, None, clock);
             }
         }
+        // Log sessions out first, then remove push subscriptions under the
+        // subscription lock: a concurrent WEBPUSH REGISTER either finished
+        // before (and is removed here) or sees the pending logout.
         self.logout_local_sessions(name);
+        {
+            let _guard = self.webpush.lock();
+            self.webpush.forget_account(&folded);
+            if let Some(store) = self.chanreg.get()
+                && let Err(err) = store.delete_push(&folded, None, None)
+            {
+                tracing::warn!(%err, account = %folded, "webpush: deleting push subscriptions failed");
+            }
+        }
         tracing::info!(event = "account.dropped", account = %name, "account deleted");
         if propagate && !self.links.is_empty() {
             let msg = crate::s2s::LinkMessage::AccountDrop {
@@ -4784,9 +5150,30 @@ impl Server {
     // ------------------------------------------------------ channel registration ---
 
     /// Attach the persistence store and load existing registrations.
-    pub fn attach_chanreg(&self, store: ChanRegStore, records: Vec<RegisteredChannel>) {
+    ///
+    /// # Errors
+    /// The stored Web Push subscriptions could not be read: starting
+    /// without them would silently stop their notifications.
+    pub fn attach_chanreg(
+        &self,
+        store: ChanRegStore,
+        records: Vec<RegisteredChannel>,
+    ) -> anyhow::Result<()> {
+        let pushes = store
+            .load_pushes()
+            .map_err(|err| anyhow::anyhow!("loading Web Push subscriptions: {err}"))?;
         for (account, channels) in store.load_account_channels() {
             self.account_channels.insert(account, channels);
+        }
+        let now = now_millis();
+        let expired_before = now.saturating_sub(crate::webpush::SUBSCRIPTION_TTL_MS);
+        if let Err(err) = store.delete_expired_pushes(expired_before) {
+            tracing::warn!(%err, "webpush: deleting expired push subscriptions failed");
+        }
+        for (account, sub) in pushes {
+            if now.saturating_sub(sub.updated_ms) < crate::webpush::SUBSCRIPTION_TTL_MS {
+                self.webpush.restore(&account, sub);
+            }
         }
         for (account, device, json, updated_ms) in store.load_devices() {
             if json == "*" {
@@ -4800,6 +5187,8 @@ impl Server {
                 .insert(record.folded.clone(), record);
         }
         let _ = self.chanreg.set(store);
+        self.ensure_vapid();
+        Ok(())
     }
 
     /// Every registered channel's (display name, founder).
@@ -6033,6 +6422,7 @@ impl Server {
         let text = plugin_replacement.as_deref().unwrap_or(text);
         let display = channel.data.lock().name.clone();
         let (account, bot) = self.remote_source_meta(source_nick);
+        let push_account = account.clone();
         // Keep the origin's msgid/time when the wire carried them, so the
         // message is identical on every server (cross-server msgid refs).
         let msgid = msgid.unwrap_or_else(|| self.history.next_msgid());
@@ -6077,6 +6467,9 @@ impl Server {
         match status {
             Some(op_only) => crate::deliver::to_channel_status(&channel, &event, op_only, None),
             None => crate::deliver::to_channel(&channel, &event, None),
+        }
+        if status.is_none() && !notice && crate::webpush::pushable(text) {
+            self.push_mentions(&channel, &event, text, None, push_account.as_deref());
         }
         self.relay_channel_message(
             source,
@@ -6377,6 +6770,12 @@ impl ClientEntry {
     pub fn force_nick(&self, forced: ForcedNick) {
         *self.forced_nick.lock() = Some(forced);
         self.nudge.notify_one();
+    }
+
+    /// Whether a forced logout is pending (not yet taken by the session).
+    #[must_use]
+    pub fn logout_pending(&self) -> bool {
+        self.forced_logout.load(Ordering::SeqCst)
     }
 
     /// Ask the connection's task to log this client out (its account was

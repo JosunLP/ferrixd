@@ -55,9 +55,9 @@ as the server offers them:
 | Path | What it is |
 | --- | --- |
 | `/` | the web client (`client = true`) |
-| `/config.json` | discovery for the client: network and server name, version, WebSocket path, upload URL, and whether registration, calls, E2EE and passkeys (`"passkeys"`) are available |
+| `/config.json` | discovery for the client: network and server name, version, WebSocket path, upload URL and upload encryption mode (`"filehost_encryption"`), and whether registration, calls, E2EE and passkeys (`"passkeys"`) are available |
 | `/irc` | IRC over WebSocket (`irc = true`) |
-| `/upload`, `/files/…` | file uploads and downloads (`[filehost]`) |
+| `/upload`, `/files/…` | file uploads and downloads (`[filehost]`); a browser tab opening an encrypted upload gets the decrypting viewer `view.html` |
 
 ### Behind a reverse proxy
 
@@ -72,6 +72,11 @@ caveats:
   registration and login limits), D-lines and host cloaks all see that one
   address, so raise `max_clients_per_ip` and moderate by account instead.
 - Uploads are capped by the proxy as well (nginx: `client_max_body_size`).
+- `/files/…` answers a browser tab (`Sec-Fetch-Dest: document`) with the
+  decrypting viewer and everything else with the ciphertext, marked
+  `Vary: Sec-Fetch-Dest`. Pass that request header through unchanged
+  (nginx and Caddy do by default), and if the proxy caches, let it honour
+  `Vary` — or don't cache `/files/` at all.
 
 ### Features
 
@@ -96,9 +101,13 @@ caveats:
 - **Files and voice messages**: attach, paste or drop files. The microphone
   button records a voice message (Ogg/Opus where the browser can, else
   WebM/Opus) with a timer and a live waveform; Escape discards it, Enter
-  sends it. It is uploaded to `[filehost]` (with the password or, after a
-  passkey login, an `ACCOUNT TOKEN`) and sent as a link, so every IRC client
-  can play it; ferrix clients add the client tag
+  sends it. Files, voice messages and avatars are **end-to-end encrypted in
+  the browser** before they are uploaded to `[filehost]` (with the password
+  or, after a passkey login, an `ACCOUNT TOKEN`); the server stores only
+  ciphertext and the key travels in the link's `#fragment` — see
+  [End-to-end encryption](/guide/uploads#end-to-end-encryption). The link
+  is sent as a message, and opening it in any browser decrypts it locally,
+  so people on every IRC client can play it; ferrix clients add the client tag
   `+ferrix.chat/voice=<milliseconds>.<waveform>` and show a player with a
   seekable waveform and 1×/1.5×/2× speed. Image and video links are
   previewed inline.
@@ -124,6 +133,9 @@ caveats:
 - **Mobile-first**: single-pane layout with drawers and edge swipes on
   phones, safe-area insets, the composer stays above the on-screen keyboard,
   44 px touch targets.
+- **Push notifications** (opt-in, Settings → Notifications) for mentions
+  and direct messages while the tab is closed, when the server enables
+  [Web Push](/guide/web-push); payloads are encrypted for the browser.
 - **Installable PWA** with an offline app shell; reconnects with backoff and
   on network change or when the tab becomes visible again.
 - Light/dark theme, comfortable or compact density, English and German, keyboard navigation (Alt+↑/↓ switches

@@ -6,6 +6,109 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.7.0] — 2026-12-10
+
+Zero-knowledge file uploads: everything the web client uploads is end-to-end
+encrypted in the browser, and the server stores only ciphertext. Plus Web
+Push, so mentions and direct messages reach a closed tab.
+
+### Upgrading from 1.6
+
+- **Uploads are now end-to-end encrypted by default** (`[filehost]
+  encryption = "required"`): the server accepts only uploads in the
+  encrypted container format (its MIME type, the `FXE1` prefix and a
+  minimum length; it cannot check that the content really is encrypted
+  and relies on the client for that), so IRC clients that upload plain files (gamja, Goguma,
+  senpai …) get `415`. Set `encryption = "optional"` to accept those as
+  well. Existing uploads (and avatars) stay readable as they are.
+- **Deploy the new web client together with the server** (the bundle adds
+  `view.html`, the decrypting viewer) and reload open tabs: a 1.6 tab
+  still uploads plain files, which a `required` server refuses.
+- Encryption needs a secure context in the browser: serve `[web]` over
+  HTTPS (or use it on `localhost`). The web client refuses to upload
+  rather than fall back to a plain upload.
+- With encryption, `allowed_types` and `voice_max_secs` apply only to plain
+  uploads, and `max_bytes` counts the whole encrypted container: Padmé
+  padding adds up to ~12 % to the file, plus a small fixed overhead (the
+  encrypted name and type, the IV and the authentication tag), so even a
+  1-byte `text/plain` file makes a container of several dozen bytes.
+- Behind a caching reverse proxy, honour `Vary: Sec-Fetch-Dest` on
+  `/files/` (or don't cache it): the same URL serves the viewer to a
+  browser tab and the ciphertext to everything else.
+- Web Push is off until `[webpush] enabled = true`; it needs
+  `[multiclient] always_on` (or another connected device) to reach a closed
+  tab, `[persistence]` to keep subscriptions across restarts, and HTTPS
+  egress to the browsers' push services.
+- Configuration, CLI, S2S protocol and Plugin ABI stay compatible; the new
+  keys are `REHASH`-reloadable.
+
+### Added
+
+- **Zero-knowledge file uploads.** The web client encrypts every
+  attachment, voice message and avatar in the browser — AES-256-GCM under
+  a fresh random key per file, with the real file name and type inside the
+  ciphertext and Padmé padding hiding the exact size — and uploads only
+  the `application/vnd.ferrix.encrypted` container. The key travels solely
+  in the link's `#fragment`, which browsers never send to the file host; the
+  server stores and serves opaque bytes under the neutral name
+  `encrypted`, so neither the upload store (local or S3), its index nor
+  their backups ever hold a key, a file name, a type or content. The
+  links themselves — keys included — are part of messages and, for
+  avatars, of the account profile, so message history and the
+  persistence database do contain them. Images, voice messages and avatars are decrypted inline; other
+  files are decrypted on download. A browser tab opening such a link (for
+  people on other IRC clients) gets a viewer page that decrypts locally —
+  provided the server serves the web client with its matching bundle
+  (`view.html` included); otherwise the link downloads the ciphertext.
+  New `[filehost] encryption = "required" | "optional"`, advertised as
+  `ISUPPORT ferrix.chat/FILEHOST-E2EE` and in `/config.json`.
+- Decrypted content is only ever shown inline as a raster image, audio or
+  video; HTML, SVG and everything else is offered as a download, so a
+  malicious encrypted file cannot run script in the server's origin.
+- The container format is documented for other client developers
+  ([File Uploads → Implementing the format](https://josunlp.github.io/ferrixd/guide/uploads#encrypted-upload-format)).
+- **Web Push** (`[webpush]`): the `draft/webpush` capability (also
+  advertised as `soju.im/webpush`, so goguma and gamja work unchanged),
+  `ISUPPORT VAPID` and the `WEBPUSH REGISTER`/`UNREGISTER` command. Direct
+  messages and whole-word mentions (one push per multiline batch sent on this server) are
+  pushed to every registered browser of the account (not notices, CTCP other than `ACTION`, or the account's
+  own messages), encrypted for the browser per RFC 8291 and signed with a
+  VAPID key (RFC 8292) the server generates and persists. Endpoints must be
+  `https://` and resolve to public addresses only (SSRF protection);
+  gone subscriptions are dropped, idle ones expire after 30 days; limits
+  `max_subscriptions` and `pushes_per_minute`; at most 256 pending pushes
+  (more are dropped, never delaying chat traffic); metric
+  `ferrixd_webpush_total{outcome}`
+  ([guide](https://josunlp.github.io/ferrixd/guide/web-push)).
+- The web client offers opt-in push notifications (Settings →
+  Notifications), per account; logging out turns them off (unregistering
+  at the server, then dropping the browser's subscription), so a shared
+  browser stops showing that account's messages. Should both fail (no
+  connection and no push service), the subscription stays until the next
+  login on that browser removes it — see
+  [Web Push → shared browsers](https://josunlp.github.io/ferrixd/guide/web-push). Its service worker
+  shows them when no ferrix window is focused and opens the conversation
+  on click.
+
+### Changed
+
+- `CAP LS 302` and `CAP LIST` replies longer than one IRC line continue
+  over several lines (`CAP * LS * :…`), and ISUPPORT lines are split by
+  size, so every line stays within 512 bytes; an ISUPPORT token too long
+  for any line (an oversized `draft/ICON` URL) is left out and logged.
+  Clients without CAP 302 still get one line.
+- The address check used for DNSBL lookups and outbound requests also
+  treats multicast, `0.0.0.0/8`, `192.0.0.0/24`, benchmarking
+  (`198.18.0.0/15`) and `240.0.0.0/4` as non-public. For IPv6 only global
+  unicast (`2000::/3`) counts as public, minus the IETF protocol
+  assignments (`2001::/23`: Teredo, benchmarking, ORCHID, …) and the
+  documentation ranges; NAT64 and 6to4 addresses are judged by their
+  embedded IPv4 address.
+
+- `Accept-Post` on `/upload` lists only `application/vnd.ferrix.encrypted`
+  while encryption is required.
+- `ferrixd check` shows the upload encryption mode.
+
 ## [1.6.0] — 2026-12-08
 
 Post-quantum transport security, passwordless login, profiles and voice
@@ -865,7 +968,8 @@ daemon is the product, the crates are its implementation.
 - Bounded SendQ, token-bucket rate limits, per-IP connection throttling, ping
   timeouts, K/D/G-lines, and HMAC host cloaking.
 
-[Unreleased]: https://github.com/josunlp/ferrixd/compare/v1.6.0...HEAD
+[Unreleased]: https://github.com/josunlp/ferrixd/compare/v1.7.0...HEAD
+[1.7.0]: https://github.com/josunlp/ferrixd/releases/tag/v1.7.0
 [1.6.0]: https://github.com/josunlp/ferrixd/releases/tag/v1.6.0
 [1.5.0]: https://github.com/josunlp/ferrixd/releases/tag/v1.5.0
 [1.4.1]: https://github.com/josunlp/ferrixd/releases/tag/v1.4.1

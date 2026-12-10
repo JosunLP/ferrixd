@@ -83,6 +83,7 @@ Status-targeted messages are not recorded in the shared channel history.
 | `CALL INFO\|PRIVACY …` | | what the server supports for calls; who may ring you — [guide](/guide/calls-e2ee#who-may-call-you-call-privacy) |
 | `CALL START\|JOIN\|LEAVE\|STATE\|LIST\|WHO\|INVITE …` | | channel calls — [guide](/guide/calls-e2ee#channel-calls) |
 | `CALL MUTE\|UNMUTE\|KICK\|BAN\|UNBAN\|END …` | | moderate a channel call (`moderate_level`) — [guide](/guide/calls-e2ee#channel-calls) |
+| `WEBPUSH REGISTER <endpoint> <keys>` / `WEBPUSH UNREGISTER <endpoint>` | | register or remove a Web Push subscription for the logged-in account (`draft/webpush`, `soju.im/webpush`) — [guide](/guide/web-push#protocol) |
 | `KEYS PUBLISH\|PREKEYS\|DEVICES\|FETCH\|REMOVE …` | | the E2EE prekey directory (`ferrix.chat/e2ee`) — [guide](/guide/calls-e2ee#end-to-end-encryption-key-directory) |
 | `CHATHISTORY <sub> …` | | `LATEST` / `BEFORE` / `AFTER` / `AROUND` / `BETWEEN` / `TARGETS` — full grammar in the [CHATHISTORY reference](/reference/chathistory); with `draft/event-playback`, JOIN/PART/QUIT/NICK/KICK/TOPIC/MODE events are replayed too |
 | `METADATA <target> GET\|LIST\|SET\|CLEAR\|SUB\|UNSUB\|SUBS …` | | `draft/metadata-2` key-value store on users and channels; ≤ 20 keys (`FAIL METADATA LIMIT_REACHED` beyond; profile keys do not count), key ≤ 32 chars, value ≤ 300 chars; channel keys are op-gated (`FAIL METADATA KEY_NO_PERMISSION`). `SUB`/`UNSUB`/`SUBS` (770/771/772) manage key subscriptions — a subscriber gets a `METADATA` event whenever a visible user or channel changes that key |
@@ -131,7 +132,7 @@ arrive as `FAIL <command> <code> [context] :<description>`; without the
 cap, the same content falls back to a server `NOTICE`. Commands whose
 specification requires standard replies (`BATCH`, `CHATHISTORY`,
 `MARKREAD`, `METADATA`, `REDACT`, `REGISTER`, `RENAME`, `SEARCH`,
-`VERIFY`) always answer with `FAIL`, cap or not. Codes ferrixd emits:
+`VERIFY`, `WEBPUSH`) always answer with `FAIL`, cap or not. Codes ferrixd emits:
 
 | Command | Codes |
 | --- | --- |
@@ -149,6 +150,7 @@ specification requires standard replies (`BATCH`, `CHATHISTORY`,
 | `SEARCH` | `NEED_MORE_PARAMS`, `INVALID_PARAMS`, `INTERNAL_ERROR` |
 | `TAGMSG` | `INVALID_CALL`, `CALL_NOT_ALLOWED`, `CALL_UNAVAILABLE`, `CALL_ENDED`, `NO_SUCH_CALL`, `CALL_LIMIT`, `ACCOUNT_REQUIRED`, `RATE_LIMITED` (call signalling) |
 | `CALL` | `INVALID_PARAMS`, `ACCOUNT_REQUIRED`, `NOT_ON_CHANNEL`, `NO_SUCH_CALL`, `CALL_NOT_ALLOWED`, `NOT_PERMITTED`, `ALREADY_ACTIVE`, `CALL_FULL`, `BANNED_FROM_CALL`, `NOT_IN_CALL`, `ALREADY_IN_CALL`, `USER_NOT_ON_CHANNEL`, `CALL_UNAVAILABLE`, `MUTED`, `CALL_LIMIT`, `RATE_LIMITED`, `SFU_UNAVAILABLE`, `E2EE_REQUIRED`, `RELAY_UNAVAILABLE` (`ICE`, or a mesh `START`/`JOIN`, under `relay_only` without TURN) |
+| `WEBPUSH` | `INVALID_PARAMS`, `ACCOUNT_REQUIRED`, `MAX_REGISTRATIONS`, `INTERNAL_ERROR` |
 | `KEYS` | `INVALID_PARAMS`, `ACCOUNT_REQUIRED`, `INVALID_BUNDLE`, `TOO_MANY_DEVICES`, `TOO_MANY_PREKEYS`, `NO_SUCH_DEVICE`, `RATE_LIMITED` |
 | `ACCOUNT` | `NEED_MORE_PARAMS`, `UNKNOWN_SUBCOMMAND`, `ACCOUNT_REQUIRED`, `ACCOUNT_READONLY`, `NO_SUCH_ACCOUNT`, `INVALID_PASSWORD`, `WEAK_PASSWORD`, `NO_CERTIFICATE`, `INVALID_CERT`, `CERT_IN_USE`, `TOO_MANY_CERTS`, `NO_SUCH_CERT`, `INVALID_EMAIL`, `TEMPORARILY_UNAVAILABLE`; passkeys: `PASSKEYS_DISABLED`, `PASSKEY_NO_CHALLENGE`, `PASSKEY_INVALID`, `PASSKEY_IN_USE`, `PASSKEY_TOO_LONG`, `TOO_MANY_PASSKEYS`, `NO_SUCH_PASSKEY` |
 

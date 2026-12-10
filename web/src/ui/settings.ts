@@ -10,6 +10,7 @@ import { type PasskeyInfo, cancelled, defaultPasskeyName, listPasskeys, passkeyS
 import type { Chat } from '../state';
 import type { UploadTarget } from '../upload';
 import type { CallManager } from '../calls/manager';
+import { disablePush, enablePush, pushRevokePending, pushSupported, pushWanted, serverVapidKey } from '../webpush';
 import { privacyField } from './call';
 import { Scope, h, icon } from './dom';
 import { profileEditor } from './profile';
@@ -180,7 +181,7 @@ function appearanceSection(options: SettingsOptions): HTMLElement {
 }
 
 function notificationsSection(options: SettingsOptions): HTMLElement {
-  void options;
+  const client = options.chat.client;
   const state = h('p', { class: 'muted' });
   const button = h('button', { type: 'button', class: 'primary' }, icon('bell'), t('settings.enable'));
   const refresh = () => {
@@ -194,7 +195,40 @@ function notificationsSection(options: SettingsOptions): HTMLElement {
     refresh();
   });
   refresh();
-  return h('section', { class: 'settings-section' }, h('h3', {}, t('settings.notifications')), h('p', {}, t('settings.notifyHelp')), state, button);
+  const section = h('section', { class: 'settings-section' }, h('h3', {}, t('settings.notifications')), h('p', {}, t('settings.notifyHelp')), state, button);
+
+  // Web Push: notifications while the tab is closed, if the server offers it.
+  if (pushSupported() && serverVapidKey(client) && client.account.peek()) {
+    // A turn-off that could not finish stays switched on (with its error),
+    // so switching off again retries it.
+    const pending = pushRevokePending();
+    const toggle = h('input', { id: 'set-push', type: 'checkbox', role: 'switch', checked: pushWanted(client.account.peek()) || pending }) as HTMLInputElement;
+    const status = h('p', { class: 'muted', role: 'status' }, pending ? t('settings.pushOffFailed') : '');
+    toggle.addEventListener('change', async () => {
+      toggle.disabled = true;
+      if (toggle.checked) {
+        const ok = await enablePush(client);
+        toggle.checked = ok;
+        status.textContent = ok ? t('settings.pushOn') : Notification.permission === 'denied' ? t('settings.notifyBlocked') : t('settings.pushFailed');
+      } else {
+        const off = await disablePush(client).then(
+          () => true,
+          () => false,
+        );
+        // Unconfirmed: stays switched on, so switching off again retries.
+        toggle.checked = !off;
+        status.textContent = off ? t('settings.pushOff') : t('settings.pushOffFailed');
+      }
+      toggle.disabled = false;
+      refresh();
+    });
+    section.append(
+      h('div', { class: 'field switch' }, toggle, h('label', { for: 'set-push' }, t('settings.push'))),
+      h('p', { class: 'muted' }, t('settings.pushHelp')),
+      status,
+    );
+  }
+  return section;
 }
 
 /** How this connection is encrypted, from the server's WHOIS 671 line. */

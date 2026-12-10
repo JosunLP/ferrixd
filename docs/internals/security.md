@@ -47,6 +47,48 @@ defenses layer by layer.
 Passwords never appear in logs. `ferrixd hash-password` exists so
 plaintext never needs to touch a production config.
 
+## Uploads (zero knowledge)
+
+- By default (`[filehost] encryption = "required"`) the server accepts
+  only uploads framed as encrypted containers (the `FXE1` prefix and a
+  minimum length). It cannot verify that the body really is encrypted:
+  the web client encrypts with AES-256-GCM under a fresh random key per
+  file, with name, type and exact size inside the ciphertext
+  (Padmé-padded), and a third-party client using the format is trusted
+  to do the same.
+- The key lives in the link fragment, which browsers never transmit to
+  the file host, so for encrypted uploads the upload store, its index and
+  their backups never hold a key, a file name, a type or content. With
+  `encryption = "optional"`, plain uploads have none of this protection:
+  their content is stored as is, and the index keeps a sanitized client
+  file name and the MIME type. The link itself, key
+  included, is part of the chat message (and of message history) and,
+  for avatars, of the persisted account profile (`METADATA`).
+- The server discards the client file name of an encrypted upload
+  (stored as `encrypted`); encrypted files are served as opaque
+  `attachment` downloads with `nosniff` and a sandboxing CSP. A browser
+  tab navigating to one gets the static viewer page instead — only while
+  the web client (`[web] client`) is served with its matching bundle,
+  `view.html` included; otherwise it downloads the ciphertext.
+- Decrypted content reaches the page only as `blob:` URLs of raster image,
+  audio or video types; every other type (HTML, SVG, …) is a download, so
+  a malicious encrypted file cannot run script in the server's origin.
+- The link (with its key) is part of a chat message: message
+  confidentiality against the server needs end-to-end encrypted messages.
+
+## Web Push
+
+- Push payloads are encrypted for the subscribing browser (RFC 8291,
+  `aes128gcm`, fresh ephemeral key and salt per push); push services only
+  relay ciphertext. Requests are signed with the server's VAPID key
+  (RFC 8292), which never leaves the server.
+- Registered endpoints are untrusted URLs: only `https://`, at most 1024
+  bytes, and at push time every resolved address must be public; the
+  connection goes to the checked address, so endpoints cannot be used to
+  reach loopback, private or link-local services (SSRF). Concurrency (32)
+  and a per-account rate bound the outbound traffic.
+- Web Push is opt-in in the web client, per browser.
+
 ## Passkeys
 
 - Passkey logins (SASL `WEBAUTHN`) verify an ES256/ES384/EdDSA/RS256

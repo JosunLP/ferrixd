@@ -155,7 +155,7 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     }
     content.append(body);
     if (!line.redacted) {
-      const media = previews(line.text, line.voice ?? null);
+      const media = previews(line.text, line.voice ?? null, scope);
       if (media.length) content.append(h('div', { class: 'media' }, ...media));
       // A voice message's URL is shown by its player.
       if (line.voice && media.some((m) => m.classList.contains('voice-player'))) body.hidden = true;

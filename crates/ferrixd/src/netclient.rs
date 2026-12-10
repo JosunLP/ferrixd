@@ -209,6 +209,47 @@ pub async fn request(
     .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "HTTP request timed out"))?
 }
 
+/// Like [`request`], for a URL a user supplied (Web Push endpoints): only
+/// `https://`, and only to a host that resolves exclusively to public
+/// addresses — never loopback, private, link-local or CGNAT space. The
+/// connection goes to the address that was checked, so a DNS answer cannot
+/// change between the check and the connect.
+///
+/// # Errors
+///
+/// Returns an error for a non-https URL, a host with a non-public address,
+/// or any failure of [`request`].
+pub async fn request_public(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    limits: Limits,
+) -> std::io::Result<Response> {
+    let parsed = Url::parse(url)?;
+    let refused =
+        |what: &str| std::io::Error::new(std::io::ErrorKind::PermissionDenied, what.to_owned());
+    if !parsed.tls {
+        return Err(refused("only https:// URLs are allowed"));
+    }
+    tokio::time::timeout(limits.timeout, async {
+        let addrs: Vec<std::net::SocketAddr> =
+            tokio::net::lookup_host((parsed.host.as_str(), parsed.port))
+                .await?
+                .collect();
+        if addrs.is_empty() || !addrs.iter().all(|a| crate::dnsbl::is_public(a.ip())) {
+            return Err(refused(
+                "the host does not resolve to public addresses only",
+            ));
+        }
+        let tcp = tokio::net::TcpStream::connect(addrs.as_slice()).await?;
+        let tls = connect_tls(&parsed.host, tcp).await?;
+        exchange(tls, method, &parsed, headers, body, limits.max_body).await
+    })
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "HTTP request timed out"))?
+}
+
 /// Run one request over an established stream (also the test entry point).
 ///
 /// # Errors
@@ -330,6 +371,30 @@ fn dechunk(mut data: &[u8]) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn public_requests_refuse_plain_http_and_private_addresses() {
+        let limits = Limits {
+            timeout: std::time::Duration::from_secs(2),
+            max_body: 1024,
+        };
+        for url in [
+            "http://push.example/x",
+            "https://127.0.0.1:9/x",
+            "https://[::1]:9/x",
+            "https://10.0.0.1/x",
+            "https://localhost:9/x",
+        ] {
+            let err = request_public("POST", url, &[], None, limits)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "{url}: {err}"
+            );
+        }
+    }
 
     #[test]
     fn urls_parse_with_defaults_and_v6() {

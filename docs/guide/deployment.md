@@ -178,11 +178,11 @@ Release images are published to the GitHub Container Registry for
 `linux/amd64` and `linux/arm64`, with the web client already inside:
 
 ```sh
-docker pull ghcr.io/josunlp/ferrixd:latest   # or a version: :1.6.0, :1.6, :1
+docker pull ghcr.io/josunlp/ferrixd:latest   # or a version: :1.7.0, :1.7, :1
 ```
 
 To use it with the repository's compose file, replace `build: .` with
-`image: ghcr.io/josunlp/ferrixd:1.6.0`. To build locally instead, the
+`image: ghcr.io/josunlp/ferrixd:1.7.0`. To build locally instead, the
 repository's `docker-compose.yml` is production-usable as-is:
 
 ```sh
@@ -285,7 +285,16 @@ The config directory (`/etc/ferrixd`) completes the picture, plus:
   copy while the server runs: either stop the server and copy the whole
   directory, or take an online backup of the index
   (`sqlite3 /var/lib/ferrixd/uploads/index.db ".backup /backup/uploads-index.db"`)
-  and then copy the upload files.
+  and then copy the upload files. End-to-end encrypted uploads are
+  ciphertext whose keys are not in the upload store; they live in the
+  links inside messages (and, for avatars, in account profiles), so
+  restoring files is useful only together with the message history and
+  the persistence database. Still protect the uploads backup like any
+  other: with `encryption = "optional"`, or uploads from before 1.7,
+  plain files sit next to the encrypted ones, and the index records who
+  uploaded what and when. Encrypt it or restrict access unless you have
+  verified every file is encrypted. The persistence database backup holds
+  the links, keys included.
 
 Restore = stop, put everything back, start.
 
@@ -367,4 +376,5 @@ For Docker: rebuild/pull the image, `docker compose up -d`. Watch `ferrixd_clien
       ([Limits & Defaults](/reference/limits))
 - [ ] `[admin]` (if used) on loopback or with `tls = true`
 - [ ] `[web]`/`[filehost]` (if used): `public_url` correct, upload quota and
-      retention chosen, storage on durable disk
+      retention chosen, storage on durable disk, `encryption` left at
+      `required` unless plain uploads from other IRC clients are needed

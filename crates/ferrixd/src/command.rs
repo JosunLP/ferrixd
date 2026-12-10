@@ -37,6 +37,7 @@ mod accounts;
 mod calls;
 mod rfc2812;
 mod search;
+mod webpush;
 
 /// Uppercase a short ASCII command verb into a stack buffer, avoiding a heap
 /// allocation on every inbound message. A verb longer than the buffer is never
@@ -83,6 +84,7 @@ pub fn metric_label(msg: &Message<'_>) -> &'static str {
         "SEARCH" => "SEARCH",
         "CALL" => "CALL",
         "KEYS" => "KEYS",
+        "WEBPUSH" => "WEBPUSH",
         "ACCOUNT" => "ACCOUNT",
         "JOIN" => "JOIN",
         "PART" => "PART",
@@ -220,6 +222,7 @@ pub fn dispatch(session: &mut Session, msg: &Message<'_>) {
         Some("SEARCH") => session.cmd_search(params),
         Some("CALL") => session.cmd_call(params),
         Some("KEYS") => session.cmd_keys(params),
+        Some("WEBPUSH") => session.cmd_webpush(params),
         Some("JOIN") => session.cmd_join(params),
         Some("PART") => session.cmd_part(params),
         // Client-only tags ride along with the message across servers, so they
@@ -531,6 +534,13 @@ static HELP_TOPICS: &[(&str, &[&str])] = &[
         &[
             "KEYS PUBLISH|PREKEYS|DEVICES|FETCH|REMOVE ...",
             "The end-to-end encryption key directory (ferrix.chat/e2ee).",
+        ],
+    ),
+    (
+        "WEBPUSH",
+        &[
+            "WEBPUSH REGISTER <endpoint> <keys> | UNREGISTER <endpoint>",
+            "Web Push notifications for direct messages and mentions (draft/webpush).",
         ],
     ),
     (
@@ -1155,6 +1165,29 @@ pub fn normalize_ban_mask(mask: &str) -> String {
 impl Session {
     // ----------------------------------------------------------------- CAP ---
 
+    /// Bytes left for the capability list of a `CAP <target> <sub> * :…`
+    /// line within the 512-byte limit.
+    fn cap_line_budget(&self, target: &str, sub: &str) -> usize {
+        let overhead = format!(":{} CAP {target} {sub} * :\r\n", self.server_name()).len();
+        crate::cap::MAX_LINE.saturating_sub(overhead)
+    }
+
+    /// Send `CAP <target> <sub>` lines, marking all but the last with `*`
+    /// (CAP 302 continuation).
+    fn send_cap_lines(&self, target: &str, sub: &str, lines: &[String]) {
+        let last = lines.len().saturating_sub(1);
+        for (i, chunk) in lines.iter().enumerate() {
+            let mut reply = Line::server(self.server_name())
+                .command("CAP")
+                .param(target)
+                .param(sub);
+            if i < last {
+                reply = reply.param("*");
+            }
+            self.send(reply.trailing(chunk));
+        }
+    }
+
     fn cmd_cap(&mut self, params: &[&str]) {
         let Some(&sub) = params.first() else {
             return;
@@ -1200,22 +1233,31 @@ impl Session {
                         .collect::<Vec<_>>()
                         .join(" ");
                 }
-                self.send(
-                    Line::server(self.server_name())
-                        .command("CAP")
-                        .param(&target)
-                        .param("LS")
-                        .trailing(&line),
-                );
+                // Keep every reply within the 512-byte line limit: CAP 302
+                // clients get continuation lines (`CAP * LS * :…`); older
+                // clients get one line, shortened if it must be.
+                let budget = self.cap_line_budget(&target, "LS");
+                let lines = if self.cap_version >= 302 {
+                    cap::split_ls(&line, budget)
+                } else {
+                    vec![cap::fit_ls(&line, budget)]
+                };
+                self.send_cap_lines(&target, "LS", &lines);
             }
             "LIST" => {
-                self.send(
-                    Line::server(self.server_name())
-                        .command("CAP")
-                        .param(&target)
-                        .param("LIST")
-                        .trailing(&cap::list_line(self.caps())),
-                );
+                // The enabled set is never trimmed: 302 clients get
+                // continuation lines when it outgrows one line; older
+                // clients (which know no continuation marker) get several
+                // complete `CAP LIST` replies instead.
+                let line = cap::list_line(self.caps());
+                let lines = cap::split_ls(&line, self.cap_line_budget(&target, "LIST"));
+                if self.cap_version >= 302 {
+                    self.send_cap_lines(&target, "LIST", &lines);
+                } else {
+                    for chunk in lines {
+                        self.send_cap_lines(&target, "LIST", &[chunk]);
+                    }
+                }
             }
             "REQ" => {
                 self.cap_negotiating = true;
@@ -1607,6 +1649,9 @@ impl Session {
             time_ms: state::now_millis(),
             msgid_pending: true,
             client_tags: batch.client_tags.clone(),
+            pushed: std::collections::HashSet::new(),
+            concat: false,
+            channel_push: None,
         };
         self.multiline_send = Some(send.clone());
         self.multiline_frame(&batch.target, &send, true);
@@ -1615,6 +1660,9 @@ impl Session {
             // the line's tag string, so batch recipients and other servers
             // get it unchanged; fallback recipients never see it.
             let tags = concat.then(|| "draft/multiline-concat".to_owned());
+            if let Some(ml) = self.multiline_send.as_mut() {
+                ml.concat = *concat;
+            }
             self.cmd_message_inner(
                 &[batch.target.as_str(), line.as_str()],
                 batch.is_notice,
@@ -1623,6 +1671,18 @@ impl Session {
             );
         }
         self.multiline_frame(&batch.target, &send, false);
+        // Web Push for a channel batch: once, on the whole text.
+        if let Some(push) = self.multiline_send.take().and_then(|ml| ml.channel_push)
+            && let Some(channel) = self.server.find_channel(&push.channel)
+        {
+            self.server.push_mentions(
+                &channel,
+                &push.event,
+                &push.text,
+                Some(self.entry.id),
+                push.account.as_deref(),
+            );
+        }
         self.multiline_send = None;
         if batch.label.is_some() {
             self.end_label();
@@ -2658,6 +2718,9 @@ impl Session {
             // RFC 2811 `+a`: everyone — the sender's own echo and the history
             // included — sees the message as from the anonymous identity, with
             // no account or bot tag that would unmask the author.
+            // Web Push still compares the real account (internally only), so
+            // an anonymous message never pushes to its own author's devices.
+            let push_account = account.clone();
             let (nick, user, host, source_mask, account, is_bot) = if anonymous {
                 let (n, u, h) = state::ANONYMOUS;
                 (
@@ -2727,6 +2790,50 @@ impl Session {
                     deliver::to_channel_status(&channel, &event, op_only, Some(self.entry.id));
                 }
                 None => deliver::to_channel(&channel, &event, Some(self.entry.id)),
+            }
+            // Web Push: members this message mentions (never STATUSMSG).
+            // A blank batch line still separates the lines around it in the
+            // collected text, so they never join into one word.
+            if status.is_none()
+                && !is_notice
+                && blank_batch_line
+                && let Some(push) = self
+                    .multiline_send
+                    .as_mut()
+                    .filter(|_| batch_ref.is_some())
+                    .and_then(|ml| ml.channel_push.as_mut())
+            {
+                push.text.push('\n');
+            }
+            if status.is_none() && !is_notice && !blank_batch_line && crate::webpush::pushable(text)
+            {
+                match self.multiline_send.as_mut().filter(|_| batch_ref.is_some()) {
+                    // A batch line: collected, and pushed once the batch is
+                    // complete (a mention may span concatenated lines).
+                    Some(ml) => match ml.channel_push.as_mut() {
+                        Some(push) => {
+                            if !ml.concat {
+                                push.text.push('\n');
+                            }
+                            push.text.push_str(text);
+                        }
+                        None => {
+                            ml.channel_push = Some(crate::session::ChannelPush {
+                                channel: folded.clone(),
+                                event: event.clone(),
+                                account: push_account.clone(),
+                                text: text.to_owned(),
+                            });
+                        }
+                    },
+                    None => self.server.push_mentions(
+                        &channel,
+                        &event,
+                        text,
+                        Some(self.entry.id),
+                        push_account.as_deref(),
+                    ),
+                }
             }
             // The sender's own copy goes through the session, so a labeled
             // PRIVMSG gets a labeled echo instead of a bare ACK. A multiclient
@@ -2867,6 +2974,21 @@ impl Session {
                 && !(blank_batch_line && !dest.caps().has(Cap::Multiline))
             {
                 deliver::to_client(&dest, &event);
+                // One push per multiline batch, not one per line: the
+                // first line that would push uses it.
+                if !is_notice
+                    && !blank_batch_line
+                    && dest.id != self.entry.id
+                    && crate::webpush::pushable(text)
+                    && self
+                        .multiline_send
+                        .as_mut()
+                        .filter(|_| batch_ref.is_some())
+                        .is_none_or(|ml| ml.pushed.insert(dest.id))
+                {
+                    self.server
+                        .push_to(&dest, &event, self.account().as_deref());
+                }
             }
             if blank_batch_line && !self.caps().has(Cap::Multiline) {
                 // A blank batch line does not exist outside the batch.

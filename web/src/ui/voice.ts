@@ -11,10 +11,51 @@ import { h, icon } from './dom';
 const SPEEDS = [1, 1.5, 2];
 /** The player that is playing now: starting another pauses it. */
 let playing: HTMLAudioElement | null = null;
+/** The latest play request (any player): one still decrypting when a newer
+ * one was made does not start or pause anything once it is ready. */
+let playRequest = 0;
 
-/** An inline voice message player. */
-export function voicePlayer(url: string, meta: VoiceMeta | null): HTMLElement {
-  const audio = h('audio', { src: url, preload: 'none' });
+/** An inline voice message player. `source`, for an end-to-end encrypted
+ * file, fetches and decrypts it on first play and gives its object URL. */
+export function voicePlayer(url: string, meta: VoiceMeta | null, source?: () => Promise<string>): HTMLElement {
+  const audio = h('audio', source ? { preload: 'none' } : { src: url, preload: 'none' });
+  let loading: Promise<boolean> | null = null;
+  /** A (re)load of the decrypted source is under way. */
+  let pending = false;
+  /** Make sure the audio has its (decrypted) source; false if it failed. */
+  const ready = (): Promise<boolean> => {
+    if (!source) return Promise.resolve(true);
+    if (loading) return loading;
+    pending = true;
+    loading = source().then(
+      (objectUrl) => {
+        pending = false;
+        audio.src = objectUrl;
+        root.classList.remove('failed');
+        playButton.removeAttribute('title');
+        return true;
+      },
+      () => {
+        // Possibly temporary (offline): the next play or seek tries again.
+        pending = false;
+        loading = null;
+        root.classList.add('failed');
+        playButton.title = t('media.decryptFailed');
+        return false;
+      },
+    );
+    return loading;
+  };
+  // The decrypted source went away (its object URL was revoked while this
+  // player was off screen): forget it, so the next play or seek decrypts it
+  // again. Not while a replacement is still being fetched.
+  if (source) {
+    audio.addEventListener('error', () => {
+      if (pending || !audio.src) return;
+      loading = null;
+      audio.removeAttribute('src');
+    });
+  }
   const peaks = meta?.peaks.length ? meta.peaks : placeholderPeaks(url);
   let duration = meta?.duration ? meta.duration / 1000 : 0;
 
@@ -46,8 +87,10 @@ export function voicePlayer(url: string, meta: VoiceMeta | null): HTMLElement {
     root.classList.toggle('is-playing', on);
   };
 
-  playButton.addEventListener('click', () => {
+  playButton.addEventListener('click', async () => {
     if (audio.paused) {
+      const request = ++playRequest;
+      if (!(await ready()) || request !== playRequest) return;
       if (playing && playing !== audio) playing.pause();
       playing = audio;
       void audio.play().catch(() => setPlaying(false));
@@ -70,6 +113,10 @@ export function voicePlayer(url: string, meta: VoiceMeta | null): HTMLElement {
   });
 
   const seek = (ratio: number) => {
+    if (source && !audio.src) {
+      void ready().then((ok) => ok && seek(ratio));
+      return;
+    }
     const total = duration || audio.duration;
     if (!total || !Number.isFinite(total)) return;
     if (audio.preload === 'none') audio.preload = 'auto';

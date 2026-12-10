@@ -10,7 +10,7 @@
 
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use tracing::warn;
 
 use crate::scram::ScramCreds;
@@ -118,6 +118,26 @@ impl ChanRegStore {
                  );",
             )
             .context("initialising the key directory table")?;
+        connection
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS webpush_vapid (
+                    id    INTEGER PRIMARY KEY CHECK (id = 1),
+                    pkcs8 BLOB NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS webpush_subscriptions (
+                    account    TEXT NOT NULL,
+                    endpoint   TEXT NOT NULL,
+                    p256dh     BLOB NOT NULL,
+                    auth       BLOB NOT NULL,
+                    updated_ms INTEGER NOT NULL,
+                    account_created INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (account, endpoint)
+                 );",
+            )
+            .context("initialising the Web Push tables")?;
+        // Tables made by a pre-release build lack the account incarnation;
+        // their rows read as 0 and no longer match a managed account.
+        Self::migrate_pushes(&connection).context("migrating the Web Push table")?;
         let loaded = Self::load(&connection).context("loading channel registrations")?;
         Ok((
             ChanRegStore {
@@ -190,6 +210,23 @@ impl ChanRegStore {
     /// verification) to an older database. Purely additive: a 1.3 database
     /// keeps working, and rows written by 1.3 read back as verified accounts
     /// without e-mail or fingerprints.
+    fn migrate_pushes(connection: &Connection) -> rusqlite::Result<()> {
+        let mut present = false;
+        {
+            let mut stmt = connection.prepare("PRAGMA table_info(webpush_subscriptions)")?;
+            let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            for name in names {
+                present |= name? == "account_created";
+            }
+        }
+        if !present {
+            connection.execute_batch(
+                "ALTER TABLE webpush_subscriptions ADD COLUMN account_created INTEGER NOT NULL DEFAULT 0",
+            )?;
+        }
+        Ok(())
+    }
+
     fn migrate_accounts(connection: &Connection) -> rusqlite::Result<()> {
         let mut existing = Vec::new();
         {
@@ -319,6 +356,142 @@ impl ChanRegStore {
         if let Err(err) = result {
             warn!(%err, %account, %device, "saving an E2EE device failed");
         }
+    }
+
+    /// The stored VAPID key (PKCS#8): `Ok(None)` when there is none.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error when the key could not be read.
+    pub fn load_vapid(&self) -> rusqlite::Result<Option<Vec<u8>>> {
+        self.connection
+            .lock()
+            .query_row("SELECT pkcs8 FROM webpush_vapid WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .optional()
+    }
+
+    /// Store the VAPID key (PKCS#8).
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error when the key could not be stored.
+    pub fn save_vapid(&self, pkcs8: &[u8]) -> rusqlite::Result<()> {
+        self.connection
+            .lock()
+            .execute(
+                "INSERT OR REPLACE INTO webpush_vapid (id, pkcs8) VALUES (1, ?1)",
+                params![pkcs8],
+            )
+            .map(|_| ())
+    }
+
+    /// Store (or renew) a push subscription and drop the account's
+    /// subscriptions last renewed before `expired_before`, in one
+    /// transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error; nothing is changed then.
+    pub fn save_push(
+        &self,
+        account: &str,
+        sub: &crate::webpush::Subscription,
+        expired_before: u64,
+    ) -> rusqlite::Result<()> {
+        let mut connection = self.connection.lock();
+        let tx = connection.transaction()?;
+        tx.execute(
+            "DELETE FROM webpush_subscriptions WHERE account = ?1 AND updated_ms < ?2",
+            params![account, expired_before as i64],
+        )?;
+        // One browser subscription belongs to one account: the account
+        // that registered it last (a shared browser after a re-login).
+        tx.execute(
+            "DELETE FROM webpush_subscriptions WHERE endpoint = ?1 AND account <> ?2",
+            params![sub.endpoint, account],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO webpush_subscriptions (account, endpoint, p256dh, auth, updated_ms, account_created) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                account,
+                sub.endpoint,
+                sub.p256dh,
+                sub.auth,
+                sub.updated_ms as i64,
+                sub.account_created as i64
+            ],
+        )?;
+        tx.commit()
+    }
+
+    /// Delete push subscriptions of `account`: one `endpoint` (only the
+    /// registration made at `generation`, when given), or all.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error; nothing is deleted then.
+    pub fn delete_push(
+        &self,
+        account: &str,
+        endpoint: Option<&str>,
+        generation: Option<u64>,
+    ) -> rusqlite::Result<()> {
+        let connection = self.connection.lock();
+        match (endpoint, generation) {
+            (Some(endpoint), Some(generation)) => connection.execute(
+                "DELETE FROM webpush_subscriptions WHERE account = ?1 AND endpoint = ?2 AND updated_ms = ?3",
+                params![account, endpoint, generation as i64],
+            ),
+            (Some(endpoint), None) => connection.execute(
+                "DELETE FROM webpush_subscriptions WHERE account = ?1 AND endpoint = ?2",
+                params![account, endpoint],
+            ),
+            (None, _) => connection.execute(
+                "DELETE FROM webpush_subscriptions WHERE account = ?1",
+                params![account],
+            ),
+        }
+        .map(|_| ())
+    }
+
+    /// Delete every push subscription last renewed before `before` (epoch
+    /// ms): ones no client renewed within their lifetime.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error; nothing is deleted then.
+    pub fn delete_expired_pushes(&self, before: u64) -> rusqlite::Result<usize> {
+        self.connection.lock().execute(
+            "DELETE FROM webpush_subscriptions WHERE updated_ms < ?1",
+            params![before as i64],
+        )
+    }
+
+    /// Every stored push subscription: (account, subscription).
+    ///
+    /// # Errors
+    /// A failed query or row read: the caller must not take a partial
+    /// result for the complete set.
+    pub fn load_pushes(&self) -> rusqlite::Result<Vec<(String, crate::webpush::Subscription)>> {
+        let connection = self.connection.lock();
+        let mut stmt = connection.prepare(
+            "SELECT account, endpoint, p256dh, auth, updated_ms, account_created FROM webpush_subscriptions",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                crate::webpush::Subscription {
+                    endpoint: row.get(1)?,
+                    p256dh: row.get(2)?,
+                    auth: row.get(3)?,
+                    updated_ms: row.get::<_, i64>(4)? as u64,
+                    account_created: row.get::<_, i64>(5)? as u64,
+                },
+            ))
+        })?;
+        rows.collect()
     }
 
     /// Every stored E2EE device: (account, device, record JSON or `*` for a

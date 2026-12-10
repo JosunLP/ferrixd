@@ -3,6 +3,7 @@
  * the profile editor in the settings.
  */
 
+import { openEncrypted, parseEncryptedLink } from '../filecrypt';
 import { t } from '../i18n';
 import { PROFILE_KEYS, PROFILE_LIMITS, type Profile, type ProfileKey, type SaveResult, initials, localTime, validateProfile } from '../profiles';
 import type { Chat } from '../state';
@@ -26,7 +27,19 @@ export function avatar(scope: Scope, chat: Chat, nick: string | (() => string), 
     el.style.removeProperty('--avatar-bg');
     if (profile.color && /^#[0-9a-fA-F]{6}$/.test(profile.color)) el.style.setProperty('--avatar-bg', profile.color);
     const letters = h('span', { class: 'initials' }, initials(profile['display-name'] || name));
-    if (url) {
+    const encrypted = url ? parseEncryptedLink(url) : null;
+    if (encrypted) {
+      // An end-to-end encrypted upload: initials until it is decrypted.
+      el.replaceChildren(letters);
+      openEncrypted(encrypted)
+        .then((file) => {
+          if (shown !== key || !file.blob.type.startsWith('image/')) return;
+          const img = h('img', { src: file.objectUrl, alt: '', decoding: 'async' });
+          img.addEventListener('error', () => img.replaceWith(letters));
+          el.replaceChildren(img);
+        })
+        .catch(() => undefined);
+    } else if (url) {
       const img = h('img', { src: url, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer', decoding: 'async' });
       img.addEventListener('error', () => img.replaceWith(letters));
       el.replaceChildren(img);

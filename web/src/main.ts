@@ -12,10 +12,12 @@ import { i18n, t } from './i18n';
 import { CallManager } from './calls/manager';
 import { IrcClient } from './irc/client';
 import { assertPasskey } from './passkey';
+import { logoutPush, syncPush } from './webpush';
 import { Chat } from './state';
 import { appView, applyTheme, theme } from './ui/app';
 import { Scope, h } from './ui/dom';
 import { type LoginResult, type SavedLogin, loginView, verifyView } from './ui/login';
+import { PushOpener, validTarget } from './pushopen';
 
 const root = document.getElementById('app') ?? document.body;
 let screen = new Scope();
@@ -53,6 +55,23 @@ function trackViewport(): void {
   update();
 }
 
+/** Clicked notifications' conversations, opened once a client is
+ * welcomed (the login screen was showing, or the tab was opened for it). */
+const pushOpener = new PushOpener(takeOpenTarget());
+
+/** The `#open=<target>` a notification opened this tab with, if any. */
+function takeOpenTarget(): string | null {
+  const match = /^#open=(.+)$/.exec(location.hash);
+  if (!match?.[1]) return null;
+  history.replaceState(history.state, '', location.pathname + location.search);
+  try {
+    return validTarget(decodeURIComponent(match[1]));
+  } catch {
+    return null;
+  }
+}
+
+
 async function main(): Promise<void> {
   applyTheme(theme.peek());
   document.documentElement.lang = i18n.$locale.peek();
@@ -79,8 +98,11 @@ async function main(): Promise<void> {
       saveLogin({ url: login.url, nick: login.nick, ...(login.account ? { account: login.account } : {}), ...passkey });
     }
 
-    const logout = () => {
+    const logout = async () => {
       calls.hangup();
+      // Push belongs to the account: unregister it while still logged in,
+      // so a shared browser stops showing this account's messages.
+      await logoutPush(client);
       client.disconnect();
       saveLogin({ url: login.url, nick: login.nick });
       location.reload();
@@ -104,7 +126,24 @@ async function main(): Promise<void> {
         }),
       );
 
+    // A notification from the service worker was clicked: show its buffer,
+    // after the welcome burst so channels and history are there. A login
+    // that fails first never gets here, so the target waits for the retry.
+    // Every welcome (a reconnect too) opens the target that waited.
     client.onMessage((msg) => {
+      if (msg.command === '376' || msg.command === '422') {
+        pushOpener.ready((target) => {
+          if (!client.isChannel(target)) chat.openQuery(target);
+          // A channel left since: join it again (the JOIN focuses it).
+          else if (chat.find(target)) chat.select(chat.key(target));
+          else chat.join(target);
+        });
+      }
+    });
+
+    client.onMessage((msg) => {
+      // The burst (ISUPPORT, account) is complete: renew the push subscription.
+      if (msg.command === '376' || msg.command === '422') void syncPush(client);
       if (msg.command === '001') {
         welcomed = true;
         if (pendingRegister && login.account && login.password) {
@@ -138,6 +177,8 @@ async function main(): Promise<void> {
     // server) returns to the login screen with the reason.
     effect(() => {
       const state = client.state.value;
+      // Disconnected: a clicked target waits for the next welcome.
+      if (state !== 'connected') pushOpener.unready();
       const error = client.lastError.value;
       if (!welcomed && state === 'disconnected' && error) {
         client.disconnect();
@@ -156,7 +197,9 @@ async function main(): Promise<void> {
       if (!('Notification' in window) || Notification.permission !== 'granted' || document.visibilityState === 'visible') return;
       const n = new Notification(buffer.kind === 'query' ? line.nick : `${line.nick} · ${buffer.name.peek()}`, {
         body: line.text.slice(0, 200),
-        tag: buffer.name.peek(),
+        // The same tag the service worker uses for a push, so a page
+        // notification and a push for one conversation replace each other.
+        tag: buffer.name.peek().toLowerCase(),
         icon: '/icon.svg',
       });
       n.onclick = () => {
@@ -187,6 +230,15 @@ async function main(): Promise<void> {
 if ('serviceWorker' in navigator && import.meta.env.PROD) {
   window.addEventListener('load', () => {
     void navigator.serviceWorker.register('/sw.js').catch(() => undefined);
+  });
+  navigator.serviceWorker.addEventListener('message', (event: MessageEvent<unknown>) => {
+    const data = event.data as { type?: unknown; target?: unknown } | null;
+    if (data?.type !== 'ferrix-open') return;
+    const target = validTarget(data.target);
+    if (!target) return;
+    pushOpener.request(target);
+    // Confirm, so the service worker does not fall back to reloading.
+    event.ports[0]?.postMessage('ok');
   });
 }
 

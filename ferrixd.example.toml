@@ -245,7 +245,9 @@ recv_rate = 10
 # quota_bytes = 524288000         # per account; 0 = unlimited
 # uploads_per_hour = 60
 # retention_days = 30             # 0 = keep forever
-# voice_max_secs = 300            # Ogg/Opus voice messages
+# voice_max_secs = 300            # Ogg/Opus voice messages (plain uploads only)
+# encryption = "required"         # zero knowledge: only client-side encrypted
+#                                 # uploads; "optional" also takes plain files
 # [filehost.storage]
 # kind = "local"
 # path = "/var/lib/ferrixd/uploads"
@@ -292,6 +294,15 @@ recv_rate = 10
 # max_devices = 10
 # max_prekeys = 100
 # fetches_per_minute = 30
+
+# --- Web Push for direct messages and mentions, draft/webpush (optional) ---
+# Pushes reach a closed tab while the account stays on the server
+# ([multiclient] always_on). Payloads are encrypted for the browser.
+# [webpush]
+# enabled = true
+# subject = "mailto:ops@example.org"   # VAPID contact; default https://<server name>
+# max_subscriptions = 10               # browsers per account
+# pushes_per_minute = 30
 
 # --- Local control endpoint for `ferrixd ctl` (optional) ---
 # [control]
