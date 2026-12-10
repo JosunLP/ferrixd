@@ -21,7 +21,9 @@ in `[limits]` (see the [configuration reference](/reference/config));
 | TLS handshake time | 15 s | `handshake_timeout_secs` | connection aborted |
 | Registration time | 30 s | `registration_timeout_secs` | disconnect (`Registration timeout`) |
 | Idle ping interval | 120 s | `ping_interval_secs` | server PINGs; second miss disconnects (`Ping timeout`) |
-| Connections per IP | 10 | `max_clients_per_ip` | further connections refused |
+| Connections per source | 10 | `max_clients_per_ip` | further connections refused; an IPv6 /64 counts as one source |
+| Failed logins | 3 per connection, 10 per source per 10 min | fixed | the connection is closed; the source (IPv4 address, IPv6 /64) is refused for the rest of the window — shared by SASL, `OPER`, `VERIFY`, `ACCOUNT PASSWORD`, web uploads and the admin dashboard |
+| HTTP connections (web, admin) | 64 per source, 8,192 per listener | fixed | further connections are closed at once |
 
 ## Flood & queue controls
 
@@ -76,7 +78,7 @@ refuse control characters (`FAIL METADATA VALUE_INVALID`); see
 | Passkey name | 64 characters | longer names are truncated; `RENAME` fails with `FAIL ACCOUNT PASSKEY_TOO_LONG` when the account record with the new name would not fit one 16 KiB `SACCT` link line |
 | Passkey challenge | 5 minutes, single use | enrolment (`ACCOUNT PASSKEY CHALLENGE`) and SASL `WEBAUTHN` |
 | Passkey enrolment data | 16,384 B | sum of `ACCOUNT PASSKEY DATA` chunks; `FAIL ACCOUNT PASSKEY_TOO_LONG` beyond |
-| Upload tokens (`ACCOUNT TOKEN`) | 12 hours; 100,000 live per server | kept in memory as SHA-256 hashes; a restart revokes them |
+| Upload tokens (`ACCOUNT TOKEN`) | 12 hours; 8 live per account, 100,000 per server | kept in memory as SHA-256 hashes; a restart revokes them |
 
 ## History
 
@@ -129,7 +131,7 @@ All of these are off by default; values are the defaults when enabled.
 | Pending pushes | 256 (in flight or waiting) | fixed | further pushes are dropped (`ferrixd_webpush_total{outcome="dropped"}`) |
 | Devices per account | 4 | `[multiclient] max_connections` | multiclient only |
 | Self-registrations | 5 per IP per hour | `[account_registration] max_per_ip_per_hour` | `0` = unlimited |
-| Admin login failures | 5 per IP per 15 min | fixed | the IP is locked out for the rest of the window |
+| Admin login failures | see *Failed logins* | fixed | shared with every other login surface |
 
 ## Disconnect reasons → metrics
 

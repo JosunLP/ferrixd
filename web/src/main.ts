@@ -8,6 +8,7 @@ import { effect } from '@bquery/bquery/reactive';
 
 import './styles.css';
 import { loadConfig } from './config';
+import { setTrustedOrigins } from './trust';
 import { i18n, t } from './i18n';
 import { CallManager } from './calls/manager';
 import { IrcClient } from './irc/client';
@@ -77,6 +78,7 @@ async function main(): Promise<void> {
   document.documentElement.lang = i18n.$locale.peek();
   trackViewport();
   const config = await loadConfig();
+  setTrustedOrigins(config.filehost);
   const network = config.network ?? 'IRC';
   document.title = `${network} · ${t('app.title')}`;
 
@@ -103,6 +105,8 @@ async function main(): Promise<void> {
       // Push belongs to the account: unregister it while still logged in,
       // so a shared browser stops showing this account's messages.
       await logoutPush(client);
+      // End this account's upload tokens too: a logout is a logout everywhere.
+      if (client.account.peek()) client.send('ACCOUNT', ['TOKEN', 'REVOKE']);
       client.disconnect();
       saveLogin({ url: login.url, nick: login.nick });
       location.reload();

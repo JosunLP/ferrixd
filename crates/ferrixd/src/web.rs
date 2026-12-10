@@ -23,14 +23,12 @@
 //! fragment, fetches the ciphertext and decrypts it locally — so links work
 //! for people on other IRC clients too.
 
-use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
-use dashmap::DashMap;
 
 use serde_json::json;
 
@@ -38,11 +36,6 @@ use crate::config::WebConfig;
 use crate::connection::ConnContext;
 use crate::httpd::{BoxFuture, Request, Response, Service, Upgraded};
 use crate::state::Server;
-
-/// Failed logins one IP may make per window before it is refused.
-const AUTH_FAILURES: usize = 10;
-/// The failed-login window.
-const AUTH_WINDOW_MS: u64 = 10 * 60 * 1000;
 
 /// Time allowed for the WebSocket handshake.
 const WS_HANDSHAKE: Duration = Duration::from_secs(15);
@@ -53,7 +46,6 @@ pub struct WebService {
     server: Arc<Server>,
     ctx: ConnContext,
     config: WebConfig,
-    failures: DashMap<IpAddr, VecDeque<u64>>,
 }
 
 impl WebService {
@@ -64,7 +56,6 @@ impl WebService {
             server: ctx.server.clone(),
             ctx,
             config,
-            failures: DashMap::new(),
         })
     }
 
@@ -128,23 +119,11 @@ impl WebService {
     }
 
     fn locked_out(&self, ip: IpAddr) -> bool {
-        let now = crate::state::now_millis();
-        self.failures.get_mut(&ip).is_some_and(|mut w| {
-            while w
-                .front()
-                .is_some_and(|&t| now.saturating_sub(t) >= AUTH_WINDOW_MS)
-            {
-                w.pop_front();
-            }
-            w.len() >= AUTH_FAILURES
-        })
+        !self.server.auth_throttle.allowed(ip)
     }
 
     fn record_failure(&self, ip: IpAddr) {
-        self.failures
-            .entry(ip)
-            .or_default()
-            .push_back(crate::state::now_millis());
+        self.server.auth_throttle.record_failure(ip);
     }
 
     /// Authenticate HTTP Basic credentials. `Ok(folded account)`, or the
@@ -200,7 +179,8 @@ impl WebService {
         let Some((user, password)) = decoded.as_deref().and_then(|d| d.split_once(':')) else {
             return Err(unauthorized());
         };
-        match self.server.accounts.verify_password(user, password) {
+        let accounts = &self.server.accounts;
+        match crate::authlimit::blocking(|| accounts.verify_password(user, password)) {
             Ok(account) => Ok(self.server.fold(&account)),
             Err(_) => {
                 self.record_failure(ip);
@@ -234,7 +214,11 @@ impl WebService {
             "OPTIONS" => preflight("POST, HEAD, OPTIONS").with("Accept-Post", &accept_post),
             "HEAD" => cors(Response::empty(200)).with("Accept-Post", &accept_post),
             "POST" => {
-                let account = match self.authenticate(&request) {
+                let authenticated = match request.principal.clone() {
+                    Some(account) => Ok(account),
+                    None => self.authenticate(&request),
+                };
+                let account = match authenticated {
                     Ok(account) => account,
                     Err(response) => return response,
                 };
@@ -346,6 +330,17 @@ impl Service for WebService {
                 .map_or(0, |h| h.config().max_bytes),
             _ => 0,
         }
+    }
+
+    fn authorize_body(&self, request: &Request) -> Result<Option<String>, Response> {
+        // Only uploads carry a body; check the credentials before reading it.
+        if request.method == "POST" && request.path == "/upload" {
+            if self.server.filehost.get().is_none() {
+                return Err(Response::text(404, "not found"));
+            }
+            return self.authenticate(request).map(Some);
+        }
+        Ok(None)
     }
 
     fn handle(self: Arc<Self>, request: Request) -> BoxFuture {

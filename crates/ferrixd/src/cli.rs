@@ -550,6 +550,7 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
                 }
                 housekeeping.nicks.purge_expired();
                 housekeeping.registration.purge();
+                housekeeping.auth_throttle.purge();
             }
         });
     }

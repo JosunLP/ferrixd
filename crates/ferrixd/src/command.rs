@@ -1352,6 +1352,14 @@ impl Session {
             return;
         }
 
+        if self.sasl.mechanism.is_none() && !self.server.auth_throttle.allowed(self.peer.ip()) {
+            self.numeric(
+                ERR_SASLFAIL,
+                &[],
+                Some("Too many failed authentication attempts, try again later"),
+            );
+            return;
+        }
         match self.sasl.mechanism {
             None => match Mechanism::from_name(arg) {
                 Some(Mechanism::WebAuthn) if self.server.passkeys.rp().is_none() => {
@@ -1393,10 +1401,8 @@ impl Session {
         self.sasl.reset();
         let result = match mechanism {
             Mechanism::Plain => sasl::decode_plain(data).and_then(|(_authz, authcid, password)| {
-                self.server
-                    .accounts
-                    .verify_password(&authcid, &password)
-                    .ok()
+                let accounts = &self.server.accounts;
+                crate::authlimit::blocking(|| accounts.verify_password(&authcid, &password)).ok()
             }),
             Mechanism::External => {
                 let requested = String::from_utf8_lossy(data);
@@ -1408,7 +1414,27 @@ impl Session {
         };
         match result {
             Some(account) => self.sasl_success(&account),
-            None => self.numeric(ERR_SASLFAIL, &[], Some("SASL authentication failed")),
+            None => self.auth_failed(),
+        }
+    }
+
+    /// A SASL credential check failed: count it (per connection and per
+    /// source network), answer `904`, and close a connection that keeps
+    /// guessing.
+    fn auth_failed(&mut self) {
+        self.sasl.reset();
+        self.note_auth_failure();
+        self.numeric(ERR_SASLFAIL, &[], Some("SASL authentication failed"));
+    }
+
+    /// Count a failed credential check (SASL or `OPER`).
+    fn note_auth_failure(&mut self) {
+        /// Failed credential checks one connection may make.
+        const MAX_AUTH_FAILURES: u8 = 3;
+        self.server.auth_throttle.record_failure(self.peer.ip());
+        self.auth_failures = self.auth_failures.saturating_add(1);
+        if self.auth_failures >= MAX_AUTH_FAILURES {
+            self.quit = Some("Too many failed authentication attempts".to_owned());
         }
     }
 
@@ -1436,10 +1462,7 @@ impl Session {
                         );
                         self.sasl.scram = ScramPhase::AwaitingClientFinal(Box::new(exchange));
                     }
-                    None => {
-                        self.sasl.reset();
-                        self.numeric(ERR_SASLFAIL, &[], Some("SASL authentication failed"));
-                    }
+                    None => self.auth_failed(),
                 }
             }
             ScramPhase::AwaitingClientFinal(exchange) => match exchange.finish(text) {
@@ -1451,10 +1474,7 @@ impl Session {
                     );
                     self.sasl.scram = ScramPhase::AwaitingFinalAck(exchange.account.clone());
                 }
-                None => {
-                    self.sasl.reset();
-                    self.numeric(ERR_SASLFAIL, &[], Some("SASL authentication failed"));
-                }
+                None => self.auth_failed(),
             },
             ScramPhase::AwaitingFinalAck(account) => {
                 self.sasl.reset();
@@ -1550,7 +1570,7 @@ impl Session {
                     }
                     Err(err) => {
                         tracing::debug!(account = %owner, %err, "passkey login refused");
-                        fail(self);
+                        self.auth_failed();
                     }
                 }
             }
@@ -4573,6 +4593,14 @@ impl Session {
                 d.real_ip.clone(),
             )
         };
+        if !self.server.auth_throttle.allowed(self.peer.ip()) {
+            self.numeric(
+                ERR_PASSWDMISMATCH,
+                &[],
+                Some("Too many failed attempts, try again later"),
+            );
+            return;
+        }
         if !self.server.oper_host_allowed(name, &hostmask, &real_ip) {
             tracing::warn!(
                 event = "oper.failed",
@@ -4583,7 +4611,9 @@ impl Session {
             self.numeric(ERR_NOOPERHOST, &[], Some("No O-lines for your host"));
             return;
         }
-        if self.server.opers.verify_password(name, password).is_err() {
+        let opers = &self.server.opers;
+        if crate::authlimit::blocking(|| opers.verify_password(name, password)).is_err() {
+            self.note_auth_failure();
             tracing::warn!(
                 event = "oper.failed",
                 oper = %name,

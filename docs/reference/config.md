@@ -82,7 +82,7 @@ All fields optional; defaults shown. See also
 | `registration_timeout_secs` | int | `30` | seconds a connection may stay unregistered |
 | `handshake_timeout_secs` | int | `15` | TLS handshake budget |
 | `ping_interval_secs` | int | `120` | idle seconds before a server `PING`; a second missed interval disconnects |
-| `max_clients_per_ip` | int | `10` | simultaneous connections per source IP |
+| `max_clients_per_ip` | int | `10` | simultaneous connections per source (IPv4 address or IPv6 /64) |
 | `max_channels` | int | `50` | channels per client (`CHANLIMIT`); opers exempt |
 | `sendq_lines` | int | `2048` | outbound queue depth in lines; overflow disconnects (`SendQ exceeded`) |
 | `recv_burst` | int | `20` | inbound token-bucket burst allowance |

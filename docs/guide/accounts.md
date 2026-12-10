@@ -325,7 +325,10 @@ a bearer token instead:
 ← NOTE ACCOUNT TOKEN alice <token> <expires-unix> :Upload token (HTTP Authorization: Bearer)
 ```
 
-The token is valid for 12 hours and is revoked with the account: it is
+The token is valid for 12 hours; an account holds at most 8 (a new one
+replaces the oldest). `ACCOUNT TOKEN REVOKE` ends all of them (the web
+client sends it on logout), and so does a password change or removing a
+passkey or certificate. Tokens are revoked with the account too: a token is
 accepted only while the account it was issued to exists and is verified, so
 a token of a dropped account never works for a later account of the same
 name. A client without `standard-replies` gets the token in the notice text

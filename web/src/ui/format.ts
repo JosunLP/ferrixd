@@ -7,6 +7,7 @@
 
 import { type EncryptedLink, openEncrypted, parseEncryptedLink, saveFile } from '../filecrypt';
 import { t } from '../i18n';
+import { hostOf, isTrustedUrl } from '../trust';
 import type { VoiceMeta } from '../voice';
 import { type Scope, h, icon } from './dom';
 import { voicePlayer } from './voice';
@@ -237,24 +238,38 @@ export function previews(text: string, voice: VoiceMeta | null = null, scope?: S
     const url = match[0];
     if (!url.startsWith('https://') && !url.startsWith(location.origin)) continue;
     const encrypted = parseEncryptedLink(url);
-    if (encrypted) {
-      if (encrypted.kind === 'image') out.push(encryptedImage(url, encrypted, scope));
-      else if (encrypted.kind === 'audio') out.push(voicePlayer(url, voice, () => openEncrypted(encrypted).then((f) => f.objectUrl)));
-      else if (encrypted.kind === 'video') out.push(encryptedVideo(encrypted));
-      else out.push(encryptedFile(encrypted));
-    } else {
-      const kind = mediaKind(url);
-      if (kind === 'image') {
-        out.push(
-          h('a', { href: url, target: '_blank', rel: 'noopener noreferrer', class: 'preview' }, h('img', { src: url, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer' })),
-        );
-      } else if (kind === 'audio') {
-        out.push(voicePlayer(url, voice));
-      } else if (kind === 'video') {
-        out.push(h('video', { src: url, controls: true, preload: 'metadata', class: 'preview' }));
-      }
-    }
+    const preview = previewFor(url, encrypted, voice, scope);
+    if (!preview) continue;
+    // Media on another site would learn every reader's IP address: those
+    // load only on request.
+    out.push(isTrustedUrl(encrypted ? encrypted.url : url) ? preview() : external(url, preview));
     if (out.length >= 3) break;
   }
   return out;
+}
+
+/** A button that loads an external preview when clicked. */
+function external(url: string, preview: () => HTMLElement): HTMLElement {
+  const button = h('button', { type: 'button', class: 'encrypted-file external-media', title: url }, icon('download'), t('media.loadExternal', { host: hostOf(url) }));
+  button.addEventListener('click', () => button.replaceWith(preview()));
+  return button;
+}
+
+/** How to build the preview for one media link (null: not media). */
+function previewFor(url: string, encrypted: EncryptedLink | null, voice: VoiceMeta | null, scope?: Scope): (() => HTMLElement) | null {
+  {
+    if (encrypted) {
+      if (encrypted.kind === 'image') return () => encryptedImage(url, encrypted, scope);
+      if (encrypted.kind === 'audio') return () => voicePlayer(url, voice, () => openEncrypted(encrypted).then((f) => f.objectUrl));
+      if (encrypted.kind === 'video') return () => encryptedVideo(encrypted);
+      return () => encryptedFile(encrypted);
+    }
+    const kind = mediaKind(url);
+    if (kind === 'image') {
+      return () => h('a', { href: url, target: '_blank', rel: 'noopener noreferrer', class: 'preview' }, h('img', { src: url, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer' }));
+    }
+    if (kind === 'audio') return () => voicePlayer(url, voice);
+    if (kind === 'video') return () => h('video', { src: url, controls: true, preload: 'metadata', class: 'preview' });
+    return null;
+  }
 }

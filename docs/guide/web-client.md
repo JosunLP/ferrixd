@@ -210,8 +210,11 @@ which stay on the local control socket.
 - Loopback-only unless `tls = true` (the config is refused otherwise).
 - Sessions are 256-bit random tokens in an `HttpOnly`, `SameSite=Strict`
   cookie (`Secure` with TLS), expiring after `session_secs`.
-- Five failed logins from one IP within 15 minutes lock that IP out for the
-  rest of the window; failures are logged as `admin.login_failed`.
+- An operator block's `hosts` restriction applies to the dashboard too: the
+  peer address must match (masks naming a nick or user never do).
+- Failed logins count towards the server-wide throttle (10 per IPv4 address
+  or IPv6 /64 within 10 minutes); failures are logged as
+  `admin.login_failed`.
 - Every state-changing request must carry an `X-Ferrixd-Admin: 1` header and
   no CORS is ever granted, so other sites cannot forge requests.
 - Every command is logged as `admin.command` with the operator's name.

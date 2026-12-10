@@ -11,6 +11,8 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 
 const LEN: usize = 32;
+/// Iterations advertised for an unknown account (the default for new ones).
+pub const DEFAULT_ITERATIONS: u32 = 4096;
 type HmacSha256 = Hmac<Sha256>;
 
 /// Stored SCRAM credentials for an account.
@@ -123,11 +125,49 @@ pub fn derive(password: &str, salt: &[u8], iterations: u32) -> ScramCreds {
     }
 }
 
-/// The bare client-first message after stripping the GS2 header (`n,,` etc.).
-fn client_first_bare(client_first: &str) -> Option<&str> {
+/// Split a client-first message into its GS2 header (with the trailing
+/// comma, e.g. `n,,`) and the bare message. Only `n` and `y` are accepted:
+/// no channel binding (`p=…`) is offered.
+fn split_client_first(client_first: &str) -> Option<(&str, &str)> {
     let first = client_first.find(',')?;
     let second = client_first[first + 1..].find(',')? + first + 1;
-    Some(&client_first[second + 1..])
+    let flag = &client_first[..first];
+    if flag != "n" && flag != "y" {
+        return None;
+    }
+    let authzid = &client_first[first + 1..second];
+    if !authzid.is_empty() && !authzid.starts_with("a=") {
+        return None;
+    }
+    Some((&client_first[..=second], &client_first[second + 1..]))
+}
+
+/// Decode a SCRAM `saslname` (`=2C` → `,`, `=3D` → `=`, RFC 5802 §5.1).
+fn decode_saslname(name: &str) -> Option<String> {
+    let mut out = String::with_capacity(name.len());
+    let mut rest = name;
+    while let Some(at) = rest.find('=') {
+        out.push_str(&rest[..at]);
+        match rest.get(at..at + 3)? {
+            "=2C" => out.push(','),
+            "=3D" => out.push('='),
+            _ => return None,
+        }
+        rest = &rest[at + 3..];
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// A per-process secret that derives stable fake salts for unknown accounts.
+fn fake_secret() -> &'static [u8; LEN] {
+    static SECRET: std::sync::OnceLock<[u8; LEN]> = std::sync::OnceLock::new();
+    SECRET.get_or_init(|| {
+        let mut bytes = [0u8; LEN];
+        // Without entropy the salts are merely predictable, never wrong.
+        let _ = getrandom::fill(&mut bytes);
+        bytes
+    })
 }
 
 /// An in-progress server-side SCRAM exchange.
@@ -136,6 +176,10 @@ pub struct Exchange {
     /// The canonical account name, once resolved.
     pub account: String,
     creds: ScramCreds,
+    /// No such account: the exchange runs to the end and then fails, so the
+    /// server-first message does not reveal which accounts exist.
+    unknown: bool,
+    gs2_header: String,
     client_first_bare: String,
     server_first: String,
     combined_nonce: String,
@@ -143,25 +187,43 @@ pub struct Exchange {
 
 impl Exchange {
     /// Begin from the client-first message, producing the server-first message.
-    /// `lookup` resolves a username to `(canonical account, creds)`.
+    /// `lookup` resolves a username to `(canonical account, creds)`. An
+    /// unknown username gets a plausible server-first message too (fake salt,
+    /// default iterations); its exchange always fails at [`Exchange::finish`].
+    /// `None` only for a malformed message.
     #[must_use]
     pub fn start(
         client_first: &str,
         server_nonce: &str,
         lookup: impl FnOnce(&str) -> Option<(String, ScramCreds)>,
     ) -> Option<(Exchange, String)> {
-        let bare = client_first_bare(client_first)?;
+        let (gs2_header, bare) = split_client_first(client_first)?;
         let mut username = None;
         let mut client_nonce = None;
         for field in bare.split(',') {
             if let Some(u) = field.strip_prefix("n=") {
-                username = Some(u.to_owned());
+                username = Some(decode_saslname(u)?);
             } else if let Some(r) = field.strip_prefix("r=") {
                 client_nonce = Some(r.to_owned());
             }
         }
         let (username, client_nonce) = (username?, client_nonce?);
-        let (account, creds) = lookup(&username)?;
+        if client_nonce.is_empty() || client_nonce.contains(',') {
+            return None;
+        }
+        let (account, creds, unknown) = match lookup(&username) {
+            Some((account, creds)) => (account, creds, false),
+            None => {
+                let salt = hmac(fake_secret(), username.as_bytes())[..16].to_vec();
+                let creds = ScramCreds {
+                    salt,
+                    iterations: DEFAULT_ITERATIONS,
+                    stored_key: [0; LEN],
+                    server_key: [0; LEN],
+                };
+                (username, creds, true)
+            }
+        };
         let combined_nonce = format!("{client_nonce}{server_nonce}");
         let server_first = format!(
             "r={combined_nonce},s={},i={}",
@@ -172,6 +234,8 @@ impl Exchange {
             Exchange {
                 account,
                 creds,
+                unknown,
+                gs2_header: gs2_header.to_owned(),
                 client_first_bare: bare.to_owned(),
                 server_first: server_first.clone(),
                 combined_nonce,
@@ -184,24 +248,28 @@ impl Exchange {
     /// (`v=…`) message, else `None`.
     #[must_use]
     pub fn finish(&self, client_final: &str) -> Option<String> {
+        // The proof is the last attribute; everything before it is signed.
+        let (without_proof, proof_b64) = client_final.rsplit_once(",p=")?;
+        let mut binding = None;
         let mut nonce = None;
-        let mut proof_b64 = None;
-        for field in client_final.split(',') {
-            if let Some(r) = field.strip_prefix("r=") {
+        for field in without_proof.split(',') {
+            if let Some(c) = field.strip_prefix("c=") {
+                binding = Some(c);
+            } else if let Some(r) = field.strip_prefix("r=") {
                 nonce = Some(r);
-            } else if let Some(p) = field.strip_prefix("p=") {
-                proof_b64 = Some(p);
             }
+        }
+        // `c=` must repeat the GS2 header (no channel-binding data follows it).
+        if binding? != STANDARD.encode(self.gs2_header.as_bytes()) {
+            return None;
         }
         if nonce? != self.combined_nonce {
             return None;
         }
-        let proof = STANDARD.decode(proof_b64?).ok()?;
+        let proof = STANDARD.decode(proof_b64).ok()?;
         if proof.len() != LEN {
             return None;
         }
-
-        let without_proof = format!("c=biws,r={}", self.combined_nonce);
         let auth_message = format!(
             "{},{},{}",
             self.client_first_bare, self.server_first, without_proof
@@ -211,7 +279,10 @@ impl Exchange {
         for i in 0..LEN {
             client_key[i] = proof[i] ^ client_signature[i];
         }
-        if sha256(&client_key) != self.creds.stored_key {
+        let matches: bool =
+            subtle::ConstantTimeEq::ct_eq(&sha256(&client_key)[..], &self.creds.stored_key[..])
+                .into();
+        if !matches || self.unknown {
             return None;
         }
         let server_signature = hmac(&self.creds.server_key, auth_message.as_bytes());
@@ -231,6 +302,16 @@ mod tests {
         server_first: &str,
         password: &str,
     ) -> String {
+        client_final_with(creds, "n,,", cf_bare, server_first, password)
+    }
+
+    fn client_final_with(
+        creds: &ScramCreds,
+        gs2: &str,
+        cf_bare: &str,
+        server_first: &str,
+        password: &str,
+    ) -> String {
         let combined = server_first
             .split(',')
             .find_map(|f| f.strip_prefix("r="))
@@ -244,7 +325,7 @@ mod tests {
         );
         let client_key = hmac(&salted, b"Client Key");
         let stored = sha256(&client_key);
-        let without_proof = format!("c=biws,r={combined}");
+        let without_proof = format!("c={},r={combined}", STANDARD.encode(gs2));
         let auth = format!("{cf_bare},{server_first},{without_proof}");
         let sig = hmac(&stored, auth.as_bytes());
         let mut proof = [0u8; LEN];
@@ -266,6 +347,37 @@ mod tests {
         let cfin = client_final(&creds, "n=alice,r=clientnonce", &server_first, "hunter2");
         assert!(exchange.finish(&cfin).is_some());
         assert_eq!(exchange.account, "Alice");
+    }
+
+    #[test]
+    fn other_gs2_headers_and_escaped_names_work() {
+        let creds = derive("hunter2", &deterministic_salt("a,b"), 4096);
+        for gs2 in ["y,,", "n,a=a=2Cb,"] {
+            let cf = format!("{gs2}n=a=2Cb,r=cn");
+            let creds_clone = creds.clone();
+            let (exchange, server_first) = Exchange::start(&cf, "sn", |u| {
+                (u == "a,b").then(|| ("a,b".to_owned(), creds_clone.clone()))
+            })
+            .unwrap();
+            let cfin = client_final_with(&creds, gs2, "n=a=2Cb,r=cn", &server_first, "hunter2");
+            assert!(exchange.finish(&cfin).is_some(), "{gs2}");
+            // A `c=` that does not repeat the header is refused.
+            let wrong = cfin.replacen("c=", "c=x", 1);
+            assert!(exchange.finish(&wrong).is_none());
+        }
+        assert!(Exchange::start("p=tls-unique,,n=a,r=x", "sn", |_| None).is_none());
+        assert!(Exchange::start("n,,n=a=41,r=x", "sn", |_| None).is_none());
+    }
+
+    #[test]
+    fn unknown_accounts_look_like_known_ones() {
+        let (exchange, first) = Exchange::start("n,,n=ghost,r=cn", "sn", |_| None).unwrap();
+        let (_, again) = Exchange::start("n,,n=ghost,r=cn", "sn", |_| None).unwrap();
+        assert_eq!(first, again, "a stable fake salt");
+        assert!(first.contains(",i=4096"));
+        let creds = derive("x", &deterministic_salt("ghost"), 4096);
+        let cfin = client_final(&creds, "n=ghost,r=cn", &first, "x");
+        assert!(exchange.finish(&cfin).is_none());
     }
 
     #[test]

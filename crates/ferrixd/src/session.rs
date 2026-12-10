@@ -62,6 +62,10 @@ pub struct Session {
     pub registered: bool,
     /// Failed `VERIFY` attempts on this connection (brute-force guard).
     pub verify_failures: u8,
+    /// Failed SASL/`OPER` credential checks on this connection; the
+    /// connection is closed after a few (see [`crate::authlimit`] for the
+    /// per-network count that survives reconnects).
+    pub auth_failures: u8,
     /// The last nick refused as in use before registration: `REGISTER *`
     /// then means that name (and is refused, since someone holds it).
     pub attempted_nick: Option<String>,
@@ -186,6 +190,7 @@ impl Session {
             registered: false,
             is_service: false,
             verify_failures: 0,
+            auth_failures: 0,
             attempted_nick: None,
             password_failures: 0,
             passkey_reg: None,

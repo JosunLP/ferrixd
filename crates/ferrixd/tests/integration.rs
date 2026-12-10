@@ -3253,7 +3253,7 @@ async fn plugin_bot_answers_a_mention_through_an_http_round_trip() {
     )]));
     host.set_http_allow(&HashMap::from([(
         "llm".to_owned(),
-        vec!["127.0.0.1".to_owned()],
+        vec![format!("127.0.0.1:{port}")],
     )]));
     host.load_bytes("llm", &wat::parse_str(&wat).unwrap())
         .unwrap();
@@ -7078,4 +7078,64 @@ async fn webpush_registers_and_pushes_dms_and_mentions_only() {
         });
     ctx.server.announce_cap_changes(&before);
     bob.expect(&format!(" 005 bob VAPID={vapid} ")).await;
+}
+
+#[tokio::test]
+async fn a_guests_dms_do_not_pass_to_the_next_holder_of_its_nick() {
+    let ctx = test_context();
+    let mut alice = Conn::spawn(ctx.clone(), 9911);
+    let mut bob = Conn::spawn(ctx.clone(), 9912);
+    alice.register("alice").await;
+    bob.register("bob").await;
+    bob.send("PRIVMSG alice :my secret is 1234").await;
+    alice.expect("my secret").await;
+    alice.send("PRIVMSG bob :got it, bob").await;
+    bob.expect("got it").await;
+    bob.send("QUIT").await;
+    bob.expect("ERROR").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let mut mallory = Conn::spawn(ctx.clone(), 9913);
+    mallory
+        .register_caps("bob", "batch draft/chathistory message-tags server-time")
+        .await;
+    mallory.send("CHATHISTORY LATEST alice * 10").await;
+    let hist = mallory.expect("BATCH -").await;
+    assert!(
+        !hist.contains("secret"),
+        "a new bob read the old bob's DMs: {hist}"
+    );
+    assert!(!hist.contains("got it"), "{hist}");
+}
+
+#[tokio::test]
+async fn repeated_sasl_failures_close_the_connection_and_lock_the_source_out() {
+    let ctx = test_context_with_account("victim", "correct horse");
+    let mut c = Conn::spawn_from(ctx.clone(), "192.0.2.50:1000", false);
+    c.send("CAP REQ :sasl").await;
+    c.expect("ACK").await;
+    for i in 0..3 {
+        c.send("AUTHENTICATE PLAIN").await;
+        c.expect("AUTHENTICATE +").await;
+        c.send(&format!(
+            "AUTHENTICATE {}",
+            plain_payload("victim", &format!("guess{i}"))
+        ))
+        .await;
+        c.expect("904").await;
+    }
+    c.expect("ERROR").await;
+
+    // Reconnecting does not reset the count for the source network.
+    for _ in 0..7 {
+        ctx.server
+            .auth_throttle
+            .record_failure("192.0.2.50".parse().unwrap());
+    }
+    let mut again = Conn::spawn_from(ctx.clone(), "192.0.2.50:1001", false);
+    again.send("CAP REQ :sasl").await;
+    again.expect("ACK").await;
+    again.send("AUTHENTICATE PLAIN").await;
+    let refused = again.expect("904").await;
+    assert!(refused.contains("Too many failed"), "{refused}");
 }

@@ -2376,6 +2376,33 @@ fn register_http_api(linker: &mut Linker<HostState>) -> Result<()> {
 /// Validate a plugin's HTTP request description against its allowlist.
 type HttpParts = (String, String, Vec<(String, String)>, Option<String>);
 
+/// Whether `url` is on a plugin's HTTP allowlist: an entry `host` allows the
+/// scheme's default port (80/443) only, `host:port` that port.
+fn host_allowed(allow: &[String], url: &crate::netclient::Url) -> bool {
+    let host = url.host.to_ascii_lowercase();
+    let default_port = if url.tls { 443 } else { 80 };
+    allow.iter().any(|entry| {
+        let entry = entry.to_ascii_lowercase();
+        let (entry_host, entry_port) = match entry.strip_prefix('[') {
+            Some(v6) => match v6.split_once(']') {
+                Some((h, rest)) => (
+                    h.to_owned(),
+                    rest.strip_prefix(':').and_then(|p| p.parse::<u16>().ok()),
+                ),
+                None => return false,
+            },
+            None => match entry.rsplit_once(':') {
+                Some((h, p)) if !h.contains(':') => match p.parse::<u16>() {
+                    Ok(port) => (h.to_owned(), Some(port)),
+                    Err(_) => return false,
+                },
+                _ => (entry.clone(), None),
+            },
+        };
+        entry_host == host && entry_port.unwrap_or(default_port) == url.port
+    })
+}
+
 fn parse_http_request(raw: &str, allow: &[String]) -> Option<HttpParts> {
     let value: serde_json::Value = serde_json::from_str(raw).ok()?;
     let method = value["method"]
@@ -2387,7 +2414,7 @@ fn parse_http_request(raw: &str, allow: &[String]) -> Option<HttpParts> {
     }
     let url = value["url"].as_str()?.to_owned();
     let parsed = crate::netclient::Url::parse(&url).ok()?;
-    if !allow.iter().any(|h| *h == parsed.host.to_ascii_lowercase()) {
+    if !host_allowed(allow, &parsed) {
         return None;
     }
     let mut headers = Vec::new();
@@ -3247,6 +3274,17 @@ mod tests {
                 &["a.test".to_owned()]
             )
             .is_none()
+        );
+        // A bare host allows the default port only; `host:port` that port.
+        let allow = ["a.test".to_owned(), "b.test:8080".to_owned()];
+        assert!(parse_http_request(r#"{"url":"https://a.test/x"}"#, &allow).is_some());
+        assert!(parse_http_request(r#"{"url":"https://a.test:6379/"}"#, &allow).is_none());
+        assert!(parse_http_request(r#"{"url":"http://b.test:8080/"}"#, &allow).is_some());
+        assert!(parse_http_request(r#"{"url":"http://b.test/"}"#, &allow).is_none());
+        assert!(
+            parse_http_request("{\"url\":\"https://a.test/x HTTP/1.1\\r\\nX: 1\"}", &allow)
+                .is_none(),
+            "no request-line injection"
         );
     }
 

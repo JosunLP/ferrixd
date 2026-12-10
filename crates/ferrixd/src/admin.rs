@@ -3,8 +3,9 @@
 //!
 //! - Login with IRC operator credentials (`[[operators]]`) at
 //!   `POST /api/login`; the session lives in an `HttpOnly`,
-//!   `SameSite=Strict` cookie (`Secure` with TLS). Five failed logins per IP
-//!   within 15 minutes lock that IP out for the rest of the window.
+//!   `SameSite=Strict` cookie (`Secure` with TLS). The operator block's
+//!   `hosts` restriction applies; failed logins count towards the shared
+//!   throttle ([`crate::authlimit`]), which locks the source network out.
 //! - Every state-changing request must carry `X-Ferrixd-Admin: 1`: a custom
 //!   header cannot be sent cross-site without a CORS preflight, which this
 //!   API never grants — together with `SameSite=Strict` that rules out CSRF.
@@ -18,7 +19,6 @@
 //! | `GET /api/overview` | status, settings, per-command latency |
 //! | `POST /api/control` `{"cmd","args":[…]}` | any `ferrixd ctl` operation |
 
-use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -30,10 +30,8 @@ use tracing::{info, warn};
 use crate::httpd::{BoxFuture, Request, Response, Service};
 use crate::state::Server;
 
-/// Failed logins one IP may make per window.
-const LOGIN_FAILURES: usize = 5;
-/// The failed-login window.
-const LOGIN_WINDOW_MS: u64 = 15 * 60 * 1000;
+/// Most dashboard sessions open at once.
+const MAX_SESSIONS: usize = 1024;
 /// The session cookie.
 const COOKIE: &str = "ferrixd_admin";
 /// Largest accepted API body.
@@ -56,7 +54,6 @@ pub struct AdminService {
     secure: bool,
     session_ms: u64,
     sessions: DashMap<String, AdminSession>,
-    failures: DashMap<IpAddr, VecDeque<u64>>,
 }
 
 impl AdminService {
@@ -69,21 +66,11 @@ impl AdminService {
             secure,
             session_ms: session_secs.max(60) * 1000,
             sessions: DashMap::new(),
-            failures: DashMap::new(),
         })
     }
 
     fn locked_out(&self, ip: IpAddr) -> bool {
-        let now = crate::state::now_millis();
-        self.failures.get_mut(&ip).is_some_and(|mut w| {
-            while w
-                .front()
-                .is_some_and(|&t| now.saturating_sub(t) >= LOGIN_WINDOW_MS)
-            {
-                w.pop_front();
-            }
-            w.len() >= LOGIN_FAILURES
-        })
+        !self.server.auth_throttle.allowed(ip)
     }
 
     /// The session behind the request's cookie.
@@ -161,16 +148,29 @@ impl AdminService {
         else {
             return Response::json(400, &json!({"error": "name and password required"}));
         };
-        if self.server.opers.verify_password(name, password).is_err() {
-            self.failures
-                .entry(ip)
-                .or_default()
-                .push_back(crate::state::now_millis());
-            warn!(event = "admin.login_failed", peer = %request.peer, %name, "failed admin login");
+        // The operator block's host restriction applies here as it does to
+        // `OPER`: the dashboard only knows the peer address, so a mask that
+        // names a nick or user cannot match and the login is refused.
+        let peer_ip = ip.to_string();
+        if !self
+            .server
+            .oper_host_allowed(name, &format!("*!*@{peer_ip}"), &peer_ip)
+        {
+            self.server.auth_throttle.record_failure(ip);
+            warn!(event = "admin.login_failed", peer = %request.peer, name = %name.escape_debug(), "admin login from a host outside the operator's allowlist");
+            return Response::json(401, &json!({"error": "invalid credentials"}));
+        }
+        let opers = &self.server.opers;
+        if crate::authlimit::blocking(|| opers.verify_password(name, password)).is_err() {
+            self.server.auth_throttle.record_failure(ip);
+            warn!(event = "admin.login_failed", peer = %request.peer, name = %name.escape_debug(), "failed admin login");
             return Response::json(401, &json!({"error": "invalid credentials"}));
         }
         let now = crate::state::now_millis();
         self.sessions.retain(|_, s| s.expires_ms > now);
+        if self.sessions.len() >= MAX_SESSIONS {
+            return Response::json(503, &json!({"error": "too many open sessions, try later"}));
+        }
         let Some(token) = random_token() else {
             return Response::json(503, &json!({"error": "no entropy for a session token"}));
         };

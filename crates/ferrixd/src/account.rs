@@ -21,7 +21,7 @@ use crate::passkey::Credential;
 use crate::scram::{self, ScramCreds};
 
 /// PBKDF2 iterations for SCRAM credential derivation.
-const SCRAM_ITERATIONS: u32 = 4096;
+const SCRAM_ITERATIONS: u32 = crate::scram::DEFAULT_ITERATIONS;
 
 /// Most client-certificate fingerprints one account may register itself.
 pub const MAX_FINGERPRINTS: usize = 16;
@@ -893,19 +893,24 @@ impl AccountStore {
     /// no password set, or the password does not verify.
     pub fn verify_password(&self, name: &str, password: &str) -> Result<String, AuthError> {
         let key = self.casemapping.fold(name);
-        let account = self
+        // Copy what is needed and release the map entry before hashing.
+        let found = self
             .accounts
             .get(&key)
             .filter(|a| a.verified)
-            .ok_or(AuthError::InvalidCredentials)?;
-        let hash = account
-            .password_hash
-            .as_deref()
-            .ok_or(AuthError::InvalidCredentials)?;
-        let parsed = PasswordHash::new(hash).map_err(|_| AuthError::InvalidCredentials)?;
+            .and_then(|a| Some((a.display.clone(), a.password_hash.clone()?)));
+        let Some((display, hash)) = found else {
+            // An unknown account costs the same hashing work as a known one,
+            // so the response time does not tell which accounts exist.
+            if let Some(dummy) = dummy_hash() {
+                let _ = Argon2::default().verify_password(password.as_bytes(), &dummy);
+            }
+            return Err(AuthError::InvalidCredentials);
+        };
+        let parsed = PasswordHash::new(&hash).map_err(|_| AuthError::InvalidCredentials)?;
         Argon2::default()
             .verify_password(password.as_bytes(), &parsed)
-            .map(|()| account.display.clone())
+            .map(|()| display)
             .map_err(|_| AuthError::InvalidCredentials)
     }
 
@@ -940,6 +945,21 @@ fn random_salt_bytes() -> Result<[u8; 16], String> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|e| format!("gathering entropy for salt: {e}"))?;
     Ok(bytes)
+}
+
+/// A fixed Argon2 hash with the default parameters, verified against for
+/// unknown accounts (see [`AccountStore::verify_password`]).
+fn dummy_hash() -> Option<PasswordHash> {
+    static HASH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let hash = HASH
+        .get_or_init(|| {
+            Argon2::default()
+                .hash_password_with_salt(b"ferrixd-dummy", b"ferrixd-dummy-salt")
+                .ok()
+                .map(|h| h.to_string())
+        })
+        .as_deref()?;
+    PasswordHash::new(hash).ok()
 }
 
 #[cfg(test)]

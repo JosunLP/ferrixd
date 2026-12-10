@@ -482,6 +482,7 @@ fn account(server: &Arc<Server>, args: &[String]) -> Result<Value, String> {
                 .change_password(name, password)
                 .map_err(|_| format!("{name} is not a self-managed account"))?;
             server.sync_account(name);
+            server.revoke_web_tokens(name);
             Ok(json!({"password_changed": name}))
         }
         other => Err(format!("unknown account subcommand {other:?}")),
@@ -673,22 +674,63 @@ pub async fn serve_with_token(
 
 #[cfg(unix)]
 fn bind_unix(path: &Path) -> Result<tokio::net::UnixListener> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
+        && !parent.exists()
     {
-        std::fs::create_dir_all(parent)
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
     // A stale socket from a previous run would make bind fail.
     if path.exists() {
         std::fs::remove_file(path).with_context(|| format!("removing stale {}", path.display()))?;
     }
-    let listener = tokio::net::UnixListener::bind(path)
-        .with_context(|| format!("binding {}", path.display()))?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("restricting {}", path.display()))?;
-    Ok(listener)
+    // Bind into a private temporary directory and rename the finished,
+    // already restricted socket into place: it never exists at `path` with
+    // looser permissions, not even for a moment.
+    let staging = staging_dir(path)?;
+    let staged = staging.join("control.sock");
+    let bound = tokio::net::UnixListener::bind(&staged)
+        .with_context(|| format!("binding {}", staged.display()))
+        .and_then(|listener| {
+            std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("restricting {}", staged.display()))?;
+            std::fs::rename(&staged, path)
+                .with_context(|| format!("moving the socket to {}", path.display()))?;
+            Ok(listener)
+        });
+    let _ = std::fs::remove_dir(&staging);
+    bound
+}
+
+/// A fresh `0700` directory next to `path` (same file system, so the
+/// socket can be renamed out of it).
+#[cfg(unix)]
+fn staging_dir(path: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    for _ in 0..8 {
+        let mut suffix = [0u8; 8];
+        getrandom::fill(&mut suffix).map_err(|e| anyhow::anyhow!("gathering entropy: {e}"))?;
+        let name: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
+        let dir = parent.join(format!(".ferrixd-ctl-{name}"));
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err).with_context(|| format!("creating {}", dir.display())),
+        }
+    }
+    bail!(
+        "could not create a private directory next to {}",
+        path.display()
+    )
 }
 
 /// One control connection: requests until EOF, idle timeout or an oversized

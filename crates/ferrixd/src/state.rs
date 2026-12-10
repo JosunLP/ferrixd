@@ -667,6 +667,9 @@ pub struct Server {
     pub passkeys: crate::passkey::Passkeys,
     /// Bearer tokens for the web upload endpoint (`ACCOUNT TOKEN`).
     pub web_tokens: crate::passkey::WebTokens,
+    /// Failed-authentication throttle per source network (SASL, OPER,
+    /// VERIFY, web and admin logins), see [`crate::authlimit`].
+    pub auth_throttle: crate::authlimit::AuthThrottle,
     /// File uploads (`[filehost]`), set at startup when enabled.
     pub filehost: std::sync::OnceLock<Arc<crate::filehost::FileHost>>,
     /// Runtime setting overrides and where they persist.
@@ -844,6 +847,7 @@ impl Server {
             webpush: crate::webpush::WebPush::default(),
             passkeys: crate::passkey::Passkeys::default(),
             web_tokens: crate::passkey::WebTokens::default(),
+            auth_throttle: crate::authlimit::AuthThrottle::default(),
             filehost: std::sync::OnceLock::new(),
             overrides: RwLock::new(crate::overrides::Overrides::default()),
             overrides_path: RwLock::new(None),
@@ -3275,20 +3279,28 @@ impl Server {
     }
 
     /// The identity a direct-message conversation is filed under for the
-    /// user `nick`: its account (`a:<folded>`) when logged in, else its folded
-    /// nick. Logging in to an account therefore never reveals what a guest
-    /// with the same nick said before (and vice versa).
+    /// user `nick`: its account (`a:<folded>`) when logged in, else the
+    /// guest's network-wide UID (`g:<uid>`), which no later connection can
+    /// take over. A guest's conversations therefore end with its session:
+    /// whoever picks up the nick next (a guest or an account) never sees them.
+    /// Names that are not users (the server itself) stay their folded name.
     #[must_use]
     pub fn dm_identity(&self, nick: &str) -> String {
         let folded = self.fold(nick);
-        let account = self
-            .find_client(&folded)
-            .and_then(|c| c.data.lock().account.clone())
-            .or_else(|| self.find_remote_user(&folded).and_then(|u| u.account));
-        match account {
-            Some(account) => format!("a:{}", self.fold(&account)),
-            None => folded,
+        if let Some(client) = self.find_client(&folded) {
+            let account = client.data.lock().account.clone();
+            return match account {
+                Some(account) => format!("a:{}", self.fold(&account)),
+                None => format!("g:{}", self.local_uid(client.id)),
+            };
         }
+        if let Some(user) = self.find_remote_user(&folded) {
+            return match user.account {
+                Some(account) => format!("a:{}", self.fold(&account)),
+                None => format!("g:{}", user.uid),
+            };
+        }
+        folded
     }
 
     /// [`Server::dm_identity`] for a history *query* about `nick`: an offline
@@ -3317,6 +3329,13 @@ impl Server {
     /// folded nick itself.
     #[must_use]
     pub fn dm_party_display(&self, party: &str) -> String {
+        if let Some(uid) = party.strip_prefix("g:") {
+            return self
+                .client_by_uid(uid)
+                .map(|c| c.nick())
+                .or_else(|| self.remote_user_by_uid(uid).map(|u| u.nick))
+                .unwrap_or_else(|| uid.to_owned());
+        }
         let Some(account) = party.strip_prefix("a:") else {
             return self
                 .find_client(party)
@@ -4433,6 +4452,13 @@ impl Server {
         true
     }
 
+    /// Revoke every web (upload) token of `account`: after a credential
+    /// change, a token issued before it no longer speaks for the account.
+    pub fn revoke_web_tokens(&self, account: &str) {
+        self.web_tokens
+            .revoke_account(&self.fold(account), |a| self.fold(a));
+    }
+
     /// Delete a self-managed account and everything tied to it: channel
     /// registrations it founded, its read markers and the direct messages it
     /// authored; local sessions logged in to it are logged out. With
@@ -4583,9 +4609,12 @@ impl Server {
         count
     }
 
-    /// Register a new connection from `ip`, enforcing a per-IP maximum. Returns
-    /// `false` (and counts nothing) if the IP is already at the limit.
+    /// Register a new connection from `ip`, enforcing a per-source maximum
+    /// (an IPv4 address or an IPv6 /64). Returns
+    /// `false` (and counts nothing) if the source is already at the limit.
     pub fn try_add_connection(&self, ip: IpAddr, max_per_ip: u32) -> bool {
+        // IPv6 is counted per /64: one subscriber's prefix is one source.
+        let ip = crate::authlimit::source_key(ip);
         let mut count = self.ip_conns.entry(ip).or_insert(0);
         if *count >= max_per_ip {
             return false;
@@ -4596,6 +4625,7 @@ impl Server {
 
     /// Drop a connection from the per-IP count.
     pub fn remove_connection(&self, ip: IpAddr) {
+        let ip = crate::authlimit::source_key(ip);
         if let Some(mut count) = self.ip_conns.get_mut(&ip) {
             *count = count.saturating_sub(1);
         }
@@ -8010,7 +8040,9 @@ mod tests {
             text: "hello".to_owned(),
         }]);
 
-        let key = crate::history::pair_key(&server.fold("irc.a"), &server.fold("alice"));
+        // Filed under the guest's session identity, not its reusable nick.
+        let key = crate::history::pair_key(&server.fold("irc.a"), &server.dm_identity("alice"));
+        assert!(server.dm_identity("alice").starts_with("g:"));
         let stored = server
             .history
             .latest(&key, &crate::history::Selector::Latest, 10, false);

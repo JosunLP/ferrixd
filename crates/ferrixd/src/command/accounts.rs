@@ -237,7 +237,9 @@ impl Session {
             self.fail("VERIFY", "NEED_MORE_PARAMS", &[], "Not enough parameters");
             return;
         };
-        if self.verify_failures >= MAX_VERIFY_FAILURES {
+        if self.verify_failures >= MAX_VERIFY_FAILURES
+            || !self.server.auth_throttle.allowed(self.peer.ip())
+        {
             self.fail(
                 "VERIFY",
                 "TEMPORARILY_UNAVAILABLE",
@@ -256,6 +258,7 @@ impl Session {
         });
         if !valid {
             self.verify_failures += 1;
+            self.server.auth_throttle.record_failure(self.peer.ip());
             self.fail(
                 "VERIFY",
                 "INVALID_CODE",
@@ -339,6 +342,21 @@ impl Session {
             );
             return;
         };
+        if sub == "TOKEN"
+            && params
+                .get(1)
+                .is_some_and(|a| a.eq_ignore_ascii_case("REVOKE"))
+        {
+            // Log out of the web endpoints: every token of this account ends.
+            self.server.revoke_web_tokens(&account);
+            self.note(
+                "ACCOUNT",
+                "TOKEN_REVOKED",
+                &[&account],
+                "All upload tokens of this account were revoked",
+            );
+            return;
+        }
         if sub == "TOKEN" {
             // A bearer token for the web endpoints (uploads), valid 12 h.
             // Only for the account this connection logged in to: if it was
@@ -467,13 +485,10 @@ impl Session {
             );
             return false;
         }
-        if self
-            .server
-            .accounts
-            .verify_password(account, password)
-            .is_err()
-        {
+        let accounts = &self.server.accounts;
+        if crate::authlimit::blocking(|| accounts.verify_password(account, password)).is_err() {
             self.password_failures += 1;
+            self.server.auth_throttle.record_failure(self.peer.ip());
             self.fail("ACCOUNT", "INVALID_PASSWORD", &[account], "Wrong password");
             return false;
         }
@@ -615,6 +630,7 @@ impl Session {
             return;
         }
         self.server.sync_account(account);
+        self.server.revoke_web_tokens(account);
         self.note(
             "ACCOUNT",
             "PASSWORD_CHANGED",
@@ -950,6 +966,7 @@ impl Session {
                 if rename {
                     self.note("ACCOUNT", "PASSKEY_RENAMED", &[account, shown], "Passkey renamed");
                 } else {
+                    self.server.revoke_web_tokens(account);
                     self.note("ACCOUNT", "PASSKEY_REMOVED", &[account, shown], "Passkey removed");
                 }
             }
@@ -1071,6 +1088,7 @@ impl Session {
                     return;
                 }
                 self.server.sync_account(account);
+                self.server.revoke_web_tokens(account);
                 self.note(
                     "ACCOUNT",
                     "CERT_REMOVED",

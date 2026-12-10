@@ -244,8 +244,10 @@ pub struct WebTokens {
 
 /// How long a web token is valid.
 pub const WEB_TOKEN_TTL_MS: u64 = 12 * 60 * 60 * 1000;
-/// Most live tokens (all accounts); the oldest are dropped beyond it.
+/// Most live tokens (all accounts).
 const MAX_WEB_TOKENS: usize = 100_000;
+/// Most live tokens one account holds; issuing another drops its oldest.
+pub const MAX_TOKENS_PER_ACCOUNT: usize = 8;
 
 impl WebTokens {
     /// Issue a token for `account`, created at `created_ms`: (token, expiry
@@ -260,9 +262,25 @@ impl WebTokens {
         created_ms: u64,
         now_ms: u64,
     ) -> Result<(String, u64), PasskeyError> {
-        self.tokens.retain(|_, (_, _, expires)| *expires > now_ms);
         if self.tokens.len() >= MAX_WEB_TOKENS {
-            return Err(PasskeyError::Rejected("too many tokens"));
+            self.tokens.retain(|_, (_, _, expires)| *expires > now_ms);
+            if self.tokens.len() >= MAX_WEB_TOKENS {
+                return Err(PasskeyError::Rejected("too many tokens"));
+            }
+        }
+        // One account holds a few live tokens at most: a new one replaces its
+        // oldest, so no account can use up the shared pool.
+        let mut mine: Vec<([u8; 32], u64)> = self
+            .tokens
+            .iter()
+            .filter(|e| e.value().0 == account && e.value().2 > now_ms)
+            .map(|e| (*e.key(), e.value().2))
+            .collect();
+        if mine.len() >= MAX_TOKENS_PER_ACCOUNT {
+            mine.sort_by_key(|&(_, expires)| expires);
+            for (key, _) in &mine[..=mine.len() - MAX_TOKENS_PER_ACCOUNT] {
+                self.tokens.remove(key);
+            }
         }
         let token = URL_SAFE_NO_PAD.encode(random_bytes::<32>()?);
         let expires = now_ms + WEB_TOKEN_TTL_MS;
@@ -1146,6 +1164,21 @@ mod tests {
         );
         let cd = client_data("webauthn.get", &ch, "https://chat.example.org");
         assert!(verify_registration(&rp(), &ch, &cd, &attestation(&auth), 2000).is_err());
+    }
+
+    #[test]
+    fn one_account_cannot_hoard_web_tokens() {
+        let tokens = WebTokens::default();
+        let now = crate::state::now_millis();
+        let first: Vec<String> = (0..MAX_TOKENS_PER_ACCOUNT as u64)
+            .map(|i| tokens.issue("alice", 1, now + i).unwrap().0)
+            .collect();
+        let newest = tokens.issue("alice", 1, now + 100).unwrap().0;
+        tokens.issue("bob", 1, now).unwrap();
+        assert!(tokens.check(&first[0]).is_none(), "oldest replaced");
+        assert!(tokens.check(&first[1]).is_some());
+        assert!(tokens.check(&newest).is_some());
+        assert_eq!(tokens.tokens.len(), MAX_TOKENS_PER_ACCOUNT + 1);
     }
 
     #[test]

@@ -21,6 +21,69 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   NOTICE to one local user or to every local user, also in the dashboard.
 - `ferrixd ctl channels` reports each registered channel's `founder`;
   `channel list` is listed in `ferrixd ctl help`.
+- `ACCOUNT TOKEN REVOKE` ends every upload token of the account; the web
+  client sends it on logout.
+
+### Security
+
+Fixes from a security audit of the whole project. Upgrading is recommended
+for every public server.
+
+- **Direct-message history of guests is bound to their session.** A guest's
+  conversations were filed under its nick, so whoever took the nick next
+  could replay them with `CHATHISTORY` or `SEARCH`. They are now filed under
+  the guest's network-wide UID and end with its session; accounts are
+  unaffected.
+- **Failed logins are throttled.** SASL (`PLAIN`, `SCRAM-SHA-256`,
+  `EXTERNAL`, `WEBAUTHN`), `OPER`, `VERIFY`, `ACCOUNT PASSWORD|DROP`, web
+  uploads and the admin dashboard share one throttle: 10 failures per IPv4
+  address or IPv6 /64 within 10 minutes, after which the source is refused
+  without its secret being checked, and a connection is closed after 3
+  failures. Argon2 verification no longer stalls the other tasks of a
+  runtime worker.
+- **Uploads authenticate before their body is read.** The HTTP server only
+  buffers a body once the route has accepted the credentials in the request
+  head, grows the buffer with the bytes that actually arrive, and limits open
+  HTTP connections (64 per source, 8,192 per listener).
+- **The admin dashboard enforces an operator's `hosts` restriction**, as
+  `OPER` does.
+- **The web client loads media from other sites only on request.** Image,
+  audio and video previews and avatars on other origins would have told
+  those sites every reader's IP address; previews from them now wait for a
+  click and such avatars show initials. The server's own origin and file host
+  load as before.
+- **Per-source limits count an IPv6 /64 as one source** (`max_clients_per_ip`
+  and the login throttle), so one subscriber's prefix cannot bypass them.
+- **Upload tokens:** at most 8 per account (a new one replaces the oldest),
+  and they are revoked on a password change and when a passkey or
+  certificate is removed ([#88](https://github.com/josunlp/ferrixd/issues/88)).
+- **No account enumeration through SASL**
+  ([#87](https://github.com/josunlp/ferrixd/issues/87)): `SCRAM-SHA-256`
+  answers an unknown account with a plausible salt and fails at the end, and
+  `PLAIN`/HTTP Basic spend the same hashing time on unknown accounts.
+- **The control socket never exists with loose permissions**
+  ([#91](https://github.com/josunlp/ferrixd/issues/91)): it is bound in a
+  private `0700` directory and moved into place.
+- **Outbound HTTP refuses URLs with spaces or control characters**, and a
+  plugin's `[plugins.http]` entry allows the default port only unless it
+  names one (`host:port`) ([#92](https://github.com/josunlp/ferrixd/issues/92)).
+- Login-failure tables are bounded and pruned, and admin sessions are capped
+  ([#90](https://github.com/josunlp/ferrixd/issues/90)).
+- CI runs with a read-only token ([#93](https://github.com/josunlp/ferrixd/issues/93)).
+
+### Fixed
+
+- **`SCRAM-SHA-256` works with every GS2 header**
+  ([#86](https://github.com/josunlp/ferrixd/issues/86)). The server signed a
+  fixed `c=biws`, so clients sending `y,,` (channel-binding capable) or an
+  authzid failed with a correct password. The `c=` attribute is now checked
+  against the client's header, escaped user names (`=2C`, `=3D`) are decoded
+  and the proof is compared in constant time.
+
+### Changed
+
+- `[plugins.http]` entries without a port allow only 443/80; add the port
+  (`"127.0.0.1:11434"`) for a model server on another port.
 
 ## [1.7.1] — 2026-12-10
 

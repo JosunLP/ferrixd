@@ -123,6 +123,13 @@ impl Url {
         if authority.is_empty() || authority.contains('@') {
             return Err(bad("invalid URL authority"));
         }
+        // The path goes into the request line verbatim: no whitespace, no
+        // control characters (a CR/LF would start a new header or request).
+        if path.bytes().any(|b| b <= b' ' || b == 0x7f)
+            || authority.bytes().any(|b| b <= b' ' || b == 0x7f)
+        {
+            return Err(bad("invalid character in URL"));
+        }
         let default_port = if tls { 443 } else { 80 };
         let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
             let (host, after) = v6
@@ -464,6 +471,14 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn urls_with_line_breaks_or_spaces_are_refused() {
+        assert!(Url::parse("https://h/x HTTP/1.1\r\nX-Evil: 1").is_err());
+        assert!(Url::parse("https://h/a b").is_err());
+        assert!(Url::parse("https://h\r\n/").is_err());
+        assert!(Url::parse("https://h/%0D%0A").is_ok(), "escaped is fine");
     }
 
     #[tokio::test]
