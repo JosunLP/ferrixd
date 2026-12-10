@@ -183,7 +183,8 @@ describe('push opt-in failure', () => {
     await vi.advanceTimersByTimeAsync(1_000);
     localStorage.setItem('ferrix.push.ok', String(Date.now()));
     await vi.advanceTimersByTimeAsync(15_000);
-    expect(await result).toBe(false);
+    // Push is on (the settings switch stays on), and nothing is revoked.
+    expect(await result).toBe(true);
     expect(pushWanted()).toBe(true);
     expect(unsubscribed).toBe(false);
     expect(sent.some((m) => m[1] === 'UNREGISTER')).toBe(false);

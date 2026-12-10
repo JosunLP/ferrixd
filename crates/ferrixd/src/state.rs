@@ -1351,17 +1351,23 @@ impl Server {
         let _guard = self.webpush.lock();
         // Checked under the lock: account deletion logs sessions out before
         // it takes the lock to remove the account's subscriptions.
-        let account = entry
-            .data
-            .lock()
-            .account
-            .clone()
+        let (account, login) = {
+            let data = entry.data.lock();
+            (data.account.clone(), data.account_created_ms.unwrap_or(0))
+        };
+        let account = account
             .filter(|_| !entry.logout_pending())
             .map(|a| self.fold(&a))
             .ok_or(RegisterError::NoAccount)?;
+        // The subscription belongs to the account this session logged in
+        // to; a session left over from a replaced account of the same name
+        // cannot register for its successor.
+        if login != self.account_incarnation(&account) {
+            return Err(RegisterError::NoAccount);
+        }
         let now = now_millis();
         let mut sub = self.webpush.prepare(&account, endpoint, keys, now)?;
-        sub.account_created = self.account_incarnation(&account);
+        sub.account_created = login;
         if let Some(store) = self.chanreg.get() {
             let expired_before = now.saturating_sub(crate::webpush::SUBSCRIPTION_TTL_MS);
             if let Err(err) = store.save_push(&account, &sub, expired_before) {
@@ -1407,7 +1413,7 @@ impl Server {
     /// Which account of this name exists now: its creation time, or 0 for
     /// an account from the configuration (or none).
     fn account_incarnation(&self, account: &str) -> u64 {
-        self.accounts.record(account).map_or(0, |r| r.created_ms)
+        self.accounts.info(account).map_or(0, |i| i.created_ms)
     }
 
     /// Push `event` to the subscriptions of `dest`'s account (Web Push):
@@ -1433,10 +1439,13 @@ impl Server {
         // A subscription made for another account of the same name (one
         // deleted since, whose clean-up failed to reach the database) is
         // never used, and removed.
+        // While no self-managed account of the name is loaded (an account
+        // from the configuration, or the moment a REHASH reloads accounts)
+        // such a subscription is only skipped, not removed.
         let incarnation = self.account_incarnation(&account);
         targets.retain(|sub| {
             let current = sub.account_created == incarnation;
-            if !current {
+            if !current && incarnation != 0 {
                 stale.push(sub.clone());
             }
             current

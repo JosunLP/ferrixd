@@ -150,8 +150,8 @@ export async function enablePush(client: IrcClient): Promise<boolean> {
       return true;
     }
     // Another tab turned push on meanwhile: the browser subscription is
-    // shared, so leave it (and the opt-in) to that tab.
-    if (lastSuccess() >= started) return false;
+    // shared and registered, so push is on here too.
+    if (lastSuccess() >= started) return true;
     // Refused (limit reached), failed, or the answer was lost (the server
     // may still have stored it): stay opted out and undo both sides, so
     // nothing keeps pushing while the switch reads "off".

@@ -6903,8 +6903,8 @@ async fn webpush_registers_and_pushes_dms_and_mentions_only() {
     settle().await;
     assert_eq!(pushes(&ctx), 2);
 
-    // A fresh subscription made for another account of the same name (one
-    // deleted since) is never used, and is removed.
+    // A fresh subscription made for another account of the same name (a
+    // self-managed one this configured account replaced) is never used.
     ctx.server.webpush.restore(
         "alice",
         ferrixd::webpush::Subscription {
@@ -6918,7 +6918,38 @@ async fn webpush_registers_and_pushes_dms_and_mentions_only() {
     bob.send("PRIVMSG alice :stale?").await;
     settle().await;
     assert_eq!(pushes(&ctx), 2);
-    assert!(ctx.server.webpush.subscriptions("alice").is_empty());
+
+    // For a self-managed account, a subscription stamped with another
+    // incarnation is removed; one it registers itself carries its stamp.
+    ctx.server
+        .accounts
+        .register("dave", "pw", None, None)
+        .unwrap();
+    let created = ctx.server.accounts.info("dave").unwrap().created_ms;
+    ctx.server.webpush.restore(
+        "dave",
+        ferrixd::webpush::Subscription {
+            endpoint: "https://push.example/old-dave".to_owned(),
+            p256dh: ua.as_ref().to_vec(),
+            auth: vec![5; 16],
+            updated_ms: ferrixd::state::now_millis(),
+            account_created: created.wrapping_sub(1),
+        },
+    );
+    let mut dave = Conn::spawn(ctx.clone(), 9934);
+    sasl_register_caps(&mut dave, "dave", "pw", "standard-replies").await;
+    bob.send("PRIVMSG dave :hello").await;
+    settle().await;
+    assert_eq!(pushes(&ctx), 2);
+    assert!(ctx.server.webpush.subscriptions("dave").is_empty());
+    let dave_endpoint = "https://127.0.0.1:9/push/dave";
+    dave.send(&format!("WEBPUSH REGISTER {dave_endpoint} {keys}"))
+        .await;
+    dave.expect(&format!("WEBPUSH REGISTER {dave_endpoint}"))
+        .await;
+    let subs = ctx.server.webpush.subscriptions("dave");
+    assert_eq!(subs.len(), 1);
+    assert_eq!(subs[0].account_created, created);
 
     // FAIL is structured even without standard-replies.
     let mut carol = Conn::spawn(ctx.clone(), 9933);

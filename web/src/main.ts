@@ -130,8 +130,10 @@ async function main(): Promise<void> {
       if (msg.command === '376' || msg.command === '422') {
         offOpen();
         pushOpener.ready((target) => {
-          if (client.isChannel(target)) chat.select(chat.key(target));
-          else chat.openQuery(target);
+          if (!client.isChannel(target)) chat.openQuery(target);
+          // A channel left since: join it again (the JOIN focuses it).
+          else if (chat.find(target)) chat.select(chat.key(target));
+          else chat.join(target);
         });
       }
     });
