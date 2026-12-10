@@ -8,6 +8,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Web client: Markdown in messages.** `**bold**`, `*italic*`,
+  `~~strikethrough~~`, `` `code` ``, fenced code blocks, `>` quotes, lists,
+  `#` headings and `[links](https://…)`. Rendered as DOM nodes only (raw
+  HTML stays text), link targets must be http(s), a labelled link shows its
+  real host, and `![images](…)` become links (external images still load
+  only on request). mIRC colour and formatting codes keep working, also
+  inside Markdown. Can be turned off under Settings → Appearance.
+- **Web client: emoji picker** in the composer (search in English and
+  German, categories, recently used; Shift+click picks several) and a
+  "more reactions" button that reacts with any emoji.
 - **Admin dashboard, rebuilt for daily operations.** Side navigation with
   live counts, searchable and sortable tables with filters, bulk actions and
   CSV export, modal dialogs instead of browser prompts (type-to-confirm for

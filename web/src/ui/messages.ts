@@ -12,6 +12,7 @@ import { isMessage } from '../state';
 import { UploadError, upload, type UploadTarget } from '../upload';
 import { VOICE_TAG, encodeVoice, voiceMime } from '../voice';
 import { Scope, h, icon } from './dom';
+import { closeEmojiPicker, insertAtCaret, openEmojiPicker } from './emoji';
 import { previews, renderText } from './format';
 import { avatar, openProfileCard } from './profile';
 import { startRecording } from './voice';
@@ -42,6 +43,8 @@ export interface ComposerState {
 export interface MessageContext {
   chat: Chat;
   showEvents: () => boolean;
+  /** Whether message text is formatted as Markdown. */
+  markdown: () => boolean;
   canUpload: () => boolean;
   uploadTarget: () => UploadTarget | null;
 }
@@ -95,7 +98,7 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
   const cache = new WeakMap<Line, { el: HTMLElement; sig: string }>();
   const byMsgid = (msgid: string) => buffer.lines.peek().find((l) => l.msgid === msgid);
 
-  const renderLine = (line: Line, continuation: boolean): HTMLElement => {
+  const renderLine = (line: Line, continuation: boolean, markdown: boolean): HTMLElement => {
     if (!isMessage(line.kind)) {
       return h('li', { class: `line event ${line.kind}` }, h('time', { datetime: new Date(line.time).toISOString() }, time(line.time)), h('span', { class: 'text' }, eventText(line)));
     }
@@ -151,7 +154,7 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
       body.append(h('em', { class: 'muted' }, t('chat.deleted')));
     } else {
       if (line.kind === 'action') body.append(h('span', { class: 'muted' }, `* ${line.nick} `));
-      body.append(...renderText(line.text));
+      body.append(...renderText(line.text, markdown));
     }
     content.append(body);
     if (!line.redacted) {
@@ -193,6 +196,12 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
         for (const emoji of QUICK_REACTIONS) {
           palette.append(h('button', { type: 'button', onclick: () => { chat.react(buffer, msgid, emoji); palette.hidden = true; } }, emoji));
         }
+        const more = h('button', { type: 'button', title: t('chat.moreReactions'), 'aria-label': t('chat.moreReactions'), 'aria-haspopup': 'dialog', 'aria-expanded': 'false' }, icon('plus'));
+        more.addEventListener('click', () => {
+          if (more.getAttribute('aria-expanded') === 'true') closeEmojiPicker();
+          else openEmojiPicker(more, (emoji) => { chat.react(buffer, msgid, emoji); palette.hidden = true; }, scope);
+        });
+        palette.append(more);
         actions.append(
           h('button', { type: 'button', title: t('chat.react'), 'aria-label': t('chat.react'), onclick: () => (palette.hidden = !palette.hidden) }, icon('smile')),
           palette,
@@ -211,6 +220,7 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
   scope.effect(() => {
     const lines = buffer.lines.value;
     const showEvents = ctx.showEvents();
+    const markdown = ctx.markdown();
     const marker = buffer.readMarker.peek();
     const stick = atBottom() || list.childElementCount === 0;
     const firstBefore = list.firstElementChild;
@@ -228,10 +238,10 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
         markerShown = true;
       }
       const cont = Boolean(prev && isMessage(prev.kind) && isMessage(line.kind) && prev.nick === line.nick && line.time - prev.time < GROUP_MS && !line.replyTo);
-      const sig = `${cont}`;
+      const sig = `${cont}|${markdown}`;
       let cached = cache.get(line);
       if (!cached || cached.sig !== sig) {
-        cached = { el: renderLine(line, cont), sig };
+        cached = { el: renderLine(line, cont, markdown), sig };
         cache.set(line, cached);
       }
       nodes.push(cached.el);
@@ -377,6 +387,25 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
     mic.hidden = !allowed || voiceMime() === null;
   });
 
+  const emojiButton = h('button', { type: 'button', class: 'icon-button emoji-button', title: t('chat.emoji'), 'aria-label': t('chat.emoji'), 'aria-haspopup': 'dialog', 'aria-expanded': 'false' }, icon('smile'));
+  emojiButton.addEventListener('click', () => {
+    if (emojiButton.getAttribute('aria-expanded') === 'true') {
+      closeEmojiPicker();
+      input.focus();
+      return;
+    }
+    // Remember the caret: the picker's search field takes the focus.
+    let start = input.selectionStart ?? input.value.length;
+    let end = input.selectionEnd ?? start;
+    openEmojiPicker(emojiButton, (emoji, keepOpen) => {
+      input.setSelectionRange(start, end);
+      insertAtCaret(input, emoji);
+      // Shift+click keeps the picker open: the next emoji goes after this one.
+      start = end = input.selectionStart ?? input.value.length;
+      if (!keepOpen) input.focus();
+    }, scope);
+  });
+
   const sendButton = h('button', { type: 'button', class: 'icon-button primary', title: t('chat.send'), 'aria-label': t('chat.send'), onclick: send }, icon('send'));
 
   const replyBanner = h('div', { class: 'reply-banner' });
@@ -396,7 +425,7 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
   scope.text(status, () => busy.value);
 
   // Drag and drop onto the composer.
-  const row = h('div', { class: 'composer-row' }, attach, input, mic, sendButton);
+  const row = h('div', { class: 'composer-row' }, attach, input, emojiButton, mic, sendButton);
   const form = h('div', { class: 'composer' }, replyBanner, status, row, fileInput);
   form.addEventListener('dragover', (e) => {
     if (ctx.canUpload()) e.preventDefault();

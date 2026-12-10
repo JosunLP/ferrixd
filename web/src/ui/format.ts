@@ -1,8 +1,9 @@
 /**
  * Render message text as DOM nodes (never HTML): mIRC formatting codes
  * (bold, italic, underline, strikethrough, monospace, the 16 base colours),
- * clickable links, and inline previews for image/audio/video links —
- * end-to-end encrypted uploads are fetched and decrypted in the browser.
+ * optional Markdown (see markdown.ts), clickable links, and inline previews
+ * for image/audio/video links — end-to-end encrypted uploads are fetched
+ * and decrypted in the browser.
  */
 
 import { type EncryptedLink, openEncrypted, parseEncryptedLink, saveFile } from '../filecrypt';
@@ -10,6 +11,7 @@ import { t } from '../i18n';
 import { hostOf, isTrustedUrl } from '../trust';
 import type { VoiceMeta } from '../voice';
 import { type Scope, h, icon } from './dom';
+import { type Block, type Inline, MAX_MARKDOWN, hasMarkdown, parseMarkdown, plainText } from './markdown';
 import { voicePlayer } from './voice';
 
 const URL_RE = /\bhttps?:\/\/[^\s<>"']+[^\s<>"'.,;:!?)\]}]/g;
@@ -26,10 +28,19 @@ interface Style {
 
 const plain = (): Style => ({ bold: false, italic: false, underline: false, strike: false, mono: false, fg: null, bg: null });
 
+type Run = { text: string; style: Style };
+
 /** Split text into styled runs. */
-export function styleRuns(text: string): { text: string; style: Style }[] {
-  const runs: { text: string; style: Style }[] = [];
-  let style = plain();
+export function styleRuns(text: string): Run[] {
+  return styleRunsFrom(text, plain()).runs;
+}
+
+/** Split text into styled runs, starting in `initial` (not changed); also
+ * returns the style in effect at the end, so formatting can carry on
+ * across the pieces of a Markdown message. */
+export function styleRunsFrom(text: string, initial: Style): { runs: Run[]; style: Style } {
+  const runs: Run[] = [];
+  let style = { ...initial };
   let buf = '';
   const flush = () => {
     if (buf) runs.push({ text: buf, style: { ...style } });
@@ -87,7 +98,7 @@ export function styleRuns(text: string): { text: string; style: Style }[] {
     }
   }
   flush();
-  return runs;
+  return { runs, style };
 }
 
 function styled(text: string, style: Style): Node {
@@ -103,20 +114,83 @@ function styled(text: string, style: Style): Node {
   return classes.length ? h('span', { class: classes.join(' ') }, text) : document.createTextNode(text);
 }
 
-/** Message text → nodes, with links. */
-export function renderText(text: string): Node[] {
+const linkAttrs = (href: string) => ({ href, target: '_blank', rel: 'noopener noreferrer nofollow' });
+
+/** Message text → nodes, with links; with `markdown`, also Markdown. */
+export function renderText(text: string, markdown = false): Node[] {
+  if (markdown && text.length <= MAX_MARKDOWN && hasMarkdown(text)) return renderMarkdown(text);
   const out: Node[] = [];
   for (const run of styleRuns(text)) {
     let last = 0;
     for (const match of run.text.matchAll(URL_RE)) {
       const index = match.index ?? 0;
       if (index > last) out.push(styled(run.text.slice(last, index), run.style));
-      out.push(h('a', { href: match[0], target: '_blank', rel: 'noopener noreferrer nofollow' }, match[0]));
+      out.push(h('a', linkAttrs(match[0]), match[0]));
       last = index + match[0].length;
     }
     if (last < run.text.length) out.push(styled(run.text.slice(last), run.style));
   }
   return out;
+}
+
+/** Markdown → nodes. Built with createElement and text nodes only: the
+ * tree holds no HTML, and every link target was checked to be http(s). */
+export function renderMarkdown(text: string): Node[] {
+  // mIRC codes run through the whole message in reading order.
+  let state = plain();
+  const runs = (value: string): Node[] => {
+    const result = styleRunsFrom(value, state);
+    state = result.style;
+    return result.runs.map((run) => styled(run.text, run.style));
+  };
+  const inline = (nodes: Inline[]): Node[] => nodes.flatMap(inlineNode);
+  const inlineNode = (node: Inline): Node[] => {
+    switch (node.t) {
+      case 'text':
+        return runs(node.v);
+      case 'code':
+        return [h('code', { class: 'md-code' }, ...runs(node.v))];
+      case 'strong':
+        return [h('strong', {}, ...inline(node.c))];
+      case 'em':
+        return [h('em', {}, ...inline(node.c))];
+      case 'del':
+        return [h('del', {}, ...inline(node.c))];
+      case 'url':
+        return [h('a', linkAttrs(node.href), node.href)];
+      case 'link': {
+        const label = inline(node.c);
+        // A label can claim to be any site: name the real one beside it.
+        const host = plainText(node.c) === node.href ? null : h('span', { class: 'md-host' }, ` (${hostOf(node.href)})`);
+        return [h('a', { ...linkAttrs(node.href), title: node.href }, ...label), ...(host ? [host] : [])];
+      }
+      case 'image':
+        // Never loaded here: the preview row below the message handles
+        // media (external images only on request).
+        return [h('a', { ...linkAttrs(node.href), title: node.href, class: 'md-image' }, icon('link'), node.alt || hostOf(node.href))];
+    }
+  };
+  const block = (node: Block): Node => {
+    switch (node.t) {
+      case 'para':
+        return h('p', { class: 'md-p' }, ...inline(node.c));
+      case 'heading':
+        return h('p', { class: `md-h md-h${node.level}` }, ...inline(node.c));
+      case 'code':
+        return h('pre', { class: 'md-pre' }, h('code', {}, ...runs(node.v)));
+      case 'quote':
+        return h('blockquote', { class: 'md-quote' }, ...node.c.map(block));
+      case 'list': {
+        const items = node.items.map((item) => h('li', {}, ...inline(item)));
+        return node.ordered ? h('ol', { class: 'md-list', start: node.start }, ...items) : h('ul', { class: 'md-list' }, ...items);
+      }
+    }
+  };
+  const blocks = parseMarkdown(text);
+  // A one-paragraph message stays inline, like plain text.
+  const [only] = blocks;
+  if (blocks.length === 1 && only?.t === 'para') return inline(only.c);
+  return blocks.map(block);
 }
 
 export type MediaKind = 'image' | 'audio' | 'video';

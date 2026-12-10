@@ -26,6 +26,7 @@ export interface SettingsOptions {
   applyTheme: (theme: Theme) => void;
   density: { value: Density; peek(): Density };
   showEvents: { value: boolean; peek(): boolean };
+  markdown: { value: boolean; peek(): boolean };
   logout: () => void;
 }
 
@@ -153,6 +154,8 @@ function appearanceSection(options: SettingsOptions): HTMLElement {
   });
   const events = h('input', { id: 'set-events', type: 'checkbox', role: 'switch', checked: options.showEvents.peek() });
   events.addEventListener('change', () => (options.showEvents.value = events.checked));
+  const markdown = h('input', { id: 'set-markdown', type: 'checkbox', role: 'switch', checked: options.markdown.peek(), 'aria-describedby': 'set-markdown-help' });
+  markdown.addEventListener('change', () => (options.markdown.value = markdown.checked));
   return h(
     'section',
     { class: 'settings-section' },
@@ -177,6 +180,8 @@ function appearanceSection(options: SettingsOptions): HTMLElement {
     ),
     h('div', { class: 'field' }, h('label', { for: 'set-lang' }, t('settings.language')), langSelect),
     h('div', { class: 'field switch' }, events, h('label', { for: 'set-events' }, t('settings.showEvents'))),
+    h('div', { class: 'field switch' }, markdown, h('label', { for: 'set-markdown' }, t('settings.markdown'))),
+    h('p', { class: 'muted small', id: 'set-markdown-help' }, t('settings.markdownHelp')),
   );
 }
 

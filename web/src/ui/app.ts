@@ -32,6 +32,7 @@ export interface AppOptions {
 export const theme = persistedSignal<Theme>('ferrix.theme', 'system');
 export const density = persistedSignal<Density>('ferrix.density', 'comfortable');
 const showEvents = persistedSignal('ferrix.showEvents', true);
+const markdown = persistedSignal('ferrix.markdown', true);
 
 export function applyTheme(value: Theme): void {
   if (value === 'system') delete document.documentElement.dataset.theme;
@@ -250,7 +251,7 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
     paneScope = new Scope();
     paneFor = buf;
     paneHost.replaceChildren(
-      messagePane(paneScope, { chat, showEvents: () => showEvents.value, canUpload: options.canUpload, uploadTarget: options.uploadTarget }, buf),
+      messagePane(paneScope, { chat, showEvents: () => showEvents.value, markdown: () => markdown.value, canUpload: options.canUpload, uploadTarget: options.uploadTarget }, buf),
     );
     chat.markRead(buf);
   });
@@ -272,7 +273,7 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
     settings.replaceChildren(
       settingsView(
         settingsScope,
-        { chat, calls: options.calls, uploadTarget: options.uploadTarget, theme, applyTheme, density, showEvents, logout: options.logout },
+        { chat, calls: options.calls, uploadTarget: options.uploadTarget, theme, applyTheme, density, showEvents, markdown, logout: options.logout },
         () => settings.close(),
         tab,
       ),
