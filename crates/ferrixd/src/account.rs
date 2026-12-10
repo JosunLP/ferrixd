@@ -354,7 +354,10 @@ fn decode_revoked(value: &str) -> Vec<RevokedToken> {
 /// token ends (a new generation, the same on every server).
 fn prune_revoked(record: &mut AccountRecord, now_ms: u64) {
     let list = &mut record.revoked_tokens;
-    list.retain(|r| r.expires_ms > now_ms);
+    // A marker outlives its token by the clock difference two linked servers
+    // may have (each up to `MAX_CLOCK_SKEW_MS` off): a fast server must not
+    // drop it while a slow one still reads the token as unexpired.
+    list.retain(|r| r.expires_ms.saturating_add(2 * MAX_CLOCK_SKEW_MS) > now_ms);
     // One entry per token: the latest expiry, unheld only if every entry
     // for it is (a server that held it knew its issue time).
     list.sort_by(|a, b| a.id.cmp(&b.id).then(b.expires_ms.cmp(&a.expires_ms)));
@@ -2270,6 +2273,25 @@ mod tests {
         theirs.updated_ms = record.updated_ms + 1;
         assert!(store.apply_record_with(theirs, true, true));
         assert!(store.login_token_holder("pat", &token.token).is_none());
+    }
+
+    #[test]
+    fn a_revocation_outlives_its_expiry_by_the_clock_difference_of_two_servers() {
+        let store = AccountStore::new(CaseMapping::Ascii);
+        store.register("uma", "pw", None, None).unwrap();
+        let mut record = store.record("uma").unwrap();
+        let expires = 1_000_000_000_000;
+        record.revoked_tokens = vec![RevokedToken {
+            id: "00000000000000aa".into(),
+            expires_ms: expires,
+            unheld: true,
+        }];
+        // A server a day fast reaches the expiry while a server a day slow
+        // still reads the token as valid: the marker must stay.
+        prune_revoked(&mut record, expires + 2 * MAX_CLOCK_SKEW_MS - 1);
+        assert_eq!(record.revoked_tokens.len(), 1);
+        prune_revoked(&mut record, expires + 2 * MAX_CLOCK_SKEW_MS);
+        assert!(record.revoked_tokens.is_empty());
     }
 
     #[test]
