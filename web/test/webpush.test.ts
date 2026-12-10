@@ -6,7 +6,7 @@ import { fromBase64Url } from '../src/filecrypt';
 import { WANTED_CAPS } from '../src/irc/client';
 import type { IrcClient } from '../src/irc/client';
 import { PushOpener, validTarget } from '../src/pushopen';
-import { PUSH_CAPS, disablePush, enablePush, logoutPush, pushWanted, sameServerKey, serverVapidKey, subscriptionKeys, syncPush } from '../src/webpush';
+import { PUSH_CAPS, disablePush, enablePush, logoutPush, pushRevokePending, pushWanted, sameServerKey, serverVapidKey, subscriptionKeys, syncPush } from '../src/webpush';
 
 interface Note {
   title: string;
@@ -221,6 +221,21 @@ describe('push subscription lifecycle', () => {
     } as unknown as IrcClient;
   }
 
+  it('remembers a turn-off that could not remove the subscription', async () => {
+    const reg: { pushManager: { getSubscription: () => Promise<null> } } = { pushManager: { getSubscription: () => Promise.reject(new Error('push service down')) } };
+    vi.stubGlobal('PushManager', function PushManager() {});
+    Object.defineProperty(navigator, 'serviceWorker', {
+      configurable: true,
+      value: { getRegistration: async () => reg, ready: Promise.resolve(reg) },
+    });
+    vi.stubGlobal('Notification', { permission: 'granted', requestPermission: async () => 'granted' });
+    await expect(disablePush(pushClient(() => undefined))).rejects.toThrow('push service down');
+    expect(pushRevokePending()).toBe(true);
+    reg.pushManager.getSubscription = async () => null;
+    await disablePush(pushClient(() => undefined));
+    expect(pushRevokePending()).toBe(false);
+  });
+
   it('gives up on a service worker that never becomes ready', async () => {
     vi.stubGlobal('Notification', { permission: 'granted', requestPermission: async () => 'granted' });
     vi.stubGlobal('PushManager', function PushManager() {});
@@ -237,6 +252,7 @@ describe('push subscription lifecycle', () => {
   });
 
   it('keeps the opt-in for this page when storage refuses it', async () => {
+    localStorage.removeItem('ferrix.push');
     const sub = {
       endpoint: 'https://push.example/private',
       options: { applicationServerKey: null },
@@ -250,7 +266,7 @@ describe('push subscription lifecycle', () => {
       configurable: true,
       value: { getRegistration: async () => reg, ready: Promise.resolve(reg) },
     });
-    const setItem = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+    const setItem = vi.spyOn(localStorage, 'setItem').mockImplementation(() => {
       throw new DOMException('quota', 'QuotaExceededError');
     });
     try {
@@ -259,6 +275,9 @@ describe('push subscription lifecycle', () => {
       });
       expect(await enablePush(client)).toBe(true);
       expect(pushWanted('alice')).toBe(true);
+      // Another tab turns push off: this page's fallback gives way.
+      window.dispatchEvent(new StorageEvent('storage', { key: 'ferrix.push', newValue: null }));
+      expect(pushWanted('alice')).toBe(false);
     } finally {
       setItem.mockRestore();
       await disablePush(pushClient(() => undefined)).catch(() => undefined);

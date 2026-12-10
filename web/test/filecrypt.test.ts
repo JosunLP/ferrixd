@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   ENCRYPTED_MIME,
+  MAX_FETCH_BYTES,
   decryptFile,
   encryptFile,
   encryptedLink,
@@ -226,6 +227,16 @@ describe('upload', () => {
 
     await expect(upload('https://chat.example.org/upload', { token: 'test-token' }, new Blob(['private']), 'notes.txt'))
       .rejects.toMatchObject({ status: 0 });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('refuses a file larger than clients will download', async () => {
+    const fetch = vi.fn();
+    vi.stubGlobal('fetch', fetch);
+    const huge = { size: MAX_FETCH_BYTES + 1, type: 'video/mp4' } as Blob;
+
+    await expect(upload('https://chat.example.org/upload', { token: 'test-token' }, huge, 'big.mp4'))
+      .rejects.toMatchObject({ status: 413 });
     expect(fetch).not.toHaveBeenCalled();
   });
 

@@ -107,7 +107,7 @@ All of these are off by default; values are the defaults when enabled.
 
 | Limit | Default | Adjustable | Notes |
 | --- | --- | --- | --- |
-| Upload size | 25 MiB | `[filehost] max_bytes` | larger uploads are refused (413); for encrypted uploads this counts the whole container: Padmé padding (up to ~12 % of the file) plus the encrypted name/type header, IV and tag |
+| Upload size | 25 MiB | `[filehost] max_bytes` | larger uploads are refused (413); for encrypted uploads this counts the whole container: Padmé padding (up to ~12 % of the file) plus the encrypted name/type header, IV and tag; the web client uploads and opens encrypted files of at most 128 MiB, whatever `max_bytes` allows |
 | Upload quota | 500 MiB per account | `[filehost] quota_bytes` | `0` = unlimited |
 | Upload rate | 60 per account per hour | `[filehost] uploads_per_hour` | |
 | Upload retention | 30 days | `[filehost] retention_days` | `0` = keep forever |

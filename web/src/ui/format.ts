@@ -145,14 +145,19 @@ function whenVisible(el: HTMLElement, load: () => void, scope?: Scope): void {
     load();
     return;
   }
+  // The scope's clean-up holds the observer only while it still waits:
+  // once it fired, the observer (and the preview it loads) can go.
+  const waiting: { observer: IntersectionObserver | null } = { observer: null };
   const observer = new IntersectionObserver((entries) => {
     if (entries.some((e) => e.isIntersecting)) {
       observer.disconnect();
+      waiting.observer = null;
       load();
     }
   }, { rootMargin: '200px' });
+  waiting.observer = observer;
   observer.observe(el);
-  scope?.onCleanup(() => observer.disconnect());
+  scope?.onCleanup(() => waiting.observer?.disconnect());
 }
 
 /** Decrypt an encrypted image into `img` when it becomes visible. */

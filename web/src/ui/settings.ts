@@ -10,7 +10,7 @@ import { type PasskeyInfo, cancelled, defaultPasskeyName, listPasskeys, passkeyS
 import type { Chat } from '../state';
 import type { UploadTarget } from '../upload';
 import type { CallManager } from '../calls/manager';
-import { disablePush, enablePush, pushSupported, pushWanted, serverVapidKey } from '../webpush';
+import { disablePush, enablePush, pushRevokePending, pushSupported, pushWanted, serverVapidKey } from '../webpush';
 import { privacyField } from './call';
 import { Scope, h, icon } from './dom';
 import { profileEditor } from './profile';
@@ -199,8 +199,11 @@ function notificationsSection(options: SettingsOptions): HTMLElement {
 
   // Web Push: notifications while the tab is closed, if the server offers it.
   if (pushSupported() && serverVapidKey(client) && client.account.peek()) {
-    const toggle = h('input', { id: 'set-push', type: 'checkbox', role: 'switch', checked: pushWanted(client.account.peek()) }) as HTMLInputElement;
-    const status = h('p', { class: 'muted', role: 'status' });
+    // A turn-off that could not finish stays switched on (with its error),
+    // so switching off again retries it.
+    const pending = pushRevokePending();
+    const toggle = h('input', { id: 'set-push', type: 'checkbox', role: 'switch', checked: pushWanted(client.account.peek()) || pending }) as HTMLInputElement;
+    const status = h('p', { class: 'muted', role: 'status' }, pending ? t('settings.pushOffFailed') : '');
     toggle.addEventListener('change', async () => {
       toggle.disabled = true;
       if (toggle.checked) {

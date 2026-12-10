@@ -157,7 +157,9 @@ fall back to a plain upload.
 **Trade-offs.** The server cannot check what it cannot read:
 `allowed_types` and `voice_max_secs` apply only to plain uploads (the web
 client caps voice recordings itself); `max_bytes` counts the padded
-ciphertext. Clients that do not implement the format — most IRC clients
+ciphertext. The web client uploads and opens encrypted files of at most
+128 MiB (a link in a message is fetched without a click, so it never
+reads more), even if `max_bytes` allows more. Clients that do not implement the format — most IRC clients
 today — cannot upload while `encryption = "required"` (they get `415`);
 `encryption = "optional"` accepts their plain files as before. Clients can
 tell from `ISUPPORT ferrix.chat/FILEHOST-E2EE=required|optional` and from

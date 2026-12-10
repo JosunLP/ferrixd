@@ -42,6 +42,23 @@ function wantedBy(): string | null {
  * then lasts for this page only, but the page still honours it. */
 let pageWanted: string | null | undefined;
 
+// Another tab changed (or cleared) the shared choice: it supersedes this
+// page's fallback.
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (event) => {
+    if (event.key === STORAGE_KEY || event.key === null) pageWanted = undefined;
+  });
+}
+
+/** A turn-off whose clean-up failed, so the subscription may still exist
+ * (for the settings to keep offering a retry). Page-local. */
+let revokeFailed = false;
+
+/** Whether the last turn-off could not remove the subscription. */
+export function pushRevokePending(): boolean {
+  return revokeFailed;
+}
+
 /** Whether `account` turned push on in this browser (opt-in, per account). */
 export function pushWanted(account: string | null | undefined): boolean {
   return Boolean(account) && wantedBy() === account!.toLowerCase();
@@ -181,7 +198,9 @@ export function syncPush(client: IrcClient): Promise<void> {
 async function dropBrowserSubscription(): Promise<boolean> {
   try {
     const sub = await (await registration())?.pushManager.getSubscription();
-    return sub ? await sub.unsubscribe() : true;
+    const dropped = sub ? await sub.unsubscribe() : true;
+    if (dropped) revokeFailed = false;
+    return dropped;
   } catch {
     return false;
   }
@@ -251,7 +270,15 @@ async function revoke(client: IrcClient): Promise<void> {
 /** Turn push off: unregister at the server, then unsubscribe the browser. */
 export function disablePush(client: IrcClient): Promise<void> {
   setWanted(null);
-  return serial(() => revoke(client));
+  return serial(() => revoke(client)).then(
+    () => {
+      revokeFailed = false;
+    },
+    (err: unknown) => {
+      revokeFailed = true;
+      throw err;
+    },
+  );
 }
 
 /** Turn push off when logging out: unregister at the server while still

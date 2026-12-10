@@ -1582,11 +1582,21 @@ impl Server {
                 continue;
             };
             // Only members whose account has a subscription are scanned.
-            let Some(account) = member.data.lock().account.clone() else {
+            let (account, login) = {
+                let data = member.data.lock();
+                (data.account.clone(), data.account_created_ms.unwrap_or(0))
+            };
+            let Some(account) = account else {
                 continue;
             };
             let folded = self.fold(&account);
             if pushed.contains(&folded) || !self.webpush.has(&folded) {
+                continue;
+            }
+            // A session left over from a replaced account gets no push
+            // (see `push_to`), and must not use up the account's one push
+            // for a current session mentioned in the same message.
+            if login != self.account_incarnation(&account) {
                 continue;
             }
             if crate::webpush::mentions_folded(&hay, &self.fold(&member.nick())) {

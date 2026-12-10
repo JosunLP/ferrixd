@@ -7,7 +7,7 @@
  * link's fragment.
  */
 
-import { ENCRYPTED_MIME, cryptoAvailable, encryptFile, encryptedLink, kindOf } from './filecrypt';
+import { ENCRYPTED_MIME, MAX_FETCH_BYTES, cryptoAvailable, encryptFile, encryptedLink, kindOf } from './filecrypt';
 import { t } from './i18n';
 import { toBase64 } from './irc/sasl';
 
@@ -41,8 +41,13 @@ export async function upload(endpoint: string, auth: UploadAuth, file: Blob, nam
     // Never fall back to a plain upload: no encryption, no upload.
     throw new UploadError(0, t('media.noCrypto'));
   }
+  // Clients open encrypted links only up to MAX_FETCH_BYTES: a larger
+  // upload would make a link nobody can open.
+  const tooLarge = () => new UploadError(413, t('media.tooLarge', { max: `${Math.floor(MAX_FETCH_BYTES / 1024 / 1024)} MiB` }));
+  if (file.size > MAX_FETCH_BYTES) throw tooLarge();
   const type = file.type || 'application/octet-stream';
   const { body, key } = await encryptFile(file, name, type);
+  if (body.size > MAX_FETCH_BYTES) throw tooLarge();
   const response = await fetch(endpoint, {
     method: 'POST',
     headers: { Authorization: authorization(auth), 'Content-Type': ENCRYPTED_MIME },

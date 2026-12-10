@@ -262,6 +262,7 @@ const en = {
     download: 'Decrypt and download file',
     decryptFailed: 'Could not decrypt this file',
     noCrypto: 'This browser cannot encrypt files (a secure https:// connection is needed).',
+    tooLarge: 'Encrypted files can be at most {max}.',
   },
   viewer: {
     title: 'Encrypted file',
@@ -614,6 +615,7 @@ const de: typeof en = {
     download: 'Datei entschlüsseln und herunterladen',
     decryptFailed: 'Diese Datei konnte nicht entschlüsselt werden',
     noCrypto: 'Dieser Browser kann keine Dateien verschlüsseln (eine sichere https://-Verbindung ist nötig).',
+    tooLarge: 'Verschlüsselte Dateien dürfen höchstens {max} groß sein.',
   },
   viewer: {
     title: 'Verschlüsselte Datei',
