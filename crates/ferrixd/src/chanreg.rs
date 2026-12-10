@@ -716,6 +716,7 @@ impl ChanRegStore {
                 revoked_tokens: Vec::new(),
                 tokens_floor_ms: 0,
                 tokens_gen: 0,
+                tokens_gen_seen: Vec::new(),
             };
             record.apply_extra(&extra);
             Ok(record)
@@ -843,9 +844,11 @@ mod tests {
             revoked_tokens: vec![crate::account::RevokedToken {
                 id: "cd".repeat(8),
                 expires_ms: u64::MAX,
+                unheld: true,
             }],
             tokens_floor_ms: 5,
             tokens_gen: 2,
+            tokens_gen_seen: vec![1],
         };
 
         {
