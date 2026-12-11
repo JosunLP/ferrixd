@@ -459,7 +459,7 @@ impl Session {
                 self.conn.send_direct(prepend_tag(&ack, &label_tag));
             }
             1 => self.conn.send_direct(prepend_tag(&buffer[0], &label_tag)),
-            _ if opens_batch(&buffer[0]) => {
+            _ if one_batch(&buffer) => {
                 self.conn.send_direct(prepend_tag(&buffer[0], &label_tag));
                 for line in &buffer[1..] {
                     self.conn.send_direct(line.clone());
@@ -1259,10 +1259,9 @@ impl Session {
 /// Whether a rendered line opens a batch (`… BATCH +<ref> …`) — the handler
 /// framed its own batch, so a labeled response labels that reference instead of
 /// nesting another batch around it.
-fn opens_batch(line: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(line) else {
-        return false;
-    };
+/// The first parameter of a `BATCH` line (`+ref` or `-ref`), if it is one.
+fn batch_marker(line: &[u8]) -> Option<&str> {
+    let text = std::str::from_utf8(line).ok()?;
     // Skip any tag section, then the source prefix, then look at the verb.
     let rest = match text.strip_prefix('@') {
         Some(tagged) => tagged.split_once(' ').map_or("", |(_, r)| r),
@@ -1272,9 +1271,27 @@ fn opens_batch(line: &[u8]) -> bool {
         Some(prefixed) => prefixed.split_once(' ').map_or("", |(_, r)| r),
         None => rest,
     };
-    let mut tokens = rest.split(' ');
-    tokens.next().is_some_and(|verb| verb == "BATCH")
-        && tokens.next().is_some_and(|arg| arg.starts_with('+'))
+    let mut tokens = rest.trim_end_matches(['\r', '\n']).split(' ');
+    (tokens.next()? == "BATCH").then(|| tokens.next()).flatten()
+}
+
+/// Whether `buffer` is one batch from start to end: it opens a batch first
+/// and closes that same batch last, so labelling the opening line labels
+/// the whole reply.
+fn one_batch(buffer: &[Bytes]) -> bool {
+    let (Some(first), Some(last)) = (buffer.first(), buffer.last()) else {
+        return false;
+    };
+    let (Some(open), Some(close)) = (batch_marker(first), batch_marker(last)) else {
+        return false;
+    };
+    let Some(reference) = open.strip_prefix('+') else {
+        return false;
+    };
+    close.strip_prefix('-') == Some(reference)
+        && buffer[1..buffer.len() - 1]
+            .iter()
+            .all(|line| in_batch(line))
 }
 
 /// Whether a rendered line already carries a `batch` tag.
@@ -1317,5 +1334,24 @@ mod tests {
         assert!(!in_batch(b":irc.test BATCH -m1"));
         assert!(!in_batch(b"@batchy=1 :irc.test 001 a :hi"));
         assert!(!in_batch(b":irc.test 001 a :@batch=x"));
+    }
+
+    #[test]
+    fn only_a_reply_that_is_one_batch_skips_the_label_batch() {
+        let line = |s: &str| Bytes::from(format!("{s}\r\n"));
+        let whole = [
+            line(":irc.test BATCH +i1 draft/isupport"),
+            line("@batch=i1 :irc.test 005 a X=1 :are supported"),
+            line(":irc.test BATCH -i1"),
+        ];
+        assert!(one_batch(&whole));
+        // CAP END: the ISUPPORT batch first, then the rest of the burst.
+        let more = [
+            whole[0].clone(),
+            whole[1].clone(),
+            whole[2].clone(),
+            line(":irc.test 251 a :There are 1 users"),
+        ];
+        assert!(!one_batch(&more));
     }
 }

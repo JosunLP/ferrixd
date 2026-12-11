@@ -497,23 +497,38 @@ impl FileHost {
         }
     }
 
-    /// Delete an upload; only its owner (or `force`) may. Returns whether
-    /// it existed and was deleted.
-    pub async fn delete(&self, id: &str, account: &str, force: bool) -> bool {
+    /// Delete an upload; only its owner (or `force`) may. If the storage
+    /// or the index refuses, the upload stays listed so the deletion can be
+    /// tried again.
+    pub async fn delete(&self, id: &str, account: &str, force: bool) -> DeleteOutcome {
         let Some(upload) = self.find(id) else {
-            return false;
+            return DeleteOutcome::NotFound;
         };
         if !force && upload.account != account {
-            return false;
+            return DeleteOutcome::NotFound;
         }
-        self.remove(&upload).await;
-        true
-    }
-
-    async fn remove(&self, upload: &Upload) {
         if let Err(err) = self.storage.delete(&upload.id).await {
             warn!(%err, id = %upload.id, "filehost: deleting an upload failed");
+            return DeleteOutcome::Failed;
         }
+        match self
+            .index
+            .lock()
+            .execute("DELETE FROM uploads WHERE id = ?1", params![upload.id])
+        {
+            Ok(_) => DeleteOutcome::Deleted,
+            Err(err) => {
+                warn!(%err, id = %upload.id, "filehost: unlisting a deleted upload failed");
+                DeleteOutcome::Failed
+            }
+        }
+    }
+
+    /// Remove an upload nobody asked for by hand (retention, a dropped
+    /// account): it is unlisted either way, and an object the storage
+    /// refuses to delete is retried by [`FileHost::retry_pending_deletes`].
+    async fn remove(&self, upload: &Upload) {
+        self.discard(&upload.id).await;
         let _ = self
             .index
             .lock()
@@ -530,8 +545,8 @@ impl FileHost {
             .unwrap_or_default()
     }
 
-    /// Delete the stored object of a refused upload (never indexed, so
-    /// never served). If the storage refuses, it is noted and retried by
+    /// Delete the stored object of a refused or unlisted upload (not
+    /// served). If the storage refuses, it is noted and retried by
     /// [`FileHost::retry_pending_deletes`].
     async fn discard(&self, id: &str) {
         if let Err(err) = self.storage.delete(id).await {
@@ -602,6 +617,17 @@ impl FileHost {
         }
         owned.len()
     }
+}
+
+/// What [`FileHost::delete`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteOutcome {
+    /// The object and its index row are gone.
+    Deleted,
+    /// No such upload of that account.
+    NotFound,
+    /// The storage or the index refused; the upload is still listed.
+    Failed,
 }
 
 fn row_to_upload(row: &rusqlite::Row<'_>) -> rusqlite::Result<Upload> {
@@ -1152,8 +1178,15 @@ mod tests {
             Ok(1)
         );
 
-        assert!(!host.delete(&up.id, "bob", false).await, "not the owner");
-        assert!(host.delete(&up.id, "alice", false).await);
+        assert_eq!(
+            host.delete(&up.id, "bob", false).await,
+            DeleteOutcome::NotFound,
+            "not the owner"
+        );
+        assert_eq!(
+            host.delete(&up.id, "alice", false).await,
+            DeleteOutcome::Deleted
+        );
         assert!(host.get(&up.id).await.is_none());
         assert_eq!(host.purge_account("alice").await, 1);
         assert_eq!(host.usage("alice"), 0);

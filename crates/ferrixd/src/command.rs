@@ -5565,14 +5565,26 @@ impl Session {
     }
 
     fn chathistory_targets(&self, args: &[&str]) {
-        let after = args
-            .first()
-            .and_then(|s| parse_selector(s))
-            .unwrap_or(Selector::Timestamp(0));
-        let before = args
-            .get(1)
-            .and_then(|s| parse_selector(s))
-            .unwrap_or(Selector::Latest);
+        // An omitted bound means "from the start" / "until now"; one that is
+        // given but does not parse is refused, not read as the default.
+        let (after, before) = match (
+            args.first().map(|s| parse_selector(s)),
+            args.get(1).map(|s| parse_selector(s)),
+        ) {
+            (Some(None), _) | (_, Some(None)) => {
+                self.fail(
+                    "CHATHISTORY",
+                    "INVALID_PARAMS",
+                    &["TARGETS"],
+                    "Invalid timestamp selector",
+                );
+                return;
+            }
+            (after, before) => (
+                after.flatten().unwrap_or(Selector::Timestamp(0)),
+                before.flatten().unwrap_or(Selector::Latest),
+            ),
+        };
         // TARGETS takes timestamps only: a message id names no point in a
         // list of conversations, and a short answer would claim the end of
         // a range that was never resolved.

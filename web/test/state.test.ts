@@ -62,6 +62,37 @@ describe('chat model', () => {
     expect(c.lines.peek().find((l) => l.msgid === 'm1')!.reactions).toEqual({});
   });
 
+  it('takes back a reaction clicked twice before its echo', () => {
+    const { chat, feed, sent } = fakeChat();
+    feed(':me!u@h JOIN #c', ':srv 353 me = #c :me bob', ':srv 366 me #c :End', '@msgid=m1 :bob!u@h PRIVMSG #c :hi');
+    const c = chat.find('#c')!;
+    chat.react(c, 'm1', '👍');
+    expect(sent.at(-1)).toContain('+draft/react=👍');
+    // The echo has not come back yet: the second click withdraws it.
+    chat.react(c, 'm1', '👍');
+    expect(sent.at(-1)).toContain('+draft/unreact=👍');
+    feed('@+draft/react=👍;+reply=m1 :me!u@h TAGMSG #c', '@+draft/unreact=👍;+reply=m1 :me!u@h TAGMSG #c');
+    expect(c.lines.peek().find((l) => l.msgid === 'm1')!.reactions).toEqual({});
+    // Answered: the next click reacts again.
+    chat.react(c, 'm1', '👍');
+    expect(sent.at(-1)).toContain('+draft/react=👍');
+  });
+
+  it('moves my reactions in a channel I left when I change nick', () => {
+    const { chat, feed } = fakeChat();
+    feed(
+      ':me!u@h JOIN #c',
+      ':srv 353 me = #c :me bob',
+      ':srv 366 me #c :End',
+      '@msgid=m1 :bob!u@h PRIVMSG #c :hi',
+      '@+draft/react=👍;+reply=m1 :me!u@h TAGMSG #c',
+      ':me!u@h PART #c',
+      ':me!u@h NICK myself',
+    );
+    const c = chat.find('#c')!;
+    expect(c.lines.peek().find((l) => l.msgid === 'm1')!.reactions['👍']).toEqual(['myself']);
+  });
+
   it('toggles a reaction without echo-message', () => {
     const { chat, feed, sent } = fakeChat();
     (chat.client as unknown as { caps: Set<string> }).caps.delete('echo-message');

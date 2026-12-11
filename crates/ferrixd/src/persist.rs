@@ -375,6 +375,11 @@ fn write_batch(
     unmoved: &HashMap<String, String>,
 ) -> rusqlite::Result<Option<u64>> {
     let mut last_row = None;
+    // Advanced after each operation, as a committed batch settles it, so a
+    // later erasure in the same batch sees what an earlier one resolved
+    // (a second erasure of a name is the new lifetime's). Dropped with the
+    // transaction; the writer publishes its own copy only after a commit.
+    let mut unmoved = unmoved.clone();
     let tx = connection.unchecked_transaction()?;
     {
         let mut insert = tx.prepare_cached(
@@ -431,6 +436,7 @@ fn write_batch(
                 // Acknowledged by the caller after this transaction commits.
                 PersistOp::Flush(_) => {}
             }
+            settle_renames(std::slice::from_ref(op), true, &mut unmoved);
         }
     }
     tx.commit()?;
@@ -561,5 +567,55 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))
             .unwrap();
         assert_eq!(total, 0);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_second_erasure_in_one_batch_erases_the_new_lifetime() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE history (id INTEGER PRIMARY KEY, folded TEXT, msgid TEXT,
+                 time_ms INTEGER, source TEXT, account TEXT, kind INTEGER, target TEXT, body TEXT);
+                 INSERT INTO history (folded, msgid, time_ms, source, kind, target, body)
+                 VALUES ('#a', 'm1', 1, 'x', 0, '#a', 'old');",
+            )
+            .unwrap();
+        let mut unmoved = HashMap::new();
+        let rename = PersistOp::Rename {
+            old: "#a".to_owned(),
+            new: "#b".to_owned(),
+            fence: None,
+        };
+        settle_renames(&[rename], false, &mut unmoved);
+        let erase = || PersistOp::EraseTarget {
+            folded: "#a".to_owned(),
+            pending: None,
+        };
+        let store = PersistOp::Store(
+            "#a".to_owned(),
+            std::sync::Arc::new(crate::history::StoredMessage {
+                msgid: "m2".to_owned(),
+                time_ms: 2,
+                source: "x".to_owned(),
+                account: None,
+                kind: crate::history::MessageKind::PrivMsg,
+                target: "#a".to_owned(),
+                text: "new".to_owned(),
+            }),
+        );
+        // The first erasure moves the renamed backlog; the second ends the
+        // new #a, whose message must not move to #b.
+        write_batch(&connection, &[erase(), store, erase()], &unmoved).unwrap();
+        let rows = |name: &str| -> i64 {
+            connection
+                .query_row(
+                    "SELECT COUNT(*) FROM history WHERE folded = ?1",
+                    [name],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!((rows("#a"), rows("#b")), (0, 1));
     }
 }

@@ -408,7 +408,9 @@ fn prune_revoked(record: &mut AccountRecord, now_ms: u64) {
 /// as revoked, and drop tokens a revocation or the floor voids.
 fn note_revocations(before: &[LoginToken], record: &mut AccountRecord, now_ms: u64) {
     for token in before {
-        if token.expires_ms > now_ms
+        // A token expired here may still be live on a server whose clock
+        // runs behind: its revocation is kept for as long as pruning would.
+        if token.expires_ms.saturating_add(2 * MAX_CLOCK_SKEW_MS) > now_ms
             && token.created_ms > record.tokens_floor_ms
             && generation_current(token.generation, record.tokens_gen)
             && !record.login_tokens.iter().any(|t| t.hash == token.hash)
@@ -1076,6 +1078,9 @@ impl AccountStore {
                         return false;
                     }
                     let mut merged = current.to_record();
+                    // Expired ones go first (they are not revoked, and must
+                    // not push live ones out of the cap).
+                    merged.login_tokens.retain(|t| t.expires_ms > now);
                     let before = merged.login_tokens.clone();
                     merged.revoked_tokens.extend(record.revoked_tokens);
                     merged.tokens_floor_ms = merged.tokens_floor_ms.max(record.tokens_floor_ms);
@@ -1196,6 +1201,11 @@ impl AccountStore {
     /// change predates that time (an S2S drop must not undo a newer
     /// re-registration). Returns whether one was removed.
     pub fn remove_managed(&self, name: &str, older_than: Option<u64>) -> bool {
+        self.take_managed(name, older_than).is_some()
+    }
+
+    /// [`AccountStore::remove_managed`], returning the record it removed.
+    pub fn take_managed(&self, name: &str, older_than: Option<u64>) -> Option<AccountRecord> {
         let folded = self.casemapping.fold(name);
         match self.accounts.entry(folded) {
             dashmap::mapref::entry::Entry::Occupied(o)
@@ -1204,10 +1214,9 @@ impl AccountStore {
                 // Under the entry lock: a registration of the same name made
                 // right after keeps its own revisions.
                 self.forget_profile_revs(o.key());
-                o.remove();
-                true
+                Some(o.remove().to_record())
             }
-            _ => false,
+            _ => None,
         }
     }
 
@@ -1501,10 +1510,11 @@ impl AccountStore {
                         // marker is unheld, so no floor ever counts as
                         // covering it. It lasts as long as the token can
                         // (a lifetime from its issuer's clock, which may run
-                        // up to `MAX_CLOCK_SKEW_MS` ahead).
+                        // up to `2 * MAX_CLOCK_SKEW_MS` ahead of this one's:
+                        // each may be a skew off the same reference).
                         r.revoked_tokens.push(RevokedToken {
                             id: token_id(hash).to_owned(),
-                            expires_ms: now + MAX_CLOCK_SKEW_MS + LOGIN_TOKEN_TTL_MS,
+                            expires_ms: now + 2 * MAX_CLOCK_SKEW_MS + LOGIN_TOKEN_TTL_MS,
                             unheld: true,
                         });
                     }
@@ -2172,13 +2182,12 @@ mod tests {
         let token = peer
             .issue_login_token("jo", created, crate::state::now_millis())
             .unwrap();
-        let older = peer.record("jo").unwrap();
+        let mut older = peer.record("jo").unwrap();
         // ...while this server saved a newer, unrelated edit.
         assert!(store.update_managed("jo", |r| r.email = Some("j@example.org".into())));
-        store.update_inner("jo", |r| {
-            r.updated_ms = older.updated_ms + 10;
-            true
-        });
+        let ours = store.record("jo").unwrap().updated_ms;
+        older.updated_ms = ours - 10;
+        assert!(older.updated_ms < ours, "the incoming record is older");
         assert!(store.apply_record_with(older, true, true));
         assert!(store.login_token_holder("jo", &token.token).is_some());
         assert_eq!(

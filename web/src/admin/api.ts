@@ -29,6 +29,10 @@ export function setUnauthorisedHandler(fn: () => void): void {
 /** Counts sessions: a login and an ended session each start a new one, so a
  * late 401 from a request of an earlier session ends nothing. */
 let generation = 0;
+/** The server's name for this tab's session (not a secret): sent with
+ * every change, so one made after another tab logged in (the cookie is
+ * shared) is refused instead of running as that other session. */
+let sessionId: string | null = null;
 
 /** The current session's number: compare it before and after an awaited
  * request to tell whether the session that made it is still the one shown. */
@@ -36,19 +40,28 @@ export function sessionGeneration(): number {
   return generation;
 }
 
+/** How long a read (`GET`) may take, body included, unless the caller
+ * says otherwise: a stalled section load must not keep later ones waiting. */
+export const READ_TIMEOUT_MS = 15_000;
+
 export async function api(method: 'GET' | 'POST', path: string, body?: unknown, options: { timeoutMs?: number } = {}): Promise<Json> {
   const started = generation;
   // A deadline covers the body too: a response that stalls half-way must
   // not hold its caller (a single-flight poll) for good.
-  const abort = options.timeoutMs ? new AbortController() : null;
-  const timer = abort ? setTimeout(() => abort.abort(), options.timeoutMs) : undefined;
+  const timeoutMs = options.timeoutMs ?? (method === 'GET' ? READ_TIMEOUT_MS : undefined);
+  const abort = timeoutMs ? new AbortController() : null;
+  const timer = abort ? setTimeout(() => abort.abort(), timeoutMs) : undefined;
   let response: Response;
   let data: Json;
   try {
     try {
       response = await fetch(path, {
         method,
-        headers: { 'X-Ferrixd-Admin': '1', ...(body ? { 'Content-Type': 'application/json' } : {}) },
+        headers: {
+          'X-Ferrixd-Admin': '1',
+          ...(body ? { 'Content-Type': 'application/json' } : {}),
+          ...(method === 'POST' && sessionId && path !== '/api/login' && path !== '/api/logout' ? { 'X-Ferrixd-Session': sessionId } : {}),
+        },
         credentials: 'same-origin',
         cache: 'no-store',
         ...(body ? { body: JSON.stringify(body) } : {}),
@@ -71,12 +84,14 @@ export async function api(method: 'GET' | 'POST', path: string, body?: unknown, 
     const err = new ApiError(path === '/api/login' ? String(data.error ?? 'invalid credentials') : 'your session has ended', 401);
     if (path !== '/api/login' && path !== '/api/session' && started === generation) {
       generation++;
+      sessionId = null;
       onUnauthorised();
     }
     throw err;
   }
   if (!response.ok) throw new ApiError(String(data.error ?? response.statusText), response.status);
   if (path === '/api/login') generation++;
+  if ((path === '/api/login' || path === '/api/session') && typeof data.session === 'string') sessionId = data.session;
   return data;
 }
 
@@ -84,6 +99,7 @@ export async function api(method: 'GET' | 'POST', path: string, body?: unknown, 
  * that are still on their way are dropped when they come back. */
 export function endSession(): void {
   generation++;
+  sessionId = null;
 }
 
 /** Run a control command; throws its error message. */

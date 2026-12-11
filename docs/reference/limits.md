@@ -133,7 +133,7 @@ All of these are off by default; values are the defaults when enabled.
 | Concurrent push requests | 32 | fixed | further pushes wait |
 | Pending pushes | 256 (in flight or waiting) | fixed | further pushes are dropped (`ferrixd_webpush_total{outcome="dropped"}`) |
 | Devices per account | 4 | `[multiclient] max_connections` | multiclient only |
-| Self-registrations | 5 per IP (IPv6: per /64) per hour | `[account_registration] max_per_ip_per_hour` | `0` = unlimited |
+| Self-registrations | 5 per IP (IPv6: per /64) per hour; at most 100,000 sources tracked within the hour | `[account_registration] max_per_ip_per_hour` | `FAIL REGISTER TEMPORARILY_UNAVAILABLE`; when 100,000 sources are tracked and a sweep frees none, a new source is refused even below its quota. `0` = unlimited (no tracking, so no global limit either) |
 | Admin login failures | see *Failed logins* | fixed | shared with every other login surface |
 
 ## Disconnect reasons → metrics

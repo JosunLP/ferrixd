@@ -148,8 +148,11 @@ export interface BanTarget {
 
 /** A K/G-line mask in the server's full `nick!user@host` form (as
  * `normalize_ban_mask` does): `user@host` → `*!user@host`, `nick!user` →
- * `nick!user@*`, a bare word → `word!*@*`. */
+ * `nick!user@*`, a bare word → `word!*@*`. A mask starting with `~` is an
+ * extended ban there and stays as it is (so `~alice@host` is not read as
+ * the user `~alice`). */
 export function normalizeBanMask(mask: string): string {
+  if (mask.startsWith('~')) return mask;
   if (mask.includes('!')) return mask.includes('@') ? mask : `${mask}@*`;
   return mask.includes('@') ? `*!${mask}` : `${mask}!*@*`;
 }

@@ -70,15 +70,20 @@ impl Registration {
     /// would let it register without limit (and grow this table without
     /// bound within the hour).
     pub fn allow(&self, ip: IpAddr) -> bool {
-        self.reserve(ip).is_some()
+        self.reserve(ip).is_ok()
     }
 
     /// [`Self::allow`], returning the place it counted, for
-    /// [`Self::refund`].
-    pub fn reserve(&self, ip: IpAddr) -> Option<Reservation> {
+    /// [`Self::refund`], or why it was refused.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Quota`] when the source used its hourly allowance,
+    /// [`Refusal::Busy`] when the server tracks as many sources as it can.
+    pub fn reserve(&self, ip: IpAddr) -> Result<Reservation, Refusal> {
         let limit = self.config.read().max_per_ip_per_hour;
         if limit == 0 {
-            return Some(Reservation(0));
+            return Ok(Reservation(0));
         }
         let now = crate::state::now_unix();
         let key = crate::authlimit::source_key(ip);
@@ -102,7 +107,7 @@ impl Registration {
                 self.purge();
             }
             if self.recent.len() >= MAX_SOURCES {
-                return None;
+                return Err(Refusal::Busy);
             }
         }
         // A new source is checked and added in one step (a known one takes
@@ -116,7 +121,7 @@ impl Registration {
             None => {
                 let guard = self.admission.lock();
                 if self.recent.len() >= MAX_SOURCES && !self.recent.contains_key(&key) {
-                    return None;
+                    return Err(Refusal::Busy);
                 }
                 _admission = guard;
                 self.recent.entry(key).or_default()
@@ -126,14 +131,14 @@ impl Registration {
         // of order.
         recent.retain(|&(t, _)| now.saturating_sub(t) < 3600);
         if recent.len() >= limit as usize {
-            return None;
+            return Err(Refusal::Quota);
         }
         let id = self
             .next_reservation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1;
         recent.push_back((now, id));
-        Some(Reservation(id))
+        Ok(Reservation(id))
     }
 
     /// Give back the registration `reservation` counted for `ip` (the
@@ -157,6 +162,15 @@ impl Registration {
             !times.is_empty()
         });
     }
+}
+
+/// Why [`Registration::reserve`] refused a registration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// The source used its hourly allowance.
+    Quota,
+    /// The server tracks as many sources as it can (none expired yet).
+    Busy,
 }
 
 /// A registration [`Registration::reserve`] counted.
@@ -384,8 +398,8 @@ mod tests {
             .map(|&(_, id)| id)
             .collect();
         assert_eq!(left, vec![second.0]);
-        assert!(reg.reserve(ip).is_some());
-        assert!(reg.reserve(ip).is_none());
+        assert!(reg.reserve(ip).is_ok());
+        assert!(reg.reserve(ip).is_err());
     }
 
     #[test]

@@ -406,9 +406,11 @@ mod tests {
             .unwrap();
             let cfin = client_final_with(&creds, gs2, "n=a=2Cb,r=cn", &server_first, "hunter2");
             assert!(exchange.finish(&cfin).is_some(), "{gs2}");
-            // A `c=` that does not repeat the header is refused.
-            let wrong = cfin.replacen("c=", "c=x", 1);
-            assert!(exchange.finish(&wrong).is_none());
+            // A `c=` that does not repeat the header is refused, even with a
+            // proof correctly signed over it.
+            let other = if gs2 == "y,," { "n,," } else { "y,," };
+            let wrong = client_final_with(&creds, other, "n=a=2Cb,r=cn", &server_first, "hunter2");
+            assert!(exchange.finish(&wrong).is_none(), "{gs2} vs {other}");
         }
         assert!(Exchange::start("p=tls-unique,,n=a,r=x", "sn", |_| None).is_none());
         assert!(Exchange::start("n,,n=a=41,r=x", "sn", |_| None).is_none());

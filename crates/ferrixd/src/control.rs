@@ -25,7 +25,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 use tracing::{info, warn};
 
 use crate::config::ControlConfig;
-use crate::state::{Server, now_unix};
+use crate::state::{NoticeOutcome, Server, now_unix};
 
 /// Largest accepted request line.
 const MAX_REQUEST: usize = 64 * 1024;
@@ -53,6 +53,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     (
         "kill-id <id> [reason]",
         "disconnect the local connection with that id (from clients)",
+    ),
+    (
+        "notice-id <id> <text>",
+        "send a server notice to the local user with that id (from clients)",
     ),
     (
         "notice <nick> <text>",
@@ -249,8 +253,33 @@ pub async fn execute(
             let Some(client) = server.client_by_id(id) else {
                 return Err(format!("no such connection: {id}"));
             };
-            client.request_kill(&reason);
+            // That connection only: other devices of the same user stay
+            // (the user-wide `kill` ends them all).
+            if !client.close_primary(&reason) {
+                return Err(format!("no such connection: {id}"));
+            }
             Ok(json!({"killed": client.nick()}))
+        }
+        "notice-id" => {
+            let usage = "notice-id <id> <text>";
+            let id: u64 = arg(args, 0, usage)?
+                .parse()
+                .map_err(|_| format!("usage: {usage}"))?;
+            let text = rest(args, 1, "");
+            if text.trim().is_empty() {
+                return Err(format!("usage: {usage}"));
+            }
+            let Some(client) = server.client_by_id(id) else {
+                return Err(format!("no such connection: {id}"));
+            };
+            match server.notice_entry(&client, &text) {
+                NoticeOutcome::Queued => Ok(json!({"noticed": client.nick()})),
+                NoticeOutcome::NotQueued => Err(format!(
+                    "the notice to {} could not be queued (its connection is closing or its SendQ is full)",
+                    client.nick()
+                )),
+                NoticeOutcome::NoUser => Err(format!("no such connection: {id}")),
+            }
         }
         "notice" => {
             let usage = "notice <nick> <text>";
@@ -259,9 +288,15 @@ pub async fn execute(
             if text.trim().is_empty() {
                 return Err(format!("usage: {usage}"));
             }
-            match server.notice_local(Some(&server.fold(nick)), &text) {
-                0 => Err(format!("no connected local user named {nick}")),
-                _ => Ok(json!({"noticed": nick})),
+            match server
+                .find_client(&server.fold(nick))
+                .map_or(NoticeOutcome::NoUser, |c| server.notice_entry(&c, &text))
+            {
+                NoticeOutcome::Queued => Ok(json!({"noticed": nick})),
+                NoticeOutcome::NotQueued => Err(format!(
+                    "the notice to {nick} could not be queued (its connection is closing or its SendQ is full)"
+                )),
+                NoticeOutcome::NoUser => Err(format!("no connected local user named {nick}")),
             }
         }
         "announce" => {

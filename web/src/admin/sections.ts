@@ -176,9 +176,9 @@ async function killDialog(users: Pick<Client, 'id' | 'nick'>[], after: () => voi
   else await bulk('kill', users, (u) => u.nick, kill, after);
 }
 
-async function noticeDialog(nicks: string[], after: () => void): Promise<void> {
+async function noticeDialog(users: Pick<Client, 'id' | 'nick'>[], after: () => void): Promise<void> {
   const values = await formDialog({
-    title: nicks.length === 1 ? `Notice to ${nicks[0]}` : `Notice to ${nicks.length} users`,
+    title: users.length === 1 ? `Notice to ${users[0]?.nick ?? ''}` : `Notice to ${users.length} users`,
     description: 'Sent as a server NOTICE.',
     fields: [{ name: 'text', label: 'Message', type: 'textarea', required: true, maxlength: 400 }],
     confirmLabel: 'Send',
@@ -186,8 +186,12 @@ async function noticeDialog(nicks: string[], after: () => void): Promise<void> {
   });
   if (!values) return;
   const text = (values.text ?? '').replace(/\s*\n\s*/g, ' ').trim();
-  if (nicks.length === 1) await act(`notice ${nicks[0]}`, () => control('notice', nicks[0] ?? '', text), after, () => 'sent');
-  else await bulk('notice', nicks, (n) => n, (n) => control('notice', n, text), after);
+  // By connection id, like Disconnect: the nick may belong to someone else
+  // by now, and an ended connection is reported, not noticed.
+  const send = (u: Pick<Client, 'id' | 'nick'>) => control('notice-id', String(u.id), text);
+  const [only] = users;
+  if (users.length === 1 && only) await act(`notice ${only.nick}`, () => send(only), after, () => 'sent');
+  else await bulk('notice', users, (u) => u.nick, send, after);
 }
 
 async function announceDialog(): Promise<void> {
@@ -414,7 +418,7 @@ export async function usersSection(ctx: SectionContext): Promise<HTMLElement> {
         ['Idle', fmtDuration(u.idle_secs)],
       ]),
       h('div', { class: 'row' },
-        h('button', { type: 'button', onclick: () => void noticeDialog([u.nick], ctx.refresh) }, 'Send notice'),
+        h('button', { type: 'button', onclick: () => void noticeDialog([u], ctx.refresh) }, 'Send notice'),
         h('button', { type: 'button', class: 'danger', onclick: () => void killDialog([u], ctx.refresh) }, 'Disconnect'),
         h('button', { type: 'button', class: 'danger', onclick: () => void banDialog(clients, u, ctx.refresh) }, 'Ban'),
         u.account ? h('button', { type: 'button', onclick: (e: Event) => { (e.currentTarget as HTMLElement).closest('dialog')?.close(); ctx.go('accounts', u.account ?? ''); } }, 'Open account') : null),
@@ -471,12 +475,12 @@ export async function usersSection(ctx: SectionContext): Promise<HTMLElement> {
         ],
       },
       actions: (u) => [
-        h('button', { type: 'button', class: 'ghost', title: `Send ${u.nick} a notice`, onclick: () => void noticeDialog([u.nick], ctx.refresh) }, 'Notice'),
+        h('button', { type: 'button', class: 'ghost', title: `Send ${u.nick} a notice`, onclick: () => void noticeDialog([u], ctx.refresh) }, 'Notice'),
         h('button', { type: 'button', class: 'danger', onclick: () => void killDialog([u], ctx.refresh) }, 'Kill'),
         h('button', { type: 'button', class: 'danger ghost', title: `Ban ${u.nick}`, onclick: () => void banDialog(clients, u, ctx.refresh) }, 'Ban'),
       ],
       bulk: [
-        { label: 'Send notice', run: (rows) => noticeDialog(rows.map((u) => u.nick), ctx.refresh) },
+        { label: 'Send notice', run: (rows) => noticeDialog(rows, ctx.refresh) },
         { label: 'Disconnect', danger: true, run: (rows) => killDialog(rows, ctx.refresh) },
       ],
       toolbar: [h('button', { type: 'button', class: 'ghost', onclick: () => void announceDialog() }, icon('bell'), 'Announce')],

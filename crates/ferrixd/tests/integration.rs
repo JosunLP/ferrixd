@@ -880,7 +880,8 @@ async fn metadata_on_channel_requires_op() {
     a.expect("MODE #hidden +b").await;
     for query in ["MODE #hidden", "MODE #hidden b", "MODE #hidden +o bob"] {
         b.send(query).await;
-        let reply = b.expect("#hidden").await;
+        // Through the barrier: a later line must not leak either.
+        let reply = b.expect("#hidden").await + &b.sync().await;
         assert!(
             reply.contains(" 403 ") && !reply.contains("evil"),
             "{query}: {reply}"
@@ -890,7 +891,7 @@ async fn metadata_on_channel_requires_op() {
     a.send("TOPIC #hidden :plans for the heist").await;
     a.expect("TOPIC #hidden").await;
     b.send("TOPIC #hidden").await;
-    let topic = b.expect("#hidden").await;
+    let topic = b.expect("#hidden").await + &b.sync().await;
     assert!(
         topic.contains(" 403 ") && !topic.contains("heist"),
         "{topic}"
@@ -4972,6 +4973,37 @@ async fn admin_api_requires_an_operator_session() {
     c.send("REGISTER newbie * hunter2hunter2").await;
     c.expect("FAIL REGISTER TEMPORARILY_UNAVAILABLE").await;
 
+    // A change that names another session than the cookie's is refused
+    // (another tab logged in meanwhile); naming this one is fine.
+    let body: serde_json::Value = serde_json::from_slice(&ok.body).unwrap();
+    let mine = body["session"].as_str().unwrap().to_owned();
+    let stale = request(
+        "POST",
+        &format!("{base}/api/control"),
+        &[
+            cookie,
+            csrf,
+            json,
+            ("X-Ferrixd-Session", "0000000000000000"),
+        ],
+        Some(br#"{"cmd":"set","args":["registration","on"]}"#),
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(stale.status, 409);
+    assert!(!ctx.server.registration_open());
+    let named = request(
+        "POST",
+        &format!("{base}/api/control"),
+        &[cookie, csrf, json, ("X-Ferrixd-Session", mine.as_str())],
+        Some(br#"{"cmd":"set","args":["registration","off"]}"#),
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(named.status, 200);
+
     let drain = request(
         "POST",
         &format!("{base}/api/control"),
@@ -8083,18 +8115,29 @@ async fn a_metadata_sync_larger_than_the_sendq_room_is_streamed_whole() {
     let mut a = Conn::spawn(ctx.clone(), 12016);
     a.register_caps("alice", "draft/metadata-2 batch labeled-response")
         .await;
-    let mut b = Conn::spawn(ctx.clone(), 12017);
-    b.register("bob").await;
-    for key in ["k1", "k2", "k3"] {
+    // Three members with 20 keys each: the snapshot (60 values plus its
+    // batch) cannot fit a 60-line SendQ at all, so it must be streamed.
+    let keys: Vec<String> = (1..=20).map(|i| format!("k{i}")).collect();
+    for key in &keys {
         a.send(&format!("METADATA * SUB {key}")).await;
         a.expect(" 770 ").await;
-        b.send(&format!("METADATA * SET {key} :bob-{key}")).await;
-        b.sync().await;
     }
     a.send("JOIN #big").await;
     a.expect("366").await;
-    b.send("JOIN #big").await;
-    a.expect("JOIN").await;
+    let mut members = Vec::new();
+    for (nick, port) in [("bob", 12017), ("carol", 12018), ("dave", 12019)] {
+        let mut m = Conn::spawn(ctx.clone(), port);
+        m.register(nick).await;
+        for key in &keys {
+            m.send(&format!("METADATA * SET {key} :{nick}-{key}")).await;
+        }
+        m.sync().await;
+        m.send("JOIN #big").await;
+        m.expect("366").await;
+        a.expect(&format!("{nick}!")).await;
+        a.sync().await;
+        members.push(m);
+    }
     a.send("@label=s1 METADATA #big SYNC").await;
     let sync = a.expect("BATCH -").await;
     let open = sync
@@ -8105,12 +8148,21 @@ async fn a_metadata_sync_larger_than_the_sendq_room_is_streamed_whole() {
         open.starts_with("@label=s1 ") && open.contains(" metadata #big"),
         "{sync}"
     );
-    for key in ["k1", "k2", "k3"] {
-        assert!(
-            sync.contains(&format!("METADATA bob {key} * :bob-{key}")),
-            "{sync}"
-        );
+    for nick in ["bob", "carol", "dave"] {
+        for key in &keys {
+            assert!(
+                sync.contains(&format!("METADATA {nick} {key} * :{nick}-{key}")),
+                "{nick} {key}"
+            );
+        }
     }
+    assert!(
+        sync.lines()
+            .filter(|l| l.contains(" METADATA ") || l.contains("BATCH "))
+            .count()
+            > 60,
+        "larger than the whole SendQ"
+    );
     // No ACK for the label: the batch answered it.
     a.send("PING :after").await;
     let rest = a.expect("PONG").await;

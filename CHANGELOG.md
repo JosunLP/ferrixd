@@ -92,8 +92,10 @@ recommended for every public server.
 - **`ferrixd ctl notice <nick> <text>` and `announce <text>`**: a server
   NOTICE to one local user or to every local user, also in the dashboard.
 - **`ferrixd ctl kill-id <id> [reason]`** disconnects one local connection
-  by the `id` that `clients` now reports; the dashboard's Disconnect uses
-  it, so a nick that moved on to someone else is not the one that ends.
+  by the `id` that `clients` now reports (other devices of the same user
+  stay), and **`notice-id <id> <text>`** sends that user a notice; the
+  dashboard's Disconnect and Notice use them, so a nick that moved on to
+  someone else is not the one they reach.
 - `ferrixd ctl channels` reports each registered channel's `founder`;
   `channel list` is listed in `ferrixd ctl help`.
 - `ACCOUNT TOKEN REVOKE` ends every upload token of the account; the web
@@ -205,7 +207,13 @@ for every public server.
   secret for them, `cloak_key` is set or the accounts carry configured SCRAM
   credentials, and shaped like an account with the default SCRAM parameters) and fails
   at the end, and
-  `PLAIN`/HTTP Basic spend the same hashing time on unknown accounts.
+  `PLAIN`/HTTP Basic spend the same hashing time on unknown accounts. Two
+  kinds of configured `[[accounts]]` can still be told apart from unknown
+  names before the proof: ones whose `scram` credentials use other
+  parameters than the default (salt length, iterations), and ones with a
+  plaintext `password`, whose salt is derived anew at every start. Give
+  such accounts precomputed default-parameter `scram` credentials where
+  this matters.
 - **The control socket never exists with loose permissions**
   ([#91](https://github.com/josunlp/ferrixd/issues/91)): it is bound in a
   private `0700` directory and moved into place.

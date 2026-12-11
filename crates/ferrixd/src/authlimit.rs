@@ -82,11 +82,19 @@ impl AuthThrottle {
 
     fn allowed_at(&self, ip: IpAddr, now: u64) -> bool {
         let key = source_key(ip);
-        let Some(mut window) = self.failures.get_mut(&key) else {
-            return true;
-        };
-        prune(&mut window, now);
-        window.len() < MAX_FAILURES
+        if let Some(mut window) = self.failures.get_mut(&key) {
+            prune(&mut window, now);
+            return window.len() < limit(key);
+        }
+        // A source without its own window shares the overflow one while the
+        // table is full, as `reserve_at` would place it.
+        if self.failures.len() >= MAX_SOURCES
+            && let Some(mut window) = self.failures.get_mut(&OVERFLOW_KEY)
+        {
+            prune(&mut window, now);
+            return window.len() < limit(OVERFLOW_KEY);
+        }
+        true
     }
 
     /// Start checking a secret from `ip`: `None` if the source is locked out,
@@ -445,6 +453,10 @@ mod tests {
         assert!(
             t.reserve_at(fresh, 1000).is_none(),
             "the shared window has a limit"
+        );
+        assert!(
+            !t.allowed_at(fresh, 1000),
+            "the check sees the shared window too"
         );
     }
 

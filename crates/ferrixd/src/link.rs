@@ -506,7 +506,11 @@ where
                 account,
                 updated_ms,
             } => {
-                if server.drop_account(&account, Some(updated_ms), false) {
+                // A valid drop goes on even if this server could not store
+                // it: the rest of the network must not depend on its disk.
+                if server.drop_account_outcome(&account, Some(updated_ms), false)
+                    != crate::state::AccountDrop::Refused
+                {
                     server.forward_to_links(peer_sid, &raw);
                 }
             }

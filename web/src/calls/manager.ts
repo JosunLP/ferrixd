@@ -916,7 +916,9 @@ export class CallManager {
           microphone: !this.local.peek().muted,
         });
         if (this.screenTrack && this.sfu === sfu) await sfu.setScreen(this.screenTrack);
-        if (this.screenAudio && this.sfu === sfu) await sfu.setScreenAudio(this.screenAudio);
+        // Not while muted (also on a rejoin of the same seat): the unmute
+        // publishes it again.
+        if (this.screenAudio && this.sfu === sfu && !this.local.peek().muted) await sfu.setScreenAudio(this.screenAudio);
       } catch {
         if (this.sfu !== sfu) return; // left (or reconnected) meanwhile
         this.problem.value = e2ee && !this.deps.e2eeSupported() ? 'e2eeUnsupported' : 'sfuUnavailable';
@@ -1291,16 +1293,18 @@ export class CallManager {
       await this.groupKem(payload.from, tile.nick, pub, payload.kem);
       return;
     }
-    // The unwrap is asynchronous: remember which session and call asked,
-    // and drop the result if the user moved on or the sender's key changed.
+    // The unwrap is asynchronous: remember which call asked, and drop the
+    // result if the user moved on or the sender (seat, key) changed. An
+    // SFU session replaced meanwhile on the same seat still needs the key:
+    // it goes into the cache and the session open now.
     const epoch = this.epoch;
-    const sfu = this.sfu;
     const raw = await this.keys.unwrap(pub, payload);
-    if (epoch !== this.epoch || sfu !== this.sfu || this.pubkeys.get(payload.from) !== pub || !this.tiles.peek().has(payload.from)) return;
+    const still = this.tiles.peek().get(payload.from);
+    if (epoch !== this.epoch || this.pubkeys.get(payload.from) !== pub || !still || this.client.fold(still.nick) !== this.client.fold(from)) return;
     if (raw) {
       const kept = (this.remoteKeys.get(payload.from) ?? []).filter((k) => k.idx !== payload.idx);
       this.remoteKeys.set(payload.from, [...kept, { raw, idx: payload.idx }].slice(-4));
-      await sfu?.setKey(payload.from, raw, payload.idx);
+      await this.sfu?.setKey(payload.from, raw, payload.idx);
     } else this.problem.value = 'e2eeFailed';
   }
 

@@ -364,8 +364,11 @@ REVOKE *` all of them (and the account's upload tokens, on every server); a pass
 certificate, and dropping the account end them too — also tokens a linked
 server issued that this server has not seen yet. The web client's
 "Remember me" uses this: it stores the token, never the password, fetches a
-fresh one when a remembered login starts (not again on an automatic
-reconnect), and asks the server to revoke it on logout. That last step is
+fresh one when a remembered login starts (an automatic reconnect normally
+does not, but asks again if the server issued one and its reply was lost;
+that unsaved token stays valid until it expires and cannot be revoked on
+its own at logout, so use `ACCOUNT LOGINTOKEN REVOKE *` if it matters), and
+asks the server to revoke it on logout. That last step is
 best effort: a logout while offline only forgets the token in the browser,
 and it stays valid on the server until it expires or is revoked with
 `REVOKE *`.

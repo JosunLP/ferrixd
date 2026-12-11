@@ -4,7 +4,7 @@
  * signals and driven by an {@link IrcClient}.
  */
 
-import { batch, signal, type Signal } from '@bquery/bquery/reactive';
+import { batch, effect, signal, type Signal } from '@bquery/bquery/reactive';
 
 import { CALL_FAIL_CODES } from './calls/codes';
 import type { Batch, IrcClient } from './irc/client';
@@ -162,12 +162,29 @@ export class Chat {
   /** Everyone's profiles (`draft/metadata-2`). */
   readonly profiles: Profiles;
 
+  /** Reaction toggles sent but not answered yet, by buffer, message and
+   * emoji: the state each one asked for, so a second click before the echo
+   * takes the first one back instead of repeating it. */
+  private readonly pendingReacts = new Map<string, { want: boolean; timer: ReturnType<typeof setTimeout> }>();
+
   constructor(readonly client: IrcClient) {
     this.profiles = new Profiles(client);
     this.server = this.buffer('*', 'server');
     this.active.value = this.key('*');
     client.onMessage((msg) => this.handle(msg));
     client.onBatch((b) => this.handleBatch(b));
+    // A toggle still waiting when the connection drops is not coming back.
+    effect(() => {
+      if (client.state.value !== 'connected') this.clearPendingReact();
+    });
+  }
+
+  private clearPendingReact(key?: string): void {
+    for (const [k, pending] of this.pendingReacts) {
+      if (key !== undefined && k !== key) continue;
+      clearTimeout(pending.timer);
+      this.pendingReacts.delete(k);
+    }
   }
 
   key(name: string): string {
@@ -421,7 +438,9 @@ export class Chat {
           // their query): an old reaction elsewhere may be of someone who
           // held the nick before.
           // Oneself reacts in every query (whose name is the peer's).
-          const theirs = !!member || (buffer.kind === 'query' && (this.client.fold(buffer.name.peek()) === folded || selfRename));
+          // (Oneself also in a channel kept after leaving it, whose member
+          // list is empty.)
+          const theirs = !!member || (selfRename && buffer.kind !== 'server') || (buffer.kind === 'query' && this.client.fold(buffer.name.peek()) === folded);
           const reactedBy = (l: Line) => Object.values(l.reactions).some((nicks) => nicks.some((n) => this.client.fold(n) === folded));
           const lines = buffer.lines.peek();
           if (theirs && lines.some(reactedBy)) {
@@ -711,13 +730,22 @@ export class Chat {
   react(buffer: Buffer, msgid: string, emoji: string): void {
     const me = this.client.nick.peek();
     const line = buffer.lines.peek().find((l) => l.msgid === msgid);
-    const mine = (line && Object.hasOwn(line.reactions, emoji) ? line.reactions[emoji] : undefined)?.some((n) => this.client.fold(n) === this.client.fold(me)) ?? false;
+    const shown = (line && Object.hasOwn(line.reactions, emoji) ? line.reactions[emoji] : undefined)?.some((n) => this.client.fold(n) === this.client.fold(me)) ?? false;
+    const key = `${this.key(buffer.name.peek())}\0${msgid}\0${emoji}`;
+    // A toggle whose result shows already was answered.
+    if (this.pendingReacts.get(key)?.want === shown) this.clearPendingReact(key);
+    const mine = this.pendingReacts.get(key)?.want ?? shown;
     const tag = mine ? '+draft/unreact' : '+draft/react';
     const params = [buffer.name.peek()];
     const tags = { [tag]: emoji, ...replyTags(msgid) };
+    const expect = () => {
+      this.clearPendingReact(key);
+      // Refused or lost answers clear it too, after a while.
+      this.pendingReacts.set(key, { want: !mine, timer: setTimeout(() => this.pendingReacts.delete(key), 15_000) });
+    };
     if (this.client.has('echo-message')) {
       // The echo shows the change once the server has taken it.
-      this.client.send('TAGMSG', params, tags);
+      if (this.client.send('TAGMSG', params, tags)) expect();
       return;
     }
     // No echo: show the change here, an addition as well as a removal (so
@@ -727,7 +755,9 @@ export class Chat {
     if (this.client.has('labeled-response')) {
       // Its labelled answer: an ACK, or the error that refused it (a ban,
       // say). No answer at all (not connected, timed out) changes nothing.
+      expect();
       void this.client.request('TAGMSG', params, tags).then((replies) => {
+        if (this.pendingReacts.get(key)?.want === !mine) this.clearPendingReact(key);
         if (replies.length && !replies.some((m) => m.command === 'FAIL' || /^[45]\d\d$/.test(m.command))) apply();
       });
       return;

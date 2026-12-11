@@ -412,10 +412,14 @@ impl WebService {
             Ok((account, _, _)) => account,
             Err(response) => return response,
         };
-        if host.delete(id, &account, false).await {
-            cors(Response::empty(204))
-        } else {
-            cors(Response::text(404, "not found"))
+        match host.delete(id, &account, false).await {
+            crate::filehost::DeleteOutcome::Deleted => cors(Response::empty(204)),
+            crate::filehost::DeleteOutcome::NotFound => cors(Response::text(404, "not found")),
+            // Still listed: the owner can try again.
+            crate::filehost::DeleteOutcome::Failed => cors(Response::text(
+                503,
+                "could not delete the file; try again later",
+            )),
         }
     }
 }

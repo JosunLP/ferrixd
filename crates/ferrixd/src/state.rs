@@ -162,6 +162,28 @@ pub type Mailbox = mpsc::Sender<Outbound>;
 /// Receiver end, drained by the connection's writer task.
 pub type MailboxRx = mpsc::Receiver<Outbound>;
 
+/// What [`Server::notice_entry`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeOutcome {
+    /// At least one connection of the user queued the whole notice.
+    Queued,
+    /// The user is connected, but no connection could take it.
+    NotQueued,
+    /// No registered, connected local user (or a service).
+    NoUser,
+}
+
+/// What [`Server::drop_account_outcome`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountDrop {
+    /// The account was deleted.
+    Dropped,
+    /// No such self-managed account (or a newer registration of it).
+    Refused,
+    /// The account was there, but deleting its row failed: it stays.
+    StoreFailed,
+}
+
 /// Immutable-after-startup server identity and policy.
 #[derive(Debug, Clone)]
 pub struct ServerInfo {
@@ -403,8 +425,14 @@ impl LinkHandle {
     /// dropped (a ban decision, a quit) would leave the peer's state wrong
     /// for good, while a relinked peer is resynchronised by its burst.
     pub fn send(&self, bytes: Bytes) {
+        self.queue(bytes);
+    }
+
+    /// [`Self::send`], saying whether the line was queued (`false`: not
+    /// sendable, or the queue was full and the link is closing).
+    pub fn queue(&self, bytes: Bytes) -> bool {
         if !self.sendable(&bytes) {
-            return;
+            return false;
         }
         let mut bytes = bytes;
         // Slots a multi-link reservation holds for a moment may be given
@@ -428,7 +456,7 @@ impl LinkHandle {
                         let now = self.given_back.load(Ordering::SeqCst);
                         if now == seen {
                             self.overflow();
-                            return;
+                            return false;
                         }
                         seen = now;
                     }
@@ -436,7 +464,8 @@ impl LinkHandle {
                     self.send_hook.call("retry");
                     bytes = back;
                 }
-                _ => return,
+                Err(mpsc::error::TrySendError::Closed(_)) => return false,
+                Ok(()) => return true,
             }
         }
     }
@@ -1269,14 +1298,37 @@ impl Server {
                 if nick.is_empty() || !conn.data.lock().registered {
                     continue;
                 }
-                conn.send_direct(
-                    Line::server(&self.info.name)
-                        .command("005")
-                        .param(&nick)
-                        .param(&token)
-                        .trailing("are supported by this server")
-                        .build(),
-                );
+                let line = Line::server(&self.info.name)
+                    .command("005")
+                    .param(&nick)
+                    .param(&token)
+                    .trailing("are supported by this server")
+                    .build();
+                // draft/extended-isupport: with `batch` too, a 005 travels
+                // only in a `draft/isupport` batch (as from `ISUPPORT`).
+                let caps = conn.caps();
+                if caps.has(crate::cap::Cap::Batch) && caps.has(crate::cap::Cap::ExtendedIsupport) {
+                    let reference = self.history.next_msgid();
+                    conn.send_direct(
+                        Line::server(&self.info.name)
+                            .command("BATCH")
+                            .param(&format!("+{reference}"))
+                            .param("draft/isupport")
+                            .build(),
+                    );
+                    conn.send_direct(crate::session::prepend_tag(
+                        &line,
+                        &format!("batch={reference}"),
+                    ));
+                    conn.send_direct(
+                        Line::server(&self.info.name)
+                            .command("BATCH")
+                            .param(&format!("-{reference}"))
+                            .build(),
+                    );
+                } else {
+                    conn.send_direct(line);
+                }
             }
         }
     }
@@ -2352,42 +2404,48 @@ impl Server {
             Some(folded) => self.find_client(folded).into_iter().collect(),
             None => self.clients_snapshot(),
         };
-        let mut sent = 0;
-        for entry in targets {
-            let (registered, service, nick) = {
-                let d = entry.data.lock();
-                (d.registered, d.service, d.nick.clone())
-            };
-            if !registered || service || entry.live_connections() == 0 {
-                continue;
-            }
-            // `:<server> NOTICE <nick> :<text>\r\n` within 512 bytes: a
-            // long text goes out as several lines, split between characters.
-            let budget = 512usize
-                .saturating_sub(self.info.name.len() + nick.len() + 14)
-                .max(64);
-            let lines: Vec<Bytes> = split_utf8(text, budget)
-                .into_iter()
-                .map(|chunk| {
-                    Line::server(&self.info.name)
-                        .command("NOTICE")
-                        .param(&nick)
-                        .trailing(chunk)
-                        .build()
-                })
-                .collect();
-            // Counted only if some connection queued the whole notice: one
-            // that closed meanwhile takes nothing, and a SendQ that
-            // overflows drops it (and closes that connection).
-            let mut took = false;
-            for conn in entry.connections() {
-                took |= lines.iter().all(|line| conn.try_send_direct(line.clone()));
-            }
-            if took {
-                sent += 1;
-            }
+        targets
+            .iter()
+            .filter(|entry| self.notice_entry(entry, text) == NoticeOutcome::Queued)
+            .count()
+    }
+
+    /// Send a server NOTICE to one local user (all its open connections).
+    pub fn notice_entry(&self, entry: &Arc<ClientEntry>, text: &str) -> NoticeOutcome {
+        let (registered, service, nick) = {
+            let d = entry.data.lock();
+            (d.registered, d.service, d.nick.clone())
+        };
+        if !registered || service || entry.live_connections() == 0 {
+            return NoticeOutcome::NoUser;
         }
-        sent
+        // `:<server> NOTICE <nick> :<text>\r\n` within 512 bytes: a long
+        // text goes out as several lines, split between characters.
+        let budget = 512usize
+            .saturating_sub(self.info.name.len() + nick.len() + 14)
+            .max(64);
+        let lines: Vec<Bytes> = split_utf8(text, budget)
+            .into_iter()
+            .map(|chunk| {
+                Line::server(&self.info.name)
+                    .command("NOTICE")
+                    .param(&nick)
+                    .trailing(chunk)
+                    .build()
+            })
+            .collect();
+        // Queued only if some connection took the whole notice: one that
+        // closed meanwhile takes nothing, and a SendQ that overflows drops
+        // it (and closes that connection).
+        let mut took = false;
+        for conn in entry.connections() {
+            took |= lines.iter().all(|line| conn.try_send_direct(line.clone()));
+        }
+        if took {
+            NoticeOutcome::Queued
+        } else {
+            NoticeOutcome::NotQueued
+        }
     }
 
     /// Count a plugin action and, for network-layer ones, write the audit
@@ -4787,9 +4845,15 @@ impl Server {
             return false;
         }
         match self.chanreg.get() {
-            // Never an insert: an `ACCOUNT DROP` that deletes the row after
-            // the check above must not be undone by this snapshot.
-            Some(store) => store.update_existing_account(&self.fold(name), &record),
+            // `drop_account` removes the account and deletes its row under
+            // the same lock: the registration checked above is still live,
+            // so a row that is missing (its first save failed) may be
+            // written again here without undoing a drop.
+            Some(store) => {
+                let folded = self.fold(name);
+                store.update_existing_account(&folded, &record)
+                    || store.upsert_account(&folded, &record)
+            }
             None => true,
         }
     }
@@ -4916,6 +4980,18 @@ impl Server {
     /// `propagate` the network is told (`SACCTDEL`). `older_than` guards an
     /// S2S drop against undoing a newer re-registration.
     pub fn drop_account(&self, name: &str, older_than: Option<u64>, propagate: bool) -> bool {
+        self.drop_account_outcome(name, older_than, propagate) == AccountDrop::Dropped
+    }
+
+    /// [`Server::drop_account`], saying why a drop did not happen: an S2S
+    /// drop that is valid but failed to be stored here still goes on to the
+    /// rest of the network (this server keeps its copy and logs the error).
+    pub fn drop_account_outcome(
+        &self,
+        name: &str,
+        older_than: Option<u64>,
+        propagate: bool,
+    ) -> AccountDrop {
         let folded = self.fold(name);
         let updated_ms = self
             .accounts
@@ -4926,20 +5002,21 @@ impl Server {
             // Removed and deleted under the save lock: a save that read the
             // record before finishes first, one after finds it gone.
             let _io = self.account_io.lock();
-            let record = self.accounts.record(name);
-            if !self.accounts.remove_managed(name, older_than) {
-                return false;
-            }
+            // The record as removed (under its entry lock), so a failed
+            // delete restores exactly that one.
+            let Some(record) = self.accounts.take_managed(name, older_than) else {
+                return AccountDrop::Refused;
+            };
             // Only a deletion that is stored counts: otherwise the account
             // (with its login tokens) would come back at the next start.
             // It stays, and the drop can be retried.
             if let Some(store) = self.chanreg.get()
                 && store.delete_account(&folded).is_err()
             {
-                if let Some(record) = record {
-                    self.accounts.restore_record(record);
-                }
-                return false;
+                // Not over a registration made meanwhile (`or_insert`).
+                self.accounts.restore_record(record);
+                tracing::warn!(account = %name, "account drop not stored; the account stays here");
+                return AccountDrop::StoreFailed;
             }
         }
         self.web_tokens.revoke_account(&folded, |a| self.fold(a));
@@ -4987,7 +5064,7 @@ impl Server {
             };
             self.propagate_to_links(&msg.to_line());
         }
-        true
+        AccountDrop::Dropped
     }
 
     /// Log out every local session logged in to `account` (each on its own
@@ -6170,9 +6247,12 @@ impl Server {
             mask: mask.to_owned(),
         }
         .to_line();
-        let sent = !peers.is_empty();
+        // Delivered somewhere only if a link actually queued the frame.
+        let mut sent = false;
         for peer in peers {
-            self.send_to_link(&peer, bytes.clone());
+            if let Some(link) = self.links.get(&peer) {
+                sent |= link.queue(bytes.clone());
+            }
         }
         sent
     }
@@ -7508,6 +7588,17 @@ impl ClientEntry {
         for conn in self.attached.lock().iter() {
             conn.signal_kill(reason);
         }
+    }
+
+    /// Close only this entry's own (primary) connection with `reason`: the
+    /// user stays through any other attached device (or as an always-on
+    /// session). `false` when that connection has closed already.
+    pub fn close_primary(&self, reason: &str) -> bool {
+        if !self.primary_alive.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.signal_kill(reason);
+        true
     }
 
     /// Whether the user was killed (as opposed to a connection dropping).

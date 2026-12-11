@@ -1972,20 +1972,21 @@ impl Config {
                 }
                 // The server first binds `<dir>/.fxNNNN/s` and moves it into
                 // place. Only Linux can bind a staged path longer than the
-                // limit (through /proc); elsewhere it must fit as well.
-                if !cfg!(target_os = "linux") {
-                    let parent = path
-                        .parent()
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .unwrap_or_else(|| std::path::Path::new("."));
-                    let staged = parent.as_os_str().as_bytes().len() + "/.fx0000/s".len();
-                    if staged > max {
-                        return Err(ConfigError::Invalid(format!(
-                            "control.socket directory {} is too long: the socket is created in it as \
-                             .fxNNNN/s first, which must fit {max} bytes; use a shorter directory",
-                            parent.display()
-                        )));
-                    }
+                // limit (through /proc/self/fd, which must then be mounted
+                // where the server runs); elsewhere it must fit as well.
+                let parent = path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| std::path::Path::new("."));
+                let staged = parent.as_os_str().as_bytes().len() + "/.fx0000/s".len();
+                let via_procfs =
+                    cfg!(target_os = "linux") && std::path::Path::new("/proc/self/fd").is_dir();
+                if staged > max && !via_procfs {
+                    return Err(ConfigError::Invalid(format!(
+                        "control.socket directory {} is too long: the socket is created in it as \
+                         .fxNNNN/s first, which must fit {max} bytes; use a shorter directory",
+                        parent.display()
+                    )));
                 }
             }
             #[cfg(not(unix))]

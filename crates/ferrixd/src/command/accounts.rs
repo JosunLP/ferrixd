@@ -120,14 +120,24 @@ impl Session {
             );
             return;
         }
-        let Some(reservation) = self.server.registration.reserve(self.peer.ip()) else {
-            self.fail(
-                "REGISTER",
-                "TEMPORARILY_UNAVAILABLE",
-                &[&name],
-                "Too many registrations from your address; try again later",
-            );
-            return;
+        let reservation = match self.server.registration.reserve(self.peer.ip()) {
+            Ok(reservation) => reservation,
+            Err(refusal) => {
+                self.fail(
+                    "REGISTER",
+                    "TEMPORARILY_UNAVAILABLE",
+                    &[&name],
+                    match refusal {
+                        verify::Refusal::Quota => {
+                            "Too many registrations from your address; try again later"
+                        }
+                        verify::Refusal::Busy => {
+                            "The server is taking too many registrations; try again later"
+                        }
+                    },
+                );
+                return;
+            }
         };
 
         let code = if verifying {
@@ -480,7 +490,7 @@ impl Session {
                 }
                 self.account_set_password(&account, new);
             }
-            "CERT" => self.account_cert(&account, args),
+            "CERT" => self.account_cert(&account, args, true),
             "PASSKEY" => self.account_passkey(&account, args),
             "EMAIL" => {
                 let Some(&addr) = args.first() else {
@@ -767,7 +777,7 @@ impl Session {
                 Some(&addr) => self.account_email(&info.display, addr, false),
                 None => self.need_more_params("ACCOUNT"),
             },
-            "CERT" => self.account_cert(&info.display, rest),
+            "CERT" => self.account_cert(&info.display, rest, false),
             "DROP" => self.account_drop(&info.display),
             "VERIFY" => {
                 self.server.accounts.update_managed(&info.display, |r| {
@@ -1144,7 +1154,7 @@ impl Session {
                 let mut old_name: Option<String> = None;
                 let mut removed: Option<passkey::Credential> = None;
                 let mut cleared_tokens: Vec<crate::account::LoginToken> = Vec::new();
-                let mut prev_floor = (0, 0, Vec::new(), (0, 0));
+                let mut prev_floor = TokenState::default();
                 let revision = self.server.accounts.update_managed_rev(account, |r| {
                     if login != Some(r.created_ms) {
                         other_account = true;
@@ -1168,9 +1178,9 @@ impl Session {
                         // Removing a credential ends every "stay logged in"
                         // session (on every server), saved in the same write.
                         cleared_tokens = r.login_tokens.clone();
-                        prev_floor = (r.tokens_floor_ms, r.tokens_gen, r.revoked_tokens.clone(), (0, 0));
+                        prev_floor = TokenState::of(r);
                         crate::account::void_login_tokens(r);
-                        prev_floor.3 = (r.tokens_floor_ms, r.tokens_gen);
+                        prev_floor.voided = (r.tokens_floor_ms, r.tokens_gen);
                         found = true;
                     }
                 });
@@ -1240,8 +1250,13 @@ impl Session {
         }
     }
 
-    /// `CERT ADD [fp]` / `CERT DEL <fp>` / `CERT LIST` for `account`.
-    fn account_cert(&mut self, account: &str, args: &[&str]) {
+    /// `CERT ADD [fp]` / `CERT DEL <fp>` / `CERT LIST` for `account`. A
+    /// `self_service` change applies only to the registration this session
+    /// logged in to (checked under the account's lock); an operator's
+    /// `ACCOUNT SET … CERT` applies to the account as it is.
+    fn account_cert(&mut self, account: &str, args: &[&str], self_service: bool) {
+        let login = self.account_created_ms;
+        let mine = move |created_ms: u64| !self_service || login == Some(created_ms);
         let action = args.first().map(|a| a.to_ascii_uppercase());
         match action.as_deref() {
             Some("LIST") | None => {
@@ -1298,9 +1313,11 @@ impl Session {
                     );
                     return;
                 }
-                let (mut full, mut too_big) = (false, false);
+                let (mut full, mut too_big, mut other_account) = (false, false, false);
                 self.server.accounts.update_managed(account, |r| {
-                    if r.fingerprints.len() >= MAX_FINGERPRINTS {
+                    if !mine(r.created_ms) {
+                        other_account = true;
+                    } else if r.fingerprints.len() >= MAX_FINGERPRINTS {
                         full = true;
                     } else {
                         r.fingerprints.push(fp.clone());
@@ -1312,6 +1329,15 @@ impl Session {
                         }
                     }
                 });
+                if other_account {
+                    self.fail(
+                        "ACCOUNT",
+                        "ACCOUNT_REQUIRED",
+                        &["CERT"],
+                        "You must be logged in",
+                    );
+                    return;
+                }
                 if too_big {
                     self.fail(
                         "ACCOUNT",
@@ -1348,10 +1374,14 @@ impl Session {
                     );
                     return;
                 };
-                let mut found = false;
+                let (mut found, mut other_account) = (false, false);
                 let mut cleared_tokens: Vec<crate::account::LoginToken> = Vec::new();
-                let (mut prev_floor, mut registration) = ((0, 0, Vec::new(), (0, 0)), 0);
+                let (mut prev_floor, mut registration) = (TokenState::default(), 0);
                 let revision = self.server.accounts.update_managed_rev(account, |r| {
+                    if !mine(r.created_ms) {
+                        other_account = true;
+                        return;
+                    }
                     let before = r.fingerprints.len();
                     r.fingerprints.retain(|f| *f != fp);
                     found = r.fingerprints.len() != before;
@@ -1359,17 +1389,21 @@ impl Session {
                         // Saved in the same write as the removal; ends the
                         // tokens on every server.
                         cleared_tokens = r.login_tokens.clone();
-                        prev_floor = (
-                            r.tokens_floor_ms,
-                            r.tokens_gen,
-                            r.revoked_tokens.clone(),
-                            (0, 0),
-                        );
+                        prev_floor = TokenState::of(r);
                         registration = r.created_ms;
                         crate::account::void_login_tokens(r);
-                        prev_floor.3 = (r.tokens_floor_ms, r.tokens_gen);
+                        prev_floor.voided = (r.tokens_floor_ms, r.tokens_gen);
                     }
                 });
+                if other_account {
+                    self.fail(
+                        "ACCOUNT",
+                        "ACCOUNT_REQUIRED",
+                        &["CERT"],
+                        "You must be logged in",
+                    );
+                    return;
+                }
                 if !found {
                     self.fail(
                         "ACCOUNT",
@@ -1502,6 +1536,30 @@ impl Session {
     }
 }
 
+/// An account's token state before a credential removal ended its tokens,
+/// for [`restore_tokens`]: floor, generation with its ancestry, revocations,
+/// and the floor and generation the removal set (`voided`).
+#[derive(Default)]
+struct TokenState {
+    floor_ms: u64,
+    generation: u64,
+    seen: Vec<u64>,
+    revoked: Vec<crate::account::RevokedToken>,
+    voided: (u64, u64),
+}
+
+impl TokenState {
+    fn of(record: &crate::account::AccountRecord) -> Self {
+        Self {
+            floor_ms: record.tokens_floor_ms,
+            generation: record.tokens_gen,
+            seen: record.tokens_gen_seen.clone(),
+            revoked: record.revoked_tokens.clone(),
+            voided: (0, 0),
+        }
+    }
+}
+
 /// Put back login tokens a failed save took away with a credential (only
 /// those still valid, and not beyond the limit), with the floor, generation
 /// and revocations from before the removal, unless the account changed after
@@ -1510,15 +1568,17 @@ impl Session {
 fn restore_tokens(
     record: &mut crate::account::AccountRecord,
     tokens: Vec<crate::account::LoginToken>,
-    (floor_ms, generation, revoked, voided): (
-        u64,
-        u64,
-        Vec<crate::account::RevokedToken>,
-        (u64, u64),
-    ),
+    prior: TokenState,
     revision: Option<u64>,
     current: u64,
 ) {
+    let TokenState {
+        floor_ms,
+        generation,
+        seen,
+        revoked,
+        voided,
+    } = prior;
     let unchanged = revision == Some(current);
     // Changed since, but not by another invalidation (the floor and
     // generation are still the ones this removal set): the tokens issued or
@@ -1536,6 +1596,13 @@ fn restore_tokens(
         .collect();
     record.tokens_floor_ms = floor_ms;
     record.tokens_gen = generation;
+    // The ancestry as it was (nothing else changed it), or what an
+    // operation in between added to it, without the restored generation.
+    if unchanged {
+        record.tokens_gen_seen = seen;
+    } else {
+        record.tokens_gen_seen.retain(|&g| g != generation);
+    }
     if unchanged {
         record.revoked_tokens = revoked;
     } else {

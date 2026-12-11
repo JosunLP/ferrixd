@@ -9,6 +9,9 @@
 //! - Every state-changing request must carry `X-Ferrixd-Admin: 1`: a custom
 //!   header cannot be sent cross-site without a CORS preflight, which this
 //!   API never grants — together with `SameSite=Strict` that rules out CSRF.
+//! - Login and `GET /api/session` return a non-secret `session` id; a change
+//!   that sends it back as `X-Ferrixd-Session` is refused (409) when the
+//!   cookie now belongs to another session (a login in another tab).
 //! - The listener is loopback-only unless `tls = true`.
 //!
 //! | Route | |
@@ -163,10 +166,23 @@ impl AdminService {
         let Some(session) = self.session(&request) else {
             return Response::json(401, &json!({"error": "not logged in"}));
         };
+        let current = request.cookie(COOKIE).map(session_id).unwrap_or_default();
+        // A dashboard names the session it acts for: if another tab of the
+        // browser logged in meanwhile (the cookie is shared), its requests
+        // must not run as that other session.
+        if state_changing
+            && let Some(claimed) = request.header("x-ferrixd-session")
+            && claimed != current
+        {
+            return Response::json(
+                409,
+                &json!({"error": "the session changed in another tab; reload the dashboard"}),
+            );
+        }
         match (request.method.as_str(), request.path.as_str()) {
             ("GET", "/api/session") => Response::json(
                 200,
-                &json!({"name": session.name, "web_client": self.web_client}),
+                &json!({"name": session.name, "web_client": self.web_client, "session": current}),
             ),
             ("GET", "/api/overview") => Response::json(200, &self.overview()),
             ("POST", "/api/control") => self.control(&request, &session).await,
@@ -229,7 +245,13 @@ impl AdminService {
         // place is the one the new session takes.
         let replaced = request
             .cookie(COOKIE)
-            .filter(|old| self.sessions.get(*old).is_some_and(|s| s.name == name))
+            // The same operator however the name was spelled (operator
+            // names fold like account names).
+            .filter(|old| {
+                self.sessions
+                    .get(*old)
+                    .is_some_and(|s| self.server.fold(&s.name) == self.server.fold(name))
+            })
             .map(str::to_owned);
         if self
             .sessions
@@ -256,7 +278,7 @@ impl AdminService {
         }
         self.sessions.insert(token.clone(), session);
         info!(event = "admin.login", peer = %request.peer, %name, "admin logged in");
-        Response::json(200, &json!({"name": name}))
+        Response::json(200, &json!({"name": name, "session": session_id(&token)}))
             .with("Set-Cookie", &self.cookie(&token, self.session_ms / 1000))
     }
 
@@ -341,4 +363,14 @@ fn random_token() -> Option<String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).ok()?;
     Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// A non-secret name for the session behind cookie `token` (the dashboard
+/// sends it back with every change, see `X-Ferrixd-Session`).
+fn session_id(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(token.as_bytes())[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }

@@ -135,12 +135,43 @@ export function openEmojiPicker(anchor: HTMLElement, onPick: (emoji: string, kee
     }
     const index = buttons.indexOf(e.target as HTMLButtonElement);
     if (index === -1) return;
-    const step = { ArrowRight: 1, ArrowLeft: -1, ArrowDown: COLUMNS, ArrowUp: -COLUMNS }[e.key];
-    if (step === undefined) return;
+    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+      e.preventDefault();
+      const next = index + (e.key === 'ArrowRight' ? 1 : -1);
+      if (next < 0) search.focus();
+      else buttons[Math.min(next, buttons.length - 1)]?.focus();
+      return;
+    }
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
     e.preventDefault();
-    const next = index + step;
-    if (next < 0) search.focus();
-    else buttons[Math.min(next, buttons.length - 1)]?.focus();
+    // Up and down keep the visual column, each section being its own grid
+    // (a short section ends its last row early).
+    const grids = [...list.querySelectorAll<HTMLElement>('.emoji-grid')].map((g) => [...g.querySelectorAll<HTMLButtonElement>('button.emoji')]);
+    const at = grids.findIndex((g) => g.includes(e.target as HTMLButtonElement));
+    const grid = grids[at];
+    if (!grid) return;
+    const local = grid.indexOf(e.target as HTMLButtonElement);
+    const row = Math.floor(local / COLUMNS);
+    const col = local % COLUMNS;
+    if (e.key === 'ArrowDown') {
+      if ((row + 1) * COLUMNS < grid.length) grid[Math.min((row + 1) * COLUMNS + col, grid.length - 1)]?.focus();
+      else {
+        const below = grids[at + 1];
+        if (below?.length) below[Math.min(col, below.length - 1)]?.focus();
+      }
+      return;
+    }
+    if (row > 0) {
+      grid[(row - 1) * COLUMNS + col]?.focus();
+      return;
+    }
+    const above = grids[at - 1];
+    if (!above?.length) {
+      search.focus();
+      return;
+    }
+    const lastRow = Math.floor((above.length - 1) / COLUMNS) * COLUMNS;
+    above[Math.min(lastRow + col, above.length - 1)]?.focus();
   });
 
   const place = () => {

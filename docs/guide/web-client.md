@@ -73,7 +73,10 @@ caveats:
   address, so raise `max_clients_per_ip` and moderate by account instead.
   The web listener lets one source hold 64 HTTP connections plus
   `max_clients_per_ip` (with `irc = true`), so that setting also makes room
-  for the proxy's WebSocket sessions.
+  for the proxy's WebSocket sessions. The listener as a whole takes at most
+  8,192 connections: raising `max_clients_per_ip` reserves nothing, and
+  once WebSocket sessions fill the listener, page loads, uploads and other
+  HTTP requests wait for a free connection too.
 - Uploads are capped by the proxy as well (nginx: `client_max_body_size`).
 - `/files/…` answers a browser tab (`Sec-Fetch-Dest: document`) with the
   decrypting viewer and everything else with the ciphertext, marked
@@ -194,11 +197,12 @@ credential.
   which need the local control socket; for `account create` and
   `account set-password` everything after the account name is kept out of
   its history and Activity). The console splits on spaces, so a password
-  is one word there: a password with spaces is refused (`set-password`,
-  or `account create` with more than a password and an e-mail), but a
-  two-word password given to `account create` without an e-mail is taken
-  as password and e-mail. Set such passwords with `ferrixd ctl`, quoted.
-  Also there: the command reference.
+  is one word there and a password with spaces is refused. `account
+  create` takes only a name and a password in the console (anything more
+  is refused, an e-mail address too, since it could not be told apart
+  from a second password word): create an account with an e-mail address
+  in the Accounts form, and set passwords with spaces with `ferrixd ctl`,
+  quoted. Also there: the command reference.
 - **Activity**: what this browser did through the dashboard (kept locally,
   exportable as CSV).
 

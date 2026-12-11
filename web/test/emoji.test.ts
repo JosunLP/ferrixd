@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import { appView } from '../src/ui/app';
 import { Scope } from '../src/ui/dom';
-import { closeEmojiPicker, emojiPickerOpen, insertAtCaret, recentEmoji, rememberEmoji } from '../src/ui/emoji';
+import { closeEmojiPicker, emojiPickerOpen, insertAtCaret, openEmojiPicker, recentEmoji, rememberEmoji } from '../src/ui/emoji';
 import { CATEGORIES, EMOJI, searchEmoji } from '../src/ui/emoji-data';
 import { fakeCalls } from './helpers';
 
@@ -148,5 +148,27 @@ describe('reaction picker', () => {
     expect(sent.some((line) => line.includes('+draft/react=🦀') && line.includes('TAGMSG #rust'))).toBe(true);
     expect(picker()).toBeNull();
     scope.dispose();
+  });
+});
+
+describe('emoji picker keyboard', () => {
+  it('keeps the visual column when ArrowDown crosses into the next section', () => {
+    rememberEmoji('👍');
+    const anchor = document.createElement('button');
+    document.body.replaceChildren(anchor);
+    openEmojiPicker(anchor, () => undefined);
+    const grids = [...(picker()?.querySelectorAll<HTMLElement>('.emoji-grid') ?? [])].map((g) => [...g.querySelectorAll<HTMLButtonElement>('button.emoji')]);
+    const [recent, first] = grids;
+    if (!recent?.[0] || !first?.[1]) throw new Error('picker sections missing');
+    expect(recent).toHaveLength(1);
+    // From the only recent emoji (column 0) down to column 0 of the next
+    // section, not eight buttons on.
+    recent[0].focus();
+    recent[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+    expect(document.activeElement).toBe(first[0]);
+    // Column 1 of the first row goes up to the recent row's last button.
+    first[1].focus();
+    first[1].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true }));
+    expect(document.activeElement).toBe(recent[0]);
   });
 });

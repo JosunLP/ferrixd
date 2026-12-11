@@ -240,11 +240,15 @@ impl Passkeys {
 #[derive(Debug, Default)]
 pub struct WebTokens {
     tokens: dashmap::DashMap<[u8; 32], (String, u64, u64)>,
-    /// Serializes [`WebTokens::issue`]: the per-account count, the eviction
-    /// and the insert must be one step, or parallel logins overshoot the
-    /// limit.
-    issuing: parking_lot::Mutex<()>,
+    /// Each registration's tokens (account, creation time) in the order
+    /// they were issued. Its lock serializes [`WebTokens::issue`]: the
+    /// per-account count, the eviction and the insert must be one step, or
+    /// parallel logins overshoot the limit.
+    issuing: parking_lot::Mutex<IssueIndex>,
 }
+
+/// Token digests per registration, oldest first.
+type IssueIndex = std::collections::HashMap<(String, u64), std::collections::VecDeque<[u8; 32]>>;
 
 /// How long a web token is valid.
 pub const WEB_TOKEN_TTL_MS: u64 = 12 * 60 * 60 * 1000;
@@ -266,25 +270,27 @@ impl WebTokens {
         created_ms: u64,
         now_ms: u64,
     ) -> Result<(String, u64), PasskeyError> {
-        let _issuing = self.issuing.lock();
+        let mut index = self.issuing.lock();
+        let live = |key: &[u8; 32]| self.tokens.get(key).is_some_and(|e| e.2 > now_ms);
         // One account holds a few live tokens at most: a new one replaces its
-        // oldest, so no account can use up the shared pool. Counted per
+        // oldest (by issue order, not expiry, which a clock step can
+        // reorder), so no account can use up the shared pool. Counted per
         // registration: a request of an account dropped meanwhile (a stale
         // creation time) never evicts a token of the one registered since.
-        let mut mine: Vec<([u8; 32], u64)> = self
-            .tokens
-            .iter()
-            .filter(|e| {
-                let (owner, created, expires) = e.value();
-                owner == account && *created == created_ms && *expires > now_ms
-            })
-            .map(|e| (*e.key(), e.value().2))
-            .collect();
-        let replaces = mine.len() >= MAX_TOKENS_PER_ACCOUNT;
+        let owner = (account.to_owned(), created_ms);
+        let held = index.get_mut(&owner).map_or(0, |mine| {
+            mine.retain(|k| live(k));
+            mine.len()
+        });
+        let replaces = held >= MAX_TOKENS_PER_ACCOUNT;
         // A full pool still lets an account replace one of its own tokens
         // (no net growth); only a new slot is refused.
         if !replaces && self.tokens.len() >= MAX_WEB_TOKENS {
             self.tokens.retain(|_, (_, _, expires)| *expires > now_ms);
+            index.retain(|_, mine| {
+                mine.retain(|k| self.tokens.contains_key(k));
+                !mine.is_empty()
+            });
             if self.tokens.len() >= MAX_WEB_TOKENS {
                 return Err(PasskeyError::Rejected("too many tokens"));
             }
@@ -292,17 +298,17 @@ impl WebTokens {
         // The new token exists before an old one gives way to it, so a
         // failing random source leaves the account's tokens as they were.
         let token = URL_SAFE_NO_PAD.encode(random_bytes::<32>()?);
-        if replaces {
-            mine.sort_by_key(|&(_, expires)| expires);
-            for (key, _) in &mine[..=mine.len() - MAX_TOKENS_PER_ACCOUNT] {
-                self.tokens.remove(key);
+        let mine = index.entry(owner).or_default();
+        while mine.len() >= MAX_TOKENS_PER_ACCOUNT {
+            if let Some(oldest) = mine.pop_front() {
+                self.tokens.remove(&oldest);
             }
         }
         let expires = now_ms + WEB_TOKEN_TTL_MS;
-        self.tokens.insert(
-            Sha256::digest(token.as_bytes()).into(),
-            (account.to_owned(), created_ms, expires),
-        );
+        let key: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        self.tokens
+            .insert(key, (account.to_owned(), created_ms, expires));
+        mine.push_back(key);
         Ok((token, expires))
     }
 
@@ -321,6 +327,15 @@ impl WebTokens {
     /// Revoke every token of `account` (logout everywhere, account drop).
     pub fn revoke_account(&self, account_folded: &str, fold: impl Fn(&str) -> String) {
         self.tokens.retain(|_, (a, _, _)| fold(a) != account_folded);
+        self.forget_revoked();
+    }
+
+    /// Drop the index entries of tokens that are gone.
+    fn forget_revoked(&self) {
+        self.issuing.lock().retain(|_, mine| {
+            mine.retain(|k| self.tokens.contains_key(k));
+            !mine.is_empty()
+        });
     }
 
     /// Revoke the tokens of one registration of an account: those issued
@@ -333,6 +348,7 @@ impl WebTokens {
     ) {
         self.tokens
             .retain(|_, (a, c, _)| *c != created_ms || fold(a) != account_folded);
+        self.forget_revoked();
     }
 }
 
@@ -1206,6 +1222,20 @@ mod tests {
         assert!(tokens.check(&first[1]).is_some());
         assert!(tokens.check(&newest).is_some());
         assert_eq!(tokens.tokens.len(), MAX_TOKENS_PER_ACCOUNT + 1);
+    }
+
+    #[test]
+    fn a_clock_step_back_does_not_reorder_web_token_eviction() {
+        let tokens = WebTokens::default();
+        let now = crate::state::now_millis();
+        let first = tokens.issue("alice", 1, now).unwrap().0;
+        // The clock steps back: later tokens expire earlier than the first.
+        let later: Vec<String> = (1..MAX_TOKENS_PER_ACCOUNT as u64)
+            .map(|i| tokens.issue("alice", 1, now - 60_000 + i).unwrap().0)
+            .collect();
+        tokens.issue("alice", 1, now - 50_000).unwrap();
+        assert!(tokens.check(&first).is_none(), "the first issued goes");
+        assert!(later.iter().all(|t| tokens.check(t).is_some()));
     }
 
     #[test]

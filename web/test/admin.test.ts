@@ -100,6 +100,9 @@ describe('admin helpers', () => {
     expect(banHits('kline', '*!*@198.51.100.9', target)).toBe(true);
     expect(banHits('gline', '*@198.51.100.*', target)).toBe(true);
     expect(banHits('kline', 'bob@*', target)).toBe(false);
+    // A leading `~` is kept as the server keeps it: no `*!` in front.
+    expect(banHits('kline', '~eve@198.51.100.9', target)).toBe(false);
+    expect(banHits('kline', '*!~eve@198.51.100.9', target)).toBe(true);
     // A nick qualifier picks one of two users on the same address.
     const sibling = { ...target, nick: 'mallory' };
     expect(banHits('kline', 'eve!*@198.51.100.9', target)).toBe(true);
@@ -440,12 +443,17 @@ describe('admin sections', () => {
   it('joins live and registered channels on the server key', async () => {
     fakeApi((cmd) =>
       cmd === 'channels'
-        ? [{ name: '#[work]', key: '#{work}', members: 1, remote_members: 0, modes: '+nt', topic: '', bans: 0, created_at: 1, registered: true, founder: 'alice' }]
-        : [{ name: '#{work}', key: '#{work}', founder: 'alice' }],
+        ? // The live row knows nothing of the registration...
+          [{ name: '#[work]', key: '#{work}', members: 1, remote_members: 0, modes: '+nt', topic: '', bans: 0, created_at: 1, registered: false }]
+        : // ...which only the registration list has, under another spelling.
+          [{ name: '#{work}', key: '#{work}', founder: 'alice' }],
     );
     const el = await channelsSection(context());
     document.body.replaceChildren(el);
-    expect(el.querySelectorAll('tbody tr').length).toBe(1);
+    const rows = el.querySelectorAll('tbody tr');
+    expect(rows.length).toBe(1);
+    expect(rows[0]?.textContent).toContain('registered');
+    expect(rows[0]?.textContent).toContain('alice');
   });
 
   it('shows registered-but-empty channels and links founders to accounts', async () => {

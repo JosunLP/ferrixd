@@ -97,6 +97,9 @@ export class IrcClient {
    * connection that failed before they were checked.
    */
   authRejected = false;
+  /** The server asked to try the login again later (a retryable 904) and
+   * the client is backing off to do so: not a failure to report. */
+  authRetry = false;
   /** The secret the last SASL attempt sent as its PLAIN password (a
    * password or a login token): what a 904 rejected, even if the stored
    * credentials changed meanwhile. */
@@ -395,9 +398,12 @@ export class IrcClient {
         // many password checks at once) with a 904 that says to try again:
         // the secret was not rejected.
         this.authRejected = !/try again/i.test(msg.params.at(-1) ?? '');
-        if (!this.authRejected && this.welcomedOnce) {
-          // A reconnect of a session that was logged in: the credential
-          // still stands, so back off and reconnect as usual.
+        this.authRetry = false;
+        // A reconnect of a session that was logged in, or a remembered login
+        // (a token): the credential still stands, so back off and reconnect
+        // as usual, even before the first welcome.
+        if (!this.authRejected && (this.welcomedOnce || this.options?.credentials?.token)) {
+          this.authRetry = true;
           this.lastError.value = msg.params.at(-1) ?? 'SASL authentication failed';
           this.ws?.close();
           return;
@@ -413,6 +419,7 @@ export class IrcClient {
         this.attempt = 0;
         this.lastError.value = null;
         this.authRejected = false;
+        this.authRetry = false;
         this.welcomedOnce = true;
         if (this.account.value) this.fetchUploadToken();
         break;
@@ -481,17 +488,22 @@ export class IrcClient {
         this.pendingLabels.get(label)?.(batch.messages);
         this.pendingLabels.delete(label);
       }
-      if (batch.parent && this.openBatches.has(batch.parent)) {
-        this.openBatches.get(batch.parent)?.messages.push(...batch.messages);
-        return;
-      }
       const live = (batch as { live?: Set<string> }).live;
-      for (const m of batch.messages) {
-        // Not over a newer live value of the same key.
-        // (METADATA <target> <key> …, and the numerics 761/766 <me> <target> <key> …)
+      // Not over a newer live value of the same key.
+      // (METADATA <target> <key> …, and the numerics 761/766 <me> <target> <key> …)
+      const stale = (m: Message): boolean => {
         const at = m.command === 'METADATA' ? 0 : m.command === '761' || m.command === '766' ? 1 : -1;
         // (`*` is oneself, whom a live update names by nick.)
-        if (live && at >= 0 && live.has(`${this.metadataTarget(m.params[at] ?? '')}\0${m.params[at + 1]}`)) continue;
+        return Boolean(live && at >= 0 && live.has(`${this.metadataTarget(m.params[at] ?? '')}\0${m.params[at + 1]}`));
+      };
+      if (batch.parent && this.openBatches.has(batch.parent)) {
+        // Filtered here: the parent does not know which keys changed live
+        // while this batch was open.
+        this.openBatches.get(batch.parent)?.messages.push(...batch.messages.filter((m) => !stale(m)));
+        return;
+      }
+      for (const m of batch.messages) {
+        if (stale(m)) continue;
         const { batch: _ref, ...tags } = m.tags;
         this.handle({ ...m, tags });
       }

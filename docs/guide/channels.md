@@ -134,12 +134,17 @@ limit to SQLite. From then on:
 
 - the channel's topic and modes are **restored after a server restart**,
   even if the channel was empty;
-- its **history is kept** while the channel is empty and across restarts
-  (an unregistered channel's history ends with the channel, so whoever
-  creates the name next does not read it). What a restart loads back is
-  bounded by `[persistence] load_limit` and the history limits: a quiet
-  channel's rows can stay in SQLite yet not be replayed when other
-  conversations have filled the load since;
+- its **history is kept** while the channel is empty and across restarts.
+  An unregistered channel's history ends with the channel: it leaves
+  memory when the channel empties, and its rows on disk are erased when
+  the name is created again (until then they may stay in SQLite), so
+  whoever creates the name next does not read it. What a restart loads
+  back is bounded by `[persistence] load_limit` and the history limits: a
+  quiet channel's rows can stay in SQLite yet not be replayed when other
+  conversations have filled the load since. Startup also deletes every
+  row older than the newest 100,000 in the database, before applying
+  `load_limit`: a quiet registered channel's oldest rows can be removed
+  for good, not only left out of the replay;
 - the founder is **auto-opped** on join — identity-based, via their account.
 
 Requirements: you must be logged in (any [SASL mechanism](/guide/accounts))

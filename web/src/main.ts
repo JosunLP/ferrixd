@@ -276,7 +276,8 @@ async function main(): Promise<void> {
       // Disconnected: a clicked target waits for the next welcome.
       if (state !== 'connected') pushOpener.unready();
       const error = client.lastError.value;
-      const terminal = !welcomed || (usingToken && client.authRejected);
+      // (A remembered login the server asked to retry later keeps retrying.)
+      const terminal = (!welcomed && !(usingToken && client.authRetry)) || (usingToken && client.authRejected);
       if (terminal && state === 'disconnected' && error) {
         client.disconnect();
         // A token that no longer works (revoked, expired) is forgotten; a

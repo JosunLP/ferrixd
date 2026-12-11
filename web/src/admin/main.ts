@@ -122,6 +122,15 @@ const SLOTS = 120;
 const AUTO_REFRESH_MS = 10_000;
 
 /** A logout request still on its way (see the login form). */
+/** A selector for the field in a rebuilt view that stands for `el` (the
+ * table search, or a field with the same name or id), if there is one. */
+function equivalentField(el: HTMLElement): string | null {
+  if (el.hasAttribute('data-admin-search')) return '[data-admin-search]';
+  const name = el.getAttribute('name');
+  if (name) return `${el.tagName.toLowerCase()}[name="${CSS.escape(name)}"]`;
+  return el.id ? `#${CSS.escape(el.id)}` : null;
+}
+
 let pendingLogout: Promise<unknown> | null = null;
 
 function dashboard(scope: Scope, admin: string, webClient: string | null): HTMLElement {
@@ -210,8 +219,6 @@ function dashboard(scope: Scope, admin: string, webClient: string | null): HTMLE
   const renderTab = async (soft = false) => {
     const seq = ++renderSeq;
     const which = tab.peek();
-    const focused = document.activeElement;
-    const restoreSearch = soft && focused instanceof HTMLInputElement && focused.hasAttribute('data-admin-search') && content.contains(focused);
     const nextScope = new Scope();
     const ctx: SectionContext = {
       refresh: () => void renderTab(true),
@@ -249,12 +256,14 @@ function dashboard(scope: Scope, admin: string, webClient: string | null): HTMLE
       if (view === null || seq !== renderSeq) return nextScope.dispose();
       sectionScope.dispose();
       sectionScope = nextScope;
-      // Only if the search still has the focus: the operator may have
-      // moved on while the refresh was loading.
-      const searchStillFocused = restoreSearch && document.activeElement === focused;
+      // Whatever field has the focus right now (the operator may have
+      // moved on while the refresh was loading) gets it back in the new
+      // view, if the view still owns it.
+      const active = document.activeElement;
+      const same = soft && active instanceof HTMLElement && content.contains(active) ? equivalentField(active) : null;
       content.replaceChildren(view);
       if (fresh) updated.value = Date.now();
-      if (searchStillFocused) content.querySelector<HTMLInputElement>('[data-admin-search]')?.focus();
+      if (same) content.querySelector<HTMLElement>(same)?.focus();
     } catch (err) {
       nextScope.dispose();
       if (seq !== renderSeq) return;
@@ -423,7 +432,9 @@ function dashboard(scope: Scope, admin: string, webClient: string | null): HTMLE
           if (pendingLogout) return;
           (e.currentTarget as HTMLButtonElement).disabled = true;
           const session = sessionGeneration();
-          pendingLogout = api('POST', '/api/logout').catch(() => undefined);
+          // Bounded: past the deadline the request is aborted, so the
+          // browser no longer applies its reply (a login waits for this).
+          pendingLogout = api('POST', '/api/logout', undefined, { timeoutMs: POLL_TIMEOUT_MS }).catch(() => undefined);
           await pendingLogout;
           pendingLogout = null;
           if (sessionGeneration() !== session) return;
