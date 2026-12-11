@@ -887,8 +887,7 @@ mod tests {
         progress.last_row.store(1, Ordering::SeqCst);
         let pending = ErasePending::default();
         let op = erase(&pending, "#a", 1);
-        let (mut deferred, mut stuck, mut unmoved) =
-            (Vec::new(), Default::default(), HashMap::new());
+        let (mut deferred, mut stuck, unmoved) = (Vec::new(), Default::default(), HashMap::new());
         settle_deferred(std::slice::from_ref(&op), false, &mut deferred, &progress);
         settle_erasures(std::slice::from_ref(&op), false, &mut stuck);
         let moved = rename(&pending, "#a", "#b", 2);
