@@ -1847,6 +1847,39 @@ impl Config {
     }
 
     /// Check cross-field invariants that the type system cannot.
+    /// Whether the server can create its control socket where it runs (at
+    /// startup and in `ferrixd check`; `ferrixd ctl` only connects, so a
+    /// missing `/proc` there does not matter). The server first binds
+    /// `<dir>/.fxNNNN/s` and moves it into place. Only Linux can bind a
+    /// staged path longer than the limit (through /proc/self/fd, which must
+    /// then be mounted); elsewhere it must fit as well.
+    pub fn check_socket_staging(&self) -> Result<(), ConfigError> {
+        #[cfg(unix)]
+        if let Some(path) = self.control.as_ref().and_then(|c| c.socket.as_ref()) {
+            use std::os::unix::ffi::OsStrExt as _;
+            let max = if cfg!(any(target_os = "linux", target_os = "android")) {
+                107
+            } else {
+                103
+            };
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            let staged = parent.as_os_str().as_bytes().len() + "/.fx0000/s".len();
+            let via_procfs =
+                cfg!(target_os = "linux") && std::path::Path::new("/proc/self/fd").is_dir();
+            if staged > max && !via_procfs {
+                return Err(ConfigError::Invalid(format!(
+                    "control.socket directory {} is too long: the socket is created in it as \
+                     .fxNNNN/s first, which must fit {max} bytes; use a shorter directory",
+                    parent.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Result<(), ConfigError> {
         // Link pins: each block valid as a unit, and no certificate pinned by
         // two links (an inbound handshake must name exactly one peer).
@@ -1970,24 +2003,8 @@ impl Config {
                         path.display()
                     )));
                 }
-                // The server first binds `<dir>/.fxNNNN/s` and moves it into
-                // place. Only Linux can bind a staged path longer than the
-                // limit (through /proc/self/fd, which must then be mounted
-                // where the server runs); elsewhere it must fit as well.
-                let parent = path
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or_else(|| std::path::Path::new("."));
-                let staged = parent.as_os_str().as_bytes().len() + "/.fx0000/s".len();
-                let via_procfs =
-                    cfg!(target_os = "linux") && std::path::Path::new("/proc/self/fd").is_dir();
-                if staged > max && !via_procfs {
-                    return Err(ConfigError::Invalid(format!(
-                        "control.socket directory {} is too long: the socket is created in it as \
-                         .fxNNNN/s first, which must fit {max} bytes; use a shorter directory",
-                        parent.display()
-                    )));
-                }
+                // (Whether the server can bind it is checked where it runs:
+                // see `Config::check_socket_staging`.)
             }
             #[cfg(not(unix))]
             if control.socket.is_some() {

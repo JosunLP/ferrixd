@@ -19,6 +19,14 @@ export class ApiError extends Error {
   }
 }
 
+/** A reply that came back after the session it was asked for ended (a
+ * logout, or a newer login): its caller must not act on it. */
+export class StaleReply extends ApiError {
+  constructor() {
+    super('your session has ended', 401);
+  }
+}
+
 /** Called once whenever a request finds the session gone. */
 let onUnauthorised: () => void = () => undefined;
 
@@ -60,7 +68,7 @@ export async function api(method: 'GET' | 'POST', path: string, body?: unknown, 
         headers: {
           'X-Ferrixd-Admin': '1',
           ...(body ? { 'Content-Type': 'application/json' } : {}),
-          ...(method === 'POST' && sessionId && path !== '/api/login' && path !== '/api/logout' ? { 'X-Ferrixd-Session': sessionId } : {}),
+          ...(method === 'POST' && sessionId && path !== '/api/login' ? { 'X-Ferrixd-Session': sessionId } : {}),
         },
         credentials: 'same-origin',
         cache: 'no-store',
@@ -77,9 +85,9 @@ export async function api(method: 'GET' | 'POST', path: string, body?: unknown, 
   }
   // The session that made the request has ended meanwhile (a logout, or an
   // expiry another request noticed): its reply must not reach the next one.
-  if (started !== generation && path !== '/api/login' && path !== '/api/session') {
-    throw new ApiError('your session has ended', 401);
-  }
+  // A session read from before a newer login must not set this tab's
+  // session id or show its outcome either.
+  if (started !== generation && path !== '/api/login') throw new StaleReply();
   if (response.status === 401) {
     const err = new ApiError(path === '/api/login' ? String(data.error ?? 'invalid credentials') : 'your session has ended', 401);
     if (path !== '/api/login' && path !== '/api/session' && started === generation) {
@@ -102,9 +110,23 @@ export function endSession(): void {
   sessionId = null;
 }
 
+/** Control commands that only read (with their subcommand, where the
+ * command also changes things). */
+const READ_COMMANDS = new Set(['help', 'status', 'settings', 'clients', 'channels', 'links', 'accounts', 'plugins', 'drain-status', 'channel list']);
+
+/** Whether `cmd args…` only reads: such a call gets the read deadline
+ * (body included), so a stalled one ends and the section can be loaded
+ * again. A change gets none: a reply that is late does not mean the server
+ * did not apply it. */
+export function isReadCommand(cmd: string, args: readonly string[]): boolean {
+  const sub = args[0]?.toLowerCase();
+  if (cmd === 'bans') return sub === undefined || sub === 'list';
+  return READ_COMMANDS.has(cmd) || (sub !== undefined && READ_COMMANDS.has(`${cmd} ${sub}`));
+}
+
 /** Run a control command; throws its error message. */
 export async function control<T = unknown>(cmd: string, ...args: string[]): Promise<T> {
-  const reply = await api('POST', '/api/control', { cmd, args });
+  const reply = await api('POST', '/api/control', { cmd, args }, isReadCommand(cmd, args) ? { timeoutMs: READ_TIMEOUT_MS } : {});
   if (reply.ok !== true) throw new ApiError(String(reply.error ?? 'failed'), 200);
   return reply.data as T;
 }

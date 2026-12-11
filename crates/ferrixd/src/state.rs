@@ -182,6 +182,10 @@ pub enum AccountDrop {
     Refused,
     /// The account was there, but deleting its row failed: it stays.
     StoreFailed,
+    /// A network drop: the account is gone here, but deleting its row
+    /// failed; the deletion is retried (see
+    /// [`Server::retry_account_deletes`]).
+    Pending,
 }
 
 /// Immutable-after-startup server identity and policy.
@@ -842,6 +846,10 @@ pub struct Server {
     /// order their snapshots were taken, and none can bring back an account
     /// dropped after its snapshot.
     account_io: parking_lot::Mutex<()>,
+    /// Network account drops this server applied but could not delete from
+    /// its store yet (folded name → the dropped registration's creation
+    /// time): retried by housekeeping, and only ever for that registration.
+    pending_account_deletes: DashMap<String, u64>,
     /// Held (write) by a channel rename from moving the history to the new
     /// name until the old name is gone; held (read) while a channel message
     /// is recorded, so none lands under the old name after its history moved.
@@ -991,6 +999,7 @@ impl Server {
             registered_channels: DashMap::new(),
             chanreg: OnceLock::new(),
             account_io: parking_lot::Mutex::new(()),
+            pending_account_deletes: DashMap::new(),
             history_move: RwLock::new(()),
             plugins: OnceLock::new(),
             tls: OnceLock::new(),
@@ -1306,7 +1315,7 @@ impl Server {
                     .build();
                 // draft/extended-isupport: with `batch` too, a 005 travels
                 // only in a `draft/isupport` batch (as from `ISUPPORT`).
-                let caps = conn.caps();
+                let caps = conn.own_caps();
                 if caps.has(crate::cap::Cap::Batch) && caps.has(crate::cap::Cap::ExtendedIsupport) {
                     let reference = self.history.next_msgid();
                     conn.send_direct(
@@ -3921,7 +3930,13 @@ impl Server {
 
         // 1a. Self-managed accounts, so the peer can authenticate users who
         //     registered anywhere (it keeps whichever copy is newer).
-        for record in self.accounts.managed_records() {
+        // Under the save lock: a change being stored (and maybe rolled
+        // back) is not sent before it is settled.
+        let records = {
+            let _io = self.account_io.lock();
+            self.accounts.managed_records()
+        };
+        for record in records {
             link.send(
                 LinkMessage::AccountSync {
                     account: record.display.clone(),
@@ -4819,10 +4834,23 @@ impl Server {
     /// a config-seeded account). Returns `false` only when a configured
     /// store failed to write it.
     pub fn persist_account(&self, name: &str) -> bool {
+        let _io = self.account_io.lock();
+        self.persist_account_held(name)
+    }
+
+    /// The account save lock (see [`Server::persist_account_held`]): held
+    /// across a change, its save and its rollback, the change is never seen
+    /// by a link burst before it is stored.
+    pub fn account_io_guard(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.account_io.lock()
+    }
+
+    /// [`Server::persist_account`] for a caller that holds
+    /// [`Server::account_io_guard`].
+    pub fn persist_account_held(&self, name: &str) -> bool {
         let Some(store) = self.chanreg.get() else {
             return true;
         };
-        let _io = self.account_io.lock();
         // A record that vanished meanwhile (a concurrent REHASH or drop)
         // was not written: the caller must not report it as saved.
         match self.accounts.record(name) {
@@ -4992,6 +5020,28 @@ impl Server {
         older_than: Option<u64>,
         propagate: bool,
     ) -> AccountDrop {
+        self.drop_account_inner(name, older_than, None, propagate)
+    }
+
+    /// A self-service drop ([`Server::drop_account`], propagated): with
+    /// `checked`, only while the account still has the registration and
+    /// password the user gave.
+    pub fn drop_account_checked(
+        &self,
+        name: &str,
+        checked: Option<&crate::account::CheckedPassword>,
+    ) -> AccountDrop {
+        self.drop_account_inner(name, None, checked, true)
+    }
+
+    fn drop_account_inner(
+        &self,
+        name: &str,
+        older_than: Option<u64>,
+        checked: Option<&crate::account::CheckedPassword>,
+        propagate: bool,
+    ) -> AccountDrop {
+        let mut outcome = AccountDrop::Dropped;
         let folded = self.fold(name);
         let updated_ms = self
             .accounts
@@ -5004,7 +5054,7 @@ impl Server {
             let _io = self.account_io.lock();
             // The record as removed (under its entry lock), so a failed
             // delete restores exactly that one.
-            let Some(record) = self.accounts.take_managed(name, older_than) else {
+            let Some(record) = self.accounts.take_managed_if(name, older_than, checked) else {
                 return AccountDrop::Refused;
             };
             // Only a deletion that is stored counts: otherwise the account
@@ -5013,10 +5063,20 @@ impl Server {
             if let Some(store) = self.chanreg.get()
                 && store.delete_account(&folded).is_err()
             {
-                // Not over a registration made meanwhile (`or_insert`).
-                self.accounts.restore_record(record);
-                tracing::warn!(account = %name, "account drop not stored; the account stays here");
-                return AccountDrop::StoreFailed;
+                if older_than.is_none() {
+                    // A local drop is answered: the account stays, and the
+                    // user can try again. Not over a registration made
+                    // meanwhile (`or_insert`).
+                    self.accounts.restore_record(record);
+                    tracing::warn!(account = %name, "account drop not stored; the account stays here");
+                    return AccountDrop::StoreFailed;
+                }
+                // The network dropped it: it stays dropped here (no login,
+                // no burst), and the row is deleted once the store works.
+                self.pending_account_deletes
+                    .insert(folded.clone(), record.created_ms);
+                tracing::warn!(account = %name, "account drop not stored yet; retrying");
+                outcome = AccountDrop::Pending;
             }
         }
         self.web_tokens.revoke_account(&folded, |a| self.fold(a));
@@ -5064,7 +5124,31 @@ impl Server {
             };
             self.propagate_to_links(&msg.to_line());
         }
-        AccountDrop::Dropped
+        outcome
+    }
+
+    /// Delete the stored rows of network account drops that could not be
+    /// deleted when they arrived (housekeeping). Only the dropped
+    /// registration's row: a registration of the name made since is kept.
+    /// Returns how many are still pending.
+    pub fn retry_account_deletes(&self) -> usize {
+        let Some(store) = self.chanreg.get() else {
+            self.pending_account_deletes.clear();
+            return 0;
+        };
+        let pending: Vec<(String, u64)> = self
+            .pending_account_deletes
+            .iter()
+            .map(|e| (e.key().clone(), *e.value()))
+            .collect();
+        for (folded, created_ms) in pending {
+            let _io = self.account_io.lock();
+            if store.delete_account_created(&folded, created_ms).is_ok() {
+                self.pending_account_deletes
+                    .remove_if(&folded, |_, c| *c == created_ms);
+            }
+        }
+        self.pending_account_deletes.len()
     }
 
     /// Log out every local session logged in to `account` (each on its own
@@ -5469,6 +5553,37 @@ impl Server {
     #[must_use]
     pub fn client_by_id(&self, id: u64) -> Option<Arc<ClientEntry>> {
         self.by_id.get(&id).map(|c| c.clone())
+    }
+
+    /// The user a live connection serves, and that connection, by the
+    /// connection's id: a user's own connection or (multiclient) an attached
+    /// device, which keeps its id after the first connection closes.
+    #[must_use]
+    pub fn connection_by_id(&self, id: u64) -> Option<(Arc<ClientEntry>, Arc<ClientEntry>)> {
+        if let Some(user) = self.client_by_id(id)
+            && user.primary_alive.load(Ordering::SeqCst)
+        {
+            return Some((user.clone(), user));
+        }
+        self.by_id.iter().find_map(|user| {
+            let conn = user.attached.lock().iter().find(|c| c.id == id).cloned()?;
+            Some((user.clone(), conn))
+        })
+    }
+
+    /// Close the live connection `id` only (see
+    /// [`Server::connection_by_id`]): the user stays through any other
+    /// device. The user's nick, or `None` when no such connection is open.
+    pub fn close_connection(&self, id: u64, reason: &str) -> Option<String> {
+        let (user, conn) = self.connection_by_id(id)?;
+        if Arc::ptr_eq(&user, &conn) {
+            if !user.close_primary(reason) {
+                return None;
+            }
+        } else {
+            conn.signal_kill(reason);
+        }
+        Some(user.nick())
     }
 
     /// Look up a client by (already-folded) nickname.
@@ -5894,8 +6009,10 @@ impl Server {
         records: Vec<RegisteredChannel>,
     ) -> anyhow::Result<()> {
         // Fake SCRAM salts of unknown accounts stay the same across
-        // restarts, as the stored real ones do (a cloak key, when set,
-        // already seeded them).
+        // restarts, as the stored real ones do. This seed comes before the
+        // cloak key's (startup offers that later) and the first seed wins:
+        // with persistence, rotating the cloak key leaves the salts as
+        // they are.
         match store.server_secret("scram-fake-salt") {
             Ok(secret) => crate::scram::seed_fake_salts_from(&secret),
             Err(err) => tracing::warn!(%err, "scram: no stored secret for fake salts"),
@@ -6195,31 +6312,48 @@ impl Server {
         let Some(channel) = self.find_channel(&self.fold(channel_name)) else {
             return;
         };
+        // Only a channel with an operator here can be told: without one the
+        // knock does not hold the cooldown.
+        let ops: Vec<_> = channel
+            .member_snapshot()
+            .into_iter()
+            .filter(|(_, prefix)| prefix.op)
+            .collect();
+        if ops.is_empty() {
+            return;
+        }
         // This server's operators get one knock per channel per window,
         // wherever it comes from: two servers admitting one each must not
         // double what reaches them.
-        let display = {
+        let now = now_millis();
+        let (display, previous) = {
             let mut d = channel.data.lock();
-            let now = now_millis();
             if now.saturating_sub(d.last_knock_ms) < crate::command::KNOCK_DELAY_MS {
                 return;
             }
-            d.last_knock_ms = now;
-            d.name.clone()
+            let previous = std::mem::replace(&mut d.last_knock_ms, now);
+            (d.name.clone(), previous)
         };
-        for (member, prefix) in channel.member_snapshot() {
-            if !prefix.op {
-                continue;
-            }
+        let mut told = false;
+        for (member, _) in ops {
             let nick = member.nick();
-            member.send_line(
+            told |= member.try_send(
                 Line::server(&self.info.name)
                     .code(crate::numeric::RPL_KNOCK)
                     .param(&nick)
                     .param(&display)
                     .param(mask)
-                    .trailing("has asked for an invite"),
+                    .trailing("has asked for an invite")
+                    .build(),
             );
+        }
+        // Nobody took it: the reservation goes back, unless a newer knock
+        // has taken the cooldown since.
+        if !told {
+            let mut d = channel.data.lock();
+            if d.last_knock_ms == now {
+                d.last_knock_ms = previous;
+            }
         }
     }
 
@@ -7741,9 +7875,27 @@ impl ClientEntry {
 
     /// Queue bytes on this connection only, waiting for room instead of
     /// counting a full queue as a stalled client: for a long reply streamed
-    /// in the background. `false` once the connection is gone.
+    /// in the background. It leaves a quarter of the queue free, so the
+    /// live traffic that arrives meanwhile (messages, PINGs) still fits and
+    /// a slow but reading client is not taken for one that overflowed.
+    /// `false` once the connection is gone.
     pub async fn send_direct_wait(&self, bytes: Bytes) -> bool {
-        self.mailbox.send(Outbound::Line(bytes)).await.is_ok()
+        let headroom = self.mailbox.max_capacity() / 4;
+        let mut item = Outbound::Line(bytes);
+        loop {
+            if self.mailbox.is_closed() {
+                return false;
+            }
+            if self.mailbox.capacity() > headroom {
+                match self.mailbox.try_send(item) {
+                    Ok(()) => return true,
+                    // Live traffic took the room first: wait again.
+                    Err(mpsc::error::TrySendError::Full(back)) => item = back,
+                    Err(mpsc::error::TrySendError::Closed(_)) => return false,
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 
     /// [`ClientEntry::send_direct`], saying whether the bytes were queued
@@ -7800,6 +7952,26 @@ impl ClientEntry {
     /// Queue a built line for delivery.
     pub fn send_line(&self, line: Line) {
         self.send(line.build());
+    }
+
+    /// [`ClientEntry::send`], saying whether some connection queued the
+    /// bytes (not when every one is closed or overflowed).
+    pub fn try_send(&self, bytes: Bytes) -> bool {
+        let attached = self.has_attached.load(Ordering::Relaxed);
+        let mut took = false;
+        if attached {
+            for conn in self.attached.lock().iter() {
+                took |= conn.try_send_direct(crate::deliver::filter_tags(&bytes, conn.own_caps()));
+            }
+        }
+        if self.primary_alive.load(Ordering::Relaxed) {
+            took |= if attached {
+                self.try_send_direct(crate::deliver::filter_tags(&bytes, self.own_caps()))
+            } else {
+                self.try_send_direct(bytes)
+            };
+        }
+        took
     }
 
     /// Queue final bytes and request the connection be closed afterwards

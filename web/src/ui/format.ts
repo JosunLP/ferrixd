@@ -323,9 +323,14 @@ export interface PreviewConsent {
  * `consent` remembers external previews the reader loaded (for this
  * message), so a rebuilt row shows them again without another click. */
 export function previews(text: string, voice: VoiceMeta | null = null, scope?: Scope, consent?: PreviewConsent): HTMLElement[] {
+  return previewsOf(Array.from(text.matchAll(URL_RE), (m) => m[0]), voice, scope, consent);
+}
+
+/** {@link previews} for URLs already picked out of the text (the link
+ * targets of rendered Markdown, without its formatting markers). */
+export function previewsOf(urls: Iterable<string>, voice: VoiceMeta | null = null, scope?: Scope, consent?: PreviewConsent): HTMLElement[] {
   const out: HTMLElement[] = [];
-  for (const match of text.matchAll(URL_RE)) {
-    const url = match[0];
+  for (const url of urls) {
     if (!url.startsWith('https://') && !url.startsWith(location.origin)) continue;
     const encrypted = parseEncryptedLink(url);
     const preview = previewFor(url, encrypted, voice, scope);

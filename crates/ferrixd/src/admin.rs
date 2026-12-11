@@ -157,7 +157,18 @@ impl AdminService {
         // Logging out needs no valid session: a cookie whose host is no
         // longer allowed can still be ended (and cleared).
         if request.path == "/api/logout" && request.method == "POST" {
+            // A tab ends only the session it was shown: if another tab
+            // logged in meanwhile, that newer session stays.
             if let Some(token) = request.cookie(COOKIE) {
+                if request
+                    .header("x-ferrixd-session")
+                    .is_some_and(|claimed| claimed != session_id(token))
+                {
+                    return Response::json(
+                        409,
+                        &json!({"error": "the session changed in another tab; reload the dashboard"}),
+                    );
+                }
                 self.sessions.remove(token);
             }
             return Response::json(200, &json!({"ok": true}))
@@ -231,6 +242,15 @@ impl AdminService {
             return Response::json(401, &json!({"error": "invalid credentials"}));
         }
         attempt.passed();
+        // A REHASH while the password was checked may have taken this host
+        // off the operator's allowlist.
+        if !self
+            .server
+            .oper_host_allowed(name, &format!("*!*@{peer_ip}"), &peer_ip)
+        {
+            warn!(event = "admin.login_failed", peer = %request.peer, name = %name.escape_debug(), "admin login from a host outside the operator's allowlist");
+            return Response::json(401, &json!({"error": "invalid credentials"}));
+        }
         let Some(token) = random_token() else {
             return Response::json(503, &json!({"error": "no entropy for a session token"}));
         };

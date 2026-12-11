@@ -8,7 +8,7 @@ import { persistedSignal, signal } from '@bquery/bquery/reactive';
 
 import { h, icon } from '../ui/dom';
 import { errorText, sessionGeneration } from './api';
-import { type Level, type Rate, type Sortable, csvField, fmtRate, generatePassword, linePath, matchesQuery, sortRows, toCsv } from './util';
+import { type Level, POLL_MS, type Rate, type Sortable, csvField, fmtRate, generatePassword, linePath, matchesQuery, sortRows, toCsv } from './util';
 
 // ----- toasts and activity -----------------------------------------------------
 
@@ -601,20 +601,25 @@ export function rateChart(rates: readonly Rate[], series: readonly Series[], slo
   svg.setAttribute('role', 'img');
   const legend = h('ul', { class: 'legend' });
   const labels: string[] = [];
+  // Only samples inside the drawn window count: the scale, average, peak
+  // and sample count match what the lines show.
+  const newest = rates.at(-1)?.time ?? 0;
+  const span = Math.max(1, slots - 1) * POLL_MS;
+  const shown = rates.filter((r) => newest - r.time <= span);
   series.forEach((s, i) => {
-    const values = rates.map((r) => r[s.key]);
+    const values = shown.map((r) => r[s.key]);
     const max = Math.max(0, ...values);
     const avg = values.length ? values.reduce((a, b) => a + b, 0) / values.length : 0;
     const now = values.at(-1) ?? 0;
     const path = document.createElementNS(ns, 'path');
-    path.setAttribute('d', linePath(values, width, height, max, slots, rates.map((r) => r.time)));
+    path.setAttribute('d', linePath(values, width, height, max, slots, shown.map((r) => r.time)));
     path.setAttribute('class', `series s${i}`);
     svg.append(path);
     labels.push(`${s.label} now ${fmtRate(now)}, peak ${fmtRate(max)}`);
     legend.append(h('li', { class: `s${i}` }, h('span', { class: 'swatch', 'aria-hidden': 'true' }), h('strong', {}, s.label), h('span', { class: 'muted' }, ` ${fmtRate(now)} ${s.unit} · avg ${fmtRate(avg)} · peak ${fmtRate(max)}`)));
   });
   svg.setAttribute('aria-label', `${labels.join('; ')} (each line scaled to its own peak)`);
-  return h('figure', { class: 'card chart' }, h('figcaption', { class: 'chart-head' }, h('span', {}, 'Live traffic'), h('span', { class: 'muted small' }, `last ${rates.length} samples · each line scaled to its own peak`)), svg, legend);
+  return h('figure', { class: 'card chart' }, h('figcaption', { class: 'chart-head' }, h('span', {}, 'Live traffic'), h('span', { class: 'muted small' }, `last ${shown.length} samples · each line scaled to its own peak`)), svg, legend);
 }
 
 /** A `<pre>` with pretty-printed JSON. */

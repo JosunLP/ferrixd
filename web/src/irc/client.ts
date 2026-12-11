@@ -313,6 +313,21 @@ export class IrcClient {
     return this.fold(target === '*' ? this.nick.value : target);
   }
 
+  private retargetBufferedMetadata(from: string, to: string): void {
+    const old = this.fold(from);
+    if (old === this.fold(to)) return;
+    for (const b of this.openBatches.values()) {
+      b.messages = b.messages.map((m) => {
+        const at = m.command === 'METADATA' ? 0 : m.command === '761' || m.command === '766' ? 1 : -1;
+        if (at < 0 || this.fold(m.params[at] ?? '') !== old) return m;
+        const params = [...m.params];
+        params[at] = to;
+        return { ...m, params };
+      });
+      if (b.live) b.live = new Set([...b.live].map((k) => (k.startsWith(`${old}\0`) ? `${this.fold(to)}${k.slice(old.length)}` : k)));
+    }
+  }
+
   private keepalive(): void {
     if (Date.now() - this.lastSeen > 90_000) {
       this.ws?.close();
@@ -347,6 +362,10 @@ export class IrcClient {
       const key = `${this.metadataTarget(msg.params[0] ?? '')}\0${msg.params[1]}`;
       for (const b of this.openBatches.values()) if (b.type === 'metadata') (b.live ??= new Set()).add(key);
     }
+    // A nick change while metadata is buffered: the buffered values (and
+    // the live changes that outrank them) move to the new nick, so the
+    // replay neither lands on the old name nor overwrites newer values.
+    if (!open && msg.command === 'NICK' && msg.source?.name && msg.params[0]) this.retargetBufferedMetadata(msg.source.name, msg.params[0]);
     if (open) {
       // Netjoin/netsplit lines take effect as they arrive, in order with
       // unbatched lines around them (a KICK inside a netjoin's span must

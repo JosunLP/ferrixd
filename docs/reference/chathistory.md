@@ -97,8 +97,11 @@ live counterpart.
   guest's conversations.
 - **Channel lifetime** — an unregistered channel's history lives as long as
   the channel: when it is created again (after its last member left, or
-  after a restart), the stored rows of the earlier channel are erased
-  first. A registered channel keeps its history.
+  after a restart), the new channel does not see the earlier channel's
+  rows, and their deletion from disk is queued. That deletion is
+  asynchronous and is retried, but it can fail for good (a disk that keeps
+  failing), leaving those rows in SQLite. A registered channel keeps its
+  history.
 
 ## Visibility
 
@@ -126,7 +129,7 @@ connection may see through either, evaluated **at query time**:
 | direct message | anyone else | ❌ |
 | direct message | second device of a party's account ([multiclient](/guide/accounts)) | ✅ — the device *is* that user, with its channels |
 | direct message of account A | connection that switched from A to B (SASL re-authentication) | ❌ — only B's conversations; channel access still follows the connection's membership |
-| guest (no account) direct message | whoever holds that nick later | ❌ — a guest's conversations belong to its session and end with it; log in to keep conversations |
+| guest (no account) direct message | whoever holds that nick later | ❌ — a guest's conversations belong to its session and end with it. To keep a conversation, log in before it starts: logging in afterwards does not move the guest messages to the account's history |
 
 Hidden messages appear neither as results nor in any count: `SEARCH`
 returns no totals, and `CHATHISTORY TARGETS` lists only channels you are in

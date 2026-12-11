@@ -224,7 +224,33 @@ fn writer_loop(
     // under the old name but belong to the renamed channel, so an erasure
     // of the old name (a new channel created there) moves them first.
     let mut unmoved: HashMap<String, String> = HashMap::new();
-    while let Some(first) = rx.blocking_recv() {
+    // Erasures whose batch failed for good, retried until they commit.
+    let mut deferred: Vec<DeferredErase> = Vec::new();
+    let mut next_retry = std::time::Instant::now();
+    loop {
+        // While erasures wait, the writer wakes now and then to retry them
+        // (an idle queue would otherwise never bring them back).
+        let first = if deferred.is_empty() {
+            rx.blocking_recv()
+        } else {
+            loop {
+                if std::time::Instant::now() >= next_retry {
+                    retry_deferred(&connection, &mut deferred, &mut stuck, &mut unmoved);
+                    next_retry = std::time::Instant::now() + ERASE_RETRY;
+                    if deferred.is_empty() {
+                        break rx.blocking_recv();
+                    }
+                }
+                match rx.try_recv() {
+                    Ok(item) => break Some(item),
+                    Err(mpsc::error::TryRecvError::Disconnected) => break None,
+                    Err(mpsc::error::TryRecvError::Empty) => {
+                        thread::sleep(Duration::from_millis(250));
+                    }
+                }
+            }
+        };
+        let Some(first) = first else { break };
         let mut batch = vec![first];
         while batch.len() < BATCH {
             match rx.try_recv() {
@@ -237,6 +263,7 @@ fn writer_loop(
             .filter(|op| !matches!(op, PersistOp::Flush(_)))
             .count() as u64;
         let committed = write_with_retry(&connection, &batch, &unmoved, progress);
+        settle_deferred(&batch, committed.is_ok(), &mut deferred, progress);
         settle_erasures(&batch, committed.is_ok(), &mut stuck);
         settle_renames(&batch, committed.is_ok(), &mut unmoved);
         match committed {
@@ -259,6 +286,99 @@ fn writer_loop(
             }
         }
     }
+}
+
+/// How often an erasure whose batch failed is tried again.
+const ERASE_RETRY: Duration = Duration::from_secs(30);
+
+/// An erasure whose batch failed after its retries: the rows of the earlier
+/// channel are still stored. Retried until it commits, and only over the
+/// rows that were committed before it failed (`id <= upto`; ids are never
+/// reused), so it cannot delete what a new channel of the name wrote since.
+#[derive(Debug)]
+struct DeferredErase {
+    folded: String,
+    upto: u64,
+    pending: Option<(crate::history::ErasePending, u64)>,
+}
+
+/// Keep the erasures of a failed batch for later; a committed batch makes
+/// a deferred erasure of a name it erased itself unneeded, and one of a
+/// name it renamed follows the rows to the new name.
+fn settle_deferred(
+    batch: &[PersistItem],
+    committed: bool,
+    deferred: &mut Vec<DeferredErase>,
+    progress: &PersistProgress,
+) {
+    for op in batch {
+        match op {
+            PersistOp::EraseTarget { folded, pending } if !committed => {
+                deferred.push(DeferredErase {
+                    folded: folded.clone(),
+                    upto: progress.last_row.load(Ordering::SeqCst),
+                    pending: pending.clone(),
+                });
+            }
+            PersistOp::EraseTarget { folded, .. } => {
+                deferred.retain(|d| d.folded != *folded);
+            }
+            PersistOp::Rename { old, new, .. } if committed => {
+                for d in deferred.iter_mut().filter(|d| d.folded == *old) {
+                    new.clone_into(&mut d.folded);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Try the deferred erasures again, each in its own transaction; one that
+/// commits settles like a committed erasure (see [`settle_erasures`]).
+fn retry_deferred(
+    connection: &Connection,
+    deferred: &mut Vec<DeferredErase>,
+    stuck: &mut std::collections::HashSet<String>,
+    unmoved: &mut HashMap<String, String>,
+) {
+    deferred.retain(|d| {
+        let upto = i64::try_from(d.upto).unwrap_or(i64::MAX);
+        let erased = (|| -> rusqlite::Result<()> {
+            let tx = connection.unchecked_transaction()?;
+            if let Some(new) = unmoved.get(&d.folded) {
+                tx.execute(
+                    "UPDATE history SET folded = ?2 WHERE folded = ?1 AND id <= ?3",
+                    params![d.folded, new, upto],
+                )?;
+            }
+            tx.execute(
+                "DELETE FROM history WHERE folded = ?1 AND id <= ?2",
+                params![d.folded, upto],
+            )?;
+            for (old, _) in unmoved.iter().filter(|(_, new)| **new == d.folded) {
+                tx.execute(
+                    "DELETE FROM history WHERE folded = ?1 AND id <= ?2",
+                    params![old, upto],
+                )?;
+            }
+            tx.commit()
+        })();
+        match erased {
+            Ok(()) => {
+                stuck.remove(&d.folded);
+                if let Some((pending, seq)) = &d.pending {
+                    crate::history::erase_committed(pending, &d.folded, *seq);
+                }
+                unmoved.remove(&d.folded);
+                unmoved.retain(|_, new| *new != d.folded);
+                false
+            }
+            Err(err) => {
+                warn!(%err, target = %d.folded, "history erasure still failing; will retry");
+                true
+            }
+        }
+    });
 }
 
 /// After a batch commits (or fails), clear the marks of erasures that are
@@ -300,14 +420,17 @@ fn settle_erasures(
 fn settle_renames(batch: &[PersistItem], committed: bool, unmoved: &mut HashMap<String, String>) {
     for op in batch {
         match op {
-            PersistOp::Rename { old, new, .. } if !committed => {
-                unmoved.insert(old.clone(), new.clone());
-            }
             PersistOp::Rename { old, new, .. } => {
+                // Rows left for `old` by an earlier failed rename belong to
+                // the channel now named `new`, whether or not this rename
+                // committed.
                 for target in unmoved.values_mut() {
                     if target == old {
                         new.clone_into(target);
                     }
+                }
+                if !committed {
+                    unmoved.insert(old.clone(), new.clone());
                 }
             }
             PersistOp::EraseTarget { folded, .. } if committed => {
@@ -617,5 +740,98 @@ mod tests {
                 .unwrap()
         };
         assert_eq!((rows("#a"), rows("#b")), (0, 1));
+    }
+
+    #[allow(clippy::unwrap_used)]
+    fn history_with(rows: &[(&str, &str)]) -> Connection {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE history (id INTEGER PRIMARY KEY AUTOINCREMENT, folded TEXT, msgid TEXT,
+                 time_ms INTEGER, source TEXT, account TEXT, kind INTEGER, target TEXT, body TEXT);",
+            )
+            .unwrap();
+        for (folded, msgid) in rows {
+            connection
+                .execute(
+                    "INSERT INTO history (folded, msgid, time_ms, source, kind, target, body)
+                     VALUES (?1, ?2, 1, 'x', 0, ?1, 'hi')",
+                    params![folded, msgid],
+                )
+                .unwrap();
+        }
+        connection
+    }
+
+    #[allow(clippy::unwrap_used)]
+    fn count(connection: &Connection, name: &str) -> i64 {
+        connection
+            .query_row(
+                "SELECT COUNT(*) FROM history WHERE folded = ?1",
+                [name],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_chain_of_failed_renames_keeps_the_backlog_with_the_last_name() {
+        let connection = history_with(&[("#a", "m1")]);
+        let mut unmoved = HashMap::new();
+        let rename = |old: &str, new: &str| PersistOp::Rename {
+            old: old.to_owned(),
+            new: new.to_owned(),
+            fence: None,
+        };
+        // #a → #b and then #b → #c both fail: the rows under #a are #c's.
+        settle_renames(&[rename("#a", "#b")], false, &mut unmoved);
+        settle_renames(&[rename("#b", "#c")], false, &mut unmoved);
+        assert_eq!(unmoved.get("#a").map(String::as_str), Some("#c"));
+        // A new #a is created: its erasure moves the backlog to #c, not #b.
+        let erase = PersistOp::EraseTarget {
+            folded: "#a".to_owned(),
+            pending: None,
+        };
+        write_batch(&connection, std::slice::from_ref(&erase), &unmoved).unwrap();
+        assert_eq!(
+            (
+                count(&connection, "#a"),
+                count(&connection, "#b"),
+                count(&connection, "#c")
+            ),
+            (0, 0, 1)
+        );
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_failed_erasure_is_retried_without_touching_the_new_lifetime() {
+        let connection = history_with(&[("#a", "old")]);
+        let progress = PersistProgress::default();
+        progress.last_row.store(1, Ordering::SeqCst);
+        let pending = ErasePending::default();
+        let op = erase(&pending, "#a", 1);
+        let (mut deferred, mut stuck, mut unmoved) =
+            (Vec::new(), Default::default(), HashMap::new());
+        // The erasure's batch failed for good.
+        settle_deferred(std::slice::from_ref(&op), false, &mut deferred, &progress);
+        settle_erasures(std::slice::from_ref(&op), false, &mut stuck);
+        assert_eq!(deferred.len(), 1);
+        // The new channel writes meanwhile.
+        connection
+            .execute(
+                "INSERT INTO history (folded, msgid, time_ms, source, kind, target, body)
+                 VALUES ('#a', 'new', 2, 'x', 0, '#a', 'hi')",
+                [],
+            )
+            .unwrap();
+        retry_deferred(&connection, &mut deferred, &mut stuck, &mut unmoved);
+        assert!(deferred.is_empty() && stuck.is_empty());
+        assert!(!pending.contains_key("#a"), "the fence clears");
+        let left: String = connection
+            .query_row("SELECT msgid FROM history", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, "new");
     }
 }

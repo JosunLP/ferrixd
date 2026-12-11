@@ -8,6 +8,7 @@ import type { Computed, Signal } from '@bquery/bquery/reactive';
 import { h, icon } from '../ui/dom';
 import { ApiError, control, errorText, sessionGeneration } from './api';
 import {
+  type Activity,
   type Column,
   act,
   activity,
@@ -530,6 +531,18 @@ export async function channelsSection(ctx: SectionContext): Promise<HTMLElement>
   // rfc1459's `[` = `{`); older servers send none, so fall back to lowercase.
   const keyOf = (c: Json) => (c.key ? str(c.key) : str(c.name).toLowerCase());
   const liveRows = new Map((live ?? []).map((c, i) => [keyOf(c), rows[i]]));
+  // The registration list is the newer word on registration: a channel
+  // dropped after the live list was read is not shown as registered. (If
+  // that list failed, the live rows keep what they said.)
+  if (registrationError === null) {
+    const listed = new Set((registered ?? []).map(keyOf));
+    for (const [key, row] of liveRows) {
+      if (row && !listed.has(key)) {
+        row.registered = false;
+        row.founder = null;
+      }
+    }
+  }
   for (const r of registered ?? []) {
     // The two lists are read one after the other: a channel registered in
     // between is live in one and registered in the other.
@@ -1024,8 +1037,11 @@ export async function serverSection(ctx: SectionContext): Promise<HTMLElement> {
     // With four words the last may be a second password word or the e-mail
     // address: the server would take it as the address. The Accounts form
     // keeps the two apart.
-    if (cmd.toLowerCase() === 'account' && args[0]?.toLowerCase() === 'create' && args.length > 3) {
-      const why = 'The console takes `account create <name> <password>` only (a password without spaces). To set an e-mail address, use the Accounts form; for a password with spaces, use `ferrixd ctl` with the password quoted.';
+    // `account set-password <name> <password>` likewise: a fourth word is
+    // a password with spaces, which the server would cut at the first one.
+    const sub = cmd.toLowerCase() === 'account' ? args[0]?.toLowerCase() : undefined;
+    if ((sub === 'create' || sub === 'set-password') && args.length > 3) {
+      const why = `The console takes \`account ${sub} <name> <password>\` only (a password without spaces). For an e-mail address or a password with spaces, use the Accounts section (or \`ferrixd ctl\` with the password quoted).`;
       rememberConsole({ cmd: shown, ok: false, output: why, time: Date.now() });
       record(`console: ${cmd}`, false, why);
       return;
@@ -1071,7 +1087,7 @@ export async function serverSection(ctx: SectionContext): Promise<HTMLElement> {
     ),
     section(
       'Control console',
-      h('p', { class: 'muted small section-hint', id: 'console-hint' }, 'Runs ferrixd ctl commands through the admin API, except drain and backup, which need the local control socket. Arguments are split on spaces; every command the server runs is logged there (drain and backup are refused before that).'),
+      h('p', { class: 'muted small section-hint', id: 'console-hint' }, 'Runs ferrixd ctl commands through the admin API, except drain and backup, which need the local control socket. Arguments are split on spaces, so here `account create` takes `<name> <password>` only and `account set-password` one password word: for an e-mail address or a password with spaces, use the Accounts section. Every command the server runs is logged there (drain and backup are refused before that).'),
       h('form', { class: 'row console-form', onsubmit: (e: Event) => { e.preventDefault(); void run(); } }, h('label', { for: 'console-input', class: 'sr-only' }, 'Command'), input, datalist, h('button', { type: 'submit', class: 'primary' }, 'Run')),
       output,
     ),
@@ -1096,12 +1112,32 @@ export async function serverSection(ctx: SectionContext): Promise<HTMLElement> {
 // ----- activity --------------------------------------------------------------------
 
 export async function activitySection(ctx: SectionContext): Promise<HTMLElement> {
-  const rows = activity.peek().map((a, i) => ({ ...a, i }));
+  // The table follows the log while it is shown (a console reply lands
+  // after its command): rebuilt under the same id, it keeps its search,
+  // filter and sort, and a search field being typed in keeps the focus.
+  const holder = h('div', {});
+  ctx.effect(() => {
+    const rows = activity.value.map((a, i) => ({ ...a, i }));
+    const focused = document.activeElement;
+    const searching = focused instanceof HTMLInputElement && holder.contains(focused) && focused.hasAttribute('data-admin-search') ? focused : null;
+    const caret = searching ? ([searching.selectionStart, searching.selectionEnd] as const) : null;
+    holder.replaceChildren(activityTable(ctx, rows));
+    if (searching && caret) {
+      const next = holder.querySelector<HTMLInputElement>('[data-admin-search]');
+      next?.focus();
+      next?.setSelectionRange(caret[0], caret[1]);
+    }
+  });
   return h(
     'div',
     {},
     h('p', { class: 'muted small section-hint' }, 'Actions taken from this browser, newest first. The server also logs every command (admin.command / control.command).'),
-    dataTable({
+    holder,
+  );
+}
+
+function activityTable(ctx: SectionContext, rows: (Activity & { i: number })[]): HTMLElement {
+  return dataTable({
       id: 'activity',
       rows,
       rowKey: (a) => String(a.i),
@@ -1118,8 +1154,7 @@ export async function activitySection(ctx: SectionContext): Promise<HTMLElement>
       ],
       toolbar: [
         h('button', { type: 'button', class: 'ghost', onclick: () => download(`ferrixd-admin-activity-${new Date().toISOString().slice(0, 10)}.csv`, ['When,Action,Result,Details', ...activity.peek().map((a) => [new Date(a.time).toISOString(), a.action, a.ok ? 'ok' : 'failed', a.detail].map(csv).join(','))].join('\r\n') + '\r\n') }, icon('download'), 'Export all'),
-        h('button', { type: 'button', class: 'danger ghost', onclick: () => void confirmDialog('Clear the activity log?', 'Only this browser’s log is cleared; server logs are unaffected.', { confirmLabel: 'Clear', danger: true }).then((ok) => { if (ok) { activity.value = []; ctx.refresh(); } }) }, icon('trash'), 'Clear'),
+        h('button', { type: 'button', class: 'danger ghost', onclick: () => void confirmDialog('Clear the activity log?', 'Only this browser’s log is cleared; server logs are unaffected.', { confirmLabel: 'Clear', danger: true }).then((ok) => { if (ok) activity.value = []; }) }, icon('trash'), 'Clear'),
       ],
-    }),
-  );
+    });
 }

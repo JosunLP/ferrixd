@@ -75,8 +75,9 @@ caveats:
   `max_clients_per_ip` (with `irc = true`), so that setting also makes room
   for the proxy's WebSocket sessions. The listener as a whole takes at most
   8,192 connections: raising `max_clients_per_ip` reserves nothing, and
-  once WebSocket sessions fill the listener, page loads, uploads and other
-  HTTP requests wait for a free connection too.
+  once WebSocket sessions fill the listener, further connections (page
+  loads, uploads and other HTTP requests too) are closed at once rather
+  than kept waiting for a free slot.
 - Uploads are capped by the proxy as well (nginx: `client_max_body_size`).
 - `/files/…` answers a browser tab (`Sec-Fetch-Dest: document`) with the
   decrypting viewer and everything else with the ciphertext, marked

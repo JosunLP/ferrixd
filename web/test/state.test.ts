@@ -78,6 +78,18 @@ describe('chat model', () => {
     expect(sent.at(-1)).toContain('+draft/react=👍');
   });
 
+  it('forgets a reaction toggle the server refused', () => {
+    const { chat, feed, sent } = fakeChat();
+    feed('@msgid=q1 :bob!u@h PRIVMSG me :hi');
+    const q = chat.find('bob')!;
+    chat.react(q, 'q1', '👍');
+    expect(sent.at(-1)).toContain('+draft/react=👍');
+    // bob left: no echo will come; the next click reacts again.
+    feed(':srv 401 me bob :No such nick/channel');
+    chat.react(q, 'q1', '👍');
+    expect(sent.at(-1)).toContain('+draft/react=👍');
+  });
+
   it('moves my reactions in a channel I left when I change nick', () => {
     const { chat, feed } = fakeChat();
     feed(

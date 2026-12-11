@@ -268,8 +268,9 @@ impl ChanRegStore {
     /// Insert or replace a self-registered account. A row with a newer
     /// `updated_ms` is kept: a snapshot read before a later change (two
     /// sessions writing at once) cannot undo that change, a removed passkey
-    /// included. Returns whether the write succeeded (a skipped stale write
-    /// counts as success); a failure is also logged.
+    /// included. Returns whether this record was written: a write skipped
+    /// for a newer row is not (the caller's state is not what is stored);
+    /// a failure is also logged.
     pub fn upsert_account(&self, folded: &str, record: &AccountRecord) -> bool {
         let (salt, iterations, stored_key, server_key) = match &record.scram {
             Some(creds) => (
@@ -324,7 +325,9 @@ impl ChanRegStore {
             ],
         );
         match result {
-            Ok(_) => true,
+            // A newer stored row is kept (the write changes nothing): this
+            // record was not stored.
+            Ok(changed) => changed > 0,
             Err(err) => {
                 warn!(%err, account = %record.display, "account registration write failed");
                 false
@@ -652,6 +655,26 @@ impl ChanRegStore {
             })
     }
 
+    /// Delete the account row of the registration created at `created_ms`
+    /// only (a row of a later registration of the name stays).
+    ///
+    /// # Errors
+    ///
+    /// The delete failed.
+    pub fn delete_account_created(&self, folded: &str, created_ms: u64) -> anyhow::Result<()> {
+        self.connection
+            .lock()
+            .execute(
+                "DELETE FROM accounts WHERE folded = ?1 AND created_ms = ?2",
+                params![folded, created_ms as i64],
+            )
+            .map(|_| ())
+            .map_err(|err| {
+                warn!(%err, account = %folded, "account deletion failed");
+                err.into()
+            })
+    }
+
     /// All persisted self-registered accounts (malformed rows are skipped).
     #[must_use]
     pub fn load_accounts(&self) -> Vec<AccountRecord> {
@@ -888,7 +911,10 @@ mod tests {
         newer.passkeys.clear();
         newer.updated_ms = 3;
         assert!(store.upsert_account("alice", &newer));
-        assert!(store.upsert_account("alice", &record)); // stale: skipped
+        assert!(
+            !store.upsert_account("alice", &record),
+            "a stale write is skipped, and says so"
+        );
         let got = &store.load_accounts()[0];
         assert!(got.passkeys.is_empty());
         assert_eq!(got.updated_ms, 3);

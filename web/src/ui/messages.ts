@@ -13,7 +13,7 @@ import { UploadError, upload, type UploadTarget } from '../upload';
 import { VOICE_TAG, encodeVoice, voiceMime } from '../voice';
 import { Scope, h, icon } from './dom';
 import { closeEmojiPicker, insertAtCaret, openEmojiPicker } from './emoji';
-import { previews, renderText } from './format';
+import { previews, previewsOf, renderText } from './format';
 import { avatar, openProfileCard } from './profile';
 import { startRecording } from './voice';
 
@@ -179,10 +179,15 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     content.append(body);
     if (!line.redacted) {
       const consentKey = (url: string) => `${line.msgid ?? line.key}\0${url}`;
-      const media = previews(line.text, line.voice ?? null, rowScope, {
-        has: (url) => loadedExternal.has(consentKey(url)),
-        add: (url) => loadedExternal.add(consentKey(url)),
-      });
+      const consent = {
+        has: (url: string) => loadedExternal.has(consentKey(url)),
+        add: (url: string) => { loadedExternal.add(consentKey(url)); },
+      };
+      // With Markdown the rendered links are the targets: formatting
+      // markers around a URL are not part of it.
+      const media = markdown
+        ? previewsOf(Array.from(body.querySelectorAll('a[href]'), (a) => a.getAttribute('href') ?? ''), line.voice ?? null, rowScope, consent)
+        : previews(line.text, line.voice ?? null, rowScope, consent);
       if (media.length) content.append(h('div', { class: 'media' }, ...media));
       // A voice message's URL is shown by its player.
       if (line.voice && media.some((m) => m.classList.contains('voice-player'))) body.hidden = true;
@@ -474,20 +479,31 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
       return;
     }
     // Remember the caret: the picker's search field takes the focus.
-    let start = input.selectionStart ?? input.value.length;
-    let end = input.selectionEnd ?? start;
-    // The draft those offsets belong to: once it is edited (keyboard focus
-    // can return to it with the picker still open), they mean nothing.
-    let draft = input.value;
+    noteCaret();
     openEmojiPicker(emojiButton, (emoji, keepOpen) => {
-      if (input.value === draft) input.setSelectionRange(start, end);
+      // Offsets taken from another draft (keyboard focus can return to it
+      // with the picker still open, and edit it) mean nothing.
+      if (input.value === caret.draft) input.setSelectionRange(caret.start, caret.end);
       insertAtCaret(input, emoji);
       // Shift+click keeps the picker open: the next emoji goes after this one.
-      start = end = input.selectionStart ?? input.value.length;
-      draft = input.value;
+      noteCaret();
       if (!keepOpen) input.focus();
     }, scope);
   });
+  // The caret the operator chose last, with the draft it belongs to: kept
+  // up to date while the picker is open, so moving the caret (without
+  // editing) before picking an emoji puts the emoji there.
+  let caret = { start: 0, end: 0, draft: '' };
+  function noteCaret(): void {
+    const start = input.selectionStart ?? input.value.length;
+    caret = { start, end: input.selectionEnd ?? start, draft: input.value };
+  }
+  for (const type of ['select', 'keyup', 'mouseup', 'input'] as const) input.addEventListener(type, noteCaret);
+  const onSelectionChange = () => {
+    if (document.activeElement === input) noteCaret();
+  };
+  document.addEventListener('selectionchange', onSelectionChange);
+  scope.onCleanup(() => document.removeEventListener('selectionchange', onSelectionChange));
 
   const sendButton = h('button', { type: 'button', class: 'icon-button primary', title: t('chat.send'), 'aria-label': t('chat.send'), onclick: send }, icon('send'));
 

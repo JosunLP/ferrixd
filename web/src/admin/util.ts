@@ -237,6 +237,18 @@ export function ratesOf(samples: readonly Sample[]): Rate[] {
   return out;
 }
 
+/** The configured web-client URL as a link: a slash ends the path, the
+ * query string and fragment stay as configured. */
+export function webClientHref(url: string): string {
+  try {
+    const parsed = new URL(url);
+    if (!parsed.pathname.endsWith('/')) parsed.pathname += '/';
+    return parsed.href;
+  } catch {
+    return url;
+  }
+}
+
 /** How often the dashboard samples the server's counters. */
 export const POLL_MS = 3000;
 /** How long one overview poll may take, body included. */

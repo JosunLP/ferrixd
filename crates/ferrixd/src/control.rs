@@ -250,15 +250,12 @@ pub async fn execute(
                 .parse()
                 .map_err(|_| format!("usage: {usage}"))?;
             let reason = format!("Killed (server administrator: {})", rest(args, 1, "Killed"));
-            let Some(client) = server.client_by_id(id) else {
-                return Err(format!("no such connection: {id}"));
-            };
             // That connection only: other devices of the same user stay
             // (the user-wide `kill` ends them all).
-            if !client.close_primary(&reason) {
+            let Some(nick) = server.close_connection(id, &reason) else {
                 return Err(format!("no such connection: {id}"));
-            }
-            Ok(json!({"killed": client.nick()}))
+            };
+            Ok(json!({"killed": nick}))
         }
         "notice-id" => {
             let usage = "notice-id <id> <text>";
@@ -269,7 +266,7 @@ pub async fn execute(
             if text.trim().is_empty() {
                 return Err(format!("usage: {usage}"));
             }
-            let Some(client) = server.client_by_id(id) else {
+            let Some((client, _)) = server.connection_by_id(id) else {
                 return Err(format!("no such connection: {id}"));
             };
             match server.notice_entry(&client, &text) {
@@ -405,11 +402,15 @@ fn clients(server: &Server) -> Value {
         .clients_snapshot()
         .iter()
         .map(|entry| {
+            // A live connection's id (stable for that connection, as a nick
+            // is not): the user's own, or once that closed, a remaining
+            // device's. `kill-id` reaches that connection or none.
+            let connections: Vec<u64> = entry.connections().iter().map(|c| c.id).collect();
+            let id = connections.first().copied().unwrap_or(entry.id);
             let d = entry.data.lock();
             json!({
-                // Stable for the connection's lifetime (a nick is not): a
-                // `kill-id` reaches this connection or none.
-                "id": entry.id,
+                "id": id,
+                "connections": connections,
                 "nick": d.nick,
                 "user": d.user,
                 "host": d.host,

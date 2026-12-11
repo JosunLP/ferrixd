@@ -14,7 +14,7 @@ import '../styles.css';
 import './admin.css';
 import { applyTheme, theme } from '../ui/app';
 import { Scope, h, icon } from '../ui/dom';
-import { ApiError, api, endSession, errorText, sessionGeneration, setUnauthorisedHandler } from './api';
+import { ApiError, StaleReply, api, endSession, errorText, sessionGeneration, setUnauthorisedHandler } from './api';
 import {
   type SectionContext,
   accountsSection,
@@ -28,8 +28,8 @@ import {
   serverSection,
   usersSection,
 } from './sections';
-import { closeAllDialogs, dismissToast, infoDialog, resetTableState, setTableQuery, toasts } from './ui';
-import { type Json, POLL_MS, POLL_TIMEOUT_MS, type Rate, type Sample, type Tab, TAB_IDS, fmtAgo, formatHash, parseHash, ratesOf } from './util';
+import { closeAllDialogs, dismissToast, infoDialog, notify, resetTableState, setTableQuery, toasts } from './ui';
+import { type Json, POLL_MS, POLL_TIMEOUT_MS, type Rate, type Sample, type Tab, TAB_IDS, fmtAgo, formatHash, parseHash, ratesOf, webClientHref } from './util';
 
 const root = document.getElementById('app') ?? document.body;
 let screen = new Scope();
@@ -61,6 +61,7 @@ function loginScreen(notice = ''): HTMLElement {
         class: 'card login',
         onsubmit: async (e: Event) => {
           e.preventDefault();
+          if (submit.disabled) return;
           submit.disabled = true;
           submit.textContent = 'Logging in…';
           try {
@@ -69,7 +70,10 @@ function loginScreen(notice = ''): HTMLElement {
             await pendingLogout;
             await api('POST', '/api/login', { name: name.value.trim(), password: password.value });
             lastOperator.value = name.value.trim();
-            void boot();
+            // The form stays disabled until the dashboard replaces it: a
+            // second login meanwhile would race this one's session read.
+            await boot();
+            return;
           } catch (err) {
             error.textContent =
               err instanceof ApiError && err.status === 429
@@ -78,10 +82,9 @@ function loginScreen(notice = ''): HTMLElement {
             error.hidden = false;
             password.value = '';
             password.focus();
-          } finally {
-            submit.disabled = false;
-            submit.textContent = 'Log in';
           }
+          submit.disabled = false;
+          submit.textContent = 'Log in';
         },
       },
       h('div', { class: 'brand' }, h('img', { src: '/icon.svg', alt: '', width: 48, height: 48 }), h('div', {}, h('h1', {}, 'ferrixd admin'), h('p', { class: 'muted' }, 'Log in with an IRC operator account.'))),
@@ -121,7 +124,6 @@ const SHORTCUTS: [string, string][] = [
 const SLOTS = 120;
 const AUTO_REFRESH_MS = 10_000;
 
-/** A logout request still on its way (see the login form). */
 /** A selector for the field in a rebuilt view that stands for `el` (the
  * table search, or a field with the same name or id), if there is one. */
 function equivalentField(el: HTMLElement): string | null {
@@ -131,6 +133,7 @@ function equivalentField(el: HTMLElement): string | null {
   return el.id ? `#${CSS.escape(el.id)}` : null;
 }
 
+/** A logout request still on its way (see the login form). */
 let pendingLogout: Promise<unknown> | null = null;
 
 function dashboard(scope: Scope, admin: string, webClient: string | null): HTMLElement {
@@ -221,7 +224,11 @@ function dashboard(scope: Scope, admin: string, webClient: string | null): HTMLE
     const which = tab.peek();
     const nextScope = new Scope();
     const ctx: SectionContext = {
-      refresh: () => void renderTab(true),
+      // Reloads the section that asked; if the operator has moved on, the
+      // shown section stays, and this one loads anew on return anyway.
+      refresh: () => {
+        if (tab.peek() === which) void renderTab(true);
+      },
       go,
       // Read when the view is built, not when the request started: a search
       // typed while a refresh was loading must not be replaced by the old one.
@@ -419,7 +426,7 @@ function dashboard(scope: Scope, admin: string, webClient: string | null): HTMLE
       themeButton,
       // The web client is served by `[web]`, not by this listener (whose
       // root is the dashboard): linked only when one is configured.
-      webClient ? h('a', { class: 'icon-button', href: `${webClient}/`, title: 'Open the web client', 'aria-label': 'Open the web client', target: '_blank', rel: 'noopener' }, icon('send')) : null,
+      webClient ? h('a', { class: 'icon-button', href: webClientHref(webClient), title: 'Open the web client', 'aria-label': 'Open the web client', target: '_blank', rel: 'noopener' }, icon('send')) : null,
       h('button', {
         type: 'button',
         class: 'ghost',
@@ -430,14 +437,28 @@ function dashboard(scope: Scope, admin: string, webClient: string | null): HTMLE
           // meanwhile (an expiry), a later login's dashboard is not this
           // logout's to close.
           if (pendingLogout) return;
-          (e.currentTarget as HTMLButtonElement).disabled = true;
+          const button = e.currentTarget as HTMLButtonElement;
+          button.disabled = true;
           const session = sessionGeneration();
           // Bounded: past the deadline the request is aborted, so the
           // browser no longer applies its reply (a login waits for this).
-          pendingLogout = api('POST', '/api/logout', undefined, { timeoutMs: POLL_TIMEOUT_MS }).catch(() => undefined);
-          await pendingLogout;
+          // The session is gone when the server says so: it ended it, it
+          // no longer knows it (401), or another tab replaced it (409).
+          const request = api('POST', '/api/logout', undefined, { timeoutMs: POLL_TIMEOUT_MS }).then(
+            () => true,
+            (err: unknown) => err instanceof ApiError && (err.status === 401 || err.status === 409),
+          );
+          pendingLogout = request;
+          const ended = await request;
           pendingLogout = null;
           if (sessionGeneration() !== session) return;
+          if (!ended) {
+            // Not confirmed (a timeout, the server unreachable): the
+            // session may still be live, so say so and let it be retried.
+            button.disabled = false;
+            notify('Logging out was not confirmed by the server. Try again.', 'error');
+            return;
+          }
           endSession();
           closeAllDialogs();
           resetTableState();
@@ -503,7 +524,9 @@ async function boot(): Promise<void> {
     const session = await api('GET', '/api/session');
     const webClient = typeof session.web_client === 'string' && /^https?:\/\//.test(session.web_client) ? session.web_client : null;
     show((scope) => dashboard(scope, String(session.name), webClient));
-  } catch {
+  } catch (err) {
+    // A newer login is on its way: its own session read shows the result.
+    if (err instanceof StaleReply) return;
     show(() => loginScreen());
   }
 }

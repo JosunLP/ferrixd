@@ -348,6 +348,9 @@ fn cmd_run(global: &GlobalOpts, color: bool, dev: bool) -> Result<ExitCode> {
             global.config.clone(),
         )
     };
+    config
+        .check_socket_staging()
+        .with_context(|| format!("checking configuration {}", config_path.display()))?;
 
     init_tracing(global, &config.logging, color);
     print_banner(&config, global, color, dev);
@@ -568,6 +571,14 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
                 housekeeping.nicks.purge_expired();
                 housekeeping.registration.purge();
                 housekeeping.auth_throttle.purge();
+                let pending = housekeeping.retry_account_deletes();
+                if pending > 0 {
+                    warn!(
+                        event = "account.drop_pending",
+                        count = pending,
+                        "dropped accounts whose stored rows could not be deleted yet"
+                    );
+                }
             }
         });
     }
@@ -1132,6 +1143,9 @@ fn cmd_verify_backup(
 fn cmd_check(global: &GlobalOpts, color: bool) -> Result<ExitCode> {
     let config = Config::load(&global.config)
         .with_context(|| format!("loading configuration from {}", global.config.display()))?;
+    config
+        .check_socket_staging()
+        .with_context(|| format!("checking configuration {}", global.config.display()))?;
     // Actually build the TLS material so cert/key problems surface here, not at
     // the next restart.
     tls::build_server_config(&config.tls).context("validating TLS certificate material")?;

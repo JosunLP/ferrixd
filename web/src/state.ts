@@ -187,6 +187,11 @@ export class Chat {
     }
   }
 
+  private clearPendingReactsTo(target: string): void {
+    const prefix = `${this.key(target)}\0`;
+    for (const k of [...this.pendingReacts.keys()]) if (k.startsWith(prefix)) this.clearPendingReact(k);
+  }
+
   key(name: string): string {
     return name === '*' ? '*' : this.client.fold(name);
   }
@@ -568,6 +573,10 @@ export class Chat {
 
   private numeric(msg: Message): void {
     const code = Number(msg.command);
+    // A refused send to a target (no such nick or channel, cannot send to
+    // it) answers the reaction toggles waiting on that target: none of
+    // them will come back as an echo.
+    if ((code === 401 || code === 403 || code === 404) && msg.params[1]) this.clearPendingReactsTo(msg.params[1]);
     const text = msg.params.slice(1).join(' ');
     // Errors (4xx/5xx) surface as toasts; the rest goes to the server buffer.
     // 422 (no MOTD) and 433 (nick in use, handled during registration) are

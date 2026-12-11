@@ -31,9 +31,19 @@ const MAX_SOURCES: usize = 100_000;
 const MAX_OVERFLOW_FAILURES: usize = 1_000;
 /// The window that sources share while the table is full: a full table
 /// does not refuse a source that never failed, and the shared window keeps
-/// those sources from checking secrets without bound. (`::` is never a
-/// peer address.)
-const OVERFLOW_KEY: IpAddr = IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED);
+/// those sources from checking secrets without bound. It is a key of its
+/// own, so no source network (not even `::/64`, where IPv6 loopback lands)
+/// shares its larger limit.
+const OVERFLOW_KEY: Key = Key::Overflow;
+
+/// What a failure window is kept under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Key {
+    /// A source network ([`source_key`]).
+    Source(IpAddr),
+    /// The shared window of a full table.
+    Overflow,
+}
 
 /// Milliseconds on a monotonic clock (since the first call), for window
 /// expiry. Starts at one window, so "elapsed" arithmetic never underflows.
@@ -64,7 +74,7 @@ pub fn source_key(ip: IpAddr) -> IpAddr {
 /// Failed-attempt windows per source network.
 #[derive(Debug, Default)]
 pub struct AuthThrottle {
-    failures: DashMap<IpAddr, VecDeque<u64>>,
+    failures: DashMap<Key, VecDeque<u64>>,
     /// When a full table was last swept on demand (epoch ms): a refused
     /// source must not make every request scan the whole table.
     last_full_purge: std::sync::atomic::AtomicU64,
@@ -81,7 +91,7 @@ impl AuthThrottle {
     }
 
     fn allowed_at(&self, ip: IpAddr, now: u64) -> bool {
-        let key = source_key(ip);
+        let key = Key::Source(source_key(ip));
         if let Some(mut window) = self.failures.get_mut(&key) {
             prune(&mut window, now);
             return window.len() < limit(key);
@@ -125,7 +135,7 @@ impl AuthThrottle {
     }
 
     fn reserve_at(&self, ip: IpAddr, now: u64) -> Option<Reservation> {
-        let (key, mut window) = self.window(source_key(ip), now);
+        let (key, mut window) = self.window(Key::Source(source_key(ip)), now);
         prune(&mut window, now);
         if window.len() >= limit(key) {
             return None;
@@ -152,7 +162,7 @@ impl AuthThrottle {
     }
 
     fn record_failure_at(&self, ip: IpAddr, now: u64) {
-        let (key, mut window) = self.window(source_key(ip), now);
+        let (key, mut window) = self.window(Key::Source(source_key(ip)), now);
         prune(&mut window, now);
         if window.len() < limit(key) {
             window.push_back(now);
@@ -164,12 +174,9 @@ impl AuthThrottle {
     /// windows, a new source shares the [`OVERFLOW_KEY`] window.
     fn window(
         &self,
-        key: IpAddr,
+        key: Key,
         now: u64,
-    ) -> (
-        IpAddr,
-        dashmap::mapref::one::RefMut<'_, IpAddr, VecDeque<u64>>,
-    ) {
+    ) -> (Key, dashmap::mapref::one::RefMut<'_, Key, VecDeque<u64>>) {
         if let Some(window) = self.failures.get_mut(&key) {
             return (key, window);
         }
@@ -227,7 +234,7 @@ impl AuthThrottle {
 #[derive(Debug)]
 #[must_use = "a reservation that is not released counts as a failure"]
 pub struct Reservation {
-    key: IpAddr,
+    key: Key,
     at: u64,
 }
 
@@ -249,7 +256,7 @@ impl Attempt<'_> {
 }
 
 /// The failures a window of `key` may hold.
-fn limit(key: IpAddr) -> usize {
+fn limit(key: Key) -> usize {
     if key == OVERFLOW_KEY {
         MAX_OVERFLOW_FAILURES
     } else {
@@ -439,7 +446,7 @@ mod tests {
         let t = AuthThrottle::default();
         for i in 0..MAX_SOURCES as u32 {
             t.failures.insert(
-                IpAddr::V4(std::net::Ipv4Addr::from(i)),
+                Key::Source(IpAddr::V4(std::net::Ipv4Addr::from(i))),
                 VecDeque::from([1000]),
             );
         }
@@ -458,6 +465,17 @@ mod tests {
             !t.allowed_at(fresh, 1000),
             "the check sees the shared window too"
         );
+    }
+
+    #[test]
+    fn ipv6_loopback_gets_the_ordinary_limit() {
+        let t = AuthThrottle::default();
+        let loopback: IpAddr = "::1".parse().unwrap();
+        for _ in 0..MAX_FAILURES {
+            t.record_failure_at(loopback, 1000);
+        }
+        assert!(!t.allowed_at(loopback, 1000));
+        assert!(t.reserve_at(loopback, 1000).is_none());
     }
 
     #[test]
@@ -589,7 +607,7 @@ mod tests {
         // A source whose only attempt passed leaves no trace.
         let other: IpAddr = "192.0.2.2".parse().unwrap();
         t.begin_at(other, 1000).unwrap().passed();
-        assert!(t.failures.get(&source_key(other)).is_none());
+        assert!(t.failures.get(&Key::Source(source_key(other))).is_none());
     }
 
     #[test]

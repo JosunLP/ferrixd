@@ -1564,8 +1564,17 @@ impl Session {
         let result = match mechanism {
             Mechanism::Plain => sasl::decode_plain(data).and_then(|(_authz, authcid, password)| {
                 let accounts = &self.server.accounts;
-                match crate::authlimit::blocking(|| accounts.verify_login(&authcid, &password)) {
-                    Ok(checked) => checked.ok(),
+                match crate::authlimit::blocking(|| {
+                    accounts.verify_login_checked(&authcid, &password)
+                }) {
+                    // A password admits the login only while it is still
+                    // the account's (it may have changed, or the account
+                    // been dropped and registered again, while it was
+                    // hashed).
+                    Ok(Ok((display, checked))) => checked
+                        .is_none_or(|c| accounts.password_current(&authcid, &c))
+                        .then_some(display),
+                    Ok(Err(_)) => None,
                     Err(crate::authlimit::Busy) => {
                         busy = true;
                         None
@@ -5099,16 +5108,20 @@ impl Session {
             self.numeric(ERR_NOOPERHOST, &[], Some("No O-lines for your host"));
             return;
         }
-        let (mut verified, mut busy) = (false, false);
+        let (mut verified, mut busy, mut host_refused) = (false, false, false);
         let checked = self.with_auth_slot(|this| {
             let opers = &this.server.opers;
             match crate::authlimit::blocking(|| opers.verify_password_hash(name, password)) {
                 // Only while the checked password is still the block's (a
-                // REHASH during the hashing may have changed or removed it).
+                // REHASH during the hashing may have changed or removed it)
+                // and the block, as it is now, still admits this host.
                 Ok(Ok((_, hash))) => {
-                    verified = opers.password_hash(name).as_deref() == Some(hash.as_str());
-                    if !verified {
+                    if opers.password_hash(name).as_deref() != Some(hash.as_str()) {
                         this.note_auth_failure();
+                    } else if this.server.oper_host_allowed(name, &hostmask, &real_ip) {
+                        verified = true;
+                    } else {
+                        host_refused = true;
                     }
                 }
                 Ok(Err(_)) => this.note_auth_failure(),
@@ -5130,6 +5143,18 @@ impl Session {
                 &[],
                 Some("Too many failed attempts, try again later"),
             );
+            return;
+        }
+        if host_refused {
+            // A REHASH while the password was checked took this host off
+            // the block's allowlist.
+            tracing::warn!(
+                event = "oper.failed",
+                oper = %name,
+                mask = %hostmask,
+                "OPER attempt from a host outside the block's allowlist"
+            );
+            self.numeric(ERR_NOOPERHOST, &[], Some("No O-lines for your host"));
             return;
         }
         if !verified {
@@ -6922,16 +6947,20 @@ impl Session {
             if !prefix.op {
                 continue;
             }
-            told_here += 1;
             let target_nick = member.nick();
-            member.send_line(
+            // Counted only where a connection took it: one that closed or
+            // overflowed meanwhile told nobody.
+            if member.try_send(
                 Line::server(self.server_name())
                     .code(RPL_KNOCK)
                     .param(&target_nick)
                     .param(&display)
                     .param(&mask)
-                    .trailing("has asked for an invite"),
-            );
+                    .trailing("has asked for an invite")
+                    .build(),
+            ) {
+                told_here += 1;
+            }
         }
         // The channel's operators may all be on other servers, so the knock has
         // to cross the link too — otherwise the "delivered" below is a lie.

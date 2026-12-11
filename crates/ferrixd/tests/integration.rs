@@ -8148,14 +8148,28 @@ async fn a_metadata_sync_larger_than_the_sendq_room_is_streamed_whole() {
         open.starts_with("@label=s1 ") && open.contains(" metadata #big"),
         "{sync}"
     );
+    // Every row is in the labelled batch, and the closer ends that batch.
+    let reference = open
+        .split_whitespace()
+        .find_map(|w| w.strip_prefix('+'))
+        .expect("a batch reference");
+    let rows: Vec<&str> = sync.lines().filter(|l| l.contains(" METADATA ")).collect();
     for nick in ["bob", "carol", "dave"] {
         for key in &keys {
-            assert!(
-                sync.contains(&format!("METADATA {nick} {key} * :{nick}-{key}")),
-                "{nick} {key}"
-            );
+            let wanted = format!("METADATA {nick} {key} * :{nick}-{key}");
+            let row = rows
+                .iter()
+                .find(|l| l.ends_with(&wanted))
+                .unwrap_or_else(|| panic!("{nick} {key}"));
+            assert!(row.starts_with(&format!("@batch={reference} ")), "{row}");
         }
     }
+    assert!(
+        sync.lines()
+            .last()
+            .is_some_and(|l| l.ends_with(&format!("BATCH -{reference}"))),
+        "{sync}"
+    );
     assert!(
         sync.lines()
             .filter(|l| l.contains(" METADATA ") || l.contains("BATCH "))

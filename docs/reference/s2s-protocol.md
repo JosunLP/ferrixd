@@ -145,7 +145,7 @@ and the TS6 bridge does not carry channel-call frames. On a netsplit each server
 | Frame | Meaning |
 | --- | --- |
 | `SWALLOPS <source> :<text>` | operator broadcast, fanned out to `+w` users on every server |
-| `SBAN <+\|-> <mask> <setby> :<reason>` | network ban (G-Line) add/remove, applied as a local K-Line everywhere. A removal with the reason `by-setter` (1.8+) ends only the G-Line `<setby>` set on the mask; any other removal ends every G-Line on it (local K-Lines stay) |
+| `SBAN <+\|-> <mask> <setby> :<reason>` | network ban (G-Line) add/remove, applied as a local K-Line everywhere. On a 1.8+ server, a removal with the reason `by-setter` ends only the G-Line `<setby>` set on the mask, and any other removal ends every G-Line on it (local K-Lines stay). A server before 1.8 removes every ban on the mask for any `SBAN -`, its local K-Lines included |
 
 Like `KILL`, these are trusted network-wide (every link is mutually
 authenticated); they are flooded to all links rather than routed.

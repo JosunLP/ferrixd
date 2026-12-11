@@ -289,7 +289,13 @@ pub async fn serve<S>(
                                 () = entry.kill.notified() => None,
                             };
                             match sent {
-                                Some(Ok(true)) => {}
+                                // The client read the whole reply: the
+                                // ticks missed while draining are not an
+                                // unanswered ping.
+                                Some(Ok(true)) => {
+                                    ping.reset();
+                                    awaiting_pong = false;
+                                }
                                 Some(_) => break "SendQ exceeded".to_owned(),
                                 None => {
                                     break entry

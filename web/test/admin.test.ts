@@ -4,9 +4,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { type SectionContext, accountsSection, bansSection, channelsSection, overviewSection, serverSection, topology, usersSection } from '../src/admin/sections';
 import { Scope } from '../src/ui/dom';
+import { isReadCommand } from '../src/admin/api';
 import { activity, confirmDialog, dataTable, formDialog, resetTableState, setTableQuery, toasts } from '../src/admin/ui';
 import {
   type Rate,
+  webClientHref,
   banHits,
   certStatus,
   compareValues,
@@ -536,5 +538,20 @@ describe('admin sections', () => {
     ]);
     expect(tree.querySelectorAll('li').length).toBe(3);
     expect(tree.querySelector('li li li')?.textContent).toContain('leaf2');
+  });
+
+  it('links the web client without breaking its query string', () => {
+    expect(webClientHref('https://chat.example')).toBe('https://chat.example/');
+    expect(webClientHref('https://chat.example/app?net=x')).toBe('https://chat.example/app/?net=x');
+    expect(webClientHref('https://chat.example/app/')).toBe('https://chat.example/app/');
+  });
+
+  it('gives only reading control commands a deadline', () => {
+    expect(isReadCommand('clients', [])).toBe(true);
+    expect(isReadCommand('channel', ['list'])).toBe(true);
+    expect(isReadCommand('bans', ['list'])).toBe(true);
+    expect(isReadCommand('bans', ['add', 'kline', 'x'])).toBe(false);
+    expect(isReadCommand('kill-id', ['1'])).toBe(false);
+    expect(isReadCommand('channel', ['drop', '#x'])).toBe(false);
   });
 });

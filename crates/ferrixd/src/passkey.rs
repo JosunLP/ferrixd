@@ -278,8 +278,16 @@ impl WebTokens {
         // registration: a request of an account dropped meanwhile (a stale
         // creation time) never evicts a token of the one registered since.
         let owner = (account.to_owned(), created_ms);
+        // Expired digests leave the pool along with the index, so dead
+        // tokens do not pile up until the pool is full.
         let held = index.get_mut(&owner).map_or(0, |mine| {
-            mine.retain(|k| live(k));
+            mine.retain(|k| {
+                let keep = live(k);
+                if !keep {
+                    self.tokens.remove(k);
+                }
+                keep
+            });
             mine.len()
         });
         let replaces = held >= MAX_TOKENS_PER_ACCOUNT;

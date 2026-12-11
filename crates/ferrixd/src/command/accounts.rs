@@ -485,10 +485,10 @@ impl Session {
                     );
                     return;
                 };
-                if !self.check_current_password(&account, old) {
+                let Some(checked) = self.check_current_password(&account, old) else {
                     return;
-                }
-                self.account_set_password(&account, new);
+                };
+                self.account_set_password(&account, new, Some(&checked));
             }
             "CERT" => self.account_cert(&account, args, true),
             "PASSKEY" => self.account_passkey(&account, args),
@@ -514,10 +514,10 @@ impl Session {
                     );
                     return;
                 };
-                if !self.check_current_password(&account, password) {
+                let Some(checked) = self.check_current_password(&account, password) else {
                     return;
-                }
-                self.account_drop(&account);
+                };
+                self.account_drop(&account, Some(&checked));
             }
             _ => self.fail(
                 "ACCOUNT",
@@ -687,7 +687,11 @@ impl Session {
     /// Check the account's current password for a self-service change; a
     /// connection gets [`MAX_PASSWORD_FAILURES`] wrong guesses (it may be
     /// logged in by certificate, without knowing the password).
-    fn check_current_password(&mut self, account: &str, password: &str) -> bool {
+    fn check_current_password(
+        &mut self,
+        account: &str,
+        password: &str,
+    ) -> Option<crate::account::CheckedPassword> {
         if self.password_failures >= MAX_PASSWORD_FAILURES {
             self.fail(
                 "ACCOUNT",
@@ -695,15 +699,16 @@ impl Session {
                 &[account],
                 "Too many failed attempts",
             );
-            return false;
+            return None;
         }
         // The shared source window applies as well: a new connection starts
         // with a fresh local count.
-        let (mut verified, mut busy) = (false, false);
+        let (mut verified, mut busy) = (None, false);
         let checked = self.with_auth_slot(|this| {
             let accounts = &this.server.accounts;
-            match crate::authlimit::blocking(|| accounts.verify_password(account, password)) {
-                Ok(Ok(_)) => verified = true,
+            match crate::authlimit::blocking(|| accounts.verify_password_checked(account, password))
+            {
+                Ok(Ok((_, checked))) => verified = Some(checked),
                 Ok(Err(_)) => {
                     this.password_failures += 1;
                     this.count_source_failure();
@@ -719,7 +724,7 @@ impl Session {
                 &[account],
                 "The server is busy, try again shortly",
             );
-            return false;
+            return None;
         }
         if !checked {
             self.fail(
@@ -728,13 +733,12 @@ impl Session {
                 &[account],
                 "Too many failed attempts",
             );
-            return false;
+            return None;
         }
-        if !verified {
+        if verified.is_none() {
             self.fail("ACCOUNT", "INVALID_PASSWORD", &[account], "Wrong password");
-            return false;
         }
-        true
+        verified
     }
 
     /// `ACCOUNT SET <account> PASSWORD|EMAIL|CERT|DROP|VERIFY …` — the
@@ -770,7 +774,7 @@ impl Session {
         tracing::info!(event = "account.oper_change", %oper, account = %info.display, change = %what, "operator account change");
         match what.to_ascii_uppercase().as_str() {
             "PASSWORD" => match rest.first() {
-                Some(&new) => self.account_set_password(&info.display, new),
+                Some(&new) => self.account_set_password(&info.display, new, None),
                 None => self.need_more_params("ACCOUNT"),
             },
             "EMAIL" => match rest.first() {
@@ -778,7 +782,7 @@ impl Session {
                 None => self.need_more_params("ACCOUNT"),
             },
             "CERT" => self.account_cert(&info.display, rest, false),
-            "DROP" => self.account_drop(&info.display),
+            "DROP" => self.account_drop(&info.display, None),
             "VERIFY" => {
                 self.server.accounts.update_managed(&info.display, |r| {
                     r.verified = true;
@@ -852,7 +856,14 @@ impl Session {
         }
     }
 
-    fn account_set_password(&mut self, account: &str, new: &str) {
+    /// Set the password; with `checked` (self-service) only while the
+    /// password the user gave is still the account's.
+    fn account_set_password(
+        &mut self,
+        account: &str,
+        new: &str,
+        checked: Option<&crate::account::CheckedPassword>,
+    ) {
         if new.is_empty() || new.len() > crate::cap::MAX_PASSWORD_LEN {
             self.fail(
                 "ACCOUNT",
@@ -864,7 +875,7 @@ impl Session {
         }
         let accounts = &self.server.accounts;
         if !matches!(
-            crate::authlimit::blocking(|| accounts.change_password(account, new)),
+            crate::authlimit::blocking(|| accounts.change_password_if(account, new, checked)),
             Ok(Ok(()))
         ) {
             self.fail(
@@ -1155,6 +1166,9 @@ impl Session {
                 let mut removed: Option<passkey::Credential> = None;
                 let mut cleared_tokens: Vec<crate::account::LoginToken> = Vec::new();
                 let mut prev_floor = TokenState::default();
+                // The change, its save and a rollback are one step for link
+                // bursts: none sends the unsaved state.
+                let io = self.server.account_io_guard();
                 let revision = self.server.accounts.update_managed_rev(account, |r| {
                     if login != Some(r.created_ms) {
                         other_account = true;
@@ -1204,7 +1218,7 @@ impl Session {
                 }
                 // Acknowledge only a change that is stored: if the database
                 // write fails, restore the passkeys so a retry works.
-                if !self.server.persist_account(account) {
+                if !self.server.persist_account_held(account) {
                     self.server.accounts.update_managed_at(account, |r, rev| {
                         // Only into the registration it came from.
                         if login != Some(r.created_ms) {
@@ -1233,6 +1247,7 @@ impl Session {
                     );
                     return;
                 }
+                drop(io);
                 self.server.announce_account(account);
                 if rename {
                     self.note("ACCOUNT", "PASSKEY_RENAMED", &[account, shown], "Passkey renamed");
@@ -1377,6 +1392,9 @@ impl Session {
                 let (mut found, mut other_account) = (false, false);
                 let mut cleared_tokens: Vec<crate::account::LoginToken> = Vec::new();
                 let (mut prev_floor, mut registration) = (TokenState::default(), 0);
+                // The removal, its save and a rollback are one step for
+                // link bursts: none sends the unsaved state.
+                let io = self.server.account_io_guard();
                 let revision = self.server.accounts.update_managed_rev(account, |r| {
                     if !mine(r.created_ms) {
                         other_account = true;
@@ -1396,6 +1414,7 @@ impl Session {
                     }
                 });
                 if other_account {
+                    drop(io);
                     self.fail(
                         "ACCOUNT",
                         "ACCOUNT_REQUIRED",
@@ -1405,6 +1424,7 @@ impl Session {
                     return;
                 }
                 if !found {
+                    drop(io);
                     self.fail(
                         "ACCOUNT",
                         "NO_SUCH_CERT",
@@ -1413,7 +1433,7 @@ impl Session {
                     );
                     return;
                 }
-                if !self.server.persist_account(account) {
+                if !self.server.persist_account_held(account) {
                     self.server.accounts.update_managed_at(account, |r, rev| {
                         // Only into the registration it came from.
                         if r.created_ms == registration && !r.fingerprints.contains(&fp) {
@@ -1422,6 +1442,7 @@ impl Session {
                         }
                         true
                     });
+                    drop(io);
                     self.fail(
                         "ACCOUNT",
                         "TEMPORARILY_UNAVAILABLE",
@@ -1430,6 +1451,7 @@ impl Session {
                     );
                     return;
                 }
+                drop(io);
                 self.server.announce_account(account);
                 self.server.revoke_web_tokens(account);
                 self.note(
@@ -1517,8 +1539,11 @@ impl Session {
         );
     }
 
-    fn account_drop(&mut self, account: &str) {
-        if !self.server.drop_account(account, None, true) {
+    /// Drop the account; with `checked` (self-service) only while the
+    /// password the user gave is still the account's.
+    fn account_drop(&mut self, account: &str, checked: Option<&crate::account::CheckedPassword>) {
+        if self.server.drop_account_checked(account, checked) != crate::state::AccountDrop::Dropped
+        {
             self.fail(
                 "ACCOUNT",
                 "TEMPORARILY_UNAVAILABLE",

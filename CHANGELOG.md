@@ -92,8 +92,9 @@ recommended for every public server.
 - **`ferrixd ctl notice <nick> <text>` and `announce <text>`**: a server
   NOTICE to one local user or to every local user, also in the dashboard.
 - **`ferrixd ctl kill-id <id> [reason]`** disconnects one local connection
-  by the `id` that `clients` now reports (other devices of the same user
-  stay), and **`notice-id <id> <text>`** sends that user a notice; the
+  by the `id` that `clients` now reports (a live connection's: once the
+  first one closes, a remaining device's; `connections` lists them all;
+  other devices of the same user stay), and **`notice-id <id> <text>`** sends that user a notice; the
   dashboard's Disconnect and Notice use them, so a nick that moved on to
   someone else is not the one they reach.
 - `ferrixd ctl channels` reports each registered channel's `founder`;

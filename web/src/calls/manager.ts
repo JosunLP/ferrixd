@@ -1300,7 +1300,9 @@ export class CallManager {
     const epoch = this.epoch;
     const raw = await this.keys.unwrap(pub, payload);
     const still = this.tiles.peek().get(payload.from);
-    if (epoch !== this.epoch || this.pubkeys.get(payload.from) !== pub || !still || this.client.fold(still.nick) !== this.client.fold(from)) return;
+    // The seat and its public key identify the sender: a nick change
+    // during the unwrap (checked on entry) does not discard a valid key.
+    if (epoch !== this.epoch || this.pubkeys.get(payload.from) !== pub || !still || still.self) return;
     if (raw) {
       const kept = (this.remoteKeys.get(payload.from) ?? []).filter((k) => k.idx !== payload.idx);
       this.remoteKeys.set(payload.from, [...kept, { raw, idx: payload.idx }].slice(-4));

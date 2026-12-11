@@ -478,11 +478,30 @@ fn cap_gen_history(seen: &mut Vec<u64>) {
 /// (during a split, whatever their counters) merge to one past both, so a
 /// token either side issued after only its own invalidation ends too. The
 /// same on every server.
+#[cfg(test)]
 fn merge_generations(a: (u64, &[u64]), b: (u64, &[u64])) -> (u64, Vec<u64>) {
+    merge_generations_at((a.0, a.1, 0), (b.0, b.1, 0))
+}
+
+/// [`merge_generations`] with each side's token floor (`tokens_floor_ms`):
+/// a generation older than everything the other side still remembers
+/// (its history was cut to [`GEN_HISTORY`]) is that side's ancestor when
+/// the other's floor is later than its own by more than two servers' clock
+/// difference: every token its invalidation meant to end was created
+/// before that floor, so the floor (merged as the later one) ends it
+/// anyway, and the other side's newer tokens stay. Otherwise it still
+/// counts as independent.
+fn merge_generations_at(a: (u64, &[u64], u64), b: (u64, &[u64], u64)) -> (u64, Vec<u64>) {
     let mut seen: Vec<u64> = a.1.iter().chain(b.1).copied().collect();
-    let merged = if a.0 == b.0 || b.0 == 0 || a.1.contains(&b.0) {
+    // `old` is covered by `newer`, whose history no longer names it.
+    let compacted = |old: (u64, u64), newer: (u64, &[u64], u64)| {
+        newer.1.len() >= GEN_HISTORY
+            && newer.1.iter().all(|&g| old.0 >> 32 < g >> 32)
+            && old.1.saturating_add(2 * MAX_CLOCK_SKEW_MS) <= newer.2
+    };
+    let merged = if a.0 == b.0 || b.0 == 0 || a.1.contains(&b.0) || compacted((b.0, b.2), a) {
         a.0
-    } else if a.0 == 0 || b.1.contains(&a.0) {
+    } else if a.0 == 0 || b.1.contains(&a.0) || compacted((a.0, a.2), b) {
         b.0
     } else {
         independent_generation(a.0, b.0)
@@ -1084,9 +1103,17 @@ impl AccountStore {
                     let before = merged.login_tokens.clone();
                     merged.revoked_tokens.extend(record.revoked_tokens);
                     merged.tokens_floor_ms = merged.tokens_floor_ms.max(record.tokens_floor_ms);
-                    (merged.tokens_gen, merged.tokens_gen_seen) = merge_generations(
-                        (merged.tokens_gen, &merged.tokens_gen_seen),
-                        (record.tokens_gen, &record.tokens_gen_seen),
+                    (merged.tokens_gen, merged.tokens_gen_seen) = merge_generations_at(
+                        (
+                            merged.tokens_gen,
+                            &merged.tokens_gen_seen,
+                            current.tokens_floor_ms,
+                        ),
+                        (
+                            record.tokens_gen,
+                            &record.tokens_gen_seen,
+                            record.tokens_floor_ms,
+                        ),
                     );
                     // ...and tokens the peer issued that this server has not
                     // seen: the email or another field may be older there,
@@ -1142,10 +1169,15 @@ impl AccountStore {
                     record
                         .revoked_tokens
                         .extend(current.revoked_tokens.iter().cloned());
+                    let floor = record.tokens_floor_ms;
                     record.tokens_floor_ms = record.tokens_floor_ms.max(current.tokens_floor_ms);
-                    (record.tokens_gen, record.tokens_gen_seen) = merge_generations(
-                        (record.tokens_gen, &record.tokens_gen_seen),
-                        (current.tokens_gen, &current.tokens_gen_seen),
+                    (record.tokens_gen, record.tokens_gen_seen) = merge_generations_at(
+                        (record.tokens_gen, &record.tokens_gen_seen, floor),
+                        (
+                            current.tokens_gen,
+                            &current.tokens_gen_seen,
+                            current.tokens_floor_ms,
+                        ),
                     );
                     record.login_tokens.retain(|t| t.expires_ms > now);
                     note_revocations(&[], &mut record, now);
@@ -1206,10 +1238,24 @@ impl AccountStore {
 
     /// [`AccountStore::remove_managed`], returning the record it removed.
     pub fn take_managed(&self, name: &str, older_than: Option<u64>) -> Option<AccountRecord> {
+        self.take_managed_if(name, older_than, None)
+    }
+
+    /// [`AccountStore::take_managed`], and with `checked` only while the
+    /// account still has the registration and password that were checked
+    /// (compared under the entry lock).
+    pub fn take_managed_if(
+        &self,
+        name: &str,
+        older_than: Option<u64>,
+        checked: Option<&CheckedPassword>,
+    ) -> Option<AccountRecord> {
         let folded = self.casemapping.fold(name);
         match self.accounts.entry(folded) {
             dashmap::mapref::entry::Entry::Occupied(o)
-                if o.get().managed && older_than.is_none_or(|t| o.get().updated_ms <= t) =>
+                if o.get().managed
+                    && older_than.is_none_or(|t| o.get().updated_ms <= t)
+                    && checked.is_none_or(|c| c.matches(o.get())) =>
             {
                 // Under the entry lock: a registration of the same name made
                 // right after keeps its own revisions.
@@ -1340,14 +1386,37 @@ impl AccountStore {
     /// Returns an error string if hashing fails or the account is not
     /// self-managed.
     pub fn change_password(&self, name: &str, password: &str) -> Result<(), String> {
+        self.change_password_if(name, password, None)
+    }
+
+    /// [`AccountStore::change_password`], and with `checked` only while the
+    /// account still has the registration and password that were checked
+    /// (compared under the account's lock, after the new hash is made).
+    ///
+    /// # Errors
+    ///
+    /// As [`AccountStore::change_password`]; also when the checked
+    /// credential is no longer the account's.
+    pub fn change_password_if(
+        &self,
+        name: &str,
+        password: &str,
+        checked: Option<&CheckedPassword>,
+    ) -> Result<(), String> {
         let hash = Self::hash_password_random(password)?;
         let creds = scram::derive(password, &random_salt_bytes()?, SCRAM_ITERATIONS);
-        if self.update_managed(name, |r| {
+        if self.try_update_managed(name, |r| {
+            if checked.is_some_and(|c| {
+                c.created_ms != r.created_ms || r.password_hash.as_deref() != Some(c.hash.as_str())
+            }) {
+                return false;
+            }
             r.password_hash = Some(hash);
             r.scram = Some(creds);
             // A new password ends every "stay logged in" session, also
             // those a linked server issued that this one has not seen.
             void_login_tokens(r);
+            true
         }) {
             Ok(())
         } else {
@@ -1537,15 +1606,41 @@ impl AccountStore {
     ///
     /// Returns [`AuthError::InvalidCredentials`] if neither verifies.
     pub fn verify_login(&self, name: &str, secret: &str) -> Result<String, AuthError> {
-        if !secret.starts_with(LOGIN_TOKEN_PREFIX) {
-            return self.verify_password(name, secret);
+        self.verify_login_checked(name, secret)
+            .map(|(display, _)| display)
+    }
+
+    /// [`AccountStore::verify_login`], also returning the password that was
+    /// checked (`None` for a login token, which is compared in one step
+    /// under the account's lock): the password hash takes long, so before
+    /// admitting the login the caller confirms with
+    /// [`AccountStore::password_current`] that it is still the account's.
+    ///
+    /// # Errors
+    ///
+    /// As [`AccountStore::verify_login`].
+    pub fn verify_login_checked(
+        &self,
+        name: &str,
+        secret: &str,
+    ) -> Result<(String, Option<CheckedPassword>), AuthError> {
+        if secret.starts_with(LOGIN_TOKEN_PREFIX)
+            && let Some(display) = self.login_token_holder(name, secret)
+        {
+            return Ok((display, None));
         }
-        let by_token = self.login_token_holder(name, secret);
-        match by_token {
-            Some(display) => Ok(display),
-            // A password may happen to start like a token: it still works.
-            None => self.verify_password(name, secret),
-        }
+        // A password may happen to start like a token: it still works.
+        self.verify_password_checked(name, secret)
+            .map(|(display, checked)| (display, Some(checked)))
+    }
+
+    /// Whether `name` still has the verified registration and the password
+    /// that `checked` names.
+    #[must_use]
+    pub fn password_current(&self, name: &str, checked: &CheckedPassword) -> bool {
+        self.accounts
+            .get(&self.casemapping.fold(name))
+            .is_some_and(|a| a.verified && checked.matches(&a))
     }
 
     /// The display name of `name` if `secret` is one of its live login
@@ -1779,14 +1874,29 @@ impl AccountStore {
         name: &str,
         password: &str,
     ) -> Result<(String, String), AuthError> {
+        self.verify_password_checked(name, password)
+            .map(|(display, checked)| (display, checked.hash))
+    }
+
+    /// [`AccountStore::verify_password`], also returning which registration
+    /// and password were checked (see [`AccountStore::password_current`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`AccountStore::verify_password`].
+    pub fn verify_password_checked(
+        &self,
+        name: &str,
+        password: &str,
+    ) -> Result<(String, CheckedPassword), AuthError> {
         let key = self.casemapping.fold(name);
         // Copy what is needed and release the map entry before hashing.
         let found = self
             .accounts
             .get(&key)
             .filter(|a| a.verified)
-            .and_then(|a| Some((a.display.clone(), a.password_hash.clone()?)));
-        let Some((display, hash)) = found else {
+            .and_then(|a| Some((a.display.clone(), a.password_hash.clone()?, a.created_ms)));
+        let Some((display, hash, created_ms)) = found else {
             // An unknown account costs the same hashing work as a known one,
             // so the response time does not tell which accounts exist.
             if let Some(dummy) = dummy_hash() {
@@ -1798,7 +1908,7 @@ impl AccountStore {
         Argon2::default()
             .verify_password(password.as_bytes(), &parsed)
             .map_err(|_| AuthError::InvalidCredentials)?;
-        Ok((display, hash))
+        Ok((display, CheckedPassword { created_ms, hash }))
     }
 
     /// Verify a SASL EXTERNAL login by certificate fingerprint. If `name` is
@@ -1824,6 +1934,23 @@ impl AccountStore {
             }
         }
         Err(AuthError::InvalidCredentials)
+    }
+}
+
+/// The credential a password check verified: the registration (its creation
+/// time) and the password hash it was checked against. The check runs
+/// outside the account's lock, so what it admits is confirmed against the
+/// account afterwards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckedPassword {
+    created_ms: u64,
+    hash: String,
+}
+
+impl CheckedPassword {
+    fn matches(&self, account: &Account) -> bool {
+        account.created_ms == self.created_ms
+            && account.password_hash.as_deref() == Some(self.hash.as_str())
     }
 }
 
@@ -2418,6 +2545,34 @@ mod tests {
         again.updated_ms += 1;
         store.apply_record_with(again, true, true);
         assert!(store.login_token_holder("ada", &fresh.token).is_some());
+    }
+
+    #[test]
+    fn an_ancestor_cut_from_the_history_does_not_end_newer_tokens() {
+        // An unchanged peer still at g1 rejoins after this side invalidated
+        // more often than its history remembers, long after g1.
+        let mut record = AccountRecord::default();
+        void_login_tokens(&mut record);
+        let g1 = (record.tokens_gen, record.tokens_floor_ms);
+        for _ in 0..=GEN_HISTORY {
+            void_login_tokens(&mut record);
+        }
+        assert!(
+            !record.tokens_gen_seen.contains(&g1.0),
+            "cut from the history"
+        );
+        let later = g1.1 + 3 * MAX_CLOCK_SKEW_MS;
+        let (merged, _) = merge_generations_at(
+            (record.tokens_gen, &record.tokens_gen_seen, later),
+            (g1.0, &[], g1.1),
+        );
+        assert_eq!(merged, record.tokens_gen, "the newer generation stays");
+        // Within the clock difference it still counts as independent.
+        let (close, _) = merge_generations_at(
+            (record.tokens_gen, &record.tokens_gen_seen, g1.1 + 1),
+            (g1.0, &[], g1.1),
+        );
+        assert_ne!(close, record.tokens_gen);
     }
 
     #[test]

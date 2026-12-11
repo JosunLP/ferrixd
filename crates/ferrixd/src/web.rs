@@ -241,33 +241,8 @@ impl WebService {
         created_ms: u64,
         stamp: &str,
     ) -> bool {
-        let accounts = &self.server.accounts;
-        if !accounts
-            .info(account)
-            .is_some_and(|i| i.verified && i.created_ms == created_ms)
-        {
-            return false;
-        }
-        match stamp {
-            "" => request
-                .header("authorization")
-                .and_then(|v| {
-                    v.strip_prefix("Bearer ")
-                        .or_else(|| v.strip_prefix("bearer "))
-                })
-                .is_some_and(|token| {
-                    self.server
-                        .web_tokens
-                        .check(token.trim())
-                        .is_some_and(|(a, c)| self.server.fold(&a) == account && c == created_ms)
-                }),
-            TOKEN_STAMP => basic_credentials(request).is_some_and(|(user, secret)| {
-                accounts.login_token_holder(&user, &secret).is_some()
-            }),
-            stamp => accounts
-                .password_hash(account)
-                .is_some_and(|hash| password_stamp(&hash) == stamp),
-        }
+        held_credential(request, stamp)
+            .is_some_and(|held| credential_holds(&self.server, account, created_ms, &held))
     }
 
     async fn route(self: Arc<Self>, request: Request) -> Response {
@@ -318,13 +293,15 @@ impl WebService {
                 // Published only while the same registration still exists
                 // (see `FileHost::upload_for`): an account dropped during
                 // the storage write keeps no upload.
+                // The credential the request was admitted with must still
+                // stand then too (a revoked token or a changed password
+                // publishes nothing; the staged object is removed).
                 let server = self.server.clone();
                 let (owner, registration) = (account.clone(), created_ms);
+                let held = held_credential(&request, &stamp);
                 let owner_live = move || {
-                    server
-                        .accounts
-                        .info(&owner)
-                        .is_some_and(|i| i.verified && i.created_ms == registration)
+                    held.as_ref()
+                        .is_some_and(|held| credential_holds(&server, &owner, registration, held))
                 };
                 match host
                     .upload_for(&account, &filename, &mime, request.body, &owner_live)
@@ -563,6 +540,66 @@ fn password_stamp(hash: &str) -> String {
     use sha2::Digest as _;
     let digest = sha2::Sha256::digest(hash.as_bytes());
     digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The credential a web request was admitted with, as far as it can be
+/// checked again later without hashing a password (see
+/// [`credential_holds`]).
+#[derive(Debug, Clone)]
+enum HeldCredential {
+    /// An `ACCOUNT TOKEN` bearer token.
+    Bearer(String),
+    /// A login token given as the Basic password.
+    LoginToken { user: String, secret: String },
+    /// A Basic password: a stamp of the hash it was checked against.
+    Password(String),
+}
+
+/// What `request` was admitted with, by the `stamp` its check left.
+fn held_credential(request: &Request, stamp: &str) -> Option<HeldCredential> {
+    match stamp {
+        "" => request
+            .header("authorization")
+            .and_then(|v| {
+                v.strip_prefix("Bearer ")
+                    .or_else(|| v.strip_prefix("bearer "))
+            })
+            .map(|token| HeldCredential::Bearer(token.trim().to_owned())),
+        TOKEN_STAMP => basic_credentials(request)
+            .map(|(user, secret)| HeldCredential::LoginToken { user, secret }),
+        stamp => Some(HeldCredential::Password(stamp.to_owned())),
+    }
+}
+
+/// Whether a credential checked earlier for `account` (created at
+/// `created_ms`) still holds: the same registration is still there and
+/// verified, and the credential is not revoked (a token) or replaced (a
+/// password). Nothing here hashes a password.
+fn credential_holds(
+    server: &Server,
+    account: &str,
+    created_ms: u64,
+    held: &HeldCredential,
+) -> bool {
+    let accounts = &server.accounts;
+    if !accounts
+        .info(account)
+        .is_some_and(|i| i.verified && i.created_ms == created_ms)
+    {
+        return false;
+    }
+    match held {
+        HeldCredential::Bearer(token) => server
+            .web_tokens
+            .check(token)
+            .is_some_and(|(a, c)| server.fold(&a) == account && c == created_ms),
+        HeldCredential::LoginToken { user, secret } => accounts
+            .login_token_holder(user, secret)
+            .is_some_and(|holder| server.fold(&holder) == account),
+        HeldCredential::Password(stamp) => accounts
+            .password_hash(account)
+            .is_some_and(|hash| password_stamp(&hash) == *stamp),
+    }
 }
 
 /// The user and secret of a request's Basic credentials.

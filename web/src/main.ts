@@ -108,7 +108,12 @@ async function main(): Promise<void> {
     // then a token we logged in with stays; a password is never written
     // (whatever it starts with: only a token we saved or received counts).
     const usingToken = Boolean(login.fromToken && login.password);
-    const remembered = login.remember && usingToken && login.password ? { token: login.password } : {};
+    // A password login with "Remember me" keeps the token saved for this
+    // server and account until it has a replacement (see the LOGINTOKEN
+    // note below, which revokes the old one): a mistyped password must not
+    // cost the working token.
+    const kept = login.remember && !usingToken ? savedTokenFor(login.url, login.account) : undefined;
+    const remembered = login.remember && usingToken && login.password ? { token: login.password } : kept ? { token: kept } : {};
     saveLogin({ url: login.url, nick: login.nick, ...(login.account ? { account: login.account } : {}), ...remembered, ...passkey });
     // Another tab that logs in with the shared token renews it and revokes
     // the old one: follow it, so this tab's next reconnect uses the token
@@ -137,6 +142,9 @@ async function main(): Promise<void> {
     // answer a disconnect swallowed is sent again after the next welcome.
     let tokenRequested = false;
     let tokenReceived = false;
+    // The login token this session holds (logged in with, or issued to it),
+    // whether or not storage kept it: a logout revokes it in any case.
+    let sessionToken: string | null = usingToken && login.password ? login.password : null;
     const requestLoginToken = () => {
       if (!login.remember || tokenRequested || !client.account.peek()) return;
       tokenRequested = true;
@@ -152,10 +160,10 @@ async function main(): Promise<void> {
       const account = client.account.peek();
       if (account) {
         client.send('ACCOUNT', ['TOKEN', 'REVOKE']);
-        // Only a token of this server and account (another tab may keep
-        // one for another server).
-        const token = savedTokenFor(login.url, account);
-        if (token) client.send('ACCOUNT', ['LOGINTOKEN', 'REVOKE', token]);
+        // The login token this session holds, and the one saved for this
+        // server and account (another tab may keep one for another server).
+        const tokens = new Set([sessionToken, savedTokenFor(login.url, account)]);
+        for (const token of tokens) if (token) client.send('ACCOUNT', ['LOGINTOKEN', 'REVOKE', token]);
       }
       abandon();
       client.disconnect();
@@ -211,6 +219,7 @@ async function main(): Promise<void> {
           const previous = savedTokenFor(login.url, account);
           // The new token is stored first; only then does the old one end,
           // so a failed write leaves the working token in place.
+          sessionToken = token;
           if (saveLogin({ url: login.url, nick: login.nick, account, token, ...passkey })) {
             // Done only once it is saved: a failed write asks again after
             // the next welcome.
@@ -226,6 +235,7 @@ async function main(): Promise<void> {
             client.setCredentials({ account, password: token, token: true });
             chat.toast(t('login.tokenNotSaved'));
           } else {
+            sessionToken = null;
             client.send('ACCOUNT', ['LOGINTOKEN', 'REVOKE', token]);
             chat.toast(t('login.tokenNotSaved'));
           }
