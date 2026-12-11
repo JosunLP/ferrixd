@@ -150,7 +150,7 @@ limit to SQLite. From then on:
   at or below the newest id minus 100,000, before applying `load_limit`.
   Ids are not reused, so this is not "the newest 100,000 rows": with
   deleted rows in between, fewer remain (a row with id 1 goes once the
-  newest id passes 100,001), and a quiet registered channel's oldest rows
+  newest id reaches 100,001), and a quiet registered channel's oldest rows
   can be removed for good, not only left out of the replay;
 - the founder is **auto-opped** on join — identity-based, via their account.
 
