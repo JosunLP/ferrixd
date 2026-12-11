@@ -4900,7 +4900,13 @@ impl Server {
         if self.links.is_empty() {
             return;
         }
-        if let Some(record) = self.accounts.record(name) {
+        // Read under the save lock: a change still being stored (and maybe
+        // rolled back) is not announced before it is settled.
+        let record = {
+            let _io = self.account_io.lock();
+            self.accounts.record(name)
+        };
+        if let Some(record) = record {
             let msg = crate::s2s::LinkMessage::AccountSync {
                 account: record.display.clone(),
                 updated_ms: record.updated_ms,
