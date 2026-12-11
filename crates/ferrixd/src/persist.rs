@@ -327,7 +327,17 @@ fn settle_deferred(
                 });
             }
             PersistOp::EraseTarget { folded, .. } => {
-                deferred.retain(|d| d.folded != *folded);
+                // The newer erasure removed these rows too: release the
+                // fences the deferred one held (a newer mark stays).
+                deferred.retain(|d| {
+                    if d.folded != *folded {
+                        return true;
+                    }
+                    for (map, name, seq) in &d.fences {
+                        crate::history::erase_committed(map, name, *seq);
+                    }
+                    false
+                });
             }
             PersistOp::Rename { old, new, fence } if committed => {
                 for d in deferred.iter_mut().filter(|d| d.folded == *old) {
@@ -866,6 +876,35 @@ mod tests {
         retry_deferred(&connection, &mut deferred, &mut stuck, &mut unmoved);
         assert!(deferred.is_empty());
         assert!(pending.is_empty(), "both fences clear: {pending:?}");
+        assert_eq!(count(&connection, "#b"), 0);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_newer_erasure_releases_the_fences_of_a_deferred_one() {
+        let connection = history_with(&[("#a", "old")]);
+        let progress = PersistProgress::default();
+        progress.last_row.store(1, Ordering::SeqCst);
+        let pending = ErasePending::default();
+        let op = erase(&pending, "#a", 1);
+        let (mut deferred, mut stuck, mut unmoved) =
+            (Vec::new(), Default::default(), HashMap::new());
+        settle_deferred(std::slice::from_ref(&op), false, &mut deferred, &progress);
+        settle_erasures(std::slice::from_ref(&op), false, &mut stuck);
+        let moved = rename(&pending, "#a", "#b", 2);
+        write_batch(&connection, std::slice::from_ref(&moved), &unmoved).unwrap();
+        settle_deferred(std::slice::from_ref(&moved), true, &mut deferred, &progress);
+        settle_erasures(std::slice::from_ref(&moved), true, &mut stuck);
+        // A newer erasure of #a is queued meanwhile; its mark must stay.
+        pending.insert("#a".to_owned(), 4);
+        // A later erasure of #b commits before the retry.
+        let later = erase(&pending, "#b", 3);
+        write_batch(&connection, std::slice::from_ref(&later), &unmoved).unwrap();
+        settle_deferred(std::slice::from_ref(&later), true, &mut deferred, &progress);
+        settle_erasures(std::slice::from_ref(&later), true, &mut stuck);
+        assert!(deferred.is_empty());
+        assert!(!pending.contains_key("#b"), "no stale fence: {pending:?}");
+        assert_eq!(pending.get("#a").map(|v| *v), Some(4), "newer mark kept");
         assert_eq!(count(&connection, "#b"), 0);
     }
 }
