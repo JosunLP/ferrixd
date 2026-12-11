@@ -348,12 +348,15 @@ fn cmd_run(global: &GlobalOpts, color: bool, dev: bool) -> Result<ExitCode> {
             global.config.clone(),
         )
     };
-    config
+    let socket_note = config
         .check_socket_staging()
         .with_context(|| format!("checking configuration {}", config_path.display()))?;
 
     init_tracing(global, &config.logging, color);
     print_banner(&config, global, color, dev);
+    if let Some(note) = socket_note {
+        tracing::warn!("{note}");
+    }
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -1143,7 +1146,7 @@ fn cmd_verify_backup(
 fn cmd_check(global: &GlobalOpts, color: bool) -> Result<ExitCode> {
     let config = Config::load(&global.config)
         .with_context(|| format!("loading configuration from {}", global.config.display()))?;
-    config
+    let socket_note = config
         .check_socket_staging()
         .with_context(|| format!("checking configuration {}", global.config.display()))?;
     // Actually build the TLS material so cert/key problems surface here, not at
@@ -1156,6 +1159,9 @@ fn cmd_check(global: &GlobalOpts, color: bool) -> Result<ExitCode> {
         style.green("✓"),
         style.bold(&format!("{} is valid", global.config.display()))
     );
+    if let Some(note) = socket_note {
+        println!("  {} {note}", style.yellow("!"));
+    }
     println!();
     print_summary(&config, &style);
     Ok(ExitCode::SUCCESS)

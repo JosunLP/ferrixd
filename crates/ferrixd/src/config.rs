@@ -1846,14 +1846,18 @@ impl Config {
         .map_err(ConfigError::Invalid)
     }
 
-    /// Check cross-field invariants that the type system cannot.
     /// Whether the server can create its control socket where it runs (at
     /// startup and in `ferrixd check`; `ferrixd ctl` only connects, so a
     /// missing `/proc` there does not matter). The server first binds
-    /// `<dir>/.fxNNNN/s` and moves it into place. Only Linux can bind a
-    /// staged path longer than the limit (through /proc/self/fd, which must
-    /// then be mounted); elsewhere it must fit as well.
-    pub fn check_socket_staging(&self) -> Result<(), ConfigError> {
+    /// `<dir>/.fxNNNN/s` and moves it into place. Where that staged path is
+    /// longer than the socket address limit, it binds the final path
+    /// directly if the directory is private (mode `0700`, or created so),
+    /// otherwise only Linux can bind it, through `/proc/self/fd`.
+    ///
+    /// Returns a note when the socket depends on `/proc/self/fd` being
+    /// usable in the service's own environment, which `ferrixd check` run
+    /// elsewhere cannot prove.
+    pub fn check_socket_staging(&self) -> Result<Option<String>, ConfigError> {
         #[cfg(unix)]
         if let Some(path) = self.control.as_ref().and_then(|c| c.socket.as_ref()) {
             use std::os::unix::ffi::OsStrExt as _;
@@ -1867,19 +1871,30 @@ impl Config {
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| std::path::Path::new("."));
             let staged = parent.as_os_str().as_bytes().len() + "/.fx0000/s".len();
-            let via_procfs =
-                cfg!(target_os = "linux") && std::path::Path::new("/proc/self/fd").is_dir();
-            if staged > max && !via_procfs {
-                return Err(ConfigError::Invalid(format!(
-                    "control.socket directory {} is too long: the socket is created in it as \
-                     .fxNNNN/s first, which must fit {max} bytes; use a shorter directory",
+            if staged <= max || socket_dir_private(parent) {
+                return Ok(None);
+            }
+            if cfg!(target_os = "linux") && std::path::Path::new("/proc/self/fd").is_dir() {
+                return Ok(Some(format!(
+                    "control.socket directory {} is too long for the staged socket \
+                     (.fxNNNN/s, {max} bytes) and is not private, so the server binds \
+                     it through /proc/self/fd: the service must see /proc (systemd \
+                     ProtectProc/ProcSubset or a container may hide it). Make the \
+                     directory private (chmod 0700) or shorter to drop that need",
                     parent.display()
                 )));
             }
+            return Err(ConfigError::Invalid(format!(
+                "control.socket directory {} is too long: the socket is created in it as \
+                 .fxNNNN/s first, which must fit {max} bytes; use a shorter directory or \
+                 make it private (chmod 0700)",
+                parent.display()
+            )));
         }
-        Ok(())
+        Ok(None)
     }
 
+    /// Check cross-field invariants that the type system cannot.
     fn validate(&self) -> Result<(), ConfigError> {
         // Link pins: each block valid as a unit, and no certificate pinned by
         // two links (an inbound handshake must name exactly one peer).
@@ -2171,6 +2186,18 @@ impl Config {
     }
 }
 
+/// Whether only its owner can reach `dir` (no group or other permission
+/// bits), so a socket bound straight into it is never exposed. A missing
+/// directory counts: the server creates it with mode `0700`.
+#[cfg(unix)]
+pub(crate) fn socket_dir_private(dir: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    match std::fs::metadata(dir) {
+        Ok(meta) => meta.is_dir() && meta.permissions().mode() & 0o077 == 0,
+        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -2327,5 +2354,27 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(shared.contains("same certificate"), "{shared}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_long_private_socket_directory_needs_no_procfs() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = std::env::temp_dir().join(format!("fxs{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let prefix = base.as_os_str().len() + 1;
+        let dir = base.join("d".repeat(100 - prefix));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = Config::from_toml(&format!(
+            "{BASE}\n[control]\nsocket = \"{}/cs\"\n",
+            dir.display()
+        ))
+        .unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let shared = config.check_socket_staging().unwrap();
+        assert!(shared.is_some_and(|note| note.contains("/proc/self/fd")));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(config.check_socket_staging().unwrap(), None);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

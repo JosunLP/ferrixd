@@ -835,8 +835,37 @@ fn bind_unix(path: &Path) -> Result<tokio::net::UnixListener> {
         Ok(listener)
     });
     let _ = std::fs::remove_dir(&staging);
-    bound
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    match bound {
+        // The staged path does not fit (and /proc/self/fd is not usable):
+        // in a private directory nobody else can reach the socket, so bind
+        // it in place and restrict it there.
+        Err(err)
+            if staged.as_os_str().len() > MAX_SOCKET_PATH
+                && path.as_os_str().len() <= MAX_SOCKET_PATH
+                && crate::config::socket_dir_private(parent) =>
+        {
+            let listener = tokio::net::UnixListener::bind(path)
+                .with_context(|| format!("binding {} (after: {err:#})", path.display()))?;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("restricting {}", path.display()))?;
+            Ok(listener)
+        }
+        other => other,
+    }
 }
+
+/// Longest socket path (`sun_path` without its NUL).
+/// (The same limit `ferrixd check` applies, see `config.rs`.)
+#[cfg(unix)]
+const MAX_SOCKET_PATH: usize = if cfg!(any(target_os = "linux", target_os = "android")) {
+    107
+} else {
+    103
+};
 
 /// Bind the staged socket. Its path is at most one byte longer than a
 /// typical final path (see [`staging_dir`]); where it still exceeds the
@@ -845,13 +874,6 @@ fn bind_unix(path: &Path) -> Result<tokio::net::UnixListener> {
 /// still works.
 #[cfg(unix)]
 fn bind_staged(staging: &Path, staged: &Path) -> Result<tokio::net::UnixListener> {
-    /// Longest socket path (`sun_path` without its NUL).
-    /// (The same limit `ferrixd check` applies, see `config.rs`.)
-    const MAX_SOCKET_PATH: usize = if cfg!(any(target_os = "linux", target_os = "android")) {
-        107
-    } else {
-        103
-    };
     if staged.as_os_str().len() > MAX_SOCKET_PATH {
         #[cfg(target_os = "linux")]
         {

@@ -19,6 +19,11 @@ recommended for every public server.
 - **Run `ferrixd check` before restarting.** An empty `[[services]]
   password` is now refused at load, so a configuration that started 1.7
   can stop 1.8 from starting.
+- **Keep a long control-socket directory private.** The control socket
+  is now created through a staging directory. If `control.socket` sits in
+  a directory longer than 93 bytes that group or others can open, Linux
+  needs `/proc/self/fd` inside the service; `ferrixd check` warns about
+  that case. `chmod 0700` the directory (or shorten it) to avoid it.
 - **Deploy the new web client together with the server** and reload open
   tabs: the 1.7 web client does not understand the new `draft/metadata-2`
   replies and cannot use login tokens.
