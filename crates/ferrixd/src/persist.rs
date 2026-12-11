@@ -299,7 +299,10 @@ const ERASE_RETRY: Duration = Duration::from_secs(30);
 struct DeferredErase {
     folded: String,
     upto: u64,
-    pending: Option<(crate::history::ErasePending, u64)>,
+    /// The fences that wait for it: its own erasure's, and the fence of
+    /// each rename that moved its rows to a new name meanwhile. Each is
+    /// cleared only if no newer erasure of that name took its place.
+    fences: Vec<(crate::history::ErasePending, String, u64)>,
 }
 
 /// Keep the erasures of a failed batch for later; a committed batch makes
@@ -317,15 +320,22 @@ fn settle_deferred(
                 deferred.push(DeferredErase {
                     folded: folded.clone(),
                     upto: progress.last_row.load(Ordering::SeqCst),
-                    pending: pending.clone(),
+                    fences: pending
+                        .iter()
+                        .map(|(map, seq)| (map.clone(), folded.clone(), *seq))
+                        .collect(),
                 });
             }
             PersistOp::EraseTarget { folded, .. } => {
                 deferred.retain(|d| d.folded != *folded);
             }
-            PersistOp::Rename { old, new, .. } if committed => {
+            PersistOp::Rename { old, new, fence } if committed => {
                 for d in deferred.iter_mut().filter(|d| d.folded == *old) {
                     new.clone_into(&mut d.folded);
+                    // The new name is fenced until the moved rows are gone.
+                    if let Some((map, seq)) = fence {
+                        d.fences.push((map.clone(), new.clone(), *seq));
+                    }
                 }
             }
             _ => {}
@@ -366,8 +376,8 @@ fn retry_deferred(
         match erased {
             Ok(()) => {
                 stuck.remove(&d.folded);
-                if let Some((pending, seq)) = &d.pending {
-                    crate::history::erase_committed(pending, &d.folded, *seq);
+                for (pending, name, seq) in &d.fences {
+                    crate::history::erase_committed(pending, name, *seq);
                 }
                 unmoved.remove(&d.folded);
                 unmoved.retain(|_, new| *new != d.folded);
@@ -833,5 +843,29 @@ mod tests {
             .query_row("SELECT msgid FROM history", [], |r| r.get(0))
             .unwrap();
         assert_eq!(left, "new");
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_retried_erasure_clears_the_fence_of_a_rename_made_meanwhile() {
+        let connection = history_with(&[("#a", "old")]);
+        let progress = PersistProgress::default();
+        progress.last_row.store(1, Ordering::SeqCst);
+        let pending = ErasePending::default();
+        let op = erase(&pending, "#a", 1);
+        let (mut deferred, mut stuck, mut unmoved) =
+            (Vec::new(), Default::default(), HashMap::new());
+        settle_deferred(std::slice::from_ref(&op), false, &mut deferred, &progress);
+        settle_erasures(std::slice::from_ref(&op), false, &mut stuck);
+        // A linked server renames #a to #b before the store recovers.
+        let moved = rename(&pending, "#a", "#b", 2);
+        write_batch(&connection, std::slice::from_ref(&moved), &unmoved).unwrap();
+        settle_deferred(std::slice::from_ref(&moved), true, &mut deferred, &progress);
+        settle_erasures(std::slice::from_ref(&moved), true, &mut stuck);
+        assert!(pending.contains_key("#b"), "fenced while the rows wait");
+        retry_deferred(&connection, &mut deferred, &mut stuck, &mut unmoved);
+        assert!(deferred.is_empty());
+        assert!(pending.is_empty(), "both fences clear: {pending:?}");
+        assert_eq!(count(&connection, "#b"), 0);
     }
 }
