@@ -31,6 +31,10 @@ pub enum PersistOp {
         old: String,
         /// The new folded target.
         new: String,
+        /// Set when rows of `old` whose erasure is still pending move along:
+        /// the mark this rename put on `new`, cleared once the rename commits
+        /// after that earlier erasure did (see [`erase_committed`]).
+        fence: Option<(ErasePending, u64)>,
     },
     /// Erase every direct message an account authored (account deletion —
     /// the right to erasure). Channel history is left alone: other people's
@@ -39,10 +43,32 @@ pub enum PersistOp {
         /// The account name, matched case-insensitively.
         account: String,
     },
+    /// Delete every row of a target. A channel that is created afresh (no
+    /// registration) starts with an empty history: rows left by an earlier
+    /// channel of the same name belong to people who are not its members.
+    EraseTarget {
+        /// The folded target.
+        folded: String,
+        /// The pending-erasure map and this erasure's sequence number: the
+        /// mark is cleared once the latest erasure of the target commits
+        /// (see [`History::erase_pending`]).
+        pending: Option<(ErasePending, u64)>,
+    },
     /// A shutdown barrier: the writer acknowledges it once every operation
     /// queued *before* it has been committed. The queue is FIFO, so this is a
     /// complete drain of everything accepted so far.
     Flush(oneshot::Sender<()>),
+}
+
+/// Targets whose stored rows are not (known to be) erased yet, with the
+/// sequence number of the latest erasure asked for.
+pub type ErasePending = Arc<dashmap::DashMap<String, u64>>;
+
+/// Erasure `seq` of `folded` committed. Its `DELETE` removed every row of the
+/// target, so it also covers earlier erasures that failed; a later one still
+/// queued keeps the mark.
+pub fn erase_committed(pending: &ErasePending, folded: &str, seq: u64) {
+    pending.remove_if(folded, |_, latest| *latest == seq);
 }
 
 /// A `(folded_target, message)` pair queued for durable storage.
@@ -240,6 +266,11 @@ pub struct History {
     /// (replies, reactions, redaction). Empty until [`History::set_msgid_prefix`].
     msgid_prefix: OnceLock<String>,
     persist: OnceLock<PersistSink>,
+    /// Targets whose stored rows are being erased: until the writer has
+    /// committed that, their rows belong to an earlier channel of the name.
+    erasing: ErasePending,
+    /// Sequence numbers for [`History::erase_target`].
+    erase_seq: std::sync::atomic::AtomicU64,
 }
 
 impl History {
@@ -254,6 +285,8 @@ impl History {
             next_id: AtomicU64::new(1),
             msgid_prefix: OnceLock::new(),
             persist: OnceLock::new(),
+            erasing: ErasePending::default(),
+            erase_seq: std::sync::atomic::AtomicU64::new(1),
         }
     }
 
@@ -351,10 +384,24 @@ impl History {
         if let Some((_, ring)) = self.log.remove(old_folded) {
             self.log.insert(new_folded.to_owned(), ring);
         }
+        // Rows of the old name whose erasure never committed move along:
+        // they stay hidden under the new name until an erasure of it commits.
+        // The writer clears that mark once the rename commits behind a
+        // committed erasure of the old name; if that erasure failed, the
+        // rows moved are still the old channel's and the mark stays until an
+        // erasure of the new name commits.
+        let fence = self.erasing.contains_key(old_folded).then(|| {
+            let seq = self
+                .erase_seq
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.erasing.insert(new_folded.to_owned(), seq);
+            (self.erasing.clone(), seq)
+        });
         if let Some(sink) = self.persist.get() {
             sink.send(PersistOp::Rename {
                 old: old_folded.to_owned(),
                 new: new_folded.to_owned(),
+                fence,
             });
         }
     }
@@ -424,6 +471,45 @@ impl History {
         removed
     }
 
+    /// Erase a target's history in memory and on disk (see
+    /// [`PersistOp::EraseTarget`]).
+    pub fn erase_target(&self, folded_target: &str) {
+        self.log.remove(folded_target);
+        if let Some(sink) = self.persist.get() {
+            let seq = self
+                .erase_seq
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.erasing.insert(folded_target.to_owned(), seq);
+            // A deletion the writer never gets stays pending: fail closed.
+            sink.send(PersistOp::EraseTarget {
+                folded: folded_target.to_owned(),
+                pending: Some((self.erasing.clone(), seq)),
+            });
+        }
+    }
+
+    /// Whether stored rows of `folded_target` are still being erased (the
+    /// deletion is queued, or failed): `SEARCH` must not read them as the
+    /// current channel's. A failed deletion keeps the target hidden.
+    #[must_use]
+    pub fn erase_pending(&self, folded_target: &str) -> bool {
+        self.erasing.contains_key(folded_target)
+    }
+
+    /// Wait, without blocking a runtime thread, up to `limit` for a
+    /// pending erasure of `folded_target` to commit. The writer runs on its
+    /// own thread, and a channel created a moment ago queued its erasure
+    /// just before: the connection awaits this ahead of `REGISTER`/`RENAME`
+    /// so a request right after `JOIN` is not refused spuriously. The
+    /// command itself still checks [`Self::erase_pending`] (a failed erasure
+    /// stays pending) and does all its other checks after this wait.
+    pub async fn settle_erasure(&self, folded_target: &str, limit: std::time::Duration) {
+        let deadline = tokio::time::Instant::now() + limit;
+        while self.erase_pending(folded_target) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
     /// Drop a target's ring entirely (e.g. a channel that has been reaped and
     /// whose history is no longer wanted in memory). Persisted rows are
     /// unaffected.
@@ -452,6 +538,32 @@ impl History {
         }
     }
 
+    /// A chronological snapshot of a target's history (see
+    /// [`History::snapshot`]): resolve a cursor and select messages from one
+    /// snapshot with the `*_in` functions, so a message appended (and an old
+    /// one evicted) in between cannot make them disagree.
+    #[must_use]
+    pub fn view(&self, folded_target: &str, include_events: bool) -> Vec<Arc<StoredMessage>> {
+        self.snapshot(folded_target, include_events)
+    }
+
+    /// Whether `selector` names a point this target's history can find: a
+    /// `msgid` that aged out (or never existed) cannot, so a short answer
+    /// to it says nothing about the end of the history.
+    #[must_use]
+    pub fn resolves(&self, folded_target: &str, selector: &Selector, include_events: bool) -> bool {
+        Self::resolves_in(&self.snapshot(folded_target, include_events), selector)
+    }
+
+    /// [`History::resolves`] on a [`History::view`].
+    #[must_use]
+    pub fn resolves_in(msgs: &[Arc<StoredMessage>], selector: &Selector) -> bool {
+        match selector {
+            Selector::MsgId(id) => msgs.iter().any(|m| &m.msgid == id),
+            _ => true,
+        }
+    }
+
     /// The newest `limit` messages more recent than `after` (`*` = no bound).
     #[must_use]
     pub fn latest(
@@ -461,9 +573,17 @@ impl History {
         limit: usize,
         include_events: bool,
     ) -> Vec<Arc<StoredMessage>> {
-        let msgs = self.snapshot(folded_target, include_events);
-        let filtered = filter_after(&msgs, after);
-        take_last(filtered, limit)
+        Self::latest_in(&self.snapshot(folded_target, include_events), after, limit)
+    }
+
+    /// [`History::latest`] on a [`History::view`].
+    #[must_use]
+    pub fn latest_in(
+        msgs: &[Arc<StoredMessage>],
+        after: &Selector,
+        limit: usize,
+    ) -> Vec<Arc<StoredMessage>> {
+        take_last(filter_after(msgs, after), limit)
     }
 
     /// The `limit` messages immediately before `point`, chronological.
@@ -475,9 +595,17 @@ impl History {
         limit: usize,
         include_events: bool,
     ) -> Vec<Arc<StoredMessage>> {
-        let msgs = self.snapshot(folded_target, include_events);
-        let filtered = filter_before(&msgs, point);
-        take_last(filtered, limit)
+        Self::before_in(&self.snapshot(folded_target, include_events), point, limit)
+    }
+
+    /// [`History::before`] on a [`History::view`].
+    #[must_use]
+    pub fn before_in(
+        msgs: &[Arc<StoredMessage>],
+        point: &Selector,
+        limit: usize,
+    ) -> Vec<Arc<StoredMessage>> {
+        take_last(filter_before(msgs, point), limit)
     }
 
     /// The `limit` messages immediately after `point`, chronological.
@@ -489,9 +617,17 @@ impl History {
         limit: usize,
         include_events: bool,
     ) -> Vec<Arc<StoredMessage>> {
-        let msgs = self.snapshot(folded_target, include_events);
-        let filtered = filter_after(&msgs, point);
-        take_first(filtered, limit)
+        Self::after_in(&self.snapshot(folded_target, include_events), point, limit)
+    }
+
+    /// [`History::after`] on a [`History::view`].
+    #[must_use]
+    pub fn after_in(
+        msgs: &[Arc<StoredMessage>],
+        point: &Selector,
+        limit: usize,
+    ) -> Vec<Arc<StoredMessage>> {
+        take_first(filter_after(msgs, point), limit)
     }
 
     /// Up to `limit` messages centred on `point` (half before, half after).
@@ -503,8 +639,17 @@ impl History {
         limit: usize,
         include_events: bool,
     ) -> Vec<Arc<StoredMessage>> {
-        let msgs = self.snapshot(folded_target, include_events);
-        let Some(anchor) = resolve_index(&msgs, point) else {
+        Self::around_in(&self.snapshot(folded_target, include_events), point, limit)
+    }
+
+    /// [`History::around`] on a [`History::view`].
+    #[must_use]
+    pub fn around_in(
+        msgs: &[Arc<StoredMessage>],
+        point: &Selector,
+        limit: usize,
+    ) -> Vec<Arc<StoredMessage>> {
+        let Some(anchor) = resolve_index(msgs, point) else {
             return Vec::new();
         };
         let half = limit / 2;
@@ -523,20 +668,29 @@ impl History {
         limit: usize,
         include_events: bool,
     ) -> Vec<Arc<StoredMessage>> {
-        let msgs = self.snapshot(folded_target, include_events);
+        Self::between_in(&self.snapshot(folded_target, include_events), a, b, limit)
+    }
+
+    /// [`History::between`] on a [`History::view`].
+    #[must_use]
+    pub fn between_in(
+        msgs: &[Arc<StoredMessage>],
+        a: &Selector,
+        b: &Selector,
+        limit: usize,
+    ) -> Vec<Arc<StoredMessage>> {
         // Both bounds are exclusive. Going forwards (a before b) the limit
         // counts from a; backwards (a after b) it counts back from a — the
         // result is chronological either way.
-        let (Some(pa), Some(pb)) = (bound_index(&msgs, a, false), bound_index(&msgs, b, false))
+        let (Some(pa), Some(pb)) = (bound_index(msgs, a, false), bound_index(msgs, b, false))
         else {
             return Vec::new();
         };
         let forwards = pa <= pb;
         let (from, to) = if forwards { (a, b) } else { (b, a) };
-        let (Some(start), Some(end)) = (
-            bound_index(&msgs, from, true),
-            bound_index(&msgs, to, false),
-        ) else {
+        let (Some(start), Some(end)) =
+            (bound_index(msgs, from, true), bound_index(msgs, to, false))
+        else {
             return Vec::new();
         };
         if start >= end {

@@ -250,7 +250,13 @@ impl Dnsbl {
             ip,
             Cached {
                 verdict,
-                expires: Instant::now() + ttl,
+                // `ban_secs` comes from the config: an enormous value
+                // must mean "very long", not an overflow panic (which
+                // aborts the server on the first listed connection).
+                expires: Instant::now()
+                    .checked_add(ttl)
+                    .or_else(|| Instant::now().checked_add(Duration::from_secs(100 * 365 * 86_400)))
+                    .unwrap_or_else(Instant::now),
             },
         );
     }
@@ -394,6 +400,31 @@ mod tests {
         }
         assert!(is_public("8.8.8.8".parse().unwrap()));
         assert!(is_public("2a00::1".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn an_enormous_ban_time_does_not_panic() {
+        let dnsbl = Dnsbl::default();
+        let mut forever = list("ban.test", DnsblAction::Ban);
+        forever.ban_secs = u64::MAX;
+        dnsbl.set_config(DnsblConfig {
+            lists: vec![forever],
+            ..DnsblConfig::default()
+        });
+        dnsbl.set_resolver(fake(&["9.9.9.198.ban.test"]));
+        let metrics = Metrics::default();
+        let ip: IpAddr = "198.9.9.9".parse().unwrap();
+        assert!(matches!(
+            dnsbl.check(ip, false, &metrics).await,
+            Verdict::Reject { .. }
+        ));
+        // Remembered: no second lookup.
+        let before = metrics.labelled.get("dnsbl_lookups_total", "ban.test");
+        let _ = dnsbl.check(ip, false, &metrics).await;
+        assert_eq!(
+            metrics.labelled.get("dnsbl_lookups_total", "ban.test"),
+            before
+        );
     }
 
     #[tokio::test]

@@ -8,6 +8,7 @@ import { effect } from '@bquery/bquery/reactive';
 
 import './styles.css';
 import { loadConfig } from './config';
+import { setTrustedOrigins } from './trust';
 import { i18n, t } from './i18n';
 import { CallManager } from './calls/manager';
 import { IrcClient } from './irc/client';
@@ -36,13 +37,22 @@ function savedLogin(): SavedLogin {
   }
 }
 
-function saveLogin(login: SavedLogin | null): void {
+/** Store (or forget) the login; `false` if the storage refused. */
+function saveLogin(login: SavedLogin | null): boolean {
   try {
     if (login) localStorage.setItem('ferrix.login', JSON.stringify(login));
     else localStorage.removeItem('ferrix.login');
+    return true;
   } catch {
-    /* no storage */
+    return false;
   }
+}
+
+/** The saved login token, if it belongs to this server and account. */
+function savedTokenFor(url: string, account: string | null | undefined): string | undefined {
+  const saved = savedLogin();
+  if (!saved.token || saved.url !== url || !account) return undefined;
+  return saved.account?.toLowerCase() === account.toLowerCase() ? saved.token : undefined;
 }
 
 /** Keep `--app-height` equal to the visual viewport, so the composer stays
@@ -77,6 +87,7 @@ async function main(): Promise<void> {
   document.documentElement.lang = i18n.$locale.peek();
   trackViewport();
   const config = await loadConfig();
+  setTrustedOrigins(config.filehost);
   const network = config.network ?? 'IRC';
   document.title = `${network} · ${t('app.title')}`;
 
@@ -92,17 +103,69 @@ async function main(): Promise<void> {
     let pendingRegister = login.register ? { ...login.register } : null;
     client.passkeyAsserter = (request) => assertPasskey(request);
     const passkey = login.passkey ? { passkey: true } : {};
-    if (login.remember) {
-      saveLogin({ url: login.url, nick: login.nick, ...(login.account ? { account: login.account } : {}), ...(login.password && !login.register ? { password: login.password } : {}), ...passkey });
-    } else {
-      saveLogin({ url: login.url, nick: login.nick, ...(login.account ? { account: login.account } : {}), ...passkey });
-    }
+    // "Stay logged in" keeps a login token, never the password: the token is
+    // fetched once logged in (see below) and can be revoked on its own. Until
+    // then a token we logged in with stays; a password is never written
+    // (whatever it starts with: only a token we saved or received counts).
+    const usingToken = Boolean(login.fromToken && login.password);
+    // A password login with "Remember me" keeps the token saved for this
+    // server and account until it has a replacement (see the LOGINTOKEN
+    // note below, which revokes the old one): a mistyped password must not
+    // cost the working token.
+    const kept = login.remember && !usingToken ? savedTokenFor(login.url, login.account) : undefined;
+    const remembered = login.remember && usingToken && login.password ? { token: login.password } : kept ? { token: kept } : {};
+    saveLogin({ url: login.url, nick: login.nick, ...(login.account ? { account: login.account } : {}), ...remembered, ...passkey });
+    // Another tab that logs in with the shared token renews it and revokes
+    // the old one: follow it, so this tab's next reconnect uses the token
+    // that still works (the storage event arrives before any reconnect).
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== 'ferrix.login') return;
+      const creds = client.credentials;
+      const saved = savedLogin();
+      if (
+        saved.token &&
+        // Only a token for this server: another tab may use another one.
+        saved.url === login.url &&
+        usingToken &&
+        creds?.password &&
+        creds.password !== saved.token &&
+        saved.account?.toLowerCase() === creds.account.toLowerCase()
+      ) {
+        client.setCredentials({ account: creds.account, password: saved.token, token: true });
+      }
+    };
+    // Bound to this login: an attempt that is given up (back to the login
+    // screen) takes it along, a reconnect keeps it.
+    window.addEventListener('storage', onStorage);
+    const abandon = () => window.removeEventListener('storage', onStorage);
+    // Requested on this connection / received at all: a request whose
+    // answer a disconnect swallowed is sent again after the next welcome.
+    let tokenRequested = false;
+    let tokenReceived = false;
+    // The login token this session holds (logged in with, or issued to it),
+    // whether or not storage kept it: a logout revokes it in any case.
+    let sessionToken: string | null = usingToken && login.password ? login.password : null;
+    const requestLoginToken = () => {
+      if (!login.remember || tokenRequested || !client.account.peek()) return;
+      tokenRequested = true;
+      client.send('ACCOUNT', ['LOGINTOKEN']);
+    };
 
     const logout = async () => {
       calls.hangup();
       // Push belongs to the account: unregister it while still logged in,
       // so a shared browser stops showing this account's messages.
       await logoutPush(client);
+      // End this account's upload tokens too: a logout is a logout everywhere.
+      const account = client.account.peek();
+      if (account) {
+        client.send('ACCOUNT', ['TOKEN', 'REVOKE']);
+        // The login token this session holds, and the one saved for this
+        // server and account (another tab may keep one for another server).
+        const tokens = new Set([sessionToken, savedTokenFor(login.url, account)]);
+        for (const token of tokens) if (token) client.send('ACCOUNT', ['LOGINTOKEN', 'REVOKE', token]);
+      }
+      abandon();
       client.disconnect();
       saveLogin({ url: login.url, nick: login.nick });
       location.reload();
@@ -143,9 +206,46 @@ async function main(): Promise<void> {
 
     client.onMessage((msg) => {
       // The burst (ISUPPORT, account) is complete: renew the push subscription.
-      if (msg.command === '376' || msg.command === '422') void syncPush(client);
+      if (msg.command === '376' || msg.command === '422') {
+        void syncPush(client);
+        requestLoginToken();
+      }
+      if (msg.command === 'NOTE' && msg.params[0] === 'ACCOUNT' && msg.params[1] === 'LOGINTOKEN' && msg.params[3]) {
+        const token = msg.params[3];
+        // A token asked for by hand (`/quote`) without "Remember me" is the
+        // user's to keep: it is neither stored nor used here.
+        if (login.remember) {
+          const account = msg.params[2] ?? login.account ?? '';
+          const previous = savedTokenFor(login.url, account);
+          // The new token is stored first; only then does the old one end,
+          // so a failed write leaves the working token in place.
+          sessionToken = token;
+          if (saveLogin({ url: login.url, nick: login.nick, account, token, ...passkey })) {
+            // Done only once it is saved: a failed write asks again after
+            // the next welcome.
+            tokenReceived = true;
+            // Reconnects use the new token from now on.
+            if (usingToken) client.setCredentials({ account, password: token, token: true });
+            if (previous && previous !== token) client.send('ACCOUNT', ['LOGINTOKEN', 'REVOKE', previous]);
+          } else if (usingToken) {
+            // Issuing it may have evicted the token this session logs in
+            // with: keep the new one for reconnects (in memory only) rather
+            // than revoke the one credential known to work.
+            tokenReceived = true;
+            client.setCredentials({ account, password: token, token: true });
+            chat.toast(t('login.tokenNotSaved'));
+          } else {
+            sessionToken = null;
+            client.send('ACCOUNT', ['LOGINTOKEN', 'REVOKE', token]);
+            chat.toast(t('login.tokenNotSaved'));
+          }
+        } else {
+          tokenReceived = true;
+        }
+      }
       if (msg.command === '001') {
         welcomed = true;
+        tokenRequested = tokenReceived;
         if (pendingRegister && login.account && login.password) {
           client.send('REGISTER', [login.account, pendingRegister.email || '*', login.password]);
         }
@@ -154,7 +254,7 @@ async function main(): Promise<void> {
         pendingRegister = null;
         client.setCredentials({ account: login.account, password: login.password });
         client.account.value = msg.params[1] ?? login.account;
-        if (login.remember) saveLogin({ url: login.url, nick: login.nick, account: login.account, password: login.password });
+        requestLoginToken();
         chat.toast(msg.params.at(-1) ?? 'Registered');
       }
       if (msg.command === 'REGISTER' && msg.params[0] === 'VERIFICATION_REQUIRED' && login.account) {
@@ -168,20 +268,46 @@ async function main(): Promise<void> {
       }
       if (msg.command === 'VERIFY' && msg.params[0] === 'SUCCESS' && login.account && login.password) {
         client.setCredentials({ account: login.account, password: login.password });
-        if (login.remember) saveLogin({ url: login.url, nick: login.nick, account: login.account, password: login.password });
+        // The server logs the session in without a 900: take the account
+        // from the reply, as for REGISTER SUCCESS, before asking for a token.
+        client.account.value = msg.params[1] ?? login.account;
+        requestLoginToken();
         chat.toast(msg.params.at(-1) ?? 'Verified');
       }
     });
 
     // A failure before the first welcome (bad password, unreachable
-    // server) returns to the login screen with the reason.
+    // server) returns to the login screen with the reason. So does a login
+    // token rejected on a later reconnect (expired, revoked): the client
+    // stops reconnecting then, and only a new login can go on. Ordinary
+    // network failures after the welcome keep reconnecting.
     effect(() => {
       const state = client.state.value;
       // Disconnected: a clicked target waits for the next welcome.
       if (state !== 'connected') pushOpener.unready();
       const error = client.lastError.value;
-      if (!welcomed && state === 'disconnected' && error) {
+      // (A remembered login the server asked to retry later keeps retrying.)
+      const terminal = (!welcomed && !(usingToken && client.authRetry)) || (usingToken && client.authRejected);
+      if (terminal && state === 'disconnected' && error) {
         client.disconnect();
+        // A token that no longer works (revoked, expired) is forgotten; a
+        // connection that failed before the server checked it (or was told
+        // to try again) keeps it, and so does a newer token another tab
+        // saved meanwhile.
+        // The token SASL actually rejected: another tab may have renewed the
+        // stored one (and this tab's credentials) meanwhile.
+        const used = client.submittedSecret;
+        const saved = savedTokenFor(login.url, login.account);
+        abandon();
+        if (client.authRejected && usingToken && used && saved === used) {
+          saveLogin({ url: login.url, nick: login.nick, ...(login.account ? { account: login.account } : {}) });
+        } else if (client.authRejected && usingToken && used && saved && saved !== used && !login.retried) {
+          // Another tab renewed the token after this one was sent: try
+          // once more with the one it saved, instead of asking for a
+          // password that is not needed.
+          start({ ...login, password: saved, fromToken: true, retried: true });
+          return;
+        }
         loginError = error;
         showLogin();
       }
@@ -212,7 +338,7 @@ async function main(): Promise<void> {
     const credentials = login.passkey
       ? { account: login.account ?? '', passkey: true }
       : login.account && login.password && !login.register
-        ? { account: login.account, password: login.password }
+        ? { account: login.account, password: login.password, ...(usingToken ? { token: true } : {}) }
         : undefined;
     client.connect({ url: login.url, nick: login.nick, ...(credentials ? { credentials } : {}) });
     loginError = null;
@@ -220,8 +346,11 @@ async function main(): Promise<void> {
   };
 
   const saved = savedLogin();
-  if (saved.url && saved.nick && saved.password && saved.account) {
-    start({ url: saved.url, nick: saved.nick, account: saved.account, password: saved.password, remember: true });
+  // A password stored by an older version logs in once more and is then
+  // replaced by a token (it is not written back).
+  const secret = saved.token ?? saved.password;
+  if (saved.url && saved.nick && secret && saved.account) {
+    start({ url: saved.url, nick: saved.nick, account: saved.account, password: secret, remember: true, fromToken: Boolean(saved.token) });
   } else {
     showLogin();
   }

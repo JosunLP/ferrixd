@@ -150,10 +150,13 @@ ferrixd ctl drain --wait --timeout 120
 | `settings` | the runtime switches (`registration`, `calls`, `e2ee`, `multiclient`) with their values and whether they are overridden |
 | `set <setting> on\|off\|default` | flip a runtime switch; it wins over the config file across `REHASH`, persists to `[admin] overrides` when set, and `default` returns to the file's value |
 | `log-level [filter]` | show or change the log filter at runtime, e.g. `info,ferrixd::link=debug` |
-| `clients` | local connections: nick, user, host, IP, account, oper, idle… |
+| `clients` | local users: nick, user, host, IP, account, oper, idle…; `id` is one live connection's id and `connections` lists every device's |
 | `kill <nick> [reason]` | disconnect a local or remote user |
+| `kill-id <id> [reason]` | disconnect the local connection with that id (the `id`, or one of the `connections`, in `clients`); fails if it is gone. Other devices attached to the same user stay connected; `kill` ends them all |
+| `notice-id <id> <text>` | send a server notice to the local user one of whose connections has that id (see `clients`); fails if it is gone or no connection could queue it |
 | `channels` / `links` | channels on this server / linked and known servers |
 | `connect <name>` / `squit <server> [reason]` | bring a configured link up / drop a direct link |
+| `notice <nick> <text>` / `announce <text>` | server NOTICE to one local user / to every local user (e.g. before maintenance) |
 | `accounts` | every account (self-managed and configured) |
 | `account create <name> <password> [email]` | create a self-managed account |
 | `account delete <name>` | delete it with its registrations, read markers and DMs |

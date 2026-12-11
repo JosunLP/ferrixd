@@ -45,8 +45,8 @@ Two deliberate exceptions:
 
 ## What ferrixd contains
 
-- **Protocol surface**: the RFC core plus 29 IRCv3 capabilities (32 with
-  search, calls and E2EE enabled)
+- **Protocol surface**: the RFC core plus 30 IRCv3 capabilities (34 with
+  search, calls, E2EE and Web Push enabled)
   ([list](/reference/capabilities)) — what the server advertises, it enforces —
   plus non-capability features (bot-mode, WEBIRC, UTF8ONLY, network-icon) and
   IRC over WebSockets (`ws://`/`wss://`).

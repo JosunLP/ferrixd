@@ -1,14 +1,17 @@
 /**
  * Render message text as DOM nodes (never HTML): mIRC formatting codes
  * (bold, italic, underline, strikethrough, monospace, the 16 base colours),
- * clickable links, and inline previews for image/audio/video links —
- * end-to-end encrypted uploads are fetched and decrypted in the browser.
+ * optional Markdown (see markdown.ts), clickable links, and inline previews
+ * for image/audio/video links — end-to-end encrypted uploads are fetched
+ * and decrypted in the browser.
  */
 
 import { type EncryptedLink, openEncrypted, parseEncryptedLink, saveFile } from '../filecrypt';
 import { t } from '../i18n';
+import { hostOf, isTrustedUrl } from '../trust';
 import type { VoiceMeta } from '../voice';
 import { type Scope, h, icon } from './dom';
+import { type Block, type Inline, MAX_MARKDOWN, hasMarkdown, parseMarkdown, plainText } from './markdown';
 import { voicePlayer } from './voice';
 
 const URL_RE = /\bhttps?:\/\/[^\s<>"']+[^\s<>"'.,;:!?)\]}]/g;
@@ -25,10 +28,19 @@ interface Style {
 
 const plain = (): Style => ({ bold: false, italic: false, underline: false, strike: false, mono: false, fg: null, bg: null });
 
+type Run = { text: string; style: Style };
+
 /** Split text into styled runs. */
-export function styleRuns(text: string): { text: string; style: Style }[] {
-  const runs: { text: string; style: Style }[] = [];
-  let style = plain();
+export function styleRuns(text: string): Run[] {
+  return styleRunsFrom(text, plain()).runs;
+}
+
+/** Split text into styled runs, starting in `initial` (not changed); also
+ * returns the style in effect at the end, so formatting can carry on
+ * across the pieces of a Markdown message. */
+export function styleRunsFrom(text: string, initial: Style): { runs: Run[]; style: Style } {
+  const runs: Run[] = [];
+  let style = { ...initial };
   let buf = '';
   const flush = () => {
     if (buf) runs.push({ text: buf, style: { ...style } });
@@ -86,7 +98,7 @@ export function styleRuns(text: string): { text: string; style: Style }[] {
     }
   }
   flush();
-  return runs;
+  return { runs, style };
 }
 
 function styled(text: string, style: Style): Node {
@@ -102,20 +114,91 @@ function styled(text: string, style: Style): Node {
   return classes.length ? h('span', { class: classes.join(' ') }, text) : document.createTextNode(text);
 }
 
-/** Message text → nodes, with links. */
-export function renderText(text: string): Node[] {
+const linkAttrs = (href: string) => ({ href, target: '_blank', rel: 'noopener noreferrer nofollow' });
+
+/** Message text → nodes, with links; with `markdown`, also Markdown. */
+export function renderText(text: string, markdown = false): Node[] {
+  if (markdown && text.length <= MAX_MARKDOWN && hasMarkdown(text)) return renderMarkdown(text);
   const out: Node[] = [];
   for (const run of styleRuns(text)) {
     let last = 0;
     for (const match of run.text.matchAll(URL_RE)) {
       const index = match.index ?? 0;
       if (index > last) out.push(styled(run.text.slice(last, index), run.style));
-      out.push(h('a', { href: match[0], target: '_blank', rel: 'noopener noreferrer nofollow' }, match[0]));
+      out.push(h('a', linkAttrs(match[0]), match[0]));
       last = index + match[0].length;
     }
     if (last < run.text.length) out.push(styled(run.text.slice(last), run.style));
   }
   return out;
+}
+
+/** Markdown → nodes. Built with createElement and text nodes only: the
+ * tree holds no HTML, and every link target was checked to be http(s). */
+export function renderMarkdown(text: string): Node[] {
+  // mIRC codes run through the whole message in reading order.
+  let state = plain();
+  const runs = (value: string): Node[] => {
+    const result = styleRunsFrom(value, state);
+    state = result.style;
+    return result.runs.map((run) => styled(run.text, run.style));
+  };
+  const inline = (nodes: Inline[]): Node[] => nodes.flatMap(inlineNode);
+  const inlineNode = (node: Inline): Node[] => {
+    switch (node.t) {
+      case 'text':
+        return runs(node.v);
+      case 'code':
+        return [h('code', { class: 'md-code' }, ...runs(node.v))];
+      case 'strong':
+        return [h('strong', {}, ...inline(node.c))];
+      case 'em':
+        return [h('em', {}, ...inline(node.c))];
+      case 'del':
+        return [h('del', {}, ...inline(node.c))];
+      case 'url':
+        return [h('a', linkAttrs(node.href), node.href)];
+      case 'link': {
+        const label = inline(node.c);
+        // A label can claim to be any site: name the real one beside it.
+        const host = plainText(node.c) === node.href ? null : h('span', { class: 'md-host' }, ` (${hostOf(node.href)})`);
+        return [h('a', { ...linkAttrs(node.href), title: node.href }, ...label), ...(host ? [host] : [])];
+      }
+      case 'image':
+        // Never loaded here: the preview row below the message handles
+        // media (external images only on request).
+        // The alt text goes through the mIRC state like any other text.
+        return [
+          h(
+            'a',
+            { ...linkAttrs(node.href), title: node.href, class: 'md-image' },
+            icon('link'),
+            ...(node.alt ? runs(node.alt) : [document.createTextNode(hostOf(node.href))]),
+          ),
+        ];
+    }
+  };
+  const block = (node: Block): Node => {
+    switch (node.t) {
+      case 'para':
+        return h('p', { class: 'md-p' }, ...inline(node.c));
+      case 'heading':
+        return h('p', { class: `md-h md-h${node.level}` }, ...inline(node.c));
+      case 'code':
+        return h('pre', { class: 'md-pre' }, h('code', {}, ...runs(node.v)));
+      case 'quote':
+        return h('blockquote', { class: 'md-quote' }, ...node.c.map(block));
+      case 'list': {
+        const items = node.items.map((item) => h('li', {}, ...inline(item)));
+        return node.ordered ? h('ol', { class: 'md-list', start: node.start }, ...items) : h('ul', { class: 'md-list' }, ...items);
+      }
+    }
+  };
+  const blocks = parseMarkdown(text);
+  // A one-paragraph message stays inline, like plain text.
+  const [only] = blocks;
+  if (blocks.length === 1 && only?.t === 'para') return inline(only.c);
+  return blocks.map(block);
 }
 
 export type MediaKind = 'image' | 'audio' | 'video';
@@ -229,32 +312,62 @@ function failed(): HTMLElement {
   return h('span', { class: 'muted small encrypted-failed' }, icon('lock'), t('media.decryptFailed'));
 }
 
+/** External URLs whose preview the reader already asked to load. */
+export interface PreviewConsent {
+  has(url: string): boolean;
+  add(url: string): void;
+}
+
 /** Inline previews for the media links in `text` (https only). Audio
- * gets the voice player; `voice` is the sender's duration and waveform. */
-export function previews(text: string, voice: VoiceMeta | null = null, scope?: Scope): HTMLElement[] {
+ * gets the voice player; `voice` is the sender's duration and waveform.
+ * `consent` remembers external previews the reader loaded (for this
+ * message), so a rebuilt row shows them again without another click. */
+export function previews(text: string, voice: VoiceMeta | null = null, scope?: Scope, consent?: PreviewConsent): HTMLElement[] {
+  return previewsOf(Array.from(text.matchAll(URL_RE), (m) => m[0]), voice, scope, consent);
+}
+
+/** {@link previews} for URLs already picked out of the text (the link
+ * targets of rendered Markdown, without its formatting markers). */
+export function previewsOf(urls: Iterable<string>, voice: VoiceMeta | null = null, scope?: Scope, consent?: PreviewConsent): HTMLElement[] {
   const out: HTMLElement[] = [];
-  for (const match of text.matchAll(URL_RE)) {
-    const url = match[0];
+  for (const url of urls) {
     if (!url.startsWith('https://') && !url.startsWith(location.origin)) continue;
     const encrypted = parseEncryptedLink(url);
-    if (encrypted) {
-      if (encrypted.kind === 'image') out.push(encryptedImage(url, encrypted, scope));
-      else if (encrypted.kind === 'audio') out.push(voicePlayer(url, voice, () => openEncrypted(encrypted).then((f) => f.objectUrl)));
-      else if (encrypted.kind === 'video') out.push(encryptedVideo(encrypted));
-      else out.push(encryptedFile(encrypted));
-    } else {
-      const kind = mediaKind(url);
-      if (kind === 'image') {
-        out.push(
-          h('a', { href: url, target: '_blank', rel: 'noopener noreferrer', class: 'preview' }, h('img', { src: url, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer' })),
-        );
-      } else if (kind === 'audio') {
-        out.push(voicePlayer(url, voice));
-      } else if (kind === 'video') {
-        out.push(h('video', { src: url, controls: true, preload: 'metadata', class: 'preview' }));
-      }
-    }
+    const preview = previewFor(url, encrypted, voice, scope);
+    if (!preview) continue;
+    // Media on another site would learn every reader's IP address: those
+    // load only on request.
+    out.push(isTrustedUrl(encrypted ? encrypted.url : url) || consent?.has(url) ? preview() : external(url, preview, consent));
     if (out.length >= 3) break;
   }
   return out;
+}
+
+/** A button that loads an external preview when clicked. */
+function external(url: string, preview: () => HTMLElement, consent?: PreviewConsent): HTMLElement {
+  const button = h('button', { type: 'button', class: 'encrypted-file external-media', title: url }, icon('download'), t('media.loadExternal', { host: hostOf(url) }));
+  button.addEventListener('click', () => {
+    consent?.add(url);
+    button.replaceWith(preview());
+  });
+  return button;
+}
+
+/** How to build the preview for one media link (null: not media). */
+function previewFor(url: string, encrypted: EncryptedLink | null, voice: VoiceMeta | null, scope?: Scope): (() => HTMLElement) | null {
+  {
+    if (encrypted) {
+      if (encrypted.kind === 'image') return () => encryptedImage(url, encrypted, scope);
+      if (encrypted.kind === 'audio') return () => voicePlayer(url, voice, () => openEncrypted(encrypted).then((f) => f.objectUrl));
+      if (encrypted.kind === 'video') return () => encryptedVideo(encrypted);
+      return () => encryptedFile(encrypted);
+    }
+    const kind = mediaKind(url);
+    if (kind === 'image') {
+      return () => h('a', { href: url, target: '_blank', rel: 'noopener noreferrer', class: 'preview' }, h('img', { src: url, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer' }));
+    }
+    if (kind === 'audio') return () => voicePlayer(url, voice);
+    if (kind === 'video') return () => h('video', { src: url, controls: true, preload: 'metadata', class: 'preview' });
+    return null;
+  }
 }

@@ -73,7 +73,9 @@ impl ServiceRegistry {
             let name_ok = svc.name.eq_ignore_ascii_case(name);
             let host_ok =
                 svc.hosts.is_empty() || svc.hosts.iter().any(|h| crate::mask::matches(h, ip));
-            let pass_ok = crate::s2s::tokens_match(&svc.password, given);
+            // An empty configured password never matches: it would let
+            // anyone (from an allowed host) register without `PASS`.
+            let pass_ok = !svc.password.is_empty() & crate::s2s::tokens_match(&svc.password, given);
             ok |= name_ok & host_ok & pass_ok;
         }
         ok

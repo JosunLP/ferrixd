@@ -178,11 +178,11 @@ Release images are published to the GitHub Container Registry for
 `linux/amd64` and `linux/arm64`, with the web client already inside:
 
 ```sh
-docker pull ghcr.io/josunlp/ferrixd:latest   # or a version: :1.7.1, :1.7, :1
+docker pull ghcr.io/josunlp/ferrixd:latest   # or a version: :1.8.0, :1.8, :1
 ```
 
 To use it with the repository's compose file, replace `build: .` with
-`image: ghcr.io/josunlp/ferrixd:1.7.1`. To build locally instead, the
+`image: ghcr.io/josunlp/ferrixd:1.8.0`. To build locally instead, the
 repository's `docker-compose.yml` is production-usable as-is:
 
 ```sh
@@ -302,11 +302,15 @@ Restore = stop, put everything back, start.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/josunlp/ferrixd/main/scripts/install.sh | sh -s -- update
+sudo -u ferrixd ferrixd -c /etc/ferrixd/ferrixd.toml check   # stop here if the new version rejects the config
 systemctl restart ferrixd
 ```
 
 The installer replaces the binary atomically (safe while running), the
-restart picks it up.
+restart picks it up. Afterwards, log in to the dashboard once: `check`
+validates the configuration, not whether your operator block's `hosts`
+admits the address you reach the dashboard from (over an SSH tunnel that
+is `127.0.0.1` or `::1`).
 
 For a **rolling restart** of one server in a network, drain it first.
 

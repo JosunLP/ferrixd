@@ -82,7 +82,8 @@ impl Session {
         let event = Event::new(format!(":{nick}!{user}@{host} TAGMSG {}", dest.nick()))
             .with_client_tags(tagstr)
             .with_time(state::format_server_time(state::now_millis()))
-            .with_account(self.account());
+            .with_account(self.account())
+            .with_oper(self.entry.data.lock().oper);
         let conns = crate::calls::call_connections(dest, true, only);
         for conn in &conns {
             conn.send_direct(event.render_for(conn.own_caps()));
@@ -753,7 +754,15 @@ impl Session {
             );
             return;
         }
-        if level < config.start_level {
+        // A banned member may not speak there, so may not start a call
+        // (which notifies the whole channel) either.
+        let silenced = {
+            let hostmask = self.entry.hostmask();
+            let account = self.account();
+            let d = channel.data.lock();
+            banned_from_speaking(&d, d.member(self.entry.id), &hostmask, account.as_deref())
+        };
+        if level < config.start_level || (silenced && level < ChannelLevel::Op) {
             self.call_error(
                 "NOT_PERMITTED",
                 &["START", name],
@@ -897,12 +906,16 @@ impl Session {
             );
             return;
         }
-        // A moderated channel: those who may not speak listen.
+        // Those who may not speak in the channel listen: a moderated
+        // channel without voice, or a ban without voice or exception (as
+        // for messages).
+        let hostmask = self.entry.hostmask();
+        let account = self.account();
         let may_speak = self.server.find_channel(&call.channel).is_some_and(|c| {
             let d = c.data.lock();
-            !d.modes.moderated
-                || d.member(self.entry.id)
-                    .is_some_and(|m| m.prefix.op || m.prefix.voice)
+            let member = d.member(self.entry.id);
+            (!d.modes.moderated || member.is_some_and(|m| m.prefix.op || m.prefix.voice))
+                && !banned_from_speaking(&d, member, &hostmask, account.as_deref())
         });
         let nick = self.entry.nick();
         let participant = Participant {
@@ -921,6 +934,7 @@ impl Session {
             video,
             screen: false,
             muted: !may_speak,
+            mod_muted: false,
             conn: "ok".to_owned(),
             lost_since: None,
             pubkey,

@@ -21,7 +21,9 @@ in `[limits]` (see the [configuration reference](/reference/config));
 | TLS handshake time | 15 s | `handshake_timeout_secs` | connection aborted |
 | Registration time | 30 s | `registration_timeout_secs` | disconnect (`Registration timeout`) |
 | Idle ping interval | 120 s | `ping_interval_secs` | server PINGs; second miss disconnects (`Ping timeout`) |
-| Connections per IP | 10 | `max_clients_per_ip` | further connections refused |
+| Connections per source | 10 | `max_clients_per_ip` | further connections refused; an IPv6 /64 counts as one source |
+| Failed logins | 10 per source per 10 min; 3 per connection for SASL and `OPER` | fixed | the source (IPv4 address, IPv6 /64) is refused for the rest of the window — a check still running counts until it passes, so while ten checks from one source are in progress (all admitted), a further request from it gets a temporary refusal (HTTP 429) without any having failed. While the table of sources (100,000) is full, new sources share one window of 1,000 — shared by SASL, `OPER`, `VERIFY`, `ACCOUNT PASSWORD`, web uploads and the admin dashboard. SASL and `OPER` close the connection after its third failure; `VERIFY` refuses further codes on a connection after five wrong ones, without closing it |
+| HTTP connections (web, admin) | 64 per source (64 + `max_clients_per_ip` on a web listener with `irc = true`), 8,192 per listener | fixed | further connections are closed at once |
 
 ## Flood & queue controls
 
@@ -71,12 +73,14 @@ refuse control characters (`FAIL METADATA VALUE_INVALID`); see
 | SASL buffer | 8,192 B | `ERR_SASLTOOLONG` beyond |
 | AUTHENTICATE chunk | 400 B | per spec |
 | Password hashing | Argon2id | constant-time verify |
+| Password checks at once | 2 × CPUs (at least 4) | as many more wait (at most 5 s); any beyond that are refused at once as busy ("try again"), which does not count as a failed login. Bounds the memory (~19 MiB per check) and the threads a login flood can take |
 | SCRAM iterations | 4,096 | PBKDF2, stored-key scheme |
 | Passkeys per account | 10 | `FAIL ACCOUNT TOO_MANY_PASSKEYS` beyond, also when the account record with one more would not fit one 16 KiB `SACCT` link line |
 | Passkey name | 64 characters | longer names are truncated; `RENAME` fails with `FAIL ACCOUNT PASSKEY_TOO_LONG` when the account record with the new name would not fit one 16 KiB `SACCT` link line |
 | Passkey challenge | 5 minutes, single use | enrolment (`ACCOUNT PASSKEY CHALLENGE`) and SASL `WEBAUTHN` |
 | Passkey enrolment data | 16,384 B | sum of `ACCOUNT PASSKEY DATA` chunks; `FAIL ACCOUNT PASSKEY_TOO_LONG` beyond |
-| Upload tokens (`ACCOUNT TOKEN`) | 12 hours; 100,000 live per server | kept in memory as SHA-256 hashes; a restart revokes them |
+| Login tokens (`ACCOUNT LOGINTOKEN`) | 30 days; 10 per account | stored as SHA-256 hashes on the account, synced to linked servers |
+| Upload tokens (`ACCOUNT TOKEN`) | 12 hours; 8 live per account, 100,000 per server | kept in memory as SHA-256 hashes; a restart revokes them |
 
 ## History
 
@@ -100,6 +104,7 @@ refuse control characters (`FAIL METADATA VALUE_INVALID`); see
 | Plugin actions | 4 per hook call, 120 per minute | fixed | granted actions beyond the budget are refused and logged |
 | Plugin log line | 4,096 B | fixed | truncated |
 | Link reconnect delay | 30 s | fixed | dial-side retry |
+| Inbound link TLS handshake | 10 s; 64 at once | fixed | until a peer has shown a pinned certificate; excess connections are closed at once |
 
 ## Web, uploads, calls & E2EE
 
@@ -128,8 +133,8 @@ All of these are off by default; values are the defaults when enabled.
 | Concurrent push requests | 32 | fixed | further pushes wait |
 | Pending pushes | 256 (in flight or waiting) | fixed | further pushes are dropped (`ferrixd_webpush_total{outcome="dropped"}`) |
 | Devices per account | 4 | `[multiclient] max_connections` | multiclient only |
-| Self-registrations | 5 per IP per hour | `[account_registration] max_per_ip_per_hour` | `0` = unlimited |
-| Admin login failures | 5 per IP per 15 min | fixed | the IP is locked out for the rest of the window |
+| Self-registrations | 5 per IP (IPv6: per /64) per hour; at most 100,000 sources tracked within the hour | `[account_registration] max_per_ip_per_hour` | `FAIL REGISTER TEMPORARILY_UNAVAILABLE`; when 100,000 sources are tracked and a sweep frees none, a new source is refused even below its quota. `0` = unlimited (no tracking, so no global limit either) |
+| Admin login failures | see *Failed logins* | fixed | shared with every other login surface |
 
 ## Disconnect reasons → metrics
 

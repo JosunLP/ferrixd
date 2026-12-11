@@ -49,6 +49,8 @@ pub struct Request {
     pub secure: bool,
     /// The TLS key exchange group, when TLS.
     pub kx: Option<String>,
+    /// Who [`Service::authorize_body`] authenticated, if anyone.
+    pub principal: Option<String>,
     /// The raw bytes read so far (head and any body), for upgrades.
     raw: Vec<u8>,
 }
@@ -241,12 +243,27 @@ pub trait Service: Send + Sync + 'static {
     /// The largest body accepted for `method path` (0 = none), checked
     /// before the body is read.
     fn body_limit(&self, method: &str, path: &str) -> usize;
+    /// Decide, from the request head alone, whether its body may be read:
+    /// `Ok(principal)` (who authenticated, if the route needs it) or the
+    /// response to send instead. Runs before `100 Continue` and before any
+    /// body byte is buffered, so a route that needs credentials never
+    /// buffers a body for an unauthenticated peer.
+    fn authorize_body(&self, _request: &Request) -> Result<Option<String>, Response> {
+        Ok(None)
+    }
     /// Handle one request.
     fn handle(self: Arc<Self>, request: Request) -> BoxFuture;
     /// Whether this request switches protocols (e.g. a WebSocket upgrade)
     /// and should be handed to [`Service::upgrade`] instead.
     fn wants_upgrade(&self, _request: &Request) -> bool {
         false
+    }
+    /// Open connections one source network may hold. A service whose
+    /// connections are long-lived sessions (WebSocket IRC) raises it with
+    /// its own per-source session limit, so one reverse proxy carrying many
+    /// users is not cut off below that limit.
+    fn max_connections_per_source(&self) -> usize {
+        MAX_CONNECTIONS_PER_SOURCE
     }
     /// Take over the connection; the request head is replayed first.
     fn upgrade(
@@ -268,6 +285,7 @@ pub async fn serve<S: Service>(
     tls: Option<Arc<SharedServerTls>>,
     service: Arc<S>,
 ) -> Result<()> {
+    let slots = Arc::new(Slots::default());
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(pair) => pair,
@@ -277,10 +295,16 @@ pub async fn serve<S: Service>(
                 continue;
             }
         };
+        let per_source = service.max_connections_per_source();
+        let Some(slot) = ConnectionSlot::take(&slots, peer, per_source) else {
+            debug!(%peer, "http connection refused: too many open connections");
+            continue;
+        };
         let _ = stream.set_nodelay(true);
         let service = service.clone();
         let tls = tls.clone();
         tokio::spawn(async move {
+            let _slot = slot;
             match tls {
                 Some(tls) => {
                     let acceptor = tls.acceptor();
@@ -295,6 +319,64 @@ pub async fn serve<S: Service>(
                 None => connection(stream, peer, false, service).await,
             }
         });
+    }
+}
+
+/// Open connections one source network may hold by default (see
+/// [`Service::max_connections_per_source`]).
+pub const MAX_CONNECTIONS_PER_SOURCE: usize = 64;
+/// Open connections the listener holds in total.
+const MAX_CONNECTIONS: usize = 8192;
+
+/// Open-connection counts of one listener.
+#[derive(Debug, Default)]
+struct Slots {
+    total: std::sync::atomic::AtomicUsize,
+    per_source: dashmap::DashMap<std::net::IpAddr, usize>,
+}
+
+/// One accepted connection's place in [`Slots`], released on drop.
+#[derive(Debug)]
+struct ConnectionSlot {
+    slots: Arc<Slots>,
+    source: std::net::IpAddr,
+}
+
+impl ConnectionSlot {
+    fn take(slots: &Arc<Slots>, peer: SocketAddr, per_source: usize) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        let source = crate::authlimit::source_key(peer.ip());
+        {
+            let mut count = slots.per_source.entry(source).or_insert(0);
+            if *count >= per_source {
+                return None;
+            }
+            if slots.total.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
+                slots.total.fetch_sub(1, Ordering::AcqRel);
+                drop(count);
+                slots.per_source.remove_if(&source, |_, &n| n == 0);
+                return None;
+            }
+            *count += 1;
+        }
+        Some(Self {
+            slots: slots.clone(),
+            source,
+        })
+    }
+}
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        self.slots
+            .total
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        if let Some(mut count) = self.slots.per_source.get_mut(&self.source) {
+            *count = count.saturating_sub(1);
+        }
+        self.slots
+            .per_source
+            .remove_if(&self.source, |_, &n| n == 0);
     }
 }
 
@@ -413,6 +495,7 @@ where
         peer,
         secure,
         kx,
+        principal: None,
         raw: Vec::new(),
     };
 
@@ -436,6 +519,7 @@ where
         if length > limit {
             return Err(Some(Response::text(413, "body too large")));
         }
+        request.principal = service.authorize_body(&request).map_err(Some)?;
         if request
             .header("expect")
             .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
@@ -451,12 +535,18 @@ where
         }
         let need = length - body.len();
         if need > 0 {
-            let start = body.len();
-            body.resize(length, 0);
-            tokio::time::timeout(BODY_TIMEOUT, stream.read_exact(&mut body[start..]))
-                .await
-                .map_err(|_| None)?
-                .map_err(|_| None)?;
+            // Grow with the bytes that actually arrive: a declared length is
+            // not an allocation a peer can make us do up front.
+            tokio::time::timeout(
+                BODY_TIMEOUT,
+                (&mut *stream).take(need as u64).read_to_end(&mut body),
+            )
+            .await
+            .map_err(|_| None)?
+            .map_err(|_| None)?;
+            if body.len() != length {
+                return Err(None);
+            }
         }
         request.body = body;
     } else {
@@ -637,6 +727,80 @@ mod tests {
 
         let junk = roundtrip(b"GARBAGE\r\n\r\n").await;
         assert!(junk.starts_with("HTTP/1.1 400"), "{junk}");
+    }
+
+    struct Guarded;
+
+    impl Service for Guarded {
+        fn body_limit(&self, _method: &str, _path: &str) -> usize {
+            1 << 30
+        }
+        fn authorize_body(&self, request: &Request) -> Result<Option<String>, Response> {
+            match request.header("authorization") {
+                Some(who) => Ok(Some(who.to_owned())),
+                None => Err(Response::text(401, "authentication required")),
+            }
+        }
+        fn handle(self: Arc<Self>, request: Request) -> BoxFuture {
+            Box::pin(async move {
+                Response::text(
+                    200,
+                    &format!("{:?} {}", request.principal, request.body.len()),
+                )
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn bodies_are_refused_before_authentication() {
+        // A 1 GiB declaration without credentials is answered at once: no
+        // body is awaited, nothing is buffered, no `100 Continue` is sent.
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let peer: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let task = tokio::spawn(connection(server, peer, false, Arc::new(Guarded)));
+        client
+            .write_all(b"POST /upload HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 1073741824\r\n\r\n")
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut out))
+            .await
+            .unwrap()
+            .unwrap();
+        task.await.unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 401"), "{out}");
+
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(connection(server, peer, false, Arc::new(Guarded)));
+        client
+            .write_all(
+                b"POST /upload HTTP/1.1\r\nAuthorization: alice\r\nContent-Length: 3\r\n\r\nabc",
+            )
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        client.read_to_end(&mut out).await.unwrap();
+        task.await.unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.ends_with("Some(\"alice\") 3\n"), "{out}");
+    }
+
+    #[test]
+    fn connection_slots_are_bounded_per_source() {
+        let slots = Arc::new(Slots::default());
+        let a: SocketAddr = "[2001:db8::1]:1".parse().unwrap();
+        let b: SocketAddr = "[2001:db8::2]:1".parse().unwrap();
+        let held: Vec<_> = (0..MAX_CONNECTIONS_PER_SOURCE)
+            .map(|_| ConnectionSlot::take(&slots, a, MAX_CONNECTIONS_PER_SOURCE).unwrap())
+            .collect();
+        assert!(
+            ConnectionSlot::take(&slots, b, MAX_CONNECTIONS_PER_SOURCE).is_none(),
+            "same /64"
+        );
+        drop(held);
+        assert!(slots.per_source.is_empty());
+        assert!(ConnectionSlot::take(&slots, b, MAX_CONNECTIONS_PER_SOURCE).is_some());
     }
 
     #[tokio::test]

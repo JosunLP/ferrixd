@@ -25,7 +25,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 use tracing::{info, warn};
 
 use crate::config::ControlConfig;
-use crate::state::{Server, now_unix};
+use crate::state::{NoticeOutcome, Server, now_unix};
 
 /// Largest accepted request line.
 const MAX_REQUEST: usize = 64 * 1024;
@@ -50,6 +50,22 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "kill <nick> [reason]",
         "disconnect a user (local or remote)",
     ),
+    (
+        "kill-id <id> [reason]",
+        "disconnect the local connection with that id (from clients)",
+    ),
+    (
+        "notice-id <id> <text>",
+        "send a server notice to the local user with that id (from clients)",
+    ),
+    (
+        "notice <nick> <text>",
+        "send a server notice to one local user",
+    ),
+    (
+        "announce <text>",
+        "send a server notice to every local user",
+    ),
     ("channels", "channels on this server"),
     ("links", "linked and known servers"),
     ("connect <name>", "bring up a configured link"),
@@ -72,6 +88,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "register a channel to an account",
     ),
     ("channel drop <#chan>", "drop a channel registration"),
+    ("channel list", "registered channels and their founders"),
     (
         "channel set-modes <#chan> <modes> [args…]",
         "change channel modes as the server",
@@ -137,16 +154,35 @@ fn rest(args: &[String], from: usize, default: &str) -> String {
 }
 
 /// Arguments safe to log (passwords redacted).
+///
+/// Matched without regard to case, so a mistyped `Account SET-PASSWORD`
+/// (which dispatch then refuses) still keeps its password out of the log;
+/// for `create`, `set-password` and any unknown `account` subcommand
+/// everything after the account name is redacted (a password with spaces
+/// arrives split into several arguments).
 fn loggable(cmd: &str, args: &[String]) -> String {
-    let secret_from = match (cmd, args.first().map(String::as_str)) {
-        ("account", Some("create")) => Some(2),
-        ("account", Some("set-password")) => Some(2),
+    let cmd = cmd.to_ascii_lowercase();
+    let sub = args.first().map(|a| a.to_ascii_lowercase());
+    // (index of the secret, whether every later argument is part of it)
+    let secret = match (cmd.as_str(), sub.as_deref()) {
+        // The e-mail address too: a password with spaces would put its
+        // second word there.
+        ("account", Some("create")) => Some((2, true)),
+        ("account", Some("set-password")) => Some((2, true)),
+        ("account", Some("delete")) => None,
+        // A mistyped subcommand (`set-pasword`) may carry a password too.
+        ("account", _) => Some((2, true)),
         _ => None,
     };
+    // `channel set-modes <#chan> <modes> [args…]`: with `k` in the modes,
+    // the arguments include a channel key.
+    let keyed = cmd == "channel"
+        && sub.as_deref() == Some("set-modes")
+        && args.get(2).is_some_and(|m| m.contains('k'));
     args.iter()
         .enumerate()
         .map(|(i, a)| {
-            if secret_from == Some(i) {
+            if secret.is_some_and(|(at, rest)| i == at || (rest && i > at)) || (keyed && i >= 3) {
                 "<redacted>"
             } else {
                 a.as_str()
@@ -167,7 +203,14 @@ pub async fn execute(
     args: &[String],
     options: Options,
 ) -> Result<Value, String> {
-    info!(event = "control.command", cmd, args = %loggable(cmd, args), "control command");
+    info!(event = "control.command", cmd = %cmd.escape_debug(), args = %loggable(cmd, args).escape_debug(), "control command");
+    // Arguments end up in protocol lines (notices, kill and ban reasons,
+    // modes) sent to users and linked servers: a CR or LF would start a line
+    // of the caller's choosing there. (IRC formatting codes stay allowed.)
+    let breaks_line = |s: &str| s.contains(['\r', '\n', '\0']);
+    if breaks_line(cmd) || args.iter().any(|a| breaks_line(a)) {
+        return Err("arguments must not contain line breaks or NUL".to_owned());
+    }
     match cmd {
         "help" => Ok(json!(COMMANDS
             .iter()
@@ -200,6 +243,67 @@ pub async fn execute(
                 return Err(format!("no such nick: {nick}"));
             }
             Ok(json!({"killed": nick}))
+        }
+        "kill-id" => {
+            let usage = "kill-id <id> [reason]";
+            let id: u64 = arg(args, 0, usage)?
+                .parse()
+                .map_err(|_| format!("usage: {usage}"))?;
+            let reason = format!("Killed (server administrator: {})", rest(args, 1, "Killed"));
+            // That connection only: other devices of the same user stay
+            // (the user-wide `kill` ends them all).
+            let Some(nick) = server.close_connection(id, &reason) else {
+                return Err(format!("no such connection: {id}"));
+            };
+            Ok(json!({"killed": nick}))
+        }
+        "notice-id" => {
+            let usage = "notice-id <id> <text>";
+            let id: u64 = arg(args, 0, usage)?
+                .parse()
+                .map_err(|_| format!("usage: {usage}"))?;
+            let text = rest(args, 1, "");
+            if text.trim().is_empty() {
+                return Err(format!("usage: {usage}"));
+            }
+            let Some((client, _)) = server.connection_by_id(id) else {
+                return Err(format!("no such connection: {id}"));
+            };
+            match server.notice_entry(&client, &text) {
+                NoticeOutcome::Queued => Ok(json!({"noticed": client.nick()})),
+                NoticeOutcome::NotQueued => Err(format!(
+                    "the notice to {} could not be queued (its connection is closing or its SendQ is full)",
+                    client.nick()
+                )),
+                NoticeOutcome::NoUser => Err(format!("no such connection: {id}")),
+            }
+        }
+        "notice" => {
+            let usage = "notice <nick> <text>";
+            let nick = arg(args, 0, usage)?;
+            let text = rest(args, 1, "");
+            if text.trim().is_empty() {
+                return Err(format!("usage: {usage}"));
+            }
+            match server
+                .find_client(&server.fold(nick))
+                .map_or(NoticeOutcome::NoUser, |c| server.notice_entry(&c, &text))
+            {
+                NoticeOutcome::Queued => Ok(json!({"noticed": nick})),
+                NoticeOutcome::NotQueued => Err(format!(
+                    "the notice to {nick} could not be queued (its connection is closing or its SendQ is full)"
+                )),
+                NoticeOutcome::NoUser => Err(format!("no connected local user named {nick}")),
+            }
+        }
+        "announce" => {
+            let text = rest(args, 0, "");
+            if text.trim().is_empty() {
+                return Err("usage: announce <text>".to_owned());
+            }
+            let recipients = server.notice_local(None, &text);
+            server.notice_opers(&format!("Announcement sent to {recipients} user(s) by the administrator"));
+            Ok(json!({"recipients": recipients}))
         }
         "channels" => Ok(channels(server)),
         "links" => Ok(links(server)),
@@ -298,8 +402,15 @@ fn clients(server: &Server) -> Value {
         .clients_snapshot()
         .iter()
         .map(|entry| {
+            // A live connection's id (stable for that connection, as a nick
+            // is not): the user's own, or once that closed, a remaining
+            // device's. `kill-id` reaches that connection or none.
+            let connections: Vec<u64> = entry.connections().iter().map(|c| c.id).collect();
+            let id = connections.first().copied().unwrap_or(entry.id);
             let d = entry.data.lock();
             json!({
+                "id": id,
+                "connections": connections,
                 "nick": d.nick,
                 "user": d.user,
                 "host": d.host,
@@ -330,6 +441,9 @@ fn channels(server: &Server) -> Value {
             let (modes, _) = d.modes.render(false);
             json!({
                 "name": d.name,
+                // The case-folded name: the same channel under another
+                // spelling (`#[a]`, `#{a}` with rfc1459) has the same key.
+                "key": server.fold(&d.name),
                 "members": d.members.len(),
                 "remote_members": d.remote_members.len(),
                 "modes": modes,
@@ -337,6 +451,7 @@ fn channels(server: &Server) -> Value {
                 "bans": d.bans.len(),
                 "created_at": d.created_at,
                 "registered": server.is_channel_registered(&server.fold(&d.name)),
+                "founder": server.channel_founder(&server.fold(&d.name)),
             })
         })
         .collect();
@@ -419,6 +534,13 @@ fn account(server: &Arc<Server>, args: &[String]) -> Result<Value, String> {
             if !crate::casemap::is_valid_nick(name) {
                 return Err(format!("{name} is not a valid account name"));
             }
+            // More words: a password with spaces, split by a console (the
+            // account would get only its first word as the password).
+            if args.len() > 4 {
+                return Err(
+                    "too many arguments (a password with spaces cannot be given here)".to_owned(),
+                );
+            }
             let email = args.get(3).cloned();
             if email
                 .as_deref()
@@ -440,17 +562,35 @@ fn account(server: &Arc<Server>, args: &[String]) -> Result<Value, String> {
                     "{name} is not a self-managed account (config accounts are edited in the file)"
                 ));
             }
-            server.drop_account(name, None, true);
+            if !server.drop_account(name, None, true) {
+                return Err(format!(
+                    "{name} could not be deleted (see the server log); try again"
+                ));
+            }
             Ok(json!({"deleted": name}))
         }
         "set-password" => {
             let name = arg(args, 1, "account set-password <name> <password>")?;
             let password = arg(args, 2, "account set-password <name> <password>")?;
+            // More words: a password with spaces that a console split (it
+            // would otherwise be cut to its first word).
+            if args.len() > 3 {
+                return Err(
+                    "account set-password <name> <password>: give the password as one argument"
+                        .to_owned(),
+                );
+            }
             server
                 .accounts
                 .change_password(name, password)
                 .map_err(|_| format!("{name} is not a self-managed account"))?;
-            server.sync_account(name);
+            let saved = server.sync_account(name);
+            server.revoke_web_tokens(name);
+            if !saved {
+                return Err(format!(
+                    "the new password of {name} is active but could not be saved; set it again"
+                ));
+            }
             Ok(json!({"password_changed": name}))
         }
         other => Err(format!("unknown account subcommand {other:?}")),
@@ -465,13 +605,15 @@ fn channel(server: &Server, args: &[String]) -> Result<Value, String> {
             if !server.is_channel(name) {
                 return Err(format!("{name} is not a channel name"));
             }
-            if !server.accounts.exists(founder) {
+            let Some(created_ms) = server.accounts.info(founder).map(|i| i.created_ms) else {
                 return Err(format!("no account named {founder}"));
-            }
-            if server.register_channel(&server.fold(name), founder) {
-                Ok(json!({"registered": name, "founder": founder}))
-            } else {
-                Err(format!("{name} is already registered"))
+            };
+            // Checked again as the registration commits: an account dropped
+            // (or re-created) meanwhile does not become the founder.
+            match server.register_channel_for(&server.fold(name), (founder, created_ms)) {
+                Some(true) => Ok(json!({"registered": name, "founder": founder})),
+                Some(false) => Err(format!("{name} is already registered")),
+                None => Err(format!("no account named {founder}")),
             }
         }
         "drop" => {
@@ -496,7 +638,9 @@ fn channel(server: &Server, args: &[String]) -> Result<Value, String> {
             server
                 .registered_channels_snapshot()
                 .into_iter()
-                .map(|(name, founder)| json!({"name": name, "founder": founder}))
+                .map(|(name, founder)| {
+                    json!({"name": name, "key": server.fold(&name), "founder": founder})
+                })
                 .collect(),
         )),
         other => Err(format!("unknown channel subcommand {other:?}")),
@@ -524,7 +668,11 @@ fn bans(server: &Server, args: &[String]) -> Result<Value, String> {
             match (kind, adding) {
                 ("kline" | "gline", true) => {
                     let mask = crate::command::normalize_ban_mask(raw);
-                    server.add_kline(mask.clone(), reason.clone(), by.clone());
+                    if kind == "gline" {
+                        server.add_gline(mask.clone(), reason.clone(), by.clone());
+                    } else {
+                        server.add_kline(mask.clone(), reason.clone(), by.clone());
+                    }
                     let affected = server.kill_matching(&mask, &format!("Banned: {reason}"));
                     if kind == "gline" {
                         server.propagate_gline(true, &mask, &by, &reason);
@@ -539,6 +687,12 @@ fn bans(server: &Server, args: &[String]) -> Result<Value, String> {
                     }
                     Ok(json!({"removed": removed, "mask": mask}))
                 }
+                // The server matches D-lines as wildcards; a CIDR range
+                // would be stored and never match.
+                ("dline", true) if raw.contains('/') => Err(
+                    "CIDR ranges are not supported in D-lines; use wildcards (203.0.113.*)"
+                        .to_owned(),
+                ),
                 ("dline", true) => {
                     server.add_dline(raw.to_owned(), reason.clone(), by);
                     let affected = server.kill_matching_ip(raw, &format!("Banned: {reason}"));
@@ -550,18 +704,29 @@ fn bans(server: &Server, args: &[String]) -> Result<Value, String> {
         }
         "purge" => {
             let setter = arg(args, 1, "bans purge <set-by>")?;
-            let masks: Vec<String> = server
+            let mut masks: Vec<String> = server
                 .klines_snapshot()
                 .into_iter()
                 .filter(|b| b.set_by == setter)
                 .map(|b| b.mask)
                 .collect();
+            masks.sort();
+            masks.dedup();
+            let mut removed = 0;
             for mask in &masks {
-                server.remove_kline(mask);
-                // Bulk removal of plugin G-Lines must reach the network too.
-                server.propagate_gline(false, mask, "server administrator", "");
+                // Only this setter's entries: another setter's ban on the
+                // same mask stays, and so does its effect on the network.
+                let (gone, gline) = server.remove_kline_by(mask, setter);
+                if gone {
+                    removed += 1;
+                }
+                if gline {
+                    // Bulk removal of plugin G-Lines must reach the network
+                    // too, for this setter's entry only.
+                    server.propagate_gline_by(mask, setter);
+                }
             }
-            Ok(json!({"removed": masks.len(), "set_by": setter}))
+            Ok(json!({"removed": removed, "set_by": setter}))
         }
         _ => Err(format!("usage: {usage}")),
     }
@@ -642,22 +807,125 @@ pub async fn serve_with_token(
 
 #[cfg(unix)]
 fn bind_unix(path: &Path) -> Result<tokio::net::UnixListener> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
+        && !parent.exists()
     {
-        std::fs::create_dir_all(parent)
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
     // A stale socket from a previous run would make bind fail.
     if path.exists() {
         std::fs::remove_file(path).with_context(|| format!("removing stale {}", path.display()))?;
     }
-    let listener = tokio::net::UnixListener::bind(path)
-        .with_context(|| format!("binding {}", path.display()))?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("restricting {}", path.display()))?;
-    Ok(listener)
+    // Bind into a private temporary directory and rename the finished,
+    // already restricted socket into place: it never exists at `path` with
+    // looser permissions, not even for a moment.
+    let staging = staging_dir(path)?;
+    let staged = staging.join("s");
+    let bound = bind_staged(&staging, &staged).and_then(|listener| {
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("restricting {}", staged.display()))?;
+        std::fs::rename(&staged, path)
+            .with_context(|| format!("moving the socket to {}", path.display()))?;
+        Ok(listener)
+    });
+    let _ = std::fs::remove_dir(&staging);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    match bound {
+        // The staged path does not fit (and /proc/self/fd is not usable):
+        // in a private directory nobody else can reach the socket, so bind
+        // it in place and restrict it there.
+        Err(err)
+            if staged.as_os_str().len() > MAX_SOCKET_PATH
+                && path.as_os_str().len() <= MAX_SOCKET_PATH
+                && crate::config::socket_dir_private(parent) =>
+        {
+            let listener = tokio::net::UnixListener::bind(path)
+                .with_context(|| format!("binding {} (after: {err:#})", path.display()))?;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("restricting {}", path.display()))?;
+            Ok(listener)
+        }
+        other => other,
+    }
+}
+
+/// Longest socket path (`sun_path` without its NUL).
+/// (The same limit `ferrixd check` applies, see `config.rs`.)
+#[cfg(unix)]
+const MAX_SOCKET_PATH: usize = if cfg!(any(target_os = "linux", target_os = "android")) {
+    107
+} else {
+    103
+};
+
+/// Bind the staged socket. Its path is at most one byte longer than a
+/// typical final path (see [`staging_dir`]); where it still exceeds the
+/// socket address limit, Linux binds through `/proc/self/fd/<dir>/s`, a
+/// short path to the same directory, so every path a direct bind accepted
+/// still works.
+#[cfg(unix)]
+fn bind_staged(staging: &Path, staged: &Path) -> Result<tokio::net::UnixListener> {
+    if staged.as_os_str().len() > MAX_SOCKET_PATH {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let dir = std::fs::File::open(staging)
+                .with_context(|| format!("opening {}", staging.display()))?;
+            let short = format!("/proc/self/fd/{}/s", dir.as_raw_fd());
+            return tokio::net::UnixListener::bind(&short)
+                .with_context(|| format!("binding {}", staged.display()));
+        }
+        #[cfg(not(target_os = "linux"))]
+        bail!(
+            "the control socket directory {} is too long: the socket is created as {} \
+             first, which must fit a Unix socket address ({} bytes); use a shorter path",
+            staged
+                .parent()
+                .and_then(Path::parent)
+                .unwrap_or(staged)
+                .display(),
+            staged.display(),
+            MAX_SOCKET_PATH
+        );
+    }
+    let _ = staging;
+    tokio::net::UnixListener::bind(staged).with_context(|| format!("binding {}", staged.display()))
+}
+
+/// A fresh `0700` directory next to `path` (same file system, so the
+/// socket can be renamed out of it). Its name is short (`.fx` and four hex
+/// digits) so the staged socket path stays about as long as `path` itself.
+#[cfg(unix)]
+fn staging_dir(path: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    for _ in 0..32 {
+        let mut suffix = [0u8; 2];
+        getrandom::fill(&mut suffix).map_err(|e| anyhow::anyhow!("gathering entropy: {e}"))?;
+        let name: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
+        let dir = parent.join(format!(".fx{name}"));
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err).with_context(|| format!("creating {}", dir.display())),
+        }
+    }
+    bail!(
+        "could not create a private directory next to {}",
+        path.display()
+    )
 }
 
 /// One control connection: requests until EOF, idle timeout or an oversized
@@ -927,7 +1195,45 @@ mod tests {
                 .unwrap_err()
                 .contains("persistence")
         );
+        assert!(
+            execute(&server, "notice", &args(&["nobody", "hi"]), opts)
+                .await
+                .unwrap_err()
+                .contains("no connected local user")
+        );
+        assert!(
+            execute(&server, "notice", &args(&["nobody"]), opts)
+                .await
+                .unwrap_err()
+                .starts_with("usage")
+        );
+        assert!(
+            execute(&server, "announce", &[], opts)
+                .await
+                .unwrap_err()
+                .starts_with("usage")
+        );
+        let none = execute(&server, "announce", &args(&["maintenance", "soon"]), opts)
+            .await
+            .unwrap();
+        assert_eq!(none["recipients"], 0);
         assert!(execute(&server, "frobnicate", &[], opts).await.is_err());
+        // No line injection through notices, reasons or masks.
+        for (cmd, a) in [
+            ("announce", vec!["hi\r\n:evil!e@x PRIVMSG #c :spoofed"]),
+            ("notice", vec!["nobody", "a\nb"]),
+            ("kill", vec!["nobody", "bye\r\nSQUIT x"]),
+            ("bans", vec!["add", "kline", "*@x", "r\nSQUIT x"]),
+        ] {
+            let err = execute(&server, cmd, &args(&a), opts).await.unwrap_err();
+            assert!(err.contains("line breaks"), "{cmd}: {err}");
+        }
+        // IRC formatting codes are not line breaks.
+        assert!(
+            execute(&server, "announce", &args(&["\u{2}bold\u{2} news"]), opts)
+                .await
+                .is_ok()
+        );
         let help = execute(&server, "help", &[], opts).await.unwrap();
         assert!(help.as_array().unwrap().len() >= 20);
     }
@@ -936,13 +1242,30 @@ mod tests {
     fn passwords_never_reach_the_audit_log() {
         assert_eq!(
             loggable("account", &args(&["create", "bob", "s3cret", "b@x.y"])),
-            "create bob <redacted> b@x.y"
+            "create bob <redacted> <redacted>"
         );
         assert_eq!(
             loggable("account", &args(&["set-password", "bob", "s3cret"])),
             "set-password bob <redacted>"
         );
         assert_eq!(loggable("kill", &args(&["eve", "spam"])), "eve spam");
+        assert_eq!(
+            loggable("account", &args(&["set-pasword", "bob", "s3cret"])),
+            "set-pasword bob <redacted>"
+        );
+        assert_eq!(loggable("account", &args(&["delete", "bob"])), "delete bob");
+        // Any capitalization, and every word of a password with spaces.
+        assert_eq!(
+            loggable(
+                "Account",
+                &args(&["SET-PASSWORD", "bob", "correct", "horse"])
+            ),
+            "SET-PASSWORD bob <redacted> <redacted>"
+        );
+        assert_eq!(
+            loggable("ACCOUNT", &args(&["Create", "bob", "s3cret"])),
+            "Create bob <redacted>"
+        );
     }
 
     #[cfg(unix)]
@@ -974,6 +1297,35 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("unknown command"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_socket_path_at_the_length_limit_still_binds() {
+        use std::os::unix::fs::PermissionsExt;
+        // The final path uses all 107 bytes; the staged one would not fit.
+        let base = std::env::temp_dir().join(format!("fxl{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let prefix = base.as_os_str().len() + 1;
+        let dir = base.join("d".repeat(107 - prefix - 3));
+        let path = dir.join("cs");
+        assert_eq!(path.as_os_str().len(), 107);
+        serve(
+            server(),
+            ControlConfig {
+                socket: Some(path.clone()),
+                bind: None,
+                token_env: None,
+                shutdown_grace_secs: 1,
+            },
+        )
+        .await
+        .unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let data = request(&Endpoint::Unix(path), "status", &[]).await.unwrap();
+        assert_eq!(data["network"], "Net");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test]

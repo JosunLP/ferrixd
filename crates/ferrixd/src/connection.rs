@@ -30,6 +30,10 @@ use crate::session::Session;
 use crate::state::{ClientEntry, MailboxRx, Outbound, Server};
 use crate::wire::Line;
 
+/// How long a streamed reply (see `Session::finish_snapshot`) may take to
+/// drain into a client's SendQ before the connection is closed.
+const STREAM_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Shared context handed to every connection.
 #[derive(Debug, Clone)]
 pub struct ConnContext {
@@ -252,6 +256,12 @@ pub async fn serve<S>(
                     Ok(message) => {
                         Metrics::incr(&ctx.server.metrics.commands_total);
                         session.entry.data.lock().last_active = crate::state::now_unix();
+                        command::settle(&ctx.server, &message).await;
+                        // A logout forced while the command waited (its
+                        // account was dropped, say) applies before it runs.
+                        if session.entry.take_forced_logout() {
+                            session.apply_forced_logout();
+                        }
                         session.begin_label(&message);
                         let label = command::metric_label(&message);
                         let started = Instant::now();
@@ -259,6 +269,41 @@ pub async fn serve<S>(
                         let micros = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
                         ctx.server.metrics.commands.observe(label, micros);
                         session.end_label();
+                        // A reply larger than the SendQ goes out as the
+                        // client reads it; one that cannot drain in time
+                        // ends the connection like any SendQ overflow.
+                        if let Some(lines) = session.take_stream() {
+                            let conn = session.conn.clone();
+                            let drain = tokio::time::timeout(STREAM_TIMEOUT, async move {
+                                for line in lines {
+                                    if !conn.send_direct_wait(line).await {
+                                        return false;
+                                    }
+                                }
+                                true
+                            });
+                            // A KILL (or K-Line) while the client is slow to
+                            // read ends it now, with its own reason.
+                            let sent = tokio::select! {
+                                sent = drain => Some(sent),
+                                () = entry.kill.notified() => None,
+                            };
+                            match sent {
+                                // The client read the whole reply: the
+                                // ticks missed while draining are not an
+                                // unanswered ping.
+                                Some(Ok(true)) => {
+                                    ping.reset();
+                                    awaiting_pong = false;
+                                }
+                                Some(_) => break "SendQ exceeded".to_owned(),
+                                None => {
+                                    break entry
+                                        .take_kill_reason()
+                                        .unwrap_or_else(|| "Killed".to_owned());
+                                }
+                            }
+                        }
                     }
                     Err(
                         ferrix_protocol::parser::ParseError::TagsTooLong { .. }

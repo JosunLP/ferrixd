@@ -52,6 +52,10 @@ const TS6_LIMITS: Limits = Limits {
     max_body_bytes: TS6_MAX_LINE,
 };
 const RECONNECT_DELAY: Duration = Duration::from_secs(30);
+/// How long an inbound link connection may take to complete TLS.
+const LINK_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Inbound link connections that may be in the TLS handshake at once.
+pub const MAX_PENDING_LINK_HANDSHAKES: usize = 64;
 pub(crate) const LINK_SENDQ: usize = 4096;
 
 /// Attempt a single outbound link to `peer` (operator `CONNECT`). Unlike
@@ -173,24 +177,40 @@ pub async fn run_link_listener(
         .local_addr()
         .context("reading link listener address")?;
     info!(%addr, "S2S link listener accepting");
+    // Until a peer has shown a pinned certificate it is anyone on the
+    // internet: bound how many may sit in the TLS handshake, and for how
+    // long, so silent connections cannot pile up tasks and descriptors
+    // (which the client listeners share).
+    let pending = Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_LINK_HANDSHAKES));
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(pair) => pair,
             Err(err) => {
                 warn!(%addr, %err, "link accept failed");
+                tokio::time::sleep(crate::listener::ACCEPT_ERROR_PAUSE).await;
                 continue;
             }
+        };
+        let Ok(slot) = pending.clone().try_acquire_owned() else {
+            debug!(%peer, "too many pending link handshakes; dropping connection");
+            drop(stream);
+            continue;
         };
         let acceptor = tls.acceptor();
         let server = server.clone();
         tokio::spawn(async move {
-            let tls = match acceptor.accept(stream).await {
-                Ok(tls) => tls,
-                Err(err) => {
-                    debug!(%peer, %err, "link TLS handshake failed");
-                    return;
-                }
-            };
+            let tls =
+                match tokio::time::timeout(LINK_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
+                    Ok(Ok(tls)) => tls,
+                    Ok(Err(err)) => {
+                        debug!(%peer, %err, "link TLS handshake failed");
+                        return;
+                    }
+                    Err(_) => {
+                        debug!(%peer, "link TLS handshake timed out");
+                        return;
+                    }
+                };
             let fingerprint = tls
                 .get_ref()
                 .1
@@ -211,6 +231,8 @@ pub async fn run_link_listener(
                 }
                 return;
             };
+            // A configured peer: it no longer counts as pending.
+            drop(slot);
             if link.next_fingerprint.as_deref() == Some(fingerprint.as_str()) {
                 info!(event = "link.pin_rotation", peer = %link.name, "inbound peer presented its successor certificate (next_fingerprint)");
             }
@@ -224,6 +246,9 @@ pub async fn run_link_listener(
         });
     }
 }
+
+/// The longest a peer's burst may keep its `netjoin` batch open.
+const NETJOIN_MAX: Duration = Duration::from_secs(30);
 
 /// Run the handshake, register the link, burst, then drive it until it drops.
 async fn establish<S>(
@@ -300,6 +325,16 @@ where
         bail!("link refused: {reason}");
     }
     info!(event = "link.up", peer = %name, %sid, protocol = "ferrix", "S2S link established");
+    // The peer's burst JOINs reach local clients in one `netjoin` batch,
+    // closed at its end-of-burst PING (or after NETJOIN_MAX at the latest).
+    {
+        let reference = server.begin_netjoin(&sid);
+        let (server, sid) = (server.clone(), sid.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(NETJOIN_MAX).await;
+            server.end_netjoin_ref(&sid, &reference);
+        });
+    }
 
     // Full-duplex: a writer task drains the mailbox; announce + burst; read loop.
     let shutdown = handle.shutdown_signal();
@@ -471,7 +506,11 @@ where
                 account,
                 updated_ms,
             } => {
-                if server.drop_account(&account, Some(updated_ms), false) {
+                // A valid drop goes on even if this server could not store
+                // it: the rest of the network must not depend on its disk.
+                if server.drop_account_outcome(&account, Some(updated_ms), false)
+                    != crate::state::AccountDrop::Refused
+                {
                     server.forward_to_links(peer_sid, &raw);
                 }
             }
@@ -559,11 +598,12 @@ where
                 source,
                 target,
                 tags,
+                origin,
             } => {
                 if server.remote_source_authorized(peer_sid, &source) {
                     // Delivers locally and relays onward (channel) or routes to
                     // the target's server (user).
-                    server.deliver_tagmsg(peer_sid, &source, &target, &tags);
+                    server.deliver_tagmsg(peer_sid, &source, &target, &tags, origin);
                 } else {
                     warn!(%peer_sid, %source, "rejecting relayed TAGMSG with forged source");
                 }
@@ -750,8 +790,9 @@ where
                 reason,
             } => {
                 if link_source_authorized(server, peer_sid, &source) {
-                    server.remote_rename(&source, &old, &new, &reason);
-                    server.forward_to_links(peer_sid, &raw);
+                    if server.remote_rename(&source, &old, &new, &reason) {
+                        server.forward_to_links(peer_sid, &raw);
+                    }
                 } else {
                     warn!(%peer_sid, %source, "rejecting SRENAME with unauthorised origin");
                 }
@@ -794,6 +835,10 @@ where
                 }
             }
             LinkMessage::Ping { token } => {
+                // The peer's burst ends with a PING carrying its own SID.
+                if token == peer_sid {
+                    server.end_netjoin(peer_sid);
+                }
                 server.send_to_link(peer_sid, LinkMessage::Pong { token }.to_line());
             }
             LinkMessage::Squit { sid, reason } => {
@@ -1042,6 +1087,16 @@ where
         bail!("link refused: {reason}");
     }
     info!(event = "link.up", peer = %name, %sid, protocol = "ts6", "TS6 link established");
+    // The peer's burst JOINs reach local clients in one `netjoin` batch,
+    // closed at its end-of-burst PING (or after NETJOIN_MAX at the latest).
+    {
+        let reference = server.begin_netjoin(&sid);
+        let (server, sid) = (server.clone(), sid.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(NETJOIN_MAX).await;
+            server.end_netjoin_ref(&sid, &reference);
+        });
+    }
 
     let ctx = Ts6Ctx {
         mapper: Arc::new(Mutex::new(UidMapper::default())),
@@ -1586,6 +1641,8 @@ where
                 }
             }
             Ts6In::Ping { origin } => {
+                // TS6 peers end their burst with a PING.
+                server.end_netjoin(peer_sid);
                 server.send_to_link(peer_sid, LinkMessage::Pong { token: origin }.to_line());
             }
             Ts6In::Squit { sid, reason } => {

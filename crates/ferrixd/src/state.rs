@@ -162,6 +162,32 @@ pub type Mailbox = mpsc::Sender<Outbound>;
 /// Receiver end, drained by the connection's writer task.
 pub type MailboxRx = mpsc::Receiver<Outbound>;
 
+/// What [`Server::notice_entry`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeOutcome {
+    /// At least one connection of the user queued the whole notice.
+    Queued,
+    /// The user is connected, but no connection could take it.
+    NotQueued,
+    /// No registered, connected local user (or a service).
+    NoUser,
+}
+
+/// What [`Server::drop_account_outcome`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountDrop {
+    /// The account was deleted.
+    Dropped,
+    /// No such self-managed account (or a newer registration of it).
+    Refused,
+    /// The account was there, but deleting its row failed: it stays.
+    StoreFailed,
+    /// A network drop: the account is gone here, but deleting its row
+    /// failed; the deletion is retried (see
+    /// [`Server::retry_account_deletes`]).
+    Pending,
+}
+
 /// Immutable-after-startup server identity and policy.
 #[derive(Debug, Clone)]
 pub struct ServerInfo {
@@ -235,6 +261,16 @@ impl RemoteUser {
     }
 }
 
+/// A random value for [`Server::boot_id`]; falls back to the start time
+/// (still distinct across restarts) without entropy.
+fn boot_id() -> String {
+    let mut bytes = [0u8; 8];
+    if getrandom::fill(&mut bytes).is_err() {
+        bytes = now_millis().to_le_bytes();
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// The longest link line (including CRLF) a native peer accepts.
 pub const LINK_LINE_LIMIT: usize = 16_384;
 
@@ -286,6 +322,51 @@ pub struct LinkHandle {
     /// full (`"full"`) and before it looks again (`"retry"`).
     #[cfg(test)]
     send_hook: SendHook,
+}
+
+/// `text` in pieces of at most `max` bytes, cut between characters.
+fn split_utf8(text: &str, max: usize) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while rest.len() > max {
+        let mut cut = max;
+        while !rest.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let (head, tail) = rest.split_at(cut);
+        out.push(head);
+        rest = tail;
+    }
+    out.push(rest);
+    out
+}
+
+/// The credentials of an account that upload tokens were issued against.
+struct Credentials {
+    password: Option<String>,
+    fingerprints: Vec<String>,
+    passkeys: Vec<Vec<u8>>,
+}
+
+impl Credentials {
+    fn of(record: &crate::account::AccountRecord) -> Self {
+        Self {
+            password: record.password_hash.clone(),
+            fingerprints: record.fingerprints.clone(),
+            passkeys: record.passkeys.iter().map(|p| p.id.clone()).collect(),
+        }
+    }
+
+    /// Whether `after` lost or replaced a credential of `self` (added ones
+    /// and renamed passkeys do not count).
+    fn lost_any(&self, after: &Self) -> bool {
+        (self.password.is_some() && self.password != after.password)
+            || self
+                .fingerprints
+                .iter()
+                .any(|f| !after.fingerprints.contains(f))
+            || self.passkeys.iter().any(|p| !after.passkeys.contains(p))
+    }
 }
 
 #[cfg(test)]
@@ -348,8 +429,14 @@ impl LinkHandle {
     /// dropped (a ban decision, a quit) would leave the peer's state wrong
     /// for good, while a relinked peer is resynchronised by its burst.
     pub fn send(&self, bytes: Bytes) {
+        self.queue(bytes);
+    }
+
+    /// [`Self::send`], saying whether the line was queued (`false`: not
+    /// sendable, or the queue was full and the link is closing).
+    pub fn queue(&self, bytes: Bytes) -> bool {
         if !self.sendable(&bytes) {
-            return;
+            return false;
         }
         let mut bytes = bytes;
         // Slots a multi-link reservation holds for a moment may be given
@@ -373,7 +460,7 @@ impl LinkHandle {
                         let now = self.given_back.load(Ordering::SeqCst);
                         if now == seen {
                             self.overflow();
-                            return;
+                            return false;
                         }
                         seen = now;
                     }
@@ -381,7 +468,8 @@ impl LinkHandle {
                     self.send_hook.call("retry");
                     bytes = back;
                 }
-                _ => return,
+                Err(mpsc::error::TrySendError::Closed(_)) => return false,
+                Ok(()) => return true,
             }
         }
     }
@@ -589,6 +677,9 @@ pub enum RenameError {
     NameInUse,
 }
 
+/// The reason of an `SBAN -` that ends only its setter's G-Line on the mask.
+pub const GLINE_BY_SETTER: &str = "by-setter";
+
 /// A server ban (K-Line): a hostmask that is refused at registration.
 #[derive(Debug, Clone)]
 pub struct ServerBan {
@@ -598,6 +689,8 @@ pub struct ServerBan {
     pub reason: String,
     /// Who set the ban.
     pub set_by: String,
+    /// A network-wide ban (G-Line), as opposed to one of this server only.
+    pub network: bool,
     /// When it was set (Unix seconds).
     pub set_at: u64,
 }
@@ -667,6 +760,9 @@ pub struct Server {
     pub passkeys: crate::passkey::Passkeys,
     /// Bearer tokens for the web upload endpoint (`ACCOUNT TOKEN`).
     pub web_tokens: crate::passkey::WebTokens,
+    /// Failed-authentication throttle per source network (SASL, OPER,
+    /// VERIFY, web and admin logins), see [`crate::authlimit`].
+    pub auth_throttle: crate::authlimit::AuthThrottle,
     /// File uploads (`[filehost]`), set at startup when enabled.
     pub filehost: std::sync::OnceLock<Arc<crate::filehost::FileHost>>,
     /// Runtime setting overrides and where they persist.
@@ -716,6 +812,10 @@ pub struct Server {
     /// reject a peer that tries to speak for a SID it does not route (S2S
     /// origin enforcement — see [`Server::route_authorize`]).
     remote_routes: DashMap<String, String>,
+    /// The `netjoin` batch of each directly-linked peer whose burst is still
+    /// arriving (IRCv3 netsplit/netjoin batch types); closed at the peer's
+    /// end-of-burst `PING` or when the link drops.
+    net_joins: DashMap<String, Arc<crate::deliver::NetBatch>>,
     /// Servers beyond our direct peers (multi-hop topology), keyed by SID.
     /// Kept in sync by `SSERVER` introductions and `SQUIT` splits; consulted to
     /// refuse links and introductions that would close a cycle.
@@ -726,6 +826,12 @@ pub struct Server {
     /// O(1). Kept consistent via [`Server::remote_insert`] /
     /// [`Server::remote_remove_by_uid`].
     remote_by_uid: DashMap<String, String>,
+    /// A random value per remote user, drawn when its uid first appears and
+    /// dropped when it leaves: a remote server's uids restart with that
+    /// server, so the uid alone would hand a guest's direct-message history
+    /// here to the next guest that gets the same uid (see
+    /// [`Server::dm_identity`]).
+    remote_epochs: DashMap<String, String>,
     /// Secondary index of remote users' channel memberships (uid → folded
     /// channel names), so a remote quit or nick change touches only that user's
     /// channels instead of scanning every channel (O(channels-of-user), not
@@ -735,6 +841,19 @@ pub struct Server {
     registered_channels: DashMap<String, RegisteredChannel>,
     /// Persistent store for channel registrations (attached if configured).
     chanreg: OnceLock<ChanRegStore>,
+    /// Serializes account saves with each other and with `drop_account`: a
+    /// record is read and written under it, so saves reach the store in the
+    /// order their snapshots were taken, and none can bring back an account
+    /// dropped after its snapshot.
+    account_io: parking_lot::Mutex<()>,
+    /// Network account drops this server applied but could not delete from
+    /// its store yet (folded name → the dropped registration's creation
+    /// time): retried by housekeeping, and only ever for that registration.
+    pending_account_deletes: DashMap<String, u64>,
+    /// Held (write) by a channel rename from moving the history to the new
+    /// name until the old name is gone; held (read) while a channel message
+    /// is recorded, so none lands under the old name after its history moved.
+    history_move: RwLock<()>,
     /// WebAssembly plugin host (attached if configured).
     plugins: OnceLock<crate::plugin::PluginHost>,
     /// Hot-swappable server-side TLS config, so `REHASH` can reload the
@@ -743,13 +862,19 @@ pub struct Server {
     tls: OnceLock<Arc<crate::tls::SharedServerTls>>,
     /// Monotonic id source for clients.
     next_id: AtomicU64,
+    /// Random per-process value that tells this run's client ids from those
+    /// of an earlier run (ids restart at 1): see [`Server::dm_identity`].
+    boot_id: String,
     /// Startup time (Unix seconds), for `STATS u`.
     started_at: u64,
     /// Recently-departed identities for `WHOWAS`, newest last (bounded ring).
     whowas: Mutex<VecDeque<WhowasEntry>>,
     /// Per-operator hostmask allowlists (`OPER` → `ERR_NOOPERHOST`); an empty
     /// list means any host may use that operator block.
-    oper_hosts: RwLock<HashMap<String, Vec<String>>>,
+    /// Operator host masks by folded block name: `(display name, masks)`.
+    /// Folded like the operator password store, so `OPER` and the dashboard
+    /// find the same restriction for every spelling of a name.
+    oper_hosts: RwLock<HashMap<String, (String, Vec<String>)>>,
     /// Signalled by `DIE` to request a graceful process shutdown.
     shutdown: Notify,
     /// Optional connection password (`PASS`), swappable by `REHASH`.
@@ -844,6 +969,7 @@ impl Server {
             webpush: crate::webpush::WebPush::default(),
             passkeys: crate::passkey::Passkeys::default(),
             web_tokens: crate::passkey::WebTokens::default(),
+            auth_throttle: crate::authlimit::AuthThrottle::default(),
             filehost: std::sync::OnceLock::new(),
             overrides: RwLock::new(crate::overrides::Overrides::default()),
             overrides_path: RwLock::new(None),
@@ -864,15 +990,21 @@ impl Server {
             #[cfg(test)]
             relay_waits: AtomicUsize::new(0),
             remote_routes: DashMap::new(),
+            net_joins: DashMap::new(),
             remote_servers: DashMap::new(),
             remote_users: DashMap::new(),
             remote_by_uid: DashMap::new(),
+            remote_epochs: DashMap::new(),
             remote_channels: DashMap::new(),
             registered_channels: DashMap::new(),
             chanreg: OnceLock::new(),
+            account_io: parking_lot::Mutex::new(()),
+            pending_account_deletes: DashMap::new(),
+            history_move: RwLock::new(()),
             plugins: OnceLock::new(),
             tls: OnceLock::new(),
             next_id: AtomicU64::new(1),
+            boot_id: boot_id(),
             started_at: now_unix(),
             whowas: Mutex::new(VecDeque::new()),
             oper_hosts: RwLock::new(HashMap::new()),
@@ -1175,14 +1307,37 @@ impl Server {
                 if nick.is_empty() || !conn.data.lock().registered {
                     continue;
                 }
-                conn.send_direct(
-                    Line::server(&self.info.name)
-                        .command("005")
-                        .param(&nick)
-                        .param(&token)
-                        .trailing("are supported by this server")
-                        .build(),
-                );
+                let line = Line::server(&self.info.name)
+                    .command("005")
+                    .param(&nick)
+                    .param(&token)
+                    .trailing("are supported by this server")
+                    .build();
+                // draft/extended-isupport: with `batch` too, a 005 travels
+                // only in a `draft/isupport` batch (as from `ISUPPORT`).
+                let caps = conn.own_caps();
+                if caps.has(crate::cap::Cap::Batch) && caps.has(crate::cap::Cap::ExtendedIsupport) {
+                    let reference = self.history.next_msgid();
+                    conn.send_direct(
+                        Line::server(&self.info.name)
+                            .command("BATCH")
+                            .param(&format!("+{reference}"))
+                            .param("draft/isupport")
+                            .build(),
+                    );
+                    conn.send_direct(crate::session::prepend_tag(
+                        &line,
+                        &format!("batch={reference}"),
+                    ));
+                    conn.send_direct(
+                        Line::server(&self.info.name)
+                            .command("BATCH")
+                            .param(&format!("-{reference}"))
+                            .build(),
+                    );
+                } else {
+                    conn.send_direct(line);
+                }
             }
         }
     }
@@ -1767,8 +1922,9 @@ impl Server {
         } else {
             source_mask
         };
-        self.history.record(
+        self.record_channel_history(
             folded,
+            None,
             Arc::new(crate::history::StoredMessage {
                 msgid,
                 time_ms,
@@ -1779,6 +1935,33 @@ impl Server {
                 text,
             }),
         );
+    }
+
+    /// Record a channel message or event, but only for the channel it was
+    /// checked against (`channel`; for events without one, whichever is
+    /// live): a message that passed its checks before the channel was reaped
+    /// and its name re-created must not land in the new channel's history.
+    /// The registry's read lock is held while recording, so the re-creation
+    /// (which erases the old history under the write lock) cannot interleave.
+    pub fn record_channel_history(
+        &self,
+        folded: &str,
+        channel: Option<&Arc<ChannelEntry>>,
+        message: Arc<crate::history::StoredMessage>,
+    ) {
+        // Before the registry: a rename takes them in the same order.
+        let _moving = self.history_move.read();
+        let live = self.channels.get(folded);
+        let current = match (&live, channel) {
+            (Some(live), Some(expected)) => Arc::ptr_eq(live.value(), expected),
+            (Some(_), None) => true,
+            // Gone: only a registered channel keeps history between lives.
+            (None, _) => self.is_channel_registered(folded),
+        };
+        if current {
+            self.history.record(folded, message);
+        }
+        drop(live);
     }
 
     /// The most recent `WHOWAS` entries for a (folded) nick, newest first.
@@ -1800,7 +1983,7 @@ impl Server {
     #[must_use]
     pub fn oper_host_allowed(&self, name: &str, hostmask: &str, ip: &str) -> bool {
         let hosts = self.oper_hosts.read();
-        let Some(masks) = hosts.get(name) else {
+        let Some((_, masks)) = hosts.get(&self.fold(name)) else {
             return true;
         };
         masks.is_empty()
@@ -1841,7 +2024,11 @@ impl Server {
     /// Configured operator block names, for `STATS o`.
     #[must_use]
     pub fn oper_names(&self) -> Vec<String> {
-        self.oper_hosts.read().keys().cloned().collect()
+        self.oper_hosts
+            .read()
+            .values()
+            .map(|(display, _)| display.clone())
+            .collect()
     }
 
     /// Request a graceful process shutdown (`DIE`). Stores a permit, so the
@@ -2089,7 +2276,7 @@ impl Server {
                     set_by,
                 } => {
                     let plugin = set_by.trim_start_matches("plugin:").to_owned();
-                    self.add_kline(mask.clone(), reason.clone(), set_by.clone());
+                    self.add_gline(mask.clone(), reason.clone(), set_by.clone());
                     let affected = self.kill_matching(&mask, &format!("G-Lined: {reason}"));
                     self.propagate_gline(true, &mask, &set_by, &reason);
                     self.audit_plugin_action(
@@ -2217,6 +2404,59 @@ impl Server {
         }
     }
 
+    /// Send a server NOTICE to local registered users (services excluded):
+    /// everyone, or only the client whose folded nickname is `only`.
+    /// Returns how many users it was queued for: an always-on user with no
+    /// open connection is skipped (a server NOTICE is not kept for later).
+    pub fn notice_local(&self, only: Option<&str>, text: &str) -> usize {
+        let targets: Vec<Arc<ClientEntry>> = match only {
+            Some(folded) => self.find_client(folded).into_iter().collect(),
+            None => self.clients_snapshot(),
+        };
+        targets
+            .iter()
+            .filter(|entry| self.notice_entry(entry, text) == NoticeOutcome::Queued)
+            .count()
+    }
+
+    /// Send a server NOTICE to one local user (all its open connections).
+    pub fn notice_entry(&self, entry: &Arc<ClientEntry>, text: &str) -> NoticeOutcome {
+        let (registered, service, nick) = {
+            let d = entry.data.lock();
+            (d.registered, d.service, d.nick.clone())
+        };
+        if !registered || service || entry.live_connections() == 0 {
+            return NoticeOutcome::NoUser;
+        }
+        // `:<server> NOTICE <nick> :<text>\r\n` within 512 bytes: a long
+        // text goes out as several lines, split between characters.
+        let budget = 512usize
+            .saturating_sub(self.info.name.len() + nick.len() + 14)
+            .max(64);
+        let lines: Vec<Bytes> = split_utf8(text, budget)
+            .into_iter()
+            .map(|chunk| {
+                Line::server(&self.info.name)
+                    .command("NOTICE")
+                    .param(&nick)
+                    .trailing(chunk)
+                    .build()
+            })
+            .collect();
+        // Queued only if some connection took the whole notice: one that
+        // closed meanwhile takes nothing, and a SendQ that overflows drops
+        // it (and closes that connection).
+        let mut took = false;
+        for conn in entry.connections() {
+            took |= lines.iter().all(|line| conn.try_send_direct(line.clone()));
+        }
+        if took {
+            NoticeOutcome::Queued
+        } else {
+            NoticeOutcome::NotQueued
+        }
+    }
+
     /// Count a plugin action and, for network-layer ones, write the audit
     /// trail: a `plugin.action` log event and a notice to every operator.
     fn audit_plugin_action(
@@ -2317,8 +2557,9 @@ impl Server {
                 .with_time(format_server_time(now_ms))
                 .with_msgid(msgid.clone());
             crate::deliver::to_channel(&channel, &event, None);
-            self.history.record(
+            self.record_channel_history(
                 &folded,
+                Some(&channel),
                 Arc::new(crate::history::StoredMessage {
                     msgid: msgid.clone(),
                     time_ms: now_ms,
@@ -2795,10 +3036,14 @@ impl Server {
                 u.uid.clone()
             })
             .collect();
-        for uid in uids {
-            crate::calls::remote_user_gone(self, &uid, true);
-            self.remote_quit(&uid, reason);
-        }
+        let batch = self.net_batch("netsplit");
+        crate::deliver::with_net_batch(&batch, || {
+            for uid in uids {
+                crate::calls::remote_user_gone(self, &uid, true);
+                self.remote_quit(&uid, reason);
+            }
+        });
+        batch.close();
         self.services.remove_servers(&split);
     }
 
@@ -2812,6 +3057,48 @@ impl Server {
             description: handle.description.clone(),
         };
         self.forward_to_links(&handle.sid, &msg.to_line());
+    }
+
+    /// A fresh `netsplit`/`netjoin` batch from this server.
+    fn net_batch(&self, kind: &'static str) -> Arc<crate::deliver::NetBatch> {
+        crate::deliver::NetBatch::new(self.history.next_msgid(), kind, &self.info.name)
+    }
+
+    /// The burst from peer `sid` begins: its JOINs go into a `netjoin` batch.
+    /// Returns the batch reference (see [`Server::end_netjoin_ref`]).
+    pub fn begin_netjoin(&self, sid: &str) -> String {
+        let batch = self.net_batch("netjoin");
+        let reference = batch.reference.clone();
+        if let Some(old) = self.net_joins.insert(sid.to_owned(), batch) {
+            old.close();
+        }
+        reference
+    }
+
+    /// Close peer `sid`'s `netjoin` batch if it is still the one with
+    /// `reference` (a safety net for a burst that never signals its end).
+    pub fn end_netjoin_ref(&self, sid: &str, reference: &str) {
+        if let Some((_, batch)) = self
+            .net_joins
+            .remove_if(sid, |_, b| b.reference == reference)
+        {
+            batch.close();
+        }
+    }
+
+    /// The burst from peer `sid` is complete (or the link dropped): close
+    /// its `netjoin` batch.
+    pub fn end_netjoin(&self, sid: &str) {
+        if let Some((_, batch)) = self.net_joins.remove(sid) {
+            batch.close();
+        }
+    }
+
+    /// The `netjoin` batch a JOIN by a user on `server_sid` belongs to, if
+    /// that server's link is still bursting.
+    fn netjoin_for(&self, server_sid: &str) -> Option<Arc<crate::deliver::NetBatch>> {
+        let peer = self.remote_routes.get(server_sid).map(|p| p.clone())?;
+        self.net_joins.get(&peer).map(|b| b.clone())
     }
 
     /// Drop a peer link: netsplit — quit all of its users from every channel
@@ -2840,9 +3127,14 @@ impl Server {
                 u.uid.clone()
             })
             .collect();
-        for uid in uids {
-            self.remote_quit(&uid, "*.net *.split");
-        }
+        self.end_netjoin(sid);
+        let batch = self.net_batch("netsplit");
+        crate::deliver::with_net_batch(&batch, || {
+            for uid in uids {
+                self.remote_quit(&uid, "*.net *.split");
+            }
+        });
+        batch.close();
         let mut gone: HashSet<String> = split_sids.into_iter().collect();
         gone.insert(sid.to_owned());
         self.services.remove_servers(&gone);
@@ -2960,13 +3252,18 @@ impl Server {
             .and_then(|prev| (prev.uid != user.uid).then(|| prev.uid.clone()));
         if let Some(old) = stale_uid {
             self.remote_by_uid.remove(&old);
+            self.remote_epochs.remove(&old);
         }
+        self.remote_epochs
+            .entry(user.uid.clone())
+            .or_insert_with(boot_id);
         self.remote_by_uid.insert(user.uid.clone(), folded.clone());
         self.remote_users.insert(folded, user);
     }
 
     /// Remove a remote user by UID via the index. Returns the removed record.
     fn remote_remove_by_uid(&self, uid: &str) -> Option<RemoteUser> {
+        self.remote_epochs.remove(uid);
         let folded = self.remote_by_uid.remove(uid).map(|(_, f)| f)?;
         self.remote_users.remove(&folded).map(|(_, u)| u)
     }
@@ -3065,6 +3362,7 @@ impl Server {
                     self.send_towards(&loser_sid, kill_for(existing.uid.clone()).to_line());
                     self.purge_remote_memberships(&existing.uid, "Nick collision");
                     self.remote_by_uid.remove(&existing.uid);
+                    self.remote_epochs.remove(&existing.uid);
                 } else {
                     self.purge_remote_memberships(uid, "Nick collision");
                     self.remote_remove_by_uid(uid);
@@ -3083,10 +3381,13 @@ impl Server {
         self.calls
             .rename_remote_direct(uid, &old_folded, &new_folded, &key);
 
-        let line = Line::user(&old.nick, &old.user, &old.host)
-            .command("NICK")
-            .param(new_nick)
-            .build();
+        let line = self.remote_user_event(
+            &old,
+            Line::user(&old.nick, &old.user, &old.host)
+                .command("NICK")
+                .param(new_nick)
+                .body(),
+        );
         let mut notified: HashSet<u64> = HashSet::new();
         for channel in self.remote_membership_channels(uid) {
             let is_member = {
@@ -3102,7 +3403,7 @@ impl Server {
             if is_member {
                 for (entry, _) in channel.member_snapshot() {
                     if notified.insert(entry.id) {
-                        entry.send(line.clone());
+                        crate::deliver::to_client(&entry, &line);
                     }
                 }
                 // draft/event-playback: the nick change appears in each
@@ -3158,11 +3459,16 @@ impl Server {
         };
         let user = self.remote_user_by_uid(uid);
         let quit = user.as_ref().map(|user| {
-            Line::user(&user.nick, &user.user, &user.host)
-                .command("QUIT")
-                .trailing(reason)
-                .build()
+            self.remote_user_event(
+                user,
+                Line::user(&user.nick, &user.user, &user.host)
+                    .command("QUIT")
+                    .trailing(reason)
+                    .body(),
+            )
         });
+        // A netsplit's QUITs travel in its `netsplit` batch.
+        let net_batch = crate::deliver::current_net_batch();
         let mut notified: HashSet<u64> = HashSet::new();
         for folded in folded_set {
             let Some(channel) = self.find_channel(&folded) else {
@@ -3176,7 +3482,10 @@ impl Server {
                 if let Some(quit) = &quit {
                     for (entry, _) in channel.member_snapshot() {
                         if notified.insert(entry.id) {
-                            entry.send(quit.clone());
+                            match &net_batch {
+                                Some(batch) => batch.deliver(&entry, quit),
+                                None => crate::deliver::to_client(&entry, quit),
+                            }
                         }
                     }
                 }
@@ -3247,20 +3556,36 @@ impl Server {
     }
 
     /// The identity a direct-message conversation is filed under for the
-    /// user `nick`: its account (`a:<folded>`) when logged in, else its folded
-    /// nick. Logging in to an account therefore never reveals what a guest
-    /// with the same nick said before (and vice versa).
+    /// user `nick`: its account (`a:<folded>`) when logged in, else the
+    /// guest's network-wide UID (`g:<uid>`), which no later connection can
+    /// take over. A guest's conversations therefore end with its session:
+    /// whoever picks up the nick next (a guest or an account) never sees them.
+    /// Names that are not users (the server itself) stay their folded name.
     #[must_use]
     pub fn dm_identity(&self, nick: &str) -> String {
         let folded = self.fold(nick);
-        let account = self
-            .find_client(&folded)
-            .and_then(|c| c.data.lock().account.clone())
-            .or_else(|| self.find_remote_user(&folded).and_then(|u| u.account));
-        match account {
-            Some(account) => format!("a:{}", self.fold(&account)),
-            None => folded,
+        if let Some(client) = self.find_client(&folded) {
+            let account = client.data.lock().account.clone();
+            return match account {
+                Some(account) => format!("a:{}", self.fold(&account)),
+                // Client ids restart at 1 with the process, so the UID alone
+                // would hand a persisted guest conversation to whoever gets
+                // the same id after a restart: the run's id makes it unique.
+                None => format!("g:{}.{}", self.local_uid(client.id), self.boot_id),
+            };
         }
+        if let Some(user) = self.find_remote_user(&folded) {
+            return match user.account {
+                Some(account) => format!("a:{}", self.fold(&account)),
+                // Remote uids restart with their server: the epoch keeps
+                // this guest's conversations from the next one's.
+                None => match self.remote_epochs.get(&user.uid) {
+                    Some(epoch) => format!("g:{}.{}", user.uid, epoch.as_str()),
+                    None => format!("g:{}", user.uid),
+                },
+            };
+        }
+        folded
     }
 
     /// [`Server::dm_identity`] for a history *query* about `nick`: an offline
@@ -3289,6 +3614,32 @@ impl Server {
     /// folded nick itself.
     #[must_use]
     pub fn dm_party_display(&self, party: &str) -> String {
+        if let Some(guest) = party.strip_prefix("g:") {
+            // `g:<uid>.<run>` is a guest of this server (of this run only),
+            // `g:<uid>` a guest of another server.
+            return match guest.split_once('.') {
+                // `g:<uid>.<epoch>` a guest of another server, while it
+                // is still the same user.
+                Some((uid, run)) => {
+                    let local = (run == self.boot_id)
+                        .then(|| self.client_by_uid(uid).map(|c| c.nick()))
+                        .flatten();
+                    local
+                        .or_else(|| {
+                            self.remote_epochs
+                                .get(uid)
+                                .is_some_and(|e| e.as_str() == run)
+                                .then(|| self.remote_user_by_uid(uid).map(|u| u.nick))
+                                .flatten()
+                        })
+                        .unwrap_or_else(|| uid.to_owned())
+                }
+                None => self
+                    .remote_user_by_uid(guest)
+                    .map(|u| u.nick)
+                    .unwrap_or_else(|| guest.to_owned()),
+            };
+        }
         let Some(account) = party.strip_prefix("a:") else {
             return self
                 .find_client(party)
@@ -3579,7 +3930,13 @@ impl Server {
 
         // 1a. Self-managed accounts, so the peer can authenticate users who
         //     registered anywhere (it keeps whichever copy is newer).
-        for record in self.accounts.managed_records() {
+        // Under the save lock: a change being stored (and maybe rolled
+        // back) is not sent before it is settled.
+        let records = {
+            let _io = self.account_io.lock();
+            self.accounts.managed_records()
+        };
+        for record in records {
             link.send(
                 LinkMessage::AccountSync {
                     account: record.display.clone(),
@@ -3909,7 +4266,7 @@ impl Server {
         let folded_target = self.fold(target);
         let source_nick = source.split('!').next().unwrap_or(source);
         if let Some(client) = self.find_client(&folded_target) {
-            let (account, bot) = self.remote_source_meta(source_nick);
+            let (account, bot, oper) = self.remote_source_meta(source);
             let push_account = account.clone();
             // Keep the origin's msgid/time when the wire carried them, so the
             // message is identical on every server (cross-server msgid refs).
@@ -3938,7 +4295,8 @@ impl Server {
                 .with_time(format_server_time(now_ms))
                 .with_account(account)
                 .with_msgid(msgid)
-                .with_bot(bot);
+                .with_bot(bot)
+                .with_oper(oper);
             if let Some(tags) = tags {
                 event = event.with_client_tags(tags);
             }
@@ -3970,19 +4328,56 @@ impl Server {
     /// both values and returns immediately, so the `remote_users` shard guard
     /// is never held across delivery fan-out (which could block writers or
     /// deadlock if a delivery path touched the same shard).
-    fn remote_source_meta(&self, source_nick: &str) -> (Option<String>, bool) {
-        match self.remote_users.get(&self.fold(source_nick)) {
-            Some(user) => (user.account.clone(), user.bot),
-            None => (None, false),
+    ///
+    /// `source` is the full source: a user is always a full mask, and a bare
+    /// name is a server (which may share its name with a user) that must not
+    /// borrow that user's tags.
+    fn remote_source_meta(&self, source: &str) -> (Option<String>, bool, bool) {
+        let Some((nick, _)) = source.split_once('!') else {
+            return (None, false, false);
+        };
+        match self.remote_users.get(&self.fold(nick)) {
+            Some(user) => (user.account.clone(), user.bot, user.oper),
+            None => (None, false, false),
         }
+    }
+
+    /// An event `source` (a remote user's mask or nick, or a server name)
+    /// caused, tagged for each local recipient like a local user's would be:
+    /// `time`, `account`, `bot` and `draft/oper` (IRCv3 server-time,
+    /// account-tag, bot-mode, oper-tag).
+    pub(crate) fn remote_event(&self, source: &str, body: String) -> crate::deliver::Event {
+        // A user source is always a full mask; a bare name is a server
+        // (which may share its name with a user) and gets only `time`.
+        let (account, bot, oper) = self.remote_source_meta(source);
+        crate::deliver::Event::new(body)
+            .with_time(format_server_time(now_millis()))
+            .with_account(account)
+            .with_bot(bot)
+            .with_oper(oper)
+    }
+
+    /// [`Server::remote_event`] for a known remote user.
+    fn remote_user_event(&self, user: &RemoteUser, body: String) -> crate::deliver::Event {
+        crate::deliver::Event::new(body)
+            .with_time(format_server_time(now_millis()))
+            .with_account(user.account.clone())
+            .with_bot(user.bot)
+            .with_oper(user.oper)
     }
 
     /// Deliver a relayed `TAGMSG` (tags-only message) to local recipients and
     /// forward it onward: to peers with members for a channel target, or along
     /// the route to a remote user's server.
-    pub fn deliver_tagmsg(&self, origin_sid: &str, source: &str, target: &str, tags: &str) {
-        let source_nick = source.split('!').next().unwrap_or(source);
-        let (account, bot) = self.remote_source_meta(source_nick);
+    pub fn deliver_tagmsg(
+        &self,
+        origin_sid: &str,
+        source: &str,
+        target: &str,
+        tags: &str,
+        origin: Option<(String, u64)>,
+    ) {
+        let (account, bot, oper) = self.remote_source_meta(source);
         // Call signalling only ever goes to a user, and only to connections
         // that negotiated `ferrix.chat/calls` (never as chat to others).
         let call_frame = tags
@@ -4005,7 +4400,8 @@ impl Server {
                         .with_client_tags(tags.to_owned())
                         .with_time(format_server_time(now_millis()))
                         .with_account(account)
-                        .with_bot(bot);
+                        .with_bot(bot)
+                        .with_oper(oper);
                 for conn in crate::calls::call_connections(&client, true, only) {
                     conn.send_direct(event.render_for(conn.own_caps()));
                 }
@@ -4017,24 +4413,92 @@ impl Server {
             let Some(channel) = self.find_channel(&folded) else {
                 return;
             };
-            let display = channel.data.lock().name.clone();
+            let (display, hides_members) = {
+                let d = channel.data.lock();
+                (d.name.clone(), d.modes.quiet || d.modes.anonymous)
+            };
+            // The origin's id and time where it sent them (a 1.8 server), so a
+            // redaction of the event finds this copy too.
+            let (msgid, now_ms) = origin
+                .clone()
+                .unwrap_or_else(|| (self.history.next_msgid(), now_millis()));
             let event = crate::deliver::Event::new(format!(":{source} TAGMSG {display}"))
                 .with_client_tags(tags.to_owned())
-                .with_time(format_server_time(now_millis()))
-                .with_msgid(self.history.next_msgid())
-                .with_account(account)
-                .with_bot(bot);
+                .with_time(format_server_time(now_ms))
+                .with_msgid(msgid.clone())
+                .with_account(account.clone())
+                .with_bot(bot)
+                .with_oper(oper);
             crate::deliver::to_channel_capped(&channel, &event, crate::cap::Cap::MessageTags, None);
-            self.relay_tagmsg(source, &display, tags, Some(origin_sid));
+            // Kept like on the sender's server: reactions, their withdrawal
+            // and `+draft/persist` replay to event-playback clients here too
+            // (typing and other ephemeral tags do not).
+            let persist = tags.split(';').any(|t| {
+                matches!(
+                    t.split('=').next(),
+                    Some("+draft/persist" | "+draft/react" | "+draft/unreact")
+                )
+            });
+            if persist && !hides_members {
+                self.record_channel_history(
+                    &folded,
+                    Some(&channel),
+                    Arc::new(crate::history::StoredMessage {
+                        msgid: msgid.clone(),
+                        time_ms: now_ms,
+                        source: source.to_owned(),
+                        account,
+                        kind: crate::history::MessageKind::Tagmsg,
+                        target: display.clone(),
+                        text: tags.to_owned(),
+                    }),
+                );
+            }
+            self.relay_tagmsg(
+                source,
+                &display,
+                tags,
+                Some(origin_sid),
+                Some((msgid.as_str(), now_ms)),
+            );
         } else if let Some(client) = self.find_client(&self.fold(target)) {
+            // The origin's id and time where it sent them (a 1.8 server), so a
+            // redaction of the event finds this copy too.
+            let (msgid, now_ms) = origin
+                .clone()
+                .unwrap_or_else(|| (self.history.next_msgid(), now_millis()));
+            // Kept like a local DM's: reactions, their withdrawal and
+            // `+draft/persist` replay here too (typing does not).
+            let persist = tags.split(';').any(|t| {
+                matches!(
+                    t.split('=').next(),
+                    Some("+draft/persist" | "+draft/react" | "+draft/unreact")
+                )
+            });
+            if persist {
+                let source_nick = source.split('!').next().unwrap_or(source);
+                self.history.record(
+                    &self.dm_key(source_nick, &self.fold(target)),
+                    Arc::new(crate::history::StoredMessage {
+                        msgid: msgid.clone(),
+                        time_ms: now_ms,
+                        source: source.to_owned(),
+                        account: account.clone(),
+                        kind: crate::history::MessageKind::Tagmsg,
+                        target: client.nick(),
+                        text: tags.to_owned(),
+                    }),
+                );
+            }
             if client.caps().has(crate::cap::Cap::MessageTags) {
                 let event =
                     crate::deliver::Event::new(format!(":{source} TAGMSG {}", client.nick()))
                         .with_client_tags(tags.to_owned())
-                        .with_time(format_server_time(now_millis()))
-                        .with_msgid(self.history.next_msgid())
+                        .with_time(format_server_time(now_ms))
+                        .with_msgid(msgid)
                         .with_account(account)
-                        .with_bot(bot);
+                        .with_bot(bot)
+                        .with_oper(oper);
                 crate::deliver::to_client(&client, &event);
             }
         } else if let Some(remote) = self.find_remote_user(&self.fold(target)) {
@@ -4043,6 +4507,7 @@ impl Server {
                 source: source.to_owned(),
                 target: remote.nick.clone(),
                 tags: tags.to_owned(),
+                origin: origin.clone(),
             };
             self.send_towards(&remote.server_sid, msg.to_line());
         }
@@ -4056,6 +4521,7 @@ impl Server {
         channel_display: &str,
         tags: &str,
         origin_sid: Option<&str>,
+        origin: Option<(&str, u64)>,
     ) {
         if self.links.is_empty() {
             return;
@@ -4078,6 +4544,7 @@ impl Server {
             source: source.to_owned(),
             target: channel_display.to_owned(),
             tags: tags.to_owned(),
+            origin: origin.map(|(id, t)| (id.to_owned(), t)),
         }
         .to_line();
         for peer in peers {
@@ -4090,10 +4557,24 @@ impl Server {
 
     /// Route a locally-originated `TAGMSG` to a remote user's server.
     pub fn send_tagmsg_towards(&self, sid: &str, source: &str, target: &str, tags: &str) {
+        self.send_tagmsg_towards_as(sid, source, target, tags, None);
+    }
+
+    /// [`Server::send_tagmsg_towards`] with the origin's msgid and time
+    /// (a persistent `TAGMSG` the target's server keeps under that id).
+    pub fn send_tagmsg_towards_as(
+        &self,
+        sid: &str,
+        source: &str,
+        target: &str,
+        tags: &str,
+        origin: Option<(&str, u64)>,
+    ) {
         let msg = crate::s2s::LinkMessage::TagMessage {
             source: source.to_owned(),
             target: target.to_owned(),
             tags: tags.to_owned(),
+            origin: origin.map(|(id, t)| (id.to_owned(), t)),
         };
         self.send_towards(sid, msg.to_line());
     }
@@ -4104,6 +4585,7 @@ impl Server {
             mask,
             reason,
             set_by,
+            network: false,
             set_at: now_unix(),
         });
     }
@@ -4275,7 +4757,10 @@ impl Server {
                     (None, None) => return Err(format!("operator {} has no password", oper.name)),
                 };
                 self.opers.upsert_password(&oper.name, hash);
-                hosts.insert(oper.name.clone(), oper.hosts.clone());
+                hosts.insert(
+                    self.fold(&oper.name),
+                    (oper.name.clone(), oper.hosts.clone()),
+                );
             }
         }
 
@@ -4287,6 +4772,7 @@ impl Server {
                     mask: ban.mask.clone(),
                     reason: ban.reason.clone(),
                     set_by: "config".to_owned(),
+                    network: false,
                     set_at: now_unix(),
                 });
             }
@@ -4348,6 +4834,20 @@ impl Server {
     /// a config-seeded account). Returns `false` only when a configured
     /// store failed to write it.
     pub fn persist_account(&self, name: &str) -> bool {
+        let _io = self.account_io.lock();
+        self.persist_account_held(name)
+    }
+
+    /// The account save lock (see [`Server::persist_account_held`]): held
+    /// across a change, its save and its rollback, the change is never seen
+    /// by a link burst before it is stored.
+    pub fn account_io_guard(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.account_io.lock()
+    }
+
+    /// [`Server::persist_account`] for a caller that holds
+    /// [`Server::account_io_guard`].
+    pub fn persist_account_held(&self, name: &str) -> bool {
         let Some(store) = self.chanreg.get() else {
             return true;
         };
@@ -4356,6 +4856,33 @@ impl Server {
         match self.accounts.record(name) {
             Some(record) => store.upsert_account(&self.fold(name), &record),
             None => false,
+        }
+    }
+
+    /// Persist an account's current record only if it is still the
+    /// registration created at `created_ms` and still holds the login token
+    /// `token_hash`: what is saved is what the caller is about to hand out.
+    pub fn persist_account_holding(&self, name: &str, created_ms: u64, token_hash: &str) -> bool {
+        let _io = self.account_io.lock();
+        let Some(record) = self.accounts.record(name) else {
+            return false;
+        };
+        if record.created_ms != created_ms
+            || !record.login_tokens.iter().any(|t| t.hash == token_hash)
+        {
+            return false;
+        }
+        match self.chanreg.get() {
+            // `drop_account` removes the account and deletes its row under
+            // the same lock: the registration checked above is still live,
+            // so a row that is missing (its first save failed) may be
+            // written again here without undoing a drop.
+            Some(store) => {
+                let folded = self.fold(name);
+                store.update_existing_account(&folded, &record)
+                    || store.upsert_account(&folded, &record)
+            }
+            None => true,
         }
     }
 
@@ -4373,7 +4900,13 @@ impl Server {
         if self.links.is_empty() {
             return;
         }
-        if let Some(record) = self.accounts.record(name) {
+        // Read under the save lock: a change still being stored (and maybe
+        // rolled back) is not announced before it is settled.
+        let record = {
+            let _io = self.account_io.lock();
+            self.accounts.record(name)
+        };
+        if let Some(record) = record {
             let msg = crate::s2s::LinkMessage::AccountSync {
                 account: record.display.clone(),
                 updated_ms: record.updated_ms,
@@ -4393,8 +4926,43 @@ impl Server {
             return false;
         };
         let extensions = crate::account::AccountRecord::carries_extensions(fields);
-        if !self.accounts.apply_record(record, extensions) {
+        let login_tokens = crate::account::AccountRecord::carries_login_tokens(fields);
+        let current = self.accounts.record(account);
+        let before = current.as_ref().map(Credentials::of);
+        // A newer record that drops a credential ends the upload tokens
+        // before it takes effect, so no upload slips in between.
+        if let (Some(current), Some(before)) = (&current, &before)
+            && current.updated_ms < record.updated_ms
+        {
+            let mut incoming = Credentials::of(&record);
+            if !extensions {
+                incoming.passkeys.clone_from(&before.passkeys);
+            }
+            if before.lost_any(&incoming) {
+                self.revoke_web_tokens(account);
+            }
+        }
+        if !self
+            .accounts
+            .apply_record_with(record, extensions, login_tokens)
+        {
             return false;
+        }
+        // A credential the peer removed or replaced takes the upload tokens
+        // this server issued with it along, as it does on the server where
+        // the change was made (a passkey rename keeps them).
+        // A merged token generation bump does the same, also when it came
+        // with a record older than ours: the peer invalidated credentials
+        // (password change, certificate or passkey removal) and this server
+        // must not keep honouring what was issued before that.
+        let gen_before = current.as_ref().map(|r| r.tokens_gen);
+        let after = self.accounts.record(account);
+        let gen_after = after.as_ref().map(|r| r.tokens_gen);
+        let after = after.map(|r| Credentials::of(&r));
+        let lost = matches!((&before, &after), (Some(b), Some(a)) if b.lost_any(a));
+        let invalidated = matches!((gen_before, gen_after), (Some(b), Some(a)) if a > b);
+        if lost || invalidated {
+            self.revoke_web_tokens(account);
         }
         self.persist_account(account);
         // Sessions logged in to an account that is no longer usable (e.g. it
@@ -4405,25 +4973,119 @@ impl Server {
         true
     }
 
+    /// Revoke every web (upload) token of `account`: after a credential
+    /// change, a token issued before it no longer speaks for the account.
+    pub fn revoke_web_tokens(&self, account: &str) {
+        self.web_tokens
+            .revoke_account(&self.fold(account), |a| self.fold(a));
+    }
+
+    /// Revoke one login token of `account` (or all of them with `None`), on
+    /// every server, for the registration created at `created_ms`. `None`
+    /// when the account is another registration; else whether its stored
+    /// state agrees: the record is written even when nothing was removed in
+    /// memory, so a retry after a failed write still makes it durable.
+    pub fn revoke_login_tokens(
+        &self,
+        account: &str,
+        token: Option<&str>,
+        created_ms: u64,
+    ) -> Option<bool> {
+        self.accounts
+            .revoke_login_tokens(account, token, created_ms)
+            .ok()?;
+        // Ending every login token starts a new token generation, which
+        // linked servers read as a credential change and end their upload
+        // tokens for: this server does the same, so the account is in the
+        // same state everywhere ("log out everywhere").
+        if token.is_none() {
+            self.revoke_web_tokens(account);
+        }
+        let persisted = self.persist_account(account);
+        // Announced either way: the revocation marker (or the new floor)
+        // must reach servers that hold a copy of the token.
+        self.announce_account(account);
+        Some(persisted)
+    }
+
     /// Delete a self-managed account and everything tied to it: channel
     /// registrations it founded, its read markers and the direct messages it
     /// authored; local sessions logged in to it are logged out. With
     /// `propagate` the network is told (`SACCTDEL`). `older_than` guards an
     /// S2S drop against undoing a newer re-registration.
     pub fn drop_account(&self, name: &str, older_than: Option<u64>, propagate: bool) -> bool {
+        self.drop_account_outcome(name, older_than, propagate) == AccountDrop::Dropped
+    }
+
+    /// [`Server::drop_account`], saying why a drop did not happen: an S2S
+    /// drop that is valid but failed to be stored here still goes on to the
+    /// rest of the network (this server keeps its copy and logs the error).
+    pub fn drop_account_outcome(
+        &self,
+        name: &str,
+        older_than: Option<u64>,
+        propagate: bool,
+    ) -> AccountDrop {
+        self.drop_account_inner(name, older_than, None, propagate)
+    }
+
+    /// A self-service drop ([`Server::drop_account`], propagated): with
+    /// `checked`, only while the account still has the registration and
+    /// password the user gave.
+    pub fn drop_account_checked(
+        &self,
+        name: &str,
+        checked: Option<&crate::account::CheckedPassword>,
+    ) -> AccountDrop {
+        self.drop_account_inner(name, None, checked, true)
+    }
+
+    fn drop_account_inner(
+        &self,
+        name: &str,
+        older_than: Option<u64>,
+        checked: Option<&crate::account::CheckedPassword>,
+        propagate: bool,
+    ) -> AccountDrop {
+        let mut outcome = AccountDrop::Dropped;
         let folded = self.fold(name);
         let updated_ms = self
             .accounts
             .record(name)
             .map_or(0, |r| r.updated_ms)
             .max(now_millis());
-        if !self.accounts.remove_managed(name, older_than) {
-            return false;
+        {
+            // Removed and deleted under the save lock: a save that read the
+            // record before finishes first, one after finds it gone.
+            let _io = self.account_io.lock();
+            // The record as removed (under its entry lock), so a failed
+            // delete restores exactly that one.
+            let Some(record) = self.accounts.take_managed_if(name, older_than, checked) else {
+                return AccountDrop::Refused;
+            };
+            // Only a deletion that is stored counts: otherwise the account
+            // (with its login tokens) would come back at the next start.
+            // It stays, and the drop can be retried.
+            if let Some(store) = self.chanreg.get()
+                && store.delete_account(&folded).is_err()
+            {
+                if older_than.is_none() {
+                    // A local drop is answered: the account stays, and the
+                    // user can try again. Not over a registration made
+                    // meanwhile (`or_insert`).
+                    self.accounts.restore_record(record);
+                    tracing::warn!(account = %name, "account drop not stored; the account stays here");
+                    return AccountDrop::StoreFailed;
+                }
+                // The network dropped it: it stays dropped here (no login,
+                // no burst), and the row is deleted once the store works.
+                self.pending_account_deletes
+                    .insert(folded.clone(), record.created_ms);
+                tracing::warn!(account = %name, "account drop not stored yet; retrying");
+                outcome = AccountDrop::Pending;
+            }
         }
         self.web_tokens.revoke_account(&folded, |a| self.fold(a));
-        if let Some(store) = self.chanreg.get() {
-            store.delete_account(&folded);
-        }
         let founded: Vec<String> = self
             .registered_channels
             .iter()
@@ -4468,7 +5130,31 @@ impl Server {
             };
             self.propagate_to_links(&msg.to_line());
         }
-        true
+        outcome
+    }
+
+    /// Delete the stored rows of network account drops that could not be
+    /// deleted when they arrived (housekeeping). Only the dropped
+    /// registration's row: a registration of the name made since is kept.
+    /// Returns how many are still pending.
+    pub fn retry_account_deletes(&self) -> usize {
+        let Some(store) = self.chanreg.get() else {
+            self.pending_account_deletes.clear();
+            return 0;
+        };
+        let pending: Vec<(String, u64)> = self
+            .pending_account_deletes
+            .iter()
+            .map(|e| (e.key().clone(), *e.value()))
+            .collect();
+        for (folded, created_ms) in pending {
+            let _io = self.account_io.lock();
+            if store.delete_account_created(&folded, created_ms).is_ok() {
+                self.pending_account_deletes
+                    .remove_if(&folded, |_, c| *c == created_ms);
+            }
+        }
+        self.pending_account_deletes.len()
     }
 
     /// Log out every local session logged in to `account` (each on its own
@@ -4507,6 +5193,19 @@ impl Server {
             mask,
             reason,
             set_by,
+            network: false,
+            set_at: now_unix(),
+        });
+    }
+
+    /// Add a network-wide ban (G-Line) here; propagating it is up to the
+    /// caller.
+    pub fn add_gline(&self, mask: String, reason: String, set_by: String) {
+        self.server_bans.lock().push(ServerBan {
+            mask,
+            reason,
+            set_by,
+            network: true,
             set_at: now_unix(),
         });
     }
@@ -4516,6 +5215,31 @@ impl Server {
         let mut bans = self.server_bans.lock();
         let before = bans.len();
         bans.retain(|b| b.mask != mask);
+        bans.len() != before
+    }
+
+    /// Remove the server bans on `mask` that `set_by` set, leaving other
+    /// setters' entries on the same mask. Returns (whether one was removed,
+    /// whether one of them was a G-Line, which the network must drop too:
+    /// only that setter's entry, see [`Server::propagate_gline_by`]).
+    pub fn remove_kline_by(&self, mask: &str, set_by: &str) -> (bool, bool) {
+        let mut bans = self.server_bans.lock();
+        let before = bans.len();
+        let mut network_removed = false;
+        bans.retain(|b| {
+            let ours = b.mask == mask && b.set_by == set_by;
+            network_removed |= ours && b.network;
+            !ours
+        });
+        (bans.len() != before, network_removed)
+    }
+
+    /// Remove the network-wide bans (G-Lines) on `mask`, of `set_by` only
+    /// when given. Local K-Lines on the same mask stay.
+    pub fn remove_gline(&self, mask: &str, set_by: Option<&str>) -> bool {
+        let mut bans = self.server_bans.lock();
+        let before = bans.len();
+        bans.retain(|b| !(b.network && b.mask == mask && set_by.is_none_or(|s| b.set_by == s)));
         bans.len() != before
     }
 
@@ -4555,9 +5279,12 @@ impl Server {
         count
     }
 
-    /// Register a new connection from `ip`, enforcing a per-IP maximum. Returns
-    /// `false` (and counts nothing) if the IP is already at the limit.
+    /// Register a new connection from `ip`, enforcing a per-source maximum
+    /// (an IPv4 address or an IPv6 /64). Returns
+    /// `false` (and counts nothing) if the source is already at the limit.
     pub fn try_add_connection(&self, ip: IpAddr, max_per_ip: u32) -> bool {
+        // IPv6 is counted per /64: one subscriber's prefix is one source.
+        let ip = crate::authlimit::source_key(ip);
         let mut count = self.ip_conns.entry(ip).or_insert(0);
         if *count >= max_per_ip {
             return false;
@@ -4568,6 +5295,7 @@ impl Server {
 
     /// Drop a connection from the per-IP count.
     pub fn remove_connection(&self, ip: IpAddr) {
+        let ip = crate::authlimit::source_key(ip);
         if let Some(mut count) = self.ip_conns.get_mut(&ip) {
             *count = count.saturating_sub(1);
         }
@@ -4580,6 +5308,10 @@ impl Server {
     #[must_use]
     pub fn is_channel(&self, name: &str) -> bool {
         crate::casemap::is_valid_channel_with(name, &self.info.chantypes)
+            // Registered before 1.8 refused invisible characters in names:
+            // still reachable, so its founder can join and RENAME it.
+            || (crate::casemap::is_valid_legacy_channel_with(name, &self.info.chantypes)
+                && self.registered_channels.contains_key(&self.fold(name)))
     }
 
     /// Fold a name to its registry key form.
@@ -4829,6 +5561,37 @@ impl Server {
         self.by_id.get(&id).map(|c| c.clone())
     }
 
+    /// The user a live connection serves, and that connection, by the
+    /// connection's id: a user's own connection or (multiclient) an attached
+    /// device, which keeps its id after the first connection closes.
+    #[must_use]
+    pub fn connection_by_id(&self, id: u64) -> Option<(Arc<ClientEntry>, Arc<ClientEntry>)> {
+        if let Some(user) = self.client_by_id(id)
+            && user.primary_alive.load(Ordering::SeqCst)
+        {
+            return Some((user.clone(), user));
+        }
+        self.by_id.iter().find_map(|user| {
+            let conn = user.attached.lock().iter().find(|c| c.id == id).cloned()?;
+            Some((user.clone(), conn))
+        })
+    }
+
+    /// Close the live connection `id` only (see
+    /// [`Server::connection_by_id`]): the user stays through any other
+    /// device. The user's nick, or `None` when no such connection is open.
+    pub fn close_connection(&self, id: u64, reason: &str) -> Option<String> {
+        let (user, conn) = self.connection_by_id(id)?;
+        if Arc::ptr_eq(&user, &conn) {
+            if !user.close_primary(reason) {
+                return None;
+            }
+        } else {
+            conn.signal_kill(reason);
+        }
+        Some(user.nick())
+    }
+
     /// Look up a client by (already-folded) nickname.
     #[must_use]
     pub fn find_client(&self, folded_nick: &str) -> Option<Arc<ClientEntry>> {
@@ -4900,6 +5663,8 @@ impl Server {
                 // A registered channel is re-seeded with its saved topic + modes.
                 if let Some(record) = self.registered_channels.get(folded) {
                     seed_from_registration(&channel, &record);
+                } else {
+                    self.history.erase_target(folded);
                 }
                 v.insert(channel.clone());
                 (channel, true)
@@ -4929,6 +5694,13 @@ impl Server {
                 let channel = Arc::new(ChannelEntry::new(display_name));
                 if let Some(record) = self.registered_channels.get(folded) {
                     seed_from_registration(&channel, &record);
+                } else {
+                    // A new channel, not the one that used this name before:
+                    // its history (persisted rows, or a ring reloaded at
+                    // start) belongs to that channel's members, not to
+                    // whoever happens to create the name next. Registered
+                    // channels keep their history across empty periods.
+                    self.history.erase_target(folded);
                 }
                 channel.joining.fetch_add(1, Ordering::AcqRel);
                 v.insert(channel.clone());
@@ -4954,7 +5726,10 @@ impl Server {
                 && d.remote_members.is_empty()
                 && ch.joining.load(Ordering::Acquire) == 0
         });
-        if removed.is_some() {
+        // A registered channel keeps its history ring while it is empty, so
+        // `CHATHISTORY` still replays it after the next JOIN (its ring is
+        // bounded like any other; the channel list is the operator's).
+        if removed.is_some() && !self.is_channel_registered(folded) {
             self.history.forget(folded);
         }
     }
@@ -4975,16 +5750,54 @@ impl Server {
         let Some(channel) = self.find_channel(old_folded) else {
             return Err(RenameError::NoSuchChannel);
         };
+        let mut moved_registration = false;
+        // Until the old name is gone (below), no message is recorded under
+        // it: its history is on the way to the new name.
+        let moving = self.history_move.write();
+        // A concurrent rename may have moved this channel since the lookup.
+        if !self
+            .channels
+            .get(old_folded)
+            .is_some_and(|c| Arc::ptr_eq(c.value(), &channel))
+        {
+            return Err(RenameError::NoSuchChannel);
+        }
         if new_folded != old_folded {
-            // Claim the new key atomically; refuse if any channel holds it.
+            // Claim the new key atomically; refuse if any channel holds it,
+            // or if it is registered to another channel (live or not: the
+            // registered name keeps its history), on every path including
+            // a rename from a linked server.
             match self.channels.entry(new_folded.clone()) {
                 Entry::Occupied(_) => return Err(RenameError::NameInUse),
+                Entry::Vacant(_) if self.is_channel_registered(&new_folded) => {
+                    return Err(RenameError::NameInUse);
+                }
                 Entry::Vacant(slot) => {
+                    // History an earlier channel left under the new name is
+                    // not this channel's; this channel's own history then
+                    // moves over. Both are queued while the new name is
+                    // still claimed but not yet reachable (so nothing said
+                    // under it can be erased with the leftovers), and while
+                    // the old name still points at this channel (so a JOIN
+                    // that re-creates it cannot erase the history on its way
+                    // to the new one).
+                    self.history.erase_target(&new_folded);
+                    self.history.rename_target(old_folded, &new_folded);
                     slot.insert(channel.clone());
                 }
             }
+            if let Some((_, mut record)) = self.registered_channels.remove(old_folded) {
+                record.folded = new_folded.clone();
+                record.name = new_name.to_owned();
+                self.registered_channels.insert(new_folded.clone(), record);
+                if let Some(store) = self.chanreg.get() {
+                    store.delete(old_folded);
+                }
+                moved_registration = true;
+            }
             self.channels.remove(old_folded);
         }
+        drop(moving);
         let (local_ids, remote_uids) = {
             let mut d = channel.data.lock();
             d.name = new_name.to_owned();
@@ -4993,6 +5806,10 @@ impl Server {
                 d.remote_members.keys().cloned().collect::<Vec<_>>(),
             )
         };
+        // Saved from the live channel, so only once it carries its new name.
+        if moved_registration {
+            self.persist_registered(&new_folded);
+        }
         if new_folded == old_folded {
             self.calls.rename_channel(old_folded, &new_folded, new_name);
         }
@@ -5010,19 +5827,9 @@ impl Server {
                     set.insert(new_folded.clone());
                 }
             }
-            // History, registration and read markers follow the new name.
-            self.history.rename_target(old_folded, &new_folded);
-            // A running channel call moves with its channel.
+            // A running channel call moves with its channel, and so do read
+            // markers (history and registration moved above).
             self.calls.rename_channel(old_folded, &new_folded, new_name);
-            if let Some((_, mut record)) = self.registered_channels.remove(old_folded) {
-                record.folded = new_folded.clone();
-                record.name = new_name.to_owned();
-                self.registered_channels.insert(new_folded.clone(), record);
-                if let Some(store) = self.chanreg.get() {
-                    store.delete(old_folded);
-                }
-                self.persist_registered(&new_folded);
-            }
             let suffix = format!("\0{old_folded}");
             let moved: Vec<(String, u64)> = self
                 .read_markers
@@ -5050,7 +5857,7 @@ impl Server {
         source_mask: &str,
         reason: &str,
     ) {
-        let (new_display, topic, names) = {
+        let (new_display, topic, names, quiet, anonymous) = {
             let d = channel.data.lock();
             let mut names: Vec<(String, MemberPrefix)> = d
                 .members
@@ -5062,7 +5869,25 @@ impl Server {
                     .values()
                     .map(|m| (m.nick.clone(), m.prefix)),
             );
-            (d.name.clone(), d.topic.clone(), names)
+            (
+                d.name.clone(),
+                d.topic.clone(),
+                names,
+                d.modes.quiet,
+                d.modes.anonymous,
+            )
+        };
+        // RFC 2811: an anonymous (`+a`) channel must not learn who renamed
+        // it, a quiet (`+q`) one nothing about its members.
+        let anonymous_mask;
+        let source_mask = if anonymous {
+            let (n, u, h) = ANONYMOUS;
+            anonymous_mask = format!("{n}!{u}@{h}");
+            anonymous_mask.as_str()
+        } else if quiet {
+            self.info.name.as_str()
+        } else {
+            source_mask
         };
         let mut line = Line::server(source_mask)
             .command("RENAME")
@@ -5100,8 +5925,11 @@ impl Server {
                 );
             }
             let multi = caps.has(crate::cap::Cap::MultiPrefix);
+            // Quiet and anonymous channels list only the member itself, as
+            // their NAMES does.
             let rendered: Vec<String> = names
                 .iter()
+                .filter(|(n, _)| !(quiet || anonymous) || self.fold(n) == self.fold(&nick))
                 .map(|(n, p)| format!("{}{n}", p.render(multi)))
                 .collect();
             for chunk in rendered.chunks(12) {
@@ -5140,10 +5968,37 @@ impl Server {
 
     /// Apply a channel rename arriving over a link: move the local state and
     /// resync local members.
-    pub fn remote_rename(&self, source: &str, old: &str, new: &str, reason: &str) {
+    ///
+    /// Returns whether the frame goes on to the other links. A rename this
+    /// server must refuse (the new name is registered or taken here) is not
+    /// passed on: the network is told to undo it instead (an `SRENAME` back
+    /// from this server), so every server keeps the same name. An undo that
+    /// is itself refused is not answered again.
+    pub fn remote_rename(&self, source: &str, old: &str, new: &str, reason: &str) -> bool {
         let old_folded = self.fold(old);
-        if let Ok(channel) = self.rename_channel(&old_folded, new) {
-            self.broadcast_rename(&channel, old, &self.remote_source_mask(source), reason);
+        match self.rename_channel(&old_folded, new) {
+            Ok(channel) => {
+                self.broadcast_rename(&channel, old, &self.remote_source_mask(source), reason);
+                true
+            }
+            Err(RenameError::NameInUse) => {
+                // A server as the source is an undo (only servers send
+                // those; a user's rename names the user's uid).
+                let undo = source == "*" || self.server_source_sid(source).is_some();
+                if !undo {
+                    let msg = crate::s2s::LinkMessage::Srename {
+                        source: self.info.name.clone(),
+                        old: new.to_owned(),
+                        new: old.to_owned(),
+                        reason: format!("{new} is already in use on {}", self.info.name),
+                    };
+                    self.propagate_to_links(&msg.to_line());
+                } else {
+                    tracing::warn!(%old, %new, %source, "channel rename undo refused");
+                }
+                false
+            }
+            Err(RenameError::NoSuchChannel) => true,
         }
     }
 
@@ -5159,6 +6014,15 @@ impl Server {
         store: ChanRegStore,
         records: Vec<RegisteredChannel>,
     ) -> anyhow::Result<()> {
+        // Fake SCRAM salts of unknown accounts stay the same across
+        // restarts, as the stored real ones do. This seed comes before the
+        // cloak key's (startup offers that later) and the first seed wins:
+        // with persistence, rotating the cloak key leaves the salts as
+        // they are.
+        match store.server_secret("scram-fake-salt") {
+            Ok(secret) => crate::scram::seed_fake_salts_from(&secret),
+            Err(err) => tracing::warn!(%err, "scram: no stored secret for fake salts"),
+        }
         let pushes = store
             .load_pushes()
             .map_err(|err| anyhow::anyhow!("loading Web Push subscriptions: {err}"))?;
@@ -5242,6 +6106,24 @@ impl Server {
         }
         self.registered_channels.insert(folded.to_owned(), record);
         true
+    }
+
+    /// [`Server::register_channel`] for the account `founder` (its name and
+    /// `created_ms`), only while that registration still exists: checked
+    /// under the lock `drop_account` removes accounts with, so a channel is
+    /// never registered to an account that a drop already swept. `None`
+    /// when the account is gone, else whether the channel was registered.
+    pub fn register_channel_for(&self, folded: &str, founder: (&str, u64)) -> Option<bool> {
+        let _io = self.account_io.lock();
+        let (name, created_ms) = founder;
+        if !self
+            .accounts
+            .info(name)
+            .is_some_and(|i| i.created_ms == created_ms)
+        {
+            return None;
+        }
+        Some(self.register_channel(folded, name))
     }
 
     /// Drop a channel registration entirely.
@@ -5436,31 +6318,60 @@ impl Server {
         let Some(channel) = self.find_channel(&self.fold(channel_name)) else {
             return;
         };
-        let display = channel.data.lock().name.clone();
-        for (member, prefix) in channel.member_snapshot() {
-            if !prefix.op {
-                continue;
+        // Only a channel with an operator here can be told: without one the
+        // knock does not hold the cooldown.
+        let ops: Vec<_> = channel
+            .member_snapshot()
+            .into_iter()
+            .filter(|(_, prefix)| prefix.op)
+            .collect();
+        if ops.is_empty() {
+            return;
+        }
+        // This server's operators get one knock per channel per window,
+        // wherever it comes from: two servers admitting one each must not
+        // double what reaches them.
+        let now = now_millis();
+        let (display, previous) = {
+            let mut d = channel.data.lock();
+            if now.saturating_sub(d.last_knock_ms) < crate::command::KNOCK_DELAY_MS {
+                return;
             }
+            let previous = std::mem::replace(&mut d.last_knock_ms, now);
+            (d.name.clone(), previous)
+        };
+        let mut told = false;
+        for (member, _) in ops {
             let nick = member.nick();
-            member.send_line(
+            told |= member.try_send(
                 Line::server(&self.info.name)
                     .code(crate::numeric::RPL_KNOCK)
                     .param(&nick)
                     .param(&display)
                     .param(mask)
-                    .trailing("has asked for an invite"),
+                    .trailing("has asked for an invite")
+                    .build(),
             );
+        }
+        // Nobody took it: the reservation goes back, unless a newer knock
+        // has taken the cooldown since.
+        if !told {
+            let mut d = channel.data.lock();
+            if d.last_knock_ms == now {
+                d.last_knock_ms = previous;
+            }
         }
     }
 
     /// Propagate a local `KNOCK` to every peer that has a member of the channel
     /// (its operators may live on another server).
-    pub fn propagate_knock(&self, source_uid: &str, channel_display: &str, mask: &str) {
+    /// Returns whether it went to any linked server.
+    pub fn propagate_knock(&self, source_uid: &str, channel_display: &str, mask: &str) -> bool {
         if self.links.is_empty() {
-            return;
+            return false;
         }
         let Some(channel) = self.find_channel(&self.fold(channel_display)) else {
-            return;
+            return false;
         };
         let sids: HashSet<String> = channel
             .data
@@ -5476,9 +6387,14 @@ impl Server {
             mask: mask.to_owned(),
         }
         .to_line();
+        // Delivered somewhere only if a link actually queued the frame.
+        let mut sent = false;
         for peer in peers {
-            self.send_to_link(&peer, bytes.clone());
+            if let Some(link) = self.links.get(&peer) {
+                sent |= link.queue(bytes.clone());
+            }
         }
+        sent
     }
 
     /// Propagate a local user's displayed-host change to all peers (S2S).
@@ -5562,6 +6478,12 @@ impl Server {
     }
 
     /// Propagate a network-wide ban (G-Line) add/remove to all peers (S2S).
+    /// Tell the network that the G-Line `set_by` set on `mask` ended, and
+    /// only that one (peers before 1.8 drop every G-Line on the mask).
+    pub fn propagate_gline_by(&self, mask: &str, set_by: &str) {
+        self.propagate_gline(false, mask, set_by, GLINE_BY_SETTER);
+    }
+
     pub fn propagate_gline(&self, add: bool, mask: &str, set_by: &str, reason: &str) {
         if self.links.is_empty() {
             return;
@@ -5588,10 +6510,13 @@ impl Server {
             user.realname = realname.to_owned();
             user.clone()
         };
-        let line = Line::user(&user.nick, &user.user, &user.host)
-            .command("SETNAME")
-            .trailing(realname)
-            .build();
+        let line = self.remote_user_event(
+            &user,
+            Line::user(&user.nick, &user.user, &user.host)
+                .command("SETNAME")
+                .trailing(realname)
+                .body(),
+        );
         self.announce_to_remote_comembers(uid, &line, crate::cap::Cap::SetName);
     }
 
@@ -5608,11 +6533,14 @@ impl Server {
             let old_host = std::mem::replace(&mut user.host, host.to_owned());
             (user.clone(), old_host)
         };
-        let line = Line::user(&user.nick, &user.user, &old_host)
-            .command("CHGHOST")
-            .param(&user.user)
-            .param(host)
-            .build();
+        let line = self.remote_user_event(
+            &user,
+            Line::user(&user.nick, &user.user, &old_host)
+                .command("CHGHOST")
+                .param(&user.user)
+                .param(host)
+                .body(),
+        );
         self.announce_to_remote_comembers(uid, &line, crate::cap::Cap::ChgHost);
     }
 
@@ -5690,10 +6618,14 @@ impl Server {
     /// Apply a network-wide ban (G-Line) arriving over a link.
     pub fn remote_gline(&self, add: bool, mask: &str, set_by: &str, reason: &str) {
         if add {
-            self.add_kline(mask.to_owned(), reason.to_owned(), set_by.to_owned());
+            self.add_gline(mask.to_owned(), reason.to_owned(), set_by.to_owned());
             self.kill_matching(mask, &format!("G-Lined: {reason}"));
+        } else if reason == GLINE_BY_SETTER {
+            // One setter's entry ended; another setter's G-Line on the mask
+            // (and any local K-Line) stays.
+            self.remove_gline(mask, Some(set_by));
         } else {
-            self.remove_kline(mask);
+            self.remove_gline(mask, None);
         }
     }
 
@@ -5783,11 +6715,23 @@ impl Server {
         let join = crate::deliver::Event::new(body)
             .with_time(format_server_time(now_millis()))
             .with_account(user.account.clone())
+            .with_bot(user.bot)
+            .with_oper(user.oper)
             .with_suffix(
                 crate::cap::Cap::ExtendedJoin,
                 format!(" {account_token} :{}", user.realname),
             );
-        crate::deliver::to_channel(&channel, &join, None); // local members only
+        // During the peer's burst the JOINs travel in its `netjoin` batch:
+        // opened and delivered in one pass over the members, so nobody gets
+        // the tagged JOIN without the batch's start.
+        match self.netjoin_for(&user.server_sid) {
+            Some(batch) => {
+                for (entry, _) in channel.member_snapshot() {
+                    batch.deliver(&entry, &join);
+                }
+            }
+            None => crate::deliver::to_channel(&channel, &join, None), // local members only
+        }
         self.record_channel_event(
             &self.fold(&display),
             &display,
@@ -5895,12 +6839,15 @@ impl Server {
                 set.remove(&folded);
             }
             if let Some(user) = self.remote_user_by_uid(uid) {
-                let part = Line::user(&user.nick, &user.user, &user.host)
-                    .command("PART")
-                    .param(&display)
-                    .trailing(reason)
-                    .build();
-                channel.broadcast(&part, None);
+                let part = self.remote_user_event(
+                    &user,
+                    Line::user(&user.nick, &user.user, &user.host)
+                        .command("PART")
+                        .param(&display)
+                        .trailing(reason)
+                        .body(),
+                );
+                crate::deliver::to_channel(&channel, &part, None);
                 self.record_channel_event(
                     &folded,
                     &display,
@@ -5979,12 +6926,16 @@ impl Server {
             };
             d.name.clone()
         };
-        let topic = Line::server(&self.remote_source_mask(source))
-            .command("TOPIC")
-            .param(&display)
-            .trailing(text)
-            .build();
-        channel.broadcast(&topic, None);
+        let mask = self.remote_source_mask(source);
+        let topic = self.remote_event(
+            &mask,
+            Line::server(&mask)
+                .command("TOPIC")
+                .param(&display)
+                .trailing(text)
+                .body(),
+        );
+        crate::deliver::to_channel(&channel, &topic, None);
         // Topic bursts (`*` source) restate existing state; only user-driven
         // changes become history events.
         if source != "*" {
@@ -6196,14 +7147,16 @@ impl Server {
         if accum.is_empty() {
             return None;
         }
-        let mut line = Line::server(&self.remote_source_mask(source))
+        let mask = self.remote_source_mask(source);
+        let mut line = Line::server(&mask)
             .command("MODE")
             .param(&display)
             .param(&accum.flags);
         for arg in &applied_args {
             line = line.param(arg);
         }
-        channel.broadcast(&line.build(), None);
+        let event = self.remote_event(&mask, line.body());
+        crate::deliver::to_channel(&channel, &event, None);
         self.persist_registered(&folded);
         Some((accum.flags, applied_args, wire_args))
     }
@@ -6259,13 +7212,17 @@ impl Server {
             if !is_member {
                 return;
             }
-            let kick = Line::server(&mask)
-                .command("KICK")
-                .param(&display)
-                .param(&target.nick())
-                .trailing(reason)
-                .build();
-            channel.broadcast(&kick, None); // the target is still a member: it sees the kick
+            let kick = self.remote_event(
+                &mask,
+                Line::server(&mask)
+                    .command("KICK")
+                    .param(&display)
+                    .param(&target.nick())
+                    .trailing(reason)
+                    .body(),
+            );
+            // The target is still a member: it sees the kick.
+            crate::deliver::to_channel(&channel, &kick, None);
             self.record_channel_event(
                 &folded,
                 &display,
@@ -6286,13 +7243,16 @@ impl Server {
             if let Some(mut set) = self.remote_channels.get_mut(target_uid) {
                 set.remove(&folded);
             }
-            let kick = Line::server(&mask)
-                .command("KICK")
-                .param(&display)
-                .param(&member.nick)
-                .trailing(reason)
-                .build();
-            channel.broadcast(&kick, None);
+            let kick = self.remote_event(
+                &mask,
+                Line::server(&mask)
+                    .command("KICK")
+                    .param(&display)
+                    .param(&member.nick)
+                    .trailing(reason)
+                    .body(),
+            );
+            crate::deliver::to_channel(&channel, &kick, None);
             self.record_channel_event(
                 &folded,
                 &display,
@@ -6321,7 +7281,8 @@ impl Server {
         if let Some(reason) = reason {
             line = line.trailing(reason);
         }
-        self.announce_to_remote_comembers(uid, &line.build(), crate::cap::Cap::AwayNotify);
+        let line = self.remote_user_event(&user, line.body());
+        self.announce_to_remote_comembers(uid, &line, crate::cap::Cap::AwayNotify);
     }
 
     /// Apply a remote user's login-state change and announce it to local
@@ -6337,10 +7298,13 @@ impl Server {
             user.account = account.map(str::to_owned);
             user.clone()
         };
-        let line = Line::user(&user.nick, &user.user, &user.host)
-            .command("ACCOUNT")
-            .param(account.unwrap_or("*"))
-            .build();
+        let line = self.remote_user_event(
+            &user,
+            Line::user(&user.nick, &user.user, &user.host)
+                .command("ACCOUNT")
+                .param(account.unwrap_or("*"))
+                .body(),
+        );
         self.announce_to_remote_comembers(uid, &line, crate::cap::Cap::AccountNotify);
     }
 
@@ -6348,12 +7312,17 @@ impl Server {
     /// user `uid` and has negotiated `cap` (deduped). Clients monitoring the
     /// nick with `extended-monitor` (plus `cap`) hear about it too, even
     /// without a shared channel.
-    fn announce_to_remote_comembers(&self, uid: &str, bytes: &Bytes, cap: crate::cap::Cap) {
+    fn announce_to_remote_comembers(
+        &self,
+        uid: &str,
+        event: &crate::deliver::Event,
+        cap: crate::cap::Cap,
+    ) {
         let mut notified: HashSet<u64> = HashSet::new();
         for channel in self.remote_membership_channels(uid) {
             for (entry, _) in channel.member_snapshot() {
                 if entry.caps().has(cap) && notified.insert(entry.id) {
-                    entry.send(bytes.clone());
+                    crate::deliver::to_client(&entry, event);
                 }
             }
         }
@@ -6370,7 +7339,7 @@ impl Server {
             if let Some(watcher) = self.by_id.get(&id) {
                 let caps = watcher.caps();
                 if caps.has(crate::cap::Cap::ExtendedMonitor) && caps.has(cap) {
-                    watcher.send(bytes.clone());
+                    crate::deliver::to_client(&watcher, event);
                 }
             }
         }
@@ -6421,7 +7390,7 @@ impl Server {
         };
         let text = plugin_replacement.as_deref().unwrap_or(text);
         let display = channel.data.lock().name.clone();
-        let (account, bot) = self.remote_source_meta(source_nick);
+        let (account, bot, oper) = self.remote_source_meta(source);
         let push_account = account.clone();
         // Keep the origin's msgid/time when the wire carried them, so the
         // message is identical on every server (cross-server msgid refs).
@@ -6430,8 +7399,9 @@ impl Server {
         // Record for chathistory so replay works for S2S traffic too. STATUSMSG
         // stays out of the shared history (it would replay to non-holders).
         if status.is_none() {
-            self.history.record(
+            self.record_channel_history(
                 &folded,
+                Some(&channel),
                 Arc::new(crate::history::StoredMessage {
                     msgid: msgid.clone(),
                     time_ms: now_ms,
@@ -6460,7 +7430,8 @@ impl Server {
             .with_time(format_server_time(now_ms))
             .with_account(account)
             .with_msgid(msgid.clone())
-            .with_bot(bot);
+            .with_bot(bot)
+            .with_oper(oper);
         if let Some(tags) = tags.clone() {
             event = event.with_client_tags(tags);
         }
@@ -6759,6 +7730,17 @@ impl ClientEntry {
         }
     }
 
+    /// Close only this entry's own (primary) connection with `reason`: the
+    /// user stays through any other attached device (or as an always-on
+    /// session). `false` when that connection has closed already.
+    pub fn close_primary(&self, reason: &str) -> bool {
+        if !self.primary_alive.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.signal_kill(reason);
+        true
+    }
+
     /// Whether the user was killed (as opposed to a connection dropping).
     #[must_use]
     pub fn was_killed(&self) -> bool {
@@ -6891,6 +7873,51 @@ impl ClientEntry {
         self.detached_at.store(now_unix(), Ordering::SeqCst);
     }
 
+    /// How many more lines this connection's queue takes right now.
+    #[must_use]
+    pub fn send_room(&self) -> usize {
+        self.mailbox.capacity()
+    }
+
+    /// Queue bytes on this connection only, waiting for room instead of
+    /// counting a full queue as a stalled client: for a long reply streamed
+    /// in the background. It leaves a quarter of the queue free, so the
+    /// live traffic that arrives meanwhile (messages, PINGs) still fits and
+    /// a slow but reading client is not taken for one that overflowed.
+    /// `false` once the connection is gone.
+    pub async fn send_direct_wait(&self, bytes: Bytes) -> bool {
+        let headroom = self.mailbox.max_capacity() / 4;
+        let mut item = Outbound::Line(bytes);
+        loop {
+            if self.mailbox.is_closed() {
+                return false;
+            }
+            if self.mailbox.capacity() > headroom {
+                match self.mailbox.try_send(item) {
+                    Ok(()) => return true,
+                    // Live traffic took the room first: wait again.
+                    Err(mpsc::error::TrySendError::Full(back)) => item = back,
+                    Err(mpsc::error::TrySendError::Closed(_)) => return false,
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// [`ClientEntry::send_direct`], saying whether the bytes were queued
+    /// (not when the connection is closed or its SendQ overflowed).
+    pub fn try_send_direct(&self, bytes: Bytes) -> bool {
+        match self.mailbox.try_send(Outbound::Line(bytes)) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.overflow.store(true, Ordering::Relaxed);
+                self.signal_kill("SendQ exceeded");
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+
     /// Queue bytes on *this connection only* (direct replies: numerics,
     /// labeled responses) — never fanned out to a multiclient user's other
     /// devices.
@@ -6910,19 +7937,47 @@ impl ClientEntry {
     /// classic SendQ guard, §4.1). A multiclient user's attached connections
     /// each receive a copy, reduced to the tags they negotiated.
     pub fn send(&self, bytes: Bytes) {
-        if self.has_attached.load(Ordering::Relaxed) {
+        // With attached connections the line was rendered for the union of
+        // their caps: every connection, the primary too, gets only the tags
+        // it negotiated itself.
+        let attached = self.has_attached.load(Ordering::Relaxed);
+        if attached {
             for conn in self.attached.lock().iter() {
                 conn.send_direct(crate::deliver::filter_tags(&bytes, conn.own_caps()));
             }
         }
         if self.primary_alive.load(Ordering::Relaxed) {
-            self.send_direct(bytes);
+            if attached {
+                self.send_direct(crate::deliver::filter_tags(&bytes, self.own_caps()));
+            } else {
+                self.send_direct(bytes);
+            }
         }
     }
 
     /// Queue a built line for delivery.
     pub fn send_line(&self, line: Line) {
         self.send(line.build());
+    }
+
+    /// [`ClientEntry::send`], saying whether some connection queued the
+    /// bytes (not when every one is closed or overflowed).
+    pub fn try_send(&self, bytes: Bytes) -> bool {
+        let attached = self.has_attached.load(Ordering::Relaxed);
+        let mut took = false;
+        if attached {
+            for conn in self.attached.lock().iter() {
+                took |= conn.try_send_direct(crate::deliver::filter_tags(&bytes, conn.own_caps()));
+            }
+        }
+        if self.primary_alive.load(Ordering::Relaxed) {
+            took |= if attached {
+                self.try_send_direct(crate::deliver::filter_tags(&bytes, self.own_caps()))
+            } else {
+                self.try_send_direct(bytes)
+            };
+        }
+        took
     }
 
     /// Queue final bytes and request the connection be closed afterwards
@@ -7140,6 +8195,27 @@ pub struct ClientData {
     pub connected_at: u64,
     /// Last time the client sent a command (Unix seconds), for WHOIS idle.
     pub last_active: u64,
+    /// `user@host` values this session showed before a host change
+    /// (`CHGHOST`, a cloak), newest last, at most [`MAX_FORMER_MASKS`]: its
+    /// messages sent under them are still its own (`REDACT`).
+    pub former_masks: Vec<String>,
+}
+
+/// Most earlier `user@host` values a session remembers.
+pub const MAX_FORMER_MASKS: usize = 8;
+
+impl ClientData {
+    /// Remember the current `user@host` before the host changes.
+    pub fn remember_mask(&mut self) {
+        let mask = format!("{}@{}", self.user, self.host);
+        // A mask used again moves to the newest end, so the oldest one
+        // dropped is the one used least recently.
+        self.former_masks.retain(|m| *m != mask);
+        if self.former_masks.len() >= MAX_FORMER_MASKS {
+            self.former_masks.remove(0);
+        }
+        self.former_masks.push(mask);
+    }
 }
 
 impl ClientData {
@@ -7170,6 +8246,7 @@ impl ClientData {
             dnsbl_mark: None,
             connected_at: now_unix(),
             last_active: now_unix(),
+            former_masks: Vec::new(),
         }
     }
 }
@@ -7225,6 +8302,7 @@ impl ChannelEntry {
                 invited: HashSet::new(),
                 metadata: HashMap::new(),
                 created_at: now_unix(),
+                last_knock_ms: 0,
             }),
             joining: AtomicU32::new(0),
         }
@@ -7286,6 +8364,8 @@ pub struct ChannelData {
     pub metadata: HashMap<String, String>,
     /// Creation time (Unix seconds).
     pub created_at: u64,
+    /// When the last `KNOCK` on this channel was delivered (epoch ms).
+    pub last_knock_ms: u64,
 }
 
 impl ChannelData {
@@ -7966,6 +9046,67 @@ mod tests {
     }
 
     #[test]
+    fn guest_dm_identity_is_not_reused_after_a_restart() {
+        // Client ids restart at 1 with the process: a guest of the next run
+        // with the same id must not land in a persisted conversation of a
+        // guest of this run.
+        let guest = |server: &Server| {
+            let (entry, _rx) = ClientEntry::new(1, "h".to_owned(), 16);
+            {
+                let mut d = entry.data.lock();
+                d.nick = "bob".to_owned();
+                d.registered = true;
+            }
+            assert!(server.claim_nick("bob", &entry));
+            (server.dm_identity("bob"), entry)
+        };
+        let before = test_server();
+        let (old_identity, _old) = guest(&before);
+        let after = test_server();
+        let (new_identity, _new) = guest(&after);
+        assert!(old_identity.starts_with("g:") && new_identity.starts_with("g:"));
+        assert_ne!(old_identity, new_identity, "same UID, different run");
+        // The display of a party still resolves this run's guest, and only
+        // shows the bare UID for an earlier run's.
+        assert_eq!(after.dm_party_display(&new_identity), "bob");
+        assert_ne!(after.dm_party_display(&old_identity), "bob");
+    }
+
+    #[test]
+    fn remote_guest_dm_identity_is_not_reused_for_the_next_holder_of_a_uid() {
+        // A remote server's uids restart with it: the next guest there with
+        // the same uid must not land in a conversation of the previous one.
+        let server = test_server();
+        assert!(server.route_authorize("2BB", "2BB"));
+        assert!(
+            server
+                .accept_remote_user(remote("2BB", "2BBAAAAAB", "bob"))
+                .is_none()
+        );
+        let first = server.dm_identity("bob");
+        assert!(first.starts_with("g:2BBAAAAAB."), "{first}");
+        assert_eq!(server.dm_party_display(&first), "bob");
+        // A re-introduction (burst refresh) keeps the identity.
+        assert!(
+            server
+                .accept_remote_user(remote("2BB", "2BBAAAAAB", "bob"))
+                .is_none()
+        );
+        assert_eq!(server.dm_identity("bob"), first);
+
+        server.remote_quit("2BBAAAAAB", "restart");
+        assert!(
+            server
+                .accept_remote_user(remote("2BB", "2BBAAAAAB", "mallory"))
+                .is_none()
+        );
+        let second = server.dm_identity("mallory");
+        assert_ne!(first, second, "same uid, different user");
+        assert_eq!(server.dm_party_display(&second), "mallory");
+        assert_ne!(server.dm_party_display(&first), "mallory");
+    }
+
+    #[test]
     fn plugin_message_to_a_local_user_is_tagged_and_recorded() {
         use crate::plugin::Action;
         let server = test_server();
@@ -7982,7 +9123,9 @@ mod tests {
             text: "hello".to_owned(),
         }]);
 
-        let key = crate::history::pair_key(&server.fold("irc.a"), &server.fold("alice"));
+        // Filed under the guest's session identity, not its reusable nick.
+        let key = crate::history::pair_key(&server.fold("irc.a"), &server.dm_identity("alice"));
+        assert!(server.dm_identity("alice").starts_with("g:"));
         let stored = server
             .history
             .latest(&key, &crate::history::Selector::Latest, 10, false);
@@ -9080,6 +10223,299 @@ mod tests {
         );
         assert!(!channel.data.lock().has_member(alice.id));
         assert!(!alice.data.lock().channels.contains("#g"));
+    }
+
+    fn caps_of(caps: &[crate::cap::Cap]) -> crate::cap::CapSet {
+        crate::cap::CapSet::from_bits(caps.iter().fold(0, |bits, c| bits | c.bit()))
+    }
+
+    #[test]
+    fn netsplit_quits_travel_in_one_netsplit_batch() {
+        use crate::cap::Cap;
+        let server = test_server();
+        let (alice, mut alice_rx) = local_in_channel(&server, 1, "alice", "#g", false);
+        let (_carol, mut carol_rx) = local_in_channel(&server, 2, "carol", "#g", false);
+        alice.set_caps(caps_of(&[Cap::Batch, Cap::ServerTime]));
+        let (b, _b_rx) = link_handle("2BB", "irc.b");
+        server.try_register_link(b).expect("link registers");
+        assert!(server.route_authorize("2BB", "2BB"));
+        for (uid, nick) in [("2BBbob", "bob"), ("2BBdan", "dan")] {
+            assert!(
+                server
+                    .accept_remote_user(remote("2BB", uid, nick))
+                    .is_none()
+            );
+            server.remote_join("#g", uid, MemberPrefix::default(), 0);
+        }
+        let _ = (drain_mailbox(&mut alice_rx), drain_mailbox(&mut carol_rx));
+
+        server.drop_link("2BB");
+        let seen = drain_mailbox(&mut alice_rx);
+        let lines: Vec<&str> = seen.lines().collect();
+        assert_eq!(lines.len(), 4, "{seen}");
+        let open = lines[0];
+        assert!(
+            open.contains(" BATCH +") && open.ends_with("netsplit *.net *.split"),
+            "{seen}"
+        );
+        let reference = open.split('+').nth(1).unwrap().split(' ').next().unwrap();
+        for quit in &lines[1..3] {
+            assert!(
+                quit.starts_with(&format!("@batch={reference};time=")),
+                "{seen}"
+            );
+            assert!(quit.contains(" QUIT :*.net *.split"), "{seen}");
+        }
+        assert!(lines[3].ends_with(&format!("BATCH -{reference}")), "{seen}");
+        // Without `batch` the QUITs come plain.
+        let plain = drain_mailbox(&mut carol_rx);
+        assert!(!plain.contains("BATCH"), "{plain}");
+        assert_eq!(plain.matches(" QUIT ").count(), 2, "{plain}");
+    }
+
+    #[test]
+    fn burst_joins_travel_in_one_netjoin_batch_until_end_of_burst() {
+        use crate::cap::Cap;
+        let server = test_server();
+        let (alice, mut alice_rx) = local_in_channel(&server, 1, "alice", "#g", false);
+        alice.set_caps(caps_of(&[Cap::Batch]));
+        let (b, _b_rx) = link_handle("2BB", "irc.b");
+        server.try_register_link(b).expect("link registers");
+        assert!(server.route_authorize("2BB", "2BB"));
+        server.begin_netjoin("2BB");
+        for (uid, nick) in [("2BBbob", "bob"), ("2BBdan", "dan")] {
+            assert!(
+                server
+                    .accept_remote_user(remote("2BB", uid, nick))
+                    .is_none()
+            );
+            server.remote_join("#g", uid, MemberPrefix::default(), 0);
+        }
+        server.end_netjoin("2BB");
+        let seen = drain_mailbox(&mut alice_rx);
+        let lines: Vec<&str> = seen.lines().collect();
+        assert_eq!(lines.len(), 4, "{seen}");
+        assert!(lines[0].ends_with("netjoin *.net *.join"), "{seen}");
+        let reference = lines[0]
+            .split('+')
+            .nth(1)
+            .unwrap()
+            .split(' ')
+            .next()
+            .unwrap();
+        assert!(
+            lines[1].starts_with(&format!("@batch={reference} :bob!u@h JOIN #g")),
+            "{seen}"
+        );
+        assert!(
+            lines[2].starts_with(&format!("@batch={reference} :dan!u@h JOIN #g")),
+            "{seen}"
+        );
+        assert!(lines[3].ends_with(&format!("BATCH -{reference}")), "{seen}");
+
+        // After the burst, JOINs are plain again.
+        assert!(
+            server
+                .accept_remote_user(remote("2BB", "2BBeve", "eve"))
+                .is_none()
+        );
+        server.remote_join("#g", "2BBeve", MemberPrefix::default(), 0);
+        let later = drain_mailbox(&mut alice_rx);
+        assert!(!later.contains("batch"), "{later}");
+        // The safety net does nothing once the batch is closed.
+        server.end_netjoin_ref("2BB", reference);
+        assert!(drain_mailbox(&mut alice_rx).is_empty());
+    }
+
+    #[test]
+    fn a_channel_registered_under_an_invisible_name_stays_reachable() {
+        let server = test_server();
+        let old = "#help\u{200B}";
+        assert!(!server.is_channel(old));
+        assert!(server.register_channel(&server.fold(old), "founder"));
+        assert!(server.is_channel(old));
+        assert!(!server.is_channel("#new\u{200B}"));
+    }
+
+    #[test]
+    fn long_text_is_split_between_characters() {
+        let text = "é".repeat(300);
+        let parts = split_utf8(&text, 101);
+        assert!(parts.iter().all(|p| p.len() <= 101));
+        assert_eq!(parts.concat(), text);
+        assert_eq!(split_utf8("short", 10), ["short"]);
+    }
+
+    #[test]
+    fn a_rename_never_lands_on_a_registered_name() {
+        let server = test_server();
+        server.get_or_create_channel("#a", "#a");
+        assert!(server.register_channel("#b", "founder"));
+        // The linked-server path calls this directly, without the command's
+        // own check: the registered name (and its history) stays untouched.
+        assert!(matches!(
+            server.rename_channel("#a", "#b"),
+            Err(RenameError::NameInUse)
+        ));
+        assert!(server.find_channel("#a").is_some());
+        assert!(server.find_channel("#b").is_none());
+        // A case change of the channel itself is still fine.
+        assert!(server.rename_channel("#a", "#A").is_ok());
+        // A registered channel's record follows it under its new name.
+        assert!(server.register_channel("#a", "founder"));
+        assert!(server.rename_channel("#a", "#c").is_ok());
+        let record = server.registered_channels.get("#c").unwrap();
+        assert_eq!(record.name, "#c");
+        assert!(!server.is_channel_registered("#a"));
+    }
+
+    #[test]
+    fn a_peers_credential_removal_revokes_upload_tokens_here() {
+        let server = test_server();
+        server.accounts.register("alice", "pw", None, None).unwrap();
+        let created = server.accounts.info("alice").unwrap().created_ms;
+        let (token, _) = server
+            .web_tokens
+            .issue("alice", created, now_millis())
+            .unwrap();
+        let sync = |change: &dyn Fn(&mut crate::account::AccountRecord)| {
+            let mut record = server.accounts.record("alice").unwrap();
+            change(&mut record);
+            record.updated_ms += 1;
+            assert!(server.apply_remote_account(
+                "alice",
+                record.updated_ms,
+                &record.encode_fields()
+            ));
+        };
+        // Other changes leave the token alone...
+        sync(&|r| r.email = Some("a@example.org".to_owned()));
+        assert!(server.web_tokens.check(&token).is_some());
+        // ...a new password from a linked server ends it.
+        let other = crate::account::AccountStore::hash_password_random("other").unwrap();
+        sync(&|r| r.password_hash = Some(other.clone()));
+        assert!(server.web_tokens.check(&token).is_none());
+    }
+
+    #[test]
+    fn an_older_record_with_a_newer_token_generation_revokes_upload_tokens() {
+        let server = test_server();
+        server.accounts.register("alice", "pw", None, None).unwrap();
+        let created = server.accounts.info("alice").unwrap().created_ms;
+        let stale = server.accounts.record("alice").unwrap();
+        // A local edit makes this server's record the newer one.
+        let mut local = stale.clone();
+        local.email = Some("a@example.org".to_owned());
+        local.updated_ms += 10;
+        assert!(server.accounts.apply_record_with(local, true, true));
+        let (token, _) = server
+            .web_tokens
+            .issue("alice", created, now_millis())
+            .unwrap();
+        // The peer removed a credential before our edit; its record is
+        // older but carries the bumped token generation.
+        let mut removal = stale;
+        crate::account::void_login_tokens(&mut removal);
+        removal.updated_ms += 1;
+        assert!(server.apply_remote_account("alice", removal.updated_ms, &removal.encode_fields()));
+        assert!(server.web_tokens.check(&token).is_none());
+    }
+
+    #[test]
+    fn a_closed_net_batch_delivers_plain() {
+        let server = test_server();
+        let (alice, mut rx) = local_in_channel(&server, 1, "alice", "#g", false);
+        alice.set_caps(caps_of(&[crate::cap::Cap::Batch]));
+        let batch = crate::deliver::NetBatch::new("nj1".to_owned(), "netjoin", "irc.test");
+        let join = crate::deliver::Event::new(":bob!u@h JOIN #g".to_owned());
+        batch.deliver(&alice, &join);
+        batch.deliver(&alice, &join);
+        batch.close();
+        batch.deliver(&alice, &join);
+        let seen = drain_mailbox(&mut rx);
+        let lines: Vec<&str> = seen.lines().filter(|l| !l.is_empty()).collect();
+        assert_eq!(lines.len(), 5, "{seen}");
+        assert!(lines[0].contains("BATCH +nj1 netjoin"), "{seen}");
+        assert!(lines[1].starts_with("@batch=nj1 "), "{seen}");
+        assert!(lines[2].starts_with("@batch=nj1 "), "{seen}");
+        assert!(lines[3].contains("BATCH -nj1"), "{seen}");
+        assert!(!lines[4].contains("batch"), "{seen}");
+    }
+
+    #[test]
+    fn server_events_never_borrow_a_users_tags() {
+        let server = test_server();
+        assert!(server.route_authorize("2BB", "2BB"));
+        let mut user = remote("2BB", "2BBsvc", "services");
+        user.account = Some("svcacct".to_owned());
+        user.oper = true;
+        assert!(server.accept_remote_user(user).is_none());
+        let by_server = server.remote_event("services", ":services MODE #g +n".to_owned());
+        let by_user = server.remote_event("services!u@h", ":services!u@h MODE #g +n".to_owned());
+        let caps = caps_of(&[
+            crate::cap::Cap::ServerTime,
+            crate::cap::Cap::AccountTag,
+            crate::cap::Cap::OperTag,
+        ]);
+        let server_line = String::from_utf8_lossy(&by_server.render_for(caps)).into_owned();
+        let user_line = String::from_utf8_lossy(&by_user.render_for(caps)).into_owned();
+        assert!(server_line.contains("time="), "{server_line}");
+        assert!(!server_line.contains("account="), "{server_line}");
+        assert!(!server_line.contains("draft/oper"), "{server_line}");
+        assert!(user_line.contains("account=svcacct"), "{user_line}");
+    }
+
+    #[test]
+    fn remote_events_carry_time_account_bot_and_oper_tags() {
+        use crate::cap::Cap;
+        let server = test_server();
+        let (alice, mut alice_rx) = local_in_channel(&server, 1, "alice", "#g", false);
+        let (_carol, mut carol_rx) = local_in_channel(&server, 2, "carol", "#g", false);
+        alice.set_caps(caps_of(&[
+            Cap::ServerTime,
+            Cap::AccountTag,
+            Cap::MessageTags,
+            Cap::OperTag,
+            Cap::SetName,
+        ]));
+        assert!(server.route_authorize("2BB", "2BB"));
+        let mut bob = remote("2BB", "2BBbob", "bob");
+        bob.account = Some("bobacct".to_owned());
+        bob.bot = true;
+        bob.oper = true;
+        assert!(server.accept_remote_user(bob).is_none());
+        server.remote_join("#g", "2BBbob", MemberPrefix::default(), 0);
+        let joined = drain_mailbox(&mut alice_rx);
+        for tag in ["time=", "account=bobacct", "bot", "draft/oper"] {
+            assert!(joined.contains(tag), "JOIN lacks {tag}: {joined}");
+        }
+        let _ = drain_mailbox(&mut carol_rx);
+
+        server.remote_setname("2BBbob", "New Name");
+        server.remote_topic("#g", "2BBbob", "bob", 99, "hi");
+        server.remote_part("#g", "2BBbob", "bye");
+        let seen = drain_mailbox(&mut alice_rx);
+        for command in [" SETNAME ", " TOPIC ", " PART "] {
+            let line = seen
+                .lines()
+                .find(|l| l.contains(command))
+                .unwrap_or_default();
+            assert!(!line.is_empty(), "{command} missing: {seen}");
+            assert!(
+                line.starts_with('@') && line.contains("account=bobacct") && line.contains("time="),
+                "{line}"
+            );
+            assert!(
+                line.contains(";bot") && line.contains("draft/oper"),
+                "{line}"
+            );
+        }
+        // A client without the caps sees plain lines.
+        let plain = drain_mailbox(&mut carol_rx);
+        assert!(
+            !plain.contains('@') || !plain.lines().any(|l| l.starts_with('@')),
+            "{plain}"
+        );
     }
 
     #[test]

@@ -82,16 +82,26 @@ live counterpart.
   (including multiline batch parts); channel events (`JOIN`, `PART`,
   `QUIT`, `NICK`, `KICK`, `TOPIC`, `MODE`) for `draft/event-playback`; and
   `TAGMSG`s meant to last — those carrying `+draft/persist` or a
-  `+draft/react` reaction. Other `TAGMSG`s (typing notifications, call
-  signalling) are never recorded, and neither are plugin-vetoed messages.
-  Kept `TAGMSG`s are recorded only on the sender's server; those relayed
-  from a linked server are delivered but not stored.
+  `+draft/react` reaction (or its `+draft/unreact` withdrawal). Other
+  `TAGMSG`s (typing notifications, call signalling) are never recorded,
+  and neither are plugin-vetoed messages. Kept `TAGMSG`s relayed from a
+  linked server are stored too (for channels and DMs whose history is
+  kept), under the origin's msgid and time when the link carries them, and
+  replay like local ones.
 - **Redaction** — `REDACT` removes a message from memory and from the
   database (and so from the search index).
 - **DM identity** — a direct conversation is filed under its participants'
-  identities: a logged-in user's **account**, a guest's nick. Logging in
-  to an account named like a former guest does not reveal that guest's
-  conversations.
+  identities: a logged-in user's **account**, a guest's session (its
+  network-wide UID and the server run). Logging in to an account named
+  like a former guest, or taking a guest's nick, does not reveal that
+  guest's conversations.
+- **Channel lifetime** — an unregistered channel's history lives as long as
+  the channel: when it is created again (after its last member left, or
+  after a restart), the new channel does not see the earlier channel's
+  rows, and their deletion from disk is queued. That deletion is
+  asynchronous and is retried, but it can fail for good (a disk that keeps
+  failing), leaving those rows in SQLite. A registered channel keeps its
+  history.
 
 ## Visibility
 
@@ -103,7 +113,7 @@ connection may see through either, evaluated **at query time**:
   member of that channel;
 - a **direct message** is visible exactly to the two parties of the
   conversation, by their *current* [DM identity](#storage-semantics) (the
-  logged-in account, else the guest's nick).
+  logged-in account, else the guest's session).
 
 | Message | Querying connection | Visible? |
 | --- | --- | --- |
@@ -112,13 +122,14 @@ connection may see through either, evaluated **at query time**:
 | protected channel (`+s`, `+p`, `+k`, `+i`) | member | ✅ — modes govern *joining*, membership governs history |
 | protected channel | not a member | ❌, and neither interface reveals that the channel or its messages exist |
 | any channel, sent **before** the connection joined | member now | ✅ — channel history belongs to the channel (a member sees the backlog) |
+| an earlier channel of the same name (it emptied, or the server restarted, and the channel was created afresh) | member of the new channel | ❌ — an unregistered channel starts with an empty history; a [registered](/guide/channels) channel keeps its history |
 | any channel, sent **after** the connection left | not a member now | ❌ |
 | any channel, sent **before** the connection left | not a member now | ❌ — leaving ends access to the whole history until the next join |
 | direct message | sender or recipient (current identity) | ✅ |
 | direct message | anyone else | ❌ |
 | direct message | second device of a party's account ([multiclient](/guide/accounts)) | ✅ — the device *is* that user, with its channels |
 | direct message of account A | connection that switched from A to B (SASL re-authentication) | ❌ — only B's conversations; channel access still follows the connection's membership |
-| guest (no account) direct message | whoever holds that nick later | ✅ — a guest conversation is only as private as the nick; log in to keep conversations |
+| guest (no account) direct message | whoever holds that nick later | ❌ — a guest's conversations belong to its session and end with it. To keep a conversation, log in before it starts: logging in afterwards does not move the guest messages to the account's history |
 
 Hidden messages appear neither as results nor in any count: `SEARCH`
 returns no totals, and `CHATHISTORY TARGETS` lists only channels you are in

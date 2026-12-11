@@ -325,11 +325,53 @@ a bearer token instead:
 ← NOTE ACCOUNT TOKEN alice <token> <expires-unix> :Upload token (HTTP Authorization: Bearer)
 ```
 
-The token is valid for 12 hours and is revoked with the account: it is
+The token is valid for 12 hours; an account holds at most 8 (a new one
+replaces the oldest). Upload tokens are kept per server: `ACCOUNT TOKEN
+REVOKE` ends all of them that this server issued (a linked server keeps
+accepting those it issued; unlike `ACCOUNT LOGINTOKEN REVOKE *`, this does
+not reach the network) (the web
+client sends it on logout when it is still connected, without waiting for
+the answer, so an offline logout leaves them to expire), and so does a
+password change or removing a
+passkey or certificate. Tokens are revoked with the account too: a token is
 accepted only while the account it was issued to exists and is verified, so
 a token of a dropped account never works for a later account of the same
 name. A client without `standard-replies` gets the token in the notice text
 instead. The web client renews it automatically.
+
+### Staying logged in: `ACCOUNT LOGINTOKEN`
+
+A client that wants to log in again later without asking for the password
+keeps a **login token** instead of the password. Only a verified,
+self-managed account can get one (registered with `REGISTER` or created
+with `ferrixd ctl account create`); an account defined in the server
+configuration (`[[accounts]]`) answers `FAIL ACCOUNT ACCOUNT_READONLY`, so
+"Remember me" cannot keep its login:
+
+```
+→ ACCOUNT LOGINTOKEN
+← NOTE ACCOUNT LOGINTOKEN alice fxlt1.<token> <expires-unix> :Login token (use it as the SASL PLAIN password)
+```
+
+The token is sent as the SASL `PLAIN` password (or the HTTP Basic password
+for uploads). It is valid for 30 days; an account keeps at most 10 (a new
+one replaces the oldest). Only its SHA-256 is stored, and it is synced to
+linked servers with the account. It is *not* the password: `ACCOUNT
+PASSWORD` and `ACCOUNT DROP` still ask for the real one.
+
+`ACCOUNT LOGINTOKEN REVOKE <token>` ends one token, `ACCOUNT LOGINTOKEN
+REVOKE *` all of them (and the account's upload tokens, on every server); a password change, removing a passkey or a
+certificate, and dropping the account end them too — also tokens a linked
+server issued that this server has not seen yet. The web client's
+"Remember me" uses this: it stores the token, never the password, fetches a
+fresh one when a remembered login starts (an automatic reconnect normally
+does not, but asks again if the server issued one and its reply was lost;
+that unsaved token stays valid until it expires and cannot be revoked on
+its own at logout, so use `ACCOUNT LOGINTOKEN REVOKE *` if it matters), and
+asks the server to revoke it on logout. That last step is
+best effort: a logout while offline only forgets the token in the browser,
+and it stays valid on the server until it expires or is revoked with
+`REVOKE *`.
 
 ## Profiles
 

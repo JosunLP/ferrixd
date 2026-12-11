@@ -16,7 +16,7 @@
 # set `status = "ratified"` and `ratified_name` here, note it in the
 # changelog, and drop the `draft/` name after one minor release.
 #
-# kind: cap | isupport | tag
+# kind: cap | isupport | tag | batch | framework
 # status: draft | ratified | proposed (implemented from an open upstream pull
 # request; the watcher reports when its file lands upstream)
 
@@ -127,3 +127,49 @@ path = "extensions/webpush.md"
 # offered as `soju.im/webpush`, the name soju, gamja and Goguma use.
 status = "proposed"
 pinned = ""
+
+[[spec]]
+name = "draft/oper-tag"
+kind = "cap"
+path = "extensions/oper-tag.md"
+status = "draft"
+pinned = "22a8e8bb1e9809ce3ac75683642385ba79395bf2"
+
+[[spec]]
+name = "draft/oper"
+kind = "tag"
+path = "extensions/oper-tag.md"
+status = "draft"
+pinned = "22a8e8bb1e9809ce3ac75683642385ba79395bf2"
+
+[[spec]]
+name = "draft/isupport"
+kind = "batch"
+path = "extensions/extended-isupport.md"
+status = "draft"
+pinned = "78c4267c390154d9558448f1068f91d2b73f69b0"
+
+[[spec]]
+name = "draft/chathistory-end"
+kind = "tag"
+path = "extensions/chathistory.md"
+status = "draft"
+pinned = "9f65105eda718666dbc6cf4409d2c68f2dd9c73f"
+
+[[spec]]
+name = "draft/ACCOUNTREQUIRED"
+kind = "isupport"
+path = "extensions/account-registration.md"
+# Not advertised: ferrixd has no setting that makes an account mandatory
+# for connecting. Tracked so a change to that rule is noticed.
+status = "draft"
+pinned = "f6c0370d43d3e70d4bdbff186e0bc668b822e8c3"
+
+[[spec]]
+name = "client-batch"
+kind = "framework"
+path = "extensions/client-batch.md"
+# Client-initiated BATCH framework used by draft/multiline (FAIL BATCH
+# INVALID_REFTAG / UNKNOWN_TYPE / TIMEOUT).
+status = "draft"
+pinned = "2c0dac858cc48ac06e15d30afe106b8201e7869d"

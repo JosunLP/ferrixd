@@ -1795,8 +1795,10 @@ fn register_host_api(linker: &mut Linker<HostState>) -> Result<()> {
                 if !state.require_cap(Capability::Kick, "kick") {
                     return 1;
                 }
+                // An existing channel (KICK cannot create one): a name
+                // registered before 1.8 stays reachable.
                 if !valid_target(&channel)
-                    || !crate::casemap::is_valid_channel(&channel)
+                    || !crate::casemap::is_valid_existing_channel(&channel)
                     || !valid_target(&nick)
                 {
                     return 1;
@@ -1842,7 +1844,7 @@ fn register_host_api(linker: &mut Linker<HostState>) -> Result<()> {
                 if !state.require_cap(Capability::Mode, "set_mode") {
                     return 1;
                 }
-                if !valid_target(&channel) || !crate::casemap::is_valid_channel(&channel) {
+                if !valid_target(&channel) || !crate::casemap::is_valid_existing_channel(&channel) {
                     return 1;
                 }
                 let Some((flags, args)) = parse_mode_string(&modes) else {
@@ -1881,7 +1883,7 @@ fn register_host_api(linker: &mut Linker<HostState>) -> Result<()> {
                 if !state.require_cap(Capability::Topic, "set_topic") {
                     return 1;
                 }
-                if !valid_target(&channel) || !crate::casemap::is_valid_channel(&channel) {
+                if !valid_target(&channel) || !crate::casemap::is_valid_existing_channel(&channel) {
                     return 1;
                 }
                 // TOPICLEN is advertised in characters and enforced that way
@@ -2376,6 +2378,36 @@ fn register_http_api(linker: &mut Linker<HostState>) -> Result<()> {
 /// Validate a plugin's HTTP request description against its allowlist.
 type HttpParts = (String, String, Vec<(String, String)>, Option<String>);
 
+/// Whether `url` is on a plugin's HTTP allowlist: an entry `host` allows the
+/// scheme's default port (80/443) only, `host:port` that port.
+fn host_allowed(allow: &[String], url: &crate::netclient::Url) -> bool {
+    let host = url.host.to_ascii_lowercase();
+    let default_port = if url.tls { 443 } else { 80 };
+    allow.iter().any(|entry| {
+        let entry = entry.to_ascii_lowercase();
+        let (entry_host, entry_port) = match entry.strip_prefix('[') {
+            Some(v6) => match v6.split_once(']') {
+                // Nothing after the bracket, or `:` and a valid port; any
+                // other suffix makes the entry invalid, never a default port.
+                Some((h, "")) => (h.to_owned(), None),
+                Some((h, rest)) => match rest.strip_prefix(':').map(str::parse::<u16>) {
+                    Some(Ok(port)) => (h.to_owned(), Some(port)),
+                    _ => return false,
+                },
+                None => return false,
+            },
+            None => match entry.rsplit_once(':') {
+                Some((h, p)) if !h.contains(':') => match p.parse::<u16>() {
+                    Ok(port) => (h.to_owned(), Some(port)),
+                    Err(_) => return false,
+                },
+                _ => (entry.clone(), None),
+            },
+        };
+        entry_host == host && entry_port.unwrap_or(default_port) == url.port
+    })
+}
+
 fn parse_http_request(raw: &str, allow: &[String]) -> Option<HttpParts> {
     let value: serde_json::Value = serde_json::from_str(raw).ok()?;
     let method = value["method"]
@@ -2387,7 +2419,7 @@ fn parse_http_request(raw: &str, allow: &[String]) -> Option<HttpParts> {
     }
     let url = value["url"].as_str()?.to_owned();
     let parsed = crate::netclient::Url::parse(&url).ok()?;
-    if !allow.iter().any(|h| *h == parsed.host.to_ascii_lowercase()) {
+    if !host_allowed(allow, &parsed) {
         return None;
     }
     let mut headers = Vec::new();
@@ -2459,7 +2491,7 @@ fn register_bot_api(linker: &mut Linker<HostState>) -> Result<()> {
                 let reason = read_plugin_string(&caller, rptr, rlen, 1024).unwrap_or_default();
                 let state = caller.data_mut();
                 if !state.require_cap(Capability::Bot, "bot_part")
-                    || !crate::casemap::is_valid_channel(&channel)
+                    || !crate::casemap::is_valid_existing_channel(&channel)
                     || !state.take_action_slot()
                 {
                     return 1;
@@ -3247,6 +3279,30 @@ mod tests {
                 &["a.test".to_owned()]
             )
             .is_none()
+        );
+        // A bare host allows the default port only; `host:port` that port.
+        let allow = ["a.test".to_owned(), "b.test:8080".to_owned()];
+        assert!(parse_http_request(r#"{"url":"https://a.test/x"}"#, &allow).is_some());
+        assert!(parse_http_request(r#"{"url":"https://a.test:6379/"}"#, &allow).is_none());
+        assert!(parse_http_request(r#"{"url":"http://b.test:8080/"}"#, &allow).is_some());
+        assert!(parse_http_request(r#"{"url":"http://b.test/"}"#, &allow).is_none());
+        // Bracketed IPv6 entries: a malformed port never falls back to the
+        // default port.
+        for (entry, url, ok) in [
+            ("[::1]", "http://[::1]/", true),
+            ("[::1]:8080", "http://[::1]:8080/", true),
+            ("[::1]:8080", "http://[::1]/", false),
+            ("[::1]:80x", "http://[::1]/", false),
+            ("[::1]x", "http://[::1]/", false),
+            ("[::1]:", "http://[::1]/", false),
+        ] {
+            let url = crate::netclient::Url::parse(url).unwrap();
+            assert_eq!(host_allowed(&[entry.to_owned()], &url), ok, "{entry}");
+        }
+        assert!(
+            parse_http_request("{\"url\":\"https://a.test/x HTTP/1.1\\r\\nX: 1\"}", &allow)
+                .is_none(),
+            "no request-line injection"
         );
     }
 

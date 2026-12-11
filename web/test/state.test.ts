@@ -41,6 +41,160 @@ describe('chat model', () => {
     expect(c.members.peek().has('robert')).toBe(true);
   });
 
+  it('takes reactions back with +draft/unreact', () => {
+    const { chat, feed, sent } = fakeChat();
+    feed(
+      ':me!u@h JOIN #c',
+      ':srv 353 me = #c :me bob',
+      ':srv 366 me #c :End',
+      '@msgid=m1 :bob!u@h PRIVMSG #c :hi',
+      '@+draft/react=👍;+reply=m1 :me!u@h TAGMSG #c',
+      '@+draft/react=👍;+reply=m1 :bob!u@h TAGMSG #c',
+    );
+    const c = chat.find('#c')!;
+    // My second click on the same reaction sends an unreact.
+    chat.react(c, 'm1', '👍');
+    expect(sent.at(-1)).toContain('+draft/unreact=👍');
+    expect(sent.at(-1)).not.toContain('+draft/react=');
+    feed('@+draft/unreact=👍;+reply=m1 :me!u@h TAGMSG #c');
+    expect(c.lines.peek().find((l) => l.msgid === 'm1')!.reactions['👍']).toEqual(['bob']);
+    feed('@+draft/unreact=👍;+reply=m1 :bob!u@h TAGMSG #c');
+    expect(c.lines.peek().find((l) => l.msgid === 'm1')!.reactions).toEqual({});
+  });
+
+  it('takes back a reaction clicked twice before its echo', () => {
+    const { chat, feed, sent } = fakeChat();
+    feed(':me!u@h JOIN #c', ':srv 353 me = #c :me bob', ':srv 366 me #c :End', '@msgid=m1 :bob!u@h PRIVMSG #c :hi');
+    const c = chat.find('#c')!;
+    chat.react(c, 'm1', '👍');
+    expect(sent.at(-1)).toContain('+draft/react=👍');
+    // The echo has not come back yet: the second click withdraws it.
+    chat.react(c, 'm1', '👍');
+    expect(sent.at(-1)).toContain('+draft/unreact=👍');
+    feed('@+draft/react=👍;+reply=m1 :me!u@h TAGMSG #c', '@+draft/unreact=👍;+reply=m1 :me!u@h TAGMSG #c');
+    expect(c.lines.peek().find((l) => l.msgid === 'm1')!.reactions).toEqual({});
+    // Answered: the next click reacts again.
+    chat.react(c, 'm1', '👍');
+    expect(sent.at(-1)).toContain('+draft/react=👍');
+  });
+
+  it('forgets a reaction toggle the server refused', () => {
+    const { chat, feed, sent } = fakeChat();
+    feed('@msgid=q1 :bob!u@h PRIVMSG me :hi');
+    const q = chat.find('bob')!;
+    chat.react(q, 'q1', '👍');
+    expect(sent.at(-1)).toContain('+draft/react=👍');
+    // bob left: no echo will come; the next click reacts again.
+    feed(':srv 401 me bob :No such nick/channel');
+    chat.react(q, 'q1', '👍');
+    expect(sent.at(-1)).toContain('+draft/react=👍');
+  });
+
+  it('moves my reactions in a channel I left when I change nick', () => {
+    const { chat, feed } = fakeChat();
+    feed(
+      ':me!u@h JOIN #c',
+      ':srv 353 me = #c :me bob',
+      ':srv 366 me #c :End',
+      '@msgid=m1 :bob!u@h PRIVMSG #c :hi',
+      '@+draft/react=👍;+reply=m1 :me!u@h TAGMSG #c',
+      ':me!u@h PART #c',
+      ':me!u@h NICK myself',
+    );
+    const c = chat.find('#c')!;
+    expect(c.lines.peek().find((l) => l.msgid === 'm1')!.reactions['👍']).toEqual(['myself']);
+  });
+
+  it('toggles a reaction without echo-message', () => {
+    const { chat, feed, sent } = fakeChat();
+    (chat.client as unknown as { caps: Set<string> }).caps.delete('echo-message');
+    feed(':me!u@h JOIN #c', ':srv 353 me = #c :me bob', ':srv 366 me #c :End', '@msgid=m1 :bob!u@h PRIVMSG #c :hi');
+    const c = chat.find('#c')!;
+    chat.react(c, 'm1', '👍');
+    expect(sent.at(-1)).toContain('+draft/react=👍');
+    // Shown at once, so the second click takes it back.
+    expect(c.lines.peek().find((l) => l.msgid === 'm1')!.reactions['👍']).toEqual(['me']);
+    chat.react(c, 'm1', '👍');
+    expect(sent.at(-1)).toContain('+draft/unreact=👍');
+    expect(c.lines.peek().find((l) => l.msgid === 'm1')!.reactions).toEqual({});
+  });
+
+  it('takes reactions back under the server case mapping', () => {
+    const { chat, feed } = fakeChat();
+    feed(
+      ':srv 005 me CASEMAPPING=rfc1459 :are supported',
+      ':me!u@h JOIN #c',
+      ':srv 353 me = #c :me bob',
+      ':srv 366 me #c :End',
+      '@msgid=m1 :bob!u@h PRIVMSG #c :hi',
+      '@+draft/react=👍;+reply=m1 :[x]!u@h TAGMSG #c',
+      '@+draft/unreact=👍;+reply=m1 :{x}!u@h TAGMSG #c',
+    );
+    const c = chat.find('#c')!;
+    expect(c.lines.peek().find((l) => l.msgid === 'm1')!.reactions).toEqual({});
+  });
+
+  it('treats inherited names as ordinary reactions', () => {
+    const { chat, feed } = fakeChat();
+    feed(':me!u@h JOIN #c', ':srv 353 me = #c :me bob', ':srv 366 me #c :End', '@msgid=m1 :bob!u@h PRIVMSG #c :hi');
+    const c = chat.find('#c')!;
+    for (const name of ['constructor', 'toString', '__proto__']) {
+      feed(`@+draft/react=${name};+reply=m1 :bob!u@h TAGMSG #c`);
+      expect(Object.hasOwn(c.lines.peek().find((l) => l.msgid === 'm1')!.reactions, name)).toBe(true);
+      feed(`@+draft/unreact=${name};+reply=m1 :bob!u@h TAGMSG #c`);
+      feed(`@+draft/unreact=${name};+reply=m1 :bob!u@h TAGMSG #c`);
+    }
+    const line = c.lines.peek().find((l) => l.msgid === 'm1')!;
+    expect(Object.keys(line.reactions)).toEqual([]);
+    expect(Object.getPrototypeOf(line.reactions)).toBe(Object.prototype);
+  });
+
+  it('handles netsplit and netjoin batches line by line', () => {
+    const { chat, feed } = fakeChat();
+    feed(':me!u@h JOIN #c', ':srv 353 me = #c :me bob dan', ':srv 366 me #c :End');
+    const c = chat.find('#c')!;
+    feed(
+      ':srv BATCH +s1 netsplit *.net *.split',
+      '@batch=s1 :bob!u@h QUIT :*.net *.split',
+      '@batch=s1 :dan!u@h QUIT :*.net *.split',
+      ':srv BATCH -s1',
+    );
+    expect([...c.members.peek().keys()]).toEqual(['me']);
+    feed(':srv BATCH +j1 netjoin *.net *.join', '@batch=j1 :bob!u@h JOIN #c', ':srv BATCH -j1');
+    expect(c.members.peek().has('bob')).toBe(true);
+  });
+
+  it('keeps my reaction mine across a nick change', () => {
+    const { chat, feed } = fakeChat();
+    feed(':me!u@h JOIN #c', ':srv 353 me = #c :me', ':srv 366 me #c :End');
+    const c = chat.find('#c')!;
+    feed('@msgid=m9 :bob!u@h PRIVMSG #c :hi', '@+draft/react=👍;+draft/reply=m9 :me!u@h TAGMSG #c', ':me!u@h NICK newme');
+    const line = c.lines.peek().find((l) => l.msgid === 'm9')!;
+    expect(line.reactions['👍']).toEqual(['newme']);
+  });
+
+  it('keeps my reaction mine in a query across a nick change', () => {
+    const { chat, feed } = fakeChat();
+    feed('@msgid=q1 :bob!u@h PRIVMSG me :hi', '@+draft/react=👍;+draft/reply=q1 :me!u@h TAGMSG bob', ':me!u@h NICK newme');
+    const q = chat.find('bob')!;
+    const line = q.lines.peek().find((l) => l.msgid === 'q1')!;
+    expect(line.reactions['👍']).toEqual(['newme']);
+  });
+
+  it('applies a KICK inside a netjoin span after the JOIN, not before', () => {
+    const { chat, feed } = fakeChat();
+    feed(':me!u@h JOIN #c', ':srv 353 me = #c :@me', ':srv 366 me #c :End');
+    const c = chat.find('#c')!;
+    feed(':srv BATCH +j2 netjoin *.net *.join', '@batch=j2 :bob!u@h JOIN #c', ':me!u@h KICK #c bob :bye', ':srv BATCH -j2');
+    expect(c.members.peek().has('bob')).toBe(false);
+  });
+
+  it('reads ISUPPORT from a draft/isupport batch', () => {
+    const { chat, feed } = fakeChat();
+    feed(':srv BATCH +i1 draft/isupport', '@batch=i1 :srv 005 me NETWORK=Example NICKLEN=30 :are supported', ':srv BATCH -i1');
+    expect(chat.client.isupport.get('NETWORK')).toBe('Example');
+  });
+
   it('opens queries and deduplicates history', () => {
     const { chat, feed } = fakeChat();
     feed(

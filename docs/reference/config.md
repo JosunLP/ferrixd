@@ -82,7 +82,7 @@ All fields optional; defaults shown. See also
 | `registration_timeout_secs` | int | `30` | seconds a connection may stay unregistered |
 | `handshake_timeout_secs` | int | `15` | TLS handshake budget |
 | `ping_interval_secs` | int | `120` | idle seconds before a server `PING`; a second missed interval disconnects |
-| `max_clients_per_ip` | int | `10` | simultaneous connections per source IP |
+| `max_clients_per_ip` | int | `10` | simultaneous connections per source (IPv4 address or IPv6 /64) |
 | `max_channels` | int | `50` | channels per client (`CHANLIMIT`); opers exempt |
 | `sendq_lines` | int | `2048` | outbound queue depth in lines; overflow disconnects (`SendQ exceeded`) |
 | `recv_burst` | int | `20` | inbound token-bucket burst allowance |
@@ -99,7 +99,7 @@ SASL seed accounts. See [Accounts & SASL](/guide/accounts).
 | `name` | string | **required** | account name |
 | `password` | string | *unset* | plaintext password, Argon2id-hashed at startup — development convenience |
 | `password_hash` | string | *unset* | precomputed Argon2 PHC string (`ferrixd hash-password`) — production |
-| `scram` | string | *unset* | precomputed SCRAM-SHA-256 credential (`<iterations>:<b64 salt>:<b64 stored_key>:<b64 server_key>`). **Required for SCRAM logins on a `password_hash` account** — the server never sees that account's plaintext and cannot derive them. `ferrixd hash-password --toml` prints `password_hash` and `scram` together; an account seeded with plaintext `password` gets SCRAM credentials automatically |
+| `scram` | string | *unset* | precomputed SCRAM-SHA-256 credential (`<iterations>:<b64 salt>:<b64 stored_key>:<b64 server_key>`). **Required for SCRAM logins on a `password_hash` account** — the server never sees that account's plaintext and cannot derive them. `ferrixd hash-password --toml` prints `password_hash` and `scram` together; an account seeded with plaintext `password` gets SCRAM credentials automatically. Keep the default profile (4096 iterations, 16-byte salt) that `hash-password` prints: a credential with another iteration count or salt length shows in the SCRAM challenge and tells that account apart from an unknown name |
 | `fingerprints` | array of string | `[]` | permitted TLS client-cert SHA-256 fingerprints (lowercase hex) for SASL EXTERNAL |
 
 `REHASH`-reloadable. Self-registered accounts (via `REGISTER`) are stored
@@ -158,7 +158,7 @@ RFC 2812 services allowed to register with `SERVICE`
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `name` | string | **required** | the service name it must register as |
-| `password` | string | **required** | sent by the service with `PASS` before `SERVICE`; compared in constant time |
+| `password` | string | **required** | sent by the service with `PASS` before `SERVICE`; compared in constant time; must not be empty. Failures count towards the login throttle |
 | `hosts` | list of globs | `[]` | source addresses the service may connect from; empty = any |
 
 ```toml
@@ -180,7 +180,7 @@ Self-registration (`REGISTER`) policy. `REHASH`-reloadable. See
 | `code_length` | int | `8` | code length, 6–32 |
 | `verify_url` | string | *unset* | link included in the message; `{account}`, `{code}`, `{network}` are substituted (URL-encoded) |
 | `subject` | string | `"Your {network} verification code"` | mail subject |
-| `max_per_ip_per_hour` | int | `5` | registrations per source address per hour; `0` = unlimited |
+| `max_per_ip_per_hour` | int | `5` | registrations per source address (IPv6: per /64) per hour; `0` = unlimited |
 | `before_connect` | bool | `true` | allow `REGISTER` before connection registration completes (the cap's `before-connect` key); `false` answers it with `FAIL REGISTER COMPLETE_CONNECTION_REQUIRED` |
 | `command` | list of strings | `[]` | `verification = "command"`: argv of the delivery program; gets `FERRIXD_ACCOUNT`, `FERRIXD_EMAIL`, `FERRIXD_CODE`, `FERRIXD_NETWORK`, `FERRIXD_VERIFY_URL` in its environment; must exit 0 within 30 s |
 
@@ -380,7 +380,7 @@ The local administration endpoint for [`ferrixd ctl`](/reference/cli#ferrixd-ctl
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `socket` | path | *unset* | Unix domain socket, created mode `0600` — anyone who can open it can administer the server, so keep it in a directory only the service user can reach. Unix only |
+| `socket` | path | *unset* | Unix domain socket, created mode `0600` — anyone who can open it can administer the server, so keep it in a directory only the service user can reach. It is created in a private directory next to it (`.fxNNNN/s`) and then moved into place, so the directory part of the path should be at most 93 bytes (Android: 97). A longer directory still works when it is private (mode `0700`, or created by the server): the socket is then bound in place and restricted at once. Otherwise only Linux can create it there, through `/proc/self/fd`, which the service itself must be able to see (systemd `ProtectProc=`/`ProcSubset=` or a container can hide it); `ferrixd check` warns about this case and refuses it where `/proc` is missing. The whole path may be at most 107 bytes on Linux and Android and 103 elsewhere (what `ferrixd ctl` can connect to); a longer one is refused at startup. Unix only |
 | `bind` | socket address | *unset* | loopback-only TCP endpoint (Windows, containers); requires `token_env` |
 | `token_env` | string | *unset* | name of the environment variable holding the TCP token (≥ 16 characters), compared in constant time |
 | `shutdown_grace_secs` | int | `30` | how long `drain` waits for clients to leave |

@@ -203,6 +203,8 @@ export class CallManager {
   private readonly peers = new Map<string, PeerLink>();
   private readonly detectors = new Map<string, SpeakingDetector>();
   private sfu: SfuSession | null = null;
+  /** The server's mute of this seat when the SFU session was opened: its token carries it. */
+  private sfuMuted: boolean | null = null;
   private ice: { config: IceConfig; until: number } | null = null;
   private readonly iceWaiters: ((ice: IceConfig) => void)[] = [];
   /** Offers waiting for the user to accept (by call id). */
@@ -222,6 +224,10 @@ export class CallManager {
   private mediaKey: { raw: Uint8Array<ArrayBuffer>; idx: number } | null = null;
   /** Key messages handed to us before we knew their sender. */
   private readonly pendingKeys = new Map<string, { nick: string; payload: unknown }[]>();
+  /** The media keys installed for each participant (the last few indices):
+   * a replacement SFU session gets them again, as nobody resends a key to a
+   * seat whose id and public key did not change. */
+  private readonly remoteKeys = new Map<string, { raw: Uint8Array<ArrayBuffer>; idx: number }[]>();
   /** The ML-KEM reply that rides along in our 1:1 answer (by call id). */
   private readonly kemReplies = new Map<string, KemMessage>();
   private rotateTimer: ReturnType<typeof setTimeout> | undefined;
@@ -625,6 +631,7 @@ export class CallManager {
 
   /** Forget a participant of the channel call; `true` if it had a key. */
   private dropParticipant(sid: string): boolean {
+    this.remoteKeys.delete(sid);
     this.peers.get(sid)?.close();
     this.peers.delete(sid);
     this.cryptoPeers.delete(sid);
@@ -840,7 +847,11 @@ export class CallManager {
     if (this.keys) this.keys.callId = id;
     this.selfSid = info.self.sid;
     this.call.value = { ...call, id, peer: channel, mode: info.mode, video: info.media === 'video', status: resumed ? call.status : 'connecting', e2ee };
+    // The server's word at each (re)join, both ways: a restriction that has
+    // ended (voice granted meanwhile) lifts the forced mute, while the
+    // user's own microphone choice stays as it was.
     if (info.self.muted) this.mutedByModerator(true, false);
+    else if (this.local.peek().muted) this.mutedByModerator(false, false);
     const local = this.local.peek();
     this.setSelfTile();
     // Whoever left while we were away (a resume) is gone.
@@ -860,11 +871,15 @@ export class CallManager {
     void this.updateSafety();
     this.ice = { config: info.ice, until: Date.now() + 5 * 60 * 1000 };
     if (info.mode === 'sfu' && info.sfu) {
-      if (resumed && !sidChanged) {
+      // Same seat and same permissions: the open SFU session carries on. A
+      // mute lifted (or imposed) meanwhile needs the new token's rights.
+      if (resumed && !sidChanged && this.sfuMuted === info.self.muted) {
         if (dropped && e2ee) this.rotateMediaKey();
         return;
       }
-      this.sfu?.disconnect();
+      this.sfuMuted = info.self.muted;
+      // Replaced, not hung up: the local tracks are published again below.
+      this.sfu?.disconnect({ keepTracks: true });
       const sfu = this.deps.sfu({
         onStream: (sid, stream) => this.remoteStream(sid, stream),
         onScreen: (sid, stream) => this.setTile(sid, (t) => (t ? { ...t, screen: stream } : t)),
@@ -885,6 +900,12 @@ export class CallManager {
         // Our media key, handed to everyone (and to whoever joins later).
         this.mediaKey = { raw: newMediaKey(), idx: 0 };
         void sfu.setKey(this.selfSid, this.mediaKey.raw, 0);
+        // The others' keys, which they will not send again to this seat.
+        if (!sidChanged) {
+          for (const [sid, keys] of this.remoteKeys) for (const { raw, idx } of keys) void sfu.setKey(sid, raw, idx);
+        } else {
+          this.remoteKeys.clear();
+        }
         for (const p of info.participants) void this.sendMediaKey(p.sid, p.nick);
       }
       try {
@@ -895,7 +916,9 @@ export class CallManager {
           microphone: !this.local.peek().muted,
         });
         if (this.screenTrack && this.sfu === sfu) await sfu.setScreen(this.screenTrack);
-        if (this.screenAudio && this.sfu === sfu) await sfu.setScreenAudio(this.screenAudio);
+        // Not while muted (also on a rejoin of the same seat): the unmute
+        // publishes it again.
+        if (this.screenAudio && this.sfu === sfu && !this.local.peek().muted) await sfu.setScreenAudio(this.screenAudio);
       } catch {
         if (this.sfu !== sfu) return; // left (or reconnected) meanwhile
         this.problem.value = e2ee && !this.deps.e2eeSupported() ? 'e2eeUnsupported' : 'sfuUnavailable';
@@ -1270,14 +1293,21 @@ export class CallManager {
       await this.groupKem(payload.from, tile.nick, pub, payload.kem);
       return;
     }
-    // The unwrap is asynchronous: remember which session and call asked,
-    // and drop the result if the user moved on or the sender's key changed.
+    // The unwrap is asynchronous: remember which call asked, and drop the
+    // result if the user moved on or the sender (seat, key) changed. An
+    // SFU session replaced meanwhile on the same seat still needs the key:
+    // it goes into the cache and the session open now.
     const epoch = this.epoch;
-    const sfu = this.sfu;
     const raw = await this.keys.unwrap(pub, payload);
-    if (epoch !== this.epoch || sfu !== this.sfu || this.pubkeys.get(payload.from) !== pub || !this.tiles.peek().has(payload.from)) return;
-    if (raw) await sfu?.setKey(payload.from, raw, payload.idx);
-    else this.problem.value = 'e2eeFailed';
+    const still = this.tiles.peek().get(payload.from);
+    // The seat and its public key identify the sender: a nick change
+    // during the unwrap (checked on entry) does not discard a valid key.
+    if (epoch !== this.epoch || this.pubkeys.get(payload.from) !== pub || !still || still.self) return;
+    if (raw) {
+      const kept = (this.remoteKeys.get(payload.from) ?? []).filter((k) => k.idx !== payload.idx);
+      this.remoteKeys.set(payload.from, [...kept, { raw, idx: payload.idx }].slice(-4));
+      await this.sfu?.setKey(payload.from, raw, payload.idx);
+    } else this.problem.value = 'e2eeFailed';
   }
 
   /** Participant `sid`'s ML-KEM message: answer it, if anything is due. */
@@ -1783,6 +1813,7 @@ export class CallManager {
     this.localDetector = null;
     this.sfu?.disconnect();
     this.sfu = null;
+    this.remoteKeys.clear();
     stopStream(this.local.peek().stream);
     if (call) this.frames.forget(call.id);
     this.selfSid = '';

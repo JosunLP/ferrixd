@@ -19,7 +19,14 @@ export interface Credentials {
   /** Log in with a passkey (SASL `WEBAUTHN`); `account` may then be empty
    * to pick any passkey for this site. */
   passkey?: boolean;
+  /** `password` is a login token (`ACCOUNT LOGINTOKEN`): sent with PLAIN,
+   * the only mechanism that checks one. A typed password goes by SCRAM where
+   * offered, even one that happens to start like a token. */
+  token?: boolean;
 }
+
+/** How a login token from `ACCOUNT LOGINTOKEN` starts. */
+export const LOGIN_TOKEN_PREFIX = 'fxlt1.';
 
 /** Answers a `WEBAUTHN` challenge with an assertion (JSON). */
 export type PasskeyAsserter = (request: import('../passkey').PasskeyRequest) => Promise<string>;
@@ -70,6 +77,11 @@ export const WANTED_CAPS = [
   'draft/webpush',
 ];
 
+/** Batch types whose lines are processed individually when the batch ends. */
+const TRANSPARENT_BATCHES = new Set(['netsplit', 'netjoin', 'metadata', 'metadata-subs', 'draft/isupport']);
+/** Transparent batches whose lines are handled on arrival, not at the end. */
+const MEMBERSHIP_BATCHES = new Set(['netsplit', 'netjoin']);
+
 type Listener<T> = (value: T) => void;
 
 /** Close codes/reasons that should not be retried automatically. */
@@ -80,6 +92,18 @@ export class IrcClient {
   readonly nick: Signal<string> = signal('');
   readonly account: Signal<string | null> = signal(null);
   readonly lastError: Signal<string | null> = signal(null);
+  /**
+   * The server refused the credentials (SASL 904), as opposed to a
+   * connection that failed before they were checked.
+   */
+  authRejected = false;
+  /** The server asked to try the login again later (a retryable 904) and
+   * the client is backing off to do so: not a failure to report. */
+  authRetry = false;
+  /** The secret the last SASL attempt sent as its PLAIN password (a
+   * password or a login token): what a 904 rejected, even if the stored
+   * credentials changed meanwhile. */
+  submittedSecret: string | null = null;
   /** Acknowledged capabilities. */
   readonly caps = new Set<string>();
   /** Offered capabilities with their values. */
@@ -108,7 +132,7 @@ export class IrcClient {
   /** SCRAM failed once this connection: PLAIN was tried as a fallback. */
   private triedPlain = false;
   private saslBuffer = '';
-  private readonly openBatches = new Map<string, Batch & { parent?: string }>();
+  private readonly openBatches = new Map<string, Batch & { parent?: string; live?: Set<string> }>();
   private readonly messageListeners = new Set<Listener<Message>>();
   private readonly batchListeners = new Set<Listener<Batch>>();
   private labelSeq = 0;
@@ -195,9 +219,11 @@ export class IrcClient {
     }
   }
 
-  send(command: string, params: readonly string[] = [], tags: Tags = {}): void {
-    if (this.ws?.readyState !== WebSocket.OPEN) return;
+  /** Send a line; false when there is no open connection to send it on. */
+  send(command: string, params: readonly string[] = [], tags: Tags = {}): boolean {
+    if (this.ws?.readyState !== WebSocket.OPEN) return false;
     this.ws.send(serialize(command, params, tags));
+    return true;
   }
 
   /** Send with a `label` and resolve with the labelled response (or after
@@ -229,6 +255,7 @@ export class IrcClient {
     this.isupport.clear();
     this.openBatches.clear();
     this.triedPlain = false;
+    this.submittedSecret = null;
     this.state.value = 'connecting';
     let ws: WebSocket;
     try {
@@ -281,6 +308,26 @@ export class IrcClient {
     };
   }
 
+  /** The folded metadata target, with `*` (oneself) as one's own nick. */
+  private metadataTarget(target: string): string {
+    return this.fold(target === '*' ? this.nick.value : target);
+  }
+
+  private retargetBufferedMetadata(from: string, to: string): void {
+    const old = this.fold(from);
+    if (old === this.fold(to)) return;
+    for (const b of this.openBatches.values()) {
+      b.messages = b.messages.map((m) => {
+        const at = m.command === 'METADATA' ? 0 : m.command === '761' || m.command === '766' ? 1 : -1;
+        if (at < 0 || this.fold(m.params[at] ?? '') !== old) return m;
+        const params = [...m.params];
+        params[at] = to;
+        return { ...m, params };
+      });
+      if (b.live) b.live = new Set([...b.live].map((k) => (k.startsWith(`${old}\0`) ? `${this.fold(to)}${k.slice(old.length)}` : k)));
+    }
+  }
+
   private keepalive(): void {
     if (Date.now() - this.lastSeen > 90_000) {
       this.ws?.close();
@@ -308,8 +355,27 @@ export class IrcClient {
       this.handleBatch(msg);
       return;
     }
-    if (batchRef && this.openBatches.has(batchRef)) {
-      this.openBatches.get(batchRef)?.messages.push(msg);
+    const open = batchRef ? this.openBatches.get(batchRef) : undefined;
+    // A live metadata change that arrives while a metadata reply is still
+    // open is newer than that reply's snapshot of the same key.
+    if (!open && msg.command === 'METADATA' && msg.params.length >= 2) {
+      const key = `${this.metadataTarget(msg.params[0] ?? '')}\0${msg.params[1]}`;
+      for (const b of this.openBatches.values()) if (b.type === 'metadata') (b.live ??= new Set()).add(key);
+    }
+    // A nick change while metadata is buffered: the buffered values (and
+    // the live changes that outrank them) move to the new nick, so the
+    // replay neither lands on the old name nor overwrites newer values.
+    if (!open && msg.command === 'NICK' && msg.source?.name && msg.params[0]) this.retargetBufferedMetadata(msg.source.name, msg.params[0]);
+    if (open) {
+      // Netjoin/netsplit lines take effect as they arrive, in order with
+      // unbatched lines around them (a KICK inside a netjoin's span must
+      // not be undone by replaying the JOIN at the batch's end).
+      if (MEMBERSHIP_BATCHES.has(open.type) && !open.parent && !open.tags.label) {
+        const { batch: _ref, ...tags } = msg.tags;
+        this.handle({ ...msg, tags });
+        return;
+      }
+      open.messages.push(msg);
       return;
     }
     const label = msg.tags.label;
@@ -347,6 +413,20 @@ export class IrcClient {
           this.send('AUTHENTICATE', ['PLAIN']);
           return;
         }
+        // ferrixd answers a login it did not check (throttled, or too
+        // many password checks at once) with a 904 that says to try again:
+        // the secret was not rejected.
+        this.authRejected = !/try again/i.test(msg.params.at(-1) ?? '');
+        this.authRetry = false;
+        // A reconnect of a session that was logged in, or a remembered login
+        // (a token): the credential still stands, so back off and reconnect
+        // as usual, even before the first welcome.
+        if (!this.authRejected && (this.welcomedOnce || this.options?.credentials?.token)) {
+          this.authRetry = true;
+          this.lastError.value = msg.params.at(-1) ?? 'SASL authentication failed';
+          this.ws?.close();
+          return;
+        }
         throw new FatalError(msg.params.at(-1) ?? 'SASL authentication failed');
       case '902':
       case '905':
@@ -357,6 +437,8 @@ export class IrcClient {
         this.state.value = 'connected';
         this.attempt = 0;
         this.lastError.value = null;
+        this.authRejected = false;
+        this.authRetry = false;
         this.welcomedOnce = true;
         if (this.account.value) this.fetchUploadToken();
         break;
@@ -417,6 +499,35 @@ export class IrcClient {
     const batch = this.openBatches.get(id);
     this.openBatches.delete(id);
     if (!batch) return;
+    // Batches that only group lines (netsplit/netjoin, metadata replies,
+    // ISUPPORT): their lines are handled one by one, as if unbatched.
+    if (TRANSPARENT_BATCHES.has(batch.type)) {
+      const label = batch.tags.label;
+      if (label && this.pendingLabels.has(label)) {
+        this.pendingLabels.get(label)?.(batch.messages);
+        this.pendingLabels.delete(label);
+      }
+      const live = (batch as { live?: Set<string> }).live;
+      // Not over a newer live value of the same key.
+      // (METADATA <target> <key> …, and the numerics 761/766 <me> <target> <key> …)
+      const stale = (m: Message): boolean => {
+        const at = m.command === 'METADATA' ? 0 : m.command === '761' || m.command === '766' ? 1 : -1;
+        // (`*` is oneself, whom a live update names by nick.)
+        return Boolean(live && at >= 0 && live.has(`${this.metadataTarget(m.params[at] ?? '')}\0${m.params[at + 1]}`));
+      };
+      if (batch.parent && this.openBatches.has(batch.parent)) {
+        // Filtered here: the parent does not know which keys changed live
+        // while this batch was open.
+        this.openBatches.get(batch.parent)?.messages.push(...batch.messages.filter((m) => !stale(m)));
+        return;
+      }
+      for (const m of batch.messages) {
+        if (stale(m)) continue;
+        const { batch: _ref, ...tags } = m.tags;
+        this.handle({ ...m, tags });
+      }
+      return;
+    }
     // A multiline batch is one logical message.
     const result: Message | Batch =
       batch.type === 'draft/multiline' ? joinMultiline(batch) : batch;
@@ -490,7 +601,8 @@ export class IrcClient {
         this.send('AUTHENTICATE', ['WEBAUTHN']);
         return;
       }
-      if (mechs.includes('SCRAM-SHA-256') && typeof crypto !== 'undefined' && crypto.subtle) {
+      // A login token ("stay logged in") is checked as a PLAIN password.
+      if (!creds.token && mechs.includes('SCRAM-SHA-256') && typeof crypto !== 'undefined' && crypto.subtle) {
         this.scram = new ScramSha256(creds.account, creds.password ?? '');
         this.send('AUTHENTICATE', ['SCRAM-SHA-256']);
       } else {
@@ -532,6 +644,7 @@ export class IrcClient {
         }
       }
     } else if (!this.scram) {
+      this.submittedSecret = creds.password ?? null;
       reply = plainPayload(creds.account, creds.password ?? '');
     } else if (payload === '') {
       reply = this.scram.first();

@@ -6,6 +6,367 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.8.0] — 2026-12-10
+
+The security release: the fixes from a five-round audit of the whole
+project, "stay logged in" with login tokens instead of a stored password, a
+rebuilt admin dashboard, Markdown and an emoji picker in the web client, and
+IRCv3 support brought up to the current specifications. Upgrading is
+recommended for every public server.
+
+### Upgrading from 1.7
+
+- **Run `ferrixd check` before restarting.** An empty `[[services]]
+  password` is now refused at load, so a configuration that started 1.7
+  can stop 1.8 from starting.
+- **Keep a long control-socket directory private.** The control socket
+  is now created through a staging directory. If `control.socket` sits in
+  a directory longer than 93 bytes that group or others can open, Linux
+  needs `/proc/self/fd` inside the service; `ferrixd check` warns about
+  that case. `chmod 0700` the directory (or shorten it) to avoid it.
+- **Deploy the new web client together with the server** and reload open
+  tabs: the 1.7 web client does not understand the new `draft/metadata-2`
+  replies and cannot use login tokens.
+- **`draft/metadata-2` replies changed** to follow the current
+  specification (766 for unset keys, replies in `metadata` and
+  `metadata-subs` batches, 762 is gone; details under Changed). Other
+  clients written against the old replies need an update.
+- **An unregistered channel starts with an empty history** when it is
+  created again, also after a restart. Only registered channels keep their
+  history across an empty period.
+- **Channel names with invisible or bidi characters** (zero-width, bidi
+  overrides and other format characters) are refused for new channels;
+  uploaded file names lose them. A channel already registered under such a
+  name stays joinable and can be renamed.
+- **The dashboard checks the operator block's `hosts` on every request**,
+  against the address the request comes from. Reached through an SSH
+  tunnel, that is the loopback address: add `127.0.0.1` (and `::1`) to the
+  dashboard operator's `hosts`, or connect over TLS from an allowed address.
+  `ferrixd check` cannot tell, so log in to the dashboard once after the
+  upgrade.
+- **`max-password-length` is now 256** in the `draft/account-registration`
+  value, so a `REGISTER` line with a typical account name and address fits
+  512 bytes. It is an upper bound: the whole line still has to fit, so with
+  a very long account name and address the usable password is shorter.
+- **`RENAME` can no longer change a channel's prefix** (a `&` channel stays
+  local, a `#` channel stays a network channel; `FAIL RENAME CANNOT_RENAME`),
+  and it is refused onto a registered channel's name.
+- **Guests lose their direct-message history when they quit.** It is bound
+  to the session, not to the nick, so the next user of the nick cannot read
+  it. Accounts keep theirs as before.
+- **The web client no longer stores passwords.** "Remember me" keeps a
+  30-day login token; a password saved by an older version is used once to
+  log in and then replaced. It is removed before that login, so if the login
+  or the token issue fails, the password has to be entered again. A password
+  change ends every login token.
+- **`[plugins.http]` entries without a port allow only 443 and 80.** Add the
+  port (`"127.0.0.1:11434"`) for a model server or other service on another
+  port.
+- **The web client loads images and media from other sites only after a
+  click**; avatars from other origins show initials. The server's own origin
+  and its file host load as before.
+- A ban now silences a member (no `PRIVMSG`, `NOTICE` or `TAGMSG` to the
+  channel without voice or op), failed logins are throttled (10 per address
+  or IPv6 /64 in 10 minutes), `KNOCK` and `SETNAME` are rate-limited, and
+  usernames are cut to a safe character set.
+- Configuration, CLI and plugin ABI stay compatible; no new configuration
+  keys are needed. Links to 1.7 servers keep working, but only 1.8 servers
+  accept login tokens, so upgrade every server of a network.
+
+### Added
+
+- **Web client: Markdown in messages.** `**bold**`, `*italic*`,
+  `~~strikethrough~~`, `` `code` ``, fenced code blocks, `>` quotes, lists,
+  `#` headings and `[links](https://…)`. Rendered as DOM nodes only (raw
+  HTML stays text), link targets must be http(s), a labelled link shows its
+  real host, and `![images](…)` become links (external images still load
+  only on request). mIRC colour and formatting codes keep working, also
+  inside Markdown. Can be turned off under Settings → Appearance.
+- **Web client: emoji picker** in the composer (search in English and
+  German, categories, recently used; Shift+click picks several) and a
+  "more reactions" button that reacts with any emoji.
+- **Admin dashboard, rebuilt for daily operations.** Side navigation with
+  live counts, searchable and sortable tables with filters, bulk actions and
+  CSV export, modal dialogs instead of browser prompts (type-to-confirm for
+  irreversible actions), a ban dialog that previews which users a mask hits,
+  a multi-series live chart, certificate and drain banners, a server tree,
+  a new Server section (rehash, certificate reload, log filter,
+  announcements, a control console, the command reference), a local
+  activity log, bookmarkable views (`#users?q=alice`), keyboard shortcuts,
+  auto-refresh, a theme switch and a card layout on phones.
+- **`ferrixd ctl notice <nick> <text>` and `announce <text>`**: a server
+  NOTICE to one local user or to every local user, also in the dashboard.
+- **`ferrixd ctl kill-id <id> [reason]`** disconnects one local connection
+  by the `id` that `clients` now reports (a live connection's: once the
+  first one closes, a remaining device's; `connections` lists them all;
+  other devices of the same user stay), and **`notice-id <id> <text>`** sends that user a notice; the
+  dashboard's Disconnect and Notice use them, so a nick that moved on to
+  someone else is not the one they reach.
+- `ferrixd ctl channels` reports each registered channel's `founder`;
+  `channel list` is listed in `ferrixd ctl help`.
+- `ACCOUNT TOKEN REVOKE` ends every upload token of the account; the web
+  client sends it on logout.
+- **Login tokens: `ACCOUNT LOGINTOKEN`.** A 30-day "stay logged in" token,
+  used as the SASL `PLAIN` password, revocable one by one
+  (`ACCOUNT LOGINTOKEN REVOKE <token|*>`) and ended by a password change.
+  Only its hash is stored; it syncs to linked servers with the account (a
+  password change on a server without login tokens ends them too). A
+  token is only handed out once it is saved (to disk with `[persistence]`;
+  without it, tokens end with a restart, like everything else in memory), a
+  revocation is confirmed only once it is saved, and removing a passkey or certificate ends the tokens in
+  the same write. Accounts keep room for ten tokens in the link sync, so a
+  passkey that would leave less is refused. A password that happens to start
+  like a token still logs in.
+- **IRCv3: every ratified specification and the current drafts, checked
+  against the specification repository.** New: `ACCOUNTEXTBAN=a` and
+  `NAMELEN=150` in ISUPPORT; `908 RPL_SASLMECHS` for an unknown SASL
+  mechanism; the `ISUPPORT` command (also before registration with
+  `draft/extended-isupport`) and the `draft/isupport` batch; `netsplit` and
+  `netjoin` batches (a split's QUITs and a peer burst's JOINs, for clients
+  with `batch`); the `draft/oper-tag` capability (a `draft/oper` tag on what
+  IRC operators send, visible to every client that asks for it);
+  `draft/chathistory-end` on the last history page; `METADATA … SYNC`; the
+  `draft/metadata-2` value `max-subs=20` and `max-password-length=256` in the `draft/account-registration` value;
+  the client-batch errors `FAIL BATCH INVALID_REFTAG`, `UNKNOWN_TYPE` and
+  `TIMEOUT`.
+- **Web client:** `+draft/unreact` (a second click on your own reaction
+  takes it back); `netsplit`, `netjoin`, `metadata` and `draft/isupport`
+  batches are handled line by line.
+
+### Security
+
+Fixes from a security audit of the whole project. Upgrading is recommended
+for every public server.
+
+- **Direct-message history of guests is bound to their session.** A guest's
+  conversations were filed under its nick, so whoever took the nick next
+  could replay them with `CHATHISTORY` or `SEARCH`. They are now filed under
+  the guest's network-wide UID together with a random id of the server run
+  (client ids restart with the process, so a guest after a restart cannot
+  inherit a persisted conversation) and end with its session; accounts are
+  unaffected.
+- **Failed logins are throttled.** SASL (`PLAIN`, `SCRAM-SHA-256`,
+  `EXTERNAL`, `WEBAUTHN`), `OPER`, `VERIFY`, `ACCOUNT PASSWORD|DROP`, web
+  uploads and the admin dashboard share one throttle: 10 failures per IPv4
+  address or IPv6 /64 within 10 minutes, after which the source is refused
+  without its secret being checked; a SASL or `OPER` connection is closed
+  after 3 failures (`VERIFY` refuses further codes after 5, without closing
+  the connection). The limit is checked again for each credential (a SASL
+  exchange started before the lockout does not get past it), and checks
+  that are still running hold their place in the count, so parallel
+  connections and HTTP requests cannot overrun it; `SERVICE` logins count
+  too. Argon2 verification no longer stalls the other tasks of a runtime
+  worker, and at most twice as many password checks as CPUs (at least four)
+  run at once (each takes ~19 MiB) with as many waiting; any beyond that
+  are refused as busy ("try again", not counted as a failure), so a flood
+  of logins from many networks cannot exhaust memory or threads.
+- **Uploads authenticate before their body is read.** The HTTP server only
+  buffers a body once the route has accepted the credentials in the request
+  head, grows the buffer with the bytes that actually arrive, checks the
+  account, bearer token or Basic login token again once the body is in (a
+  Basic password is checked once, before the body, and the upload is
+  refused if the password changed meanwhile), and limits open HTTP connections
+  (8,192 per listener; per source 64, plus `max_clients_per_ip` on the web
+  listener with `irc = true`, so raising that limit behind a reverse proxy
+  covers its WebSocket sessions too).
+- **The admin dashboard enforces an operator's `hosts` restriction**, as
+  `OPER` does, for every spelling of the operator name, and checks it again
+  on every request, so a session follows a changed `hosts` list.
+- **WEBIRC clients are throttled by their real address**, not by the
+  gateway's, so one abusive user behind a gateway does not lock out the
+  others.
+- **Login-token revocations sync between servers**, so a token revoked on
+  one server cannot come back from a linked server's older copy. A password
+  change, a removed passkey or certificate and `REVOKE *` start a new token
+  generation, which also ends tokens a linked server issued that this one
+  has not seen yet, whatever the servers' clocks say; a certificate removed
+  on a 1.7 server ends them too. Tokens issued on either side of a split
+  are kept on both when the password is the same.
+- **`SEARCH` hides a conversation whose erasure is still pending**, until
+  the deletion is committed; `REGISTER` and `RENAME` of such a channel
+  wait up to a second for it (without holding a server thread, and checking
+  the requester's rights after the wait) and otherwise answer "try again
+  later", so an earlier channel's history can never become the new one's.
+- **The audit log never shows a password typed into the dashboard
+  console**, whatever its capitalization; `account set-password` refuses a
+  password that the console split at a space instead of setting its first
+  word.
+- **`ferrixd ctl` and the dashboard refuse arguments with CR, LF or NUL.**
+  Notice and announcement texts, kill and ban reasons and modes go into
+  protocol lines to users and linked servers, where a line break would have
+  started a line of the caller's choosing.
+- **The web client loads media from other sites only on request.** Image,
+  audio and video previews and avatars on other origins would have told
+  those sites every reader's IP address; previews from them now wait for a
+  click and such avatars show initials. The server's own origin and file host
+  load as before.
+- **Per-source limits count an IPv6 /64 as one source** (`max_clients_per_ip`
+  and the login throttle), so one subscriber's prefix cannot bypass them.
+- **Upload tokens:** at most 8 per account (a new one replaces the oldest),
+  and they are revoked on a password change and when a passkey or
+  certificate is removed, also on linked servers that receive the change
+  ([#88](https://github.com/josunlp/ferrixd/issues/88)).
+- **No account enumeration through SASL**
+  ([#87](https://github.com/josunlp/ferrixd/issues/87)): `SCRAM-SHA-256`
+  answers an unknown account with a plausible salt (the same for every
+  spelling of the name; stable across restarts when `[persistence]` keeps a
+  secret for them, `cloak_key` is set or the accounts carry configured SCRAM
+  credentials, and shaped like an account with the default SCRAM parameters) and fails
+  at the end, and
+  `PLAIN`/HTTP Basic spend the same hashing time on unknown accounts. Two
+  kinds of configured `[[accounts]]` can still be told apart from unknown
+  names before the proof: ones whose `scram` credentials use other
+  parameters than the default (salt length, iterations), and ones with a
+  plaintext `password`, whose salt is derived anew at every start. Give
+  such accounts precomputed default-parameter `scram` credentials where
+  this matters.
+- **The control socket never exists with loose permissions**
+  ([#91](https://github.com/josunlp/ferrixd/issues/91)): it is bound in a
+  private `0700` directory and moved into place.
+- **Outbound HTTP refuses URLs with spaces or control characters**, and a
+  plugin's `[plugins.http]` entry allows the default port only unless it
+  names one (`host:port`) ([#92](https://github.com/josunlp/ferrixd/issues/92)).
+- **The web client no longer stores the password**
+  ([#89](https://github.com/josunlp/ferrixd/issues/89)). "Remember me"
+  keeps a login token instead, renewed at every login. Logging out forgets
+  it and asks the server to revoke it (while offline, the server-side token
+  stays valid until it expires or is revoked with `ACCOUNT LOGINTOKEN REVOKE`);
+  a password saved by an older version is used once more and then replaced
+  (it is removed first: if that login fails, enter the password again).
+- Login-failure tables are bounded and pruned, and admin sessions are capped
+  (sessions a password change ended do not count)
+  ([#90](https://github.com/josunlp/ferrixd/issues/90)).
+- CI runs with a read-only token ([#93](https://github.com/josunlp/ferrixd/issues/93)).
+- **A new channel does not inherit the history of an earlier one with the
+  same name.** With persistence, whoever created a channel after its last
+  member had left (or after a restart) could read the earlier channel's
+  messages with `SEARCH` and `CHATHISTORY`, a `+s`/`+k` channel's included.
+  An unregistered channel now starts with an empty history; registered
+  channels keep theirs (and `SEARCH` skips the earlier channel's rows while
+  their deletion is pending). `RENAME` onto a name clears what an earlier
+  channel left there, and is refused for a registered channel's name, also
+  when the rename comes from a linked server (it handed the renamer that
+  registration and its stored history).
+- **Secret and private channels stay hidden from outsiders** in `TOPIC`,
+  `MODE` (modes and ban lists) and `METADATA GET|LIST`, which answered with
+  the channel's data even though `NAMES` and `WHO` hide it. `KNOCK` refuses
+  secret channels; a private one, which `LIST` still shows, can still be
+  knocked on.
+- **A ban silences a member.** A user matching a `+b` mask (and no `+e`)
+  can no longer send `PRIVMSG`, `NOTICE` or `TAGMSG` to the channel unless
+  voiced or opped; before, a ban only stopped the next `JOIN`.
+- **`KNOCK` is limited to one per channel every 30 seconds**
+  (`ERR_TOOMANYKNOCK`), so many connections cannot flood its operators; a
+  server also delivers knocks from linked servers to its operators at most
+  once per window.
+- **The S2S link port bounds unauthenticated connections:** at most 64 may
+  be in the TLS handshake at once, for at most 10 seconds each. Silent
+  connections used to stay open forever.
+- **`REGISTER` hashes the password off the async workers** and through the
+  bounded hashing gate, like logins; the per-IP registration limit counts an
+  IPv6 /64 as one source; and an empty password is refused
+  (`FAIL REGISTER WEAK_PASSWORD`). `ACCOUNT SET PASSWORD` hashes the same
+  way.
+- A `WEBIRC` host name that is not a plain DNS name (with `!`, `@` or `*`,
+  say) is replaced by the client's address instead of going into hostmasks.
+- **`WATCH` is held to the watch-list limit.** It shared `MONITOR`'s list
+  but not its limit of 100, so one connection could watch any number of
+  nicks; it now answers `512` when the list is full.
+- **`REDACT` checks who sent a message, not just the nick.** Anyone who later
+  took a nick could erase messages its earlier owner had sent. A message is
+  now its sender's when it came from the same account, or, without one,
+  from the same `nick!user@host`.
+- **Usernames cannot shape the hostmask.** `USER` accepted `@`, `!`,
+  wildcards and formatting characters (`~x@staff.example@host`); the
+  username now keeps letters, digits, `-_.[]{}|^` and backticks, and falls
+  back to `user`.
+- **Service passwords**: an empty `[[services]] password` is refused at load
+  and never matches, and failed `SERVICE` logins count towards the login
+  throttle like `OPER` and SASL.
+- **Banned members listen in channel calls**: they join muted, as in a
+  moderated channel, and cannot start a call.
+- **No invisible characters in channel and file names.** Zero-width, bidi
+  override and other format characters let `#help` and `#help` + U+200B
+  coexist, or an upload `invoice` + U+202E `fdp.exe` pass for
+  `invoiceexe.pdf`. Channel names with them are refused; file names lose them.
+- **Listeners pause after a failed `accept`.** With all descriptors in use,
+  the IRC, link, metrics and ACME listeners retried in a tight loop that
+  burned a core and wrote a warning per retry.
+- **The metrics endpoint and the ACME HTTP-01 port bound their connections**
+  (16 and 64 at once) and the time an exchange may take, so silent
+  connections cannot pile up there.
+- A malformed reply from the SMTP server, an enormous DNSBL `ban_secs` or
+  `filehost.retention_days` no longer panic or wrap (a panic aborts the
+  server).
+- **Anonymous (`+a`) channels stay anonymous.** `draft/multiline` batch
+  frames, `TOPIC`, `MODE` and `REDACT` in a `+a` channel carried the
+  sender's mask, account or `draft/oper` tag; they now come from
+  `anonymous` like the messages. A `RENAME` there is anonymous too, and the
+  resync `NAMES` lists only the member itself.
+- **`RENAME` keeps the channel type**: a local `&` channel cannot become a
+  network channel or the reverse (`FAIL RENAME CANNOT_RENAME`).
+- **Guests on linked servers get a fresh DM identity per introduction**, so
+  the next remote guest with the same UID does not inherit a conversation.
+
+### Fixed
+
+- **A `RENAME` that collides on another server is undone** there and on the
+  network, instead of leaving the channel under two names.
+- **`GLINE` removal ends the network-wide ban** only for a G-line; a local
+  K-line on the same mask stays local.
+- **A client that keeps too many unfinished batches is disconnected** with
+  "Too many unfinished batches" instead of having old batches forgotten.
+- **`control.socket` paths longer than the OS limit** are refused at start-up.
+- **The dashboard console redacts both passwords** of `account create`.
+- **`METADATA SYNC` of a large channel** is streamed when it is larger than
+  the room left in the SendQ, instead of disconnecting the requester.
+- **`bans purge` removes only the chosen setter's bans**; another setter's
+  ban on the same mask stays in force. `bans add dline` refuses a CIDR range
+  (the server matches D-lines as wildcards).
+- **The dashboard** stops a bulk action, and drops replies and messages,
+  when its session ends; selects users afresh after a refresh (a nick may
+  belong to someone else by then); reports bans another operator removed
+  first; shows whether the server accepts connections while draining; and
+  links to the web client's own address.
+- **`KNOCK`** answers "passed on" rather than "delivered" when no operator
+  is on this server (and `FAIL KNOCK CANNOT_KNOCK` when no operator can be
+  reached at all), and a moderator's call mute is told apart from a
+  listen-only seat when a participant moves to another server.
+
+- **`SCRAM-SHA-256` works with every GS2 header without channel binding**
+  ([#86](https://github.com/josunlp/ferrixd/issues/86)). The server signed a
+  fixed `c=biws`, so clients sending `y,,` (channel-binding capable) or an
+  authzid of their own account failed with a correct password (`p=` channel
+  binding is still refused). The `c=` attribute is now checked
+  against the client's header, escaped user names (`=2C`, `=3D`) are decoded
+  and the proof is compared in constant time. An authzid must name the
+  account that logs in (no delegated authorization).
+
+### Changed
+
+- **IRCv3 conformance.** Events caused by users on linked servers (QUIT,
+  PART, NICK, KICK, TOPIC, MODE, AWAY, ACCOUNT, CHGHOST, SETNAME) now carry
+  `time`, `account`, `bot` and `draft/oper` like local ones. `SETNAME`
+  refuses an empty or over-long realname (`FAIL SETNAME INVALID_REALNAME`)
+  and more than five changes a minute (`CANNOT_CHANGE_REALNAME`); `USER`
+  cuts the realname to `NAMELEN`. `draft/multiline` counts the joining line
+  feeds towards `max-bytes`, refuses a line to another target
+  (`MULTILINE_INVALID_TARGET`) or mixed `PRIVMSG`/`NOTICE`, and needs the
+  capability (otherwise `UNKNOWN_TYPE`).
+- **`draft/metadata-2` replies follow the current specification.** Clients
+  written against the old replies need an update (the bundled web client is
+  updated): `GET` answers an unset key with `766 RPL_KEYNOTSET` instead of
+  `FAIL METADATA KEY_NOT_SET`; `GET`, `LIST` and `CLEAR` (a 766 per cleared
+  key) reply in a `metadata` batch instead of ending with 762, which is
+  gone; `SUBS` replies in a `metadata-subs` batch; `SET` without a value
+  answers 766, or `FAIL METADATA KEY_NOT_SET` when the key was not set;
+  `KEY_INVALID` names only the key and `VALUE_INVALID` nothing; an unknown
+  subcommand is `SUBCOMMAND_INVALID`; keys are limited to `a-z0-9_./-`.
+  With the capability, the registration burst carries the client's own
+  metadata.
+- `[plugins.http]` entries without a port allow only 443/80; add the port
+  (`"127.0.0.1:11434"`) for a model server on another port.
+
 ## [1.7.1] — 2026-12-10
 
 Bug-fix release for the web client. No configuration, protocol, CLI, S2S or
@@ -987,7 +1348,8 @@ daemon is the product, the crates are its implementation.
 - Bounded SendQ, token-bucket rate limits, per-IP connection throttling, ping
   timeouts, K/D/G-lines, and HMAC host cloaking.
 
-[Unreleased]: https://github.com/josunlp/ferrixd/compare/v1.7.1...HEAD
+[Unreleased]: https://github.com/josunlp/ferrixd/compare/v1.8.0...HEAD
+[1.8.0]: https://github.com/josunlp/ferrixd/releases/tag/v1.8.0
 [1.7.1]: https://github.com/josunlp/ferrixd/releases/tag/v1.7.1
 [1.7.0]: https://github.com/josunlp/ferrixd/releases/tag/v1.7.0
 [1.6.0]: https://github.com/josunlp/ferrixd/releases/tag/v1.6.0

@@ -51,11 +51,12 @@ pub const ERR_SASLFAIL: u16 = 904;
 pub const ERR_SASLTOOLONG: u16 = 905;
 pub const ERR_SASLABORTED: u16 = 906;
 pub const ERR_SASLALREADY: u16 = 907;
+pub const RPL_SASLMECHS: u16 = 908;
 pub const RPL_WHOISACCOUNT: u16 = 330;
 
 // --- Metadata (draft/metadata-2) ---
 pub const RPL_KEYVALUE: u16 = 761;
-pub const RPL_METADATAEND: u16 = 762;
+pub const RPL_KEYNOTSET: u16 = 766;
 pub const RPL_SILELIST: u16 = 271;
 pub const RPL_ENDOFSILELIST: u16 = 272;
 pub const RPL_MAP: u16 = 15;
@@ -65,6 +66,8 @@ pub const RPL_NOWOFF: u16 = 605;
 pub const RPL_WATCHOFF: u16 = 602;
 pub const RPL_WATCHLIST: u16 = 606;
 pub const RPL_ENDOFWATCHLIST: u16 = 607;
+/// `WATCH` list full (Bahamut/Unreal `ERR_TOOMANYWATCH`).
+pub const ERR_TOOMANYWATCH: u16 = 512;
 pub const ERR_SILELISTFULL: u16 = 511;
 pub const RPL_METADATASUBOK: u16 = 770;
 pub const RPL_METADATAUNSUBOK: u16 = 771;
@@ -119,6 +122,7 @@ pub const RPL_ENDOFHELP: u16 = 706;
 // --- KNOCK ---
 pub const RPL_KNOCK: u16 = 710;
 pub const RPL_KNOCKDLVR: u16 = 711;
+pub const ERR_TOOMANYKNOCK: u16 = 712;
 pub const ERR_CHANOPEN: u16 = 713;
 pub const ERR_KNOCKONCHAN: u16 = 714;
 

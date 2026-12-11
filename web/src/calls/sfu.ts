@@ -284,11 +284,23 @@ export class SfuSession {
     await this.room?.switchActiveDevice('audiooutput', deviceId).catch(() => undefined);
   }
 
-  disconnect(): void {
+  /** Leave the room. With `keepTracks` (a replacement session follows) the
+   * local camera and microphone tracks stay live, to be published again. */
+  disconnect(options: { keepTracks?: boolean } = {}): void {
     this.closed = true;
     // Its late events (`Disconnected` above all) are no news to anyone.
-    this.room?.removeAllListeners();
-    void this.room?.dispose();
+    const room = this.room;
+    room?.removeAllListeners();
+    if (room && options.keepTracks) {
+      // Disposing alone would disconnect with stopTracks: leave first
+      // without stopping them.
+      void room
+        .disconnect(false)
+        .catch(() => undefined)
+        .finally(() => void room.dispose());
+    } else {
+      void room?.dispose();
+    }
     this.room = null;
     this.keys = null;
     this.pendingKeys = [];

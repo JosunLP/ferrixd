@@ -348,9 +348,15 @@ fn cmd_run(global: &GlobalOpts, color: bool, dev: bool) -> Result<ExitCode> {
             global.config.clone(),
         )
     };
+    let socket_note = config
+        .check_socket_staging()
+        .with_context(|| format!("checking configuration {}", config_path.display()))?;
 
     init_tracing(global, &config.logging, color);
     print_banner(&config, global, color, dev);
+    if let Some(note) = socket_note {
+        tracing::warn!("{note}");
+    }
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -458,6 +464,23 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
     if let Some(persistence) = &config.persistence {
         crate::backup::attach_persistence(&server, persistence)?;
     }
+    // Fake SCRAM salts for unknown accounts must stay as stable as the real
+    // ones: the secret persistence stored (seeded above, first seed wins),
+    // else the cloak key, else the configured SCRAM credentials themselves
+    // (which survive restarts as they are); only without any of these do
+    // both change with every start.
+    if let Some(key) = &config.server.cloak_key {
+        crate::scram::seed_fake_salts(key);
+    } else {
+        let configured: Vec<&str> = config
+            .accounts
+            .iter()
+            .filter_map(|a| a.scram.as_deref())
+            .collect();
+        if !configured.is_empty() {
+            crate::scram::seed_fake_salts_from(configured.join("\n").as_bytes());
+        }
+    }
 
     // Optional WebAssembly plugin host.
     if let Some(plugins_cfg) = &config.plugins {
@@ -550,6 +573,15 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
                 }
                 housekeeping.nicks.purge_expired();
                 housekeeping.registration.purge();
+                housekeeping.auth_throttle.purge();
+                let pending = housekeeping.retry_account_deletes();
+                if pending > 0 {
+                    warn!(
+                        event = "account.drop_pending",
+                        count = pending,
+                        "dropped accounts whose stored rows could not be deleted yet"
+                    );
+                }
             }
         });
     }
@@ -634,6 +666,11 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
             std::path::PathBuf::from(root),
             admin.tls,
             admin.session_secs,
+            config
+                .web
+                .as_ref()
+                .filter(|w| w.client)
+                .map(|w| w.base_url(&config.server.name)),
         );
         info!(%addr, tls = admin.tls, "admin dashboard listening");
         tokio::spawn(async move {
@@ -1109,6 +1146,9 @@ fn cmd_verify_backup(
 fn cmd_check(global: &GlobalOpts, color: bool) -> Result<ExitCode> {
     let config = Config::load(&global.config)
         .with_context(|| format!("loading configuration from {}", global.config.display()))?;
+    let socket_note = config
+        .check_socket_staging()
+        .with_context(|| format!("checking configuration {}", global.config.display()))?;
     // Actually build the TLS material so cert/key problems surface here, not at
     // the next restart.
     tls::build_server_config(&config.tls).context("validating TLS certificate material")?;
@@ -1119,6 +1159,9 @@ fn cmd_check(global: &GlobalOpts, color: bool) -> Result<ExitCode> {
         style.green("✓"),
         style.bold(&format!("{} is valid", global.config.display()))
     );
+    if let Some(note) = socket_note {
+        println!("  {} {note}", style.yellow("!"));
+    }
     println!();
     print_summary(&config, &style);
     Ok(ExitCode::SUCCESS)

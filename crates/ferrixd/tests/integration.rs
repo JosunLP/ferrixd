@@ -648,6 +648,40 @@ async fn channel_ban_blocks_join() {
 }
 
 #[tokio::test]
+async fn a_banned_member_cannot_speak_until_voiced() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 8203);
+    let mut b = Conn::spawn(ctx.clone(), 8204);
+    a.register("alice").await;
+    b.register("bob").await;
+    a.send("JOIN #r").await;
+    a.expect("End of /NAMES").await;
+    b.send("JOIN #r").await;
+    b.expect("End of /NAMES").await;
+    a.expect("JOIN").await;
+    a.send("MODE #r +b bob!*@*").await;
+    b.expect("MODE #r +b").await;
+
+    b.send("PRIVMSG #r :still here").await;
+    let denied = b.expect("404").await;
+    assert!(denied.contains("(+b)"), "{denied}");
+    b.send("@+typing=active TAGMSG #r").await;
+    b.expect("404").await;
+
+    // Voice lifts it; so does an exception.
+    a.send("MODE #r +v bob").await;
+    b.expect("MODE #r +v").await;
+    b.send("PRIVMSG #r :voiced").await;
+    a.expect("voiced").await;
+    a.send("MODE #r -v bob").await;
+    b.expect("MODE #r -v").await;
+    a.send("MODE #r +e bob!*@*").await;
+    b.expect("MODE #r +e").await;
+    b.send("PRIVMSG #r :excepted").await;
+    a.expect("excepted").await;
+}
+
+#[tokio::test]
 async fn oper_can_kill_a_user() {
     let ctx = test_context_with_oper("admin", "secret");
     let mut a = Conn::spawn(ctx.clone(), 8301);
@@ -783,7 +817,7 @@ async fn metadata_set_get_list_on_self() {
     assert!(a.expect("761").await.contains("Alice A"), "GET failed");
 
     a.send("METADATA * LIST").await;
-    let list = a.expect("762").await;
+    let list = a.sync().await;
     assert!(list.contains("display-name"), "LIST missing key: {list}");
 }
 
@@ -810,6 +844,57 @@ async fn metadata_on_channel_requires_op() {
     assert!(
         denied.contains("KEY_NO_PERMISSION"),
         "non-op should be denied: {denied}"
+    );
+    // Also when removing a key that is not set: the permission check comes
+    // first, so a non-op cannot probe which keys exist.
+    b.send("METADATA #r SET topicurl").await;
+    let denied = b.expect("FAIL").await;
+    assert!(denied.contains("KEY_NO_PERMISSION"), "{denied}");
+
+    // A secret channel's metadata is not shown to outsiders, who must not
+    // even learn that it exists.
+    a.send("JOIN #hidden").await;
+    a.expect("End of /NAMES").await;
+    a.send("MODE #hidden +s").await;
+    a.expect("MODE").await;
+    a.send("METADATA #hidden SET url :https://secret.example")
+        .await;
+    a.send("METADATA #hidden GET url").await;
+    a.expect("secret.example").await;
+    // Each reply read whole (through a PONG): a denial followed by the
+    // value would still leak it.
+    b.send("METADATA #hidden GET url").await;
+    let hidden = b.expect("FAIL").await + &b.sync().await;
+    assert!(
+        hidden.contains("INVALID_TARGET") && !hidden.contains("secret.example"),
+        "{hidden}"
+    );
+    b.send("METADATA #hidden LIST").await;
+    let listed = b.expect("FAIL").await + &b.sync().await;
+    assert!(
+        listed.contains("INVALID_TARGET") && !listed.contains("secret.example"),
+        "{listed}"
+    );
+    // Nor its modes or ban list.
+    a.send("MODE #hidden +b evil!*@*").await;
+    a.expect("MODE #hidden +b").await;
+    for query in ["MODE #hidden", "MODE #hidden b", "MODE #hidden +o bob"] {
+        b.send(query).await;
+        // Through the barrier: a later line must not leak either.
+        let reply = b.expect("#hidden").await + &b.sync().await;
+        assert!(
+            reply.contains(" 403 ") && !reply.contains("evil"),
+            "{query}: {reply}"
+        );
+    }
+    // Nor its topic.
+    a.send("TOPIC #hidden :plans for the heist").await;
+    a.expect("TOPIC #hidden").await;
+    b.send("TOPIC #hidden").await;
+    let topic = b.expect("#hidden").await + &b.sync().await;
+    assert!(
+        topic.contains(" 403 ") && !topic.contains("heist"),
+        "{topic}"
     );
 }
 
@@ -1151,6 +1236,17 @@ async fn account_notify_announces_login_to_capable_members() {
 }
 
 #[tokio::test]
+async fn a_password_at_the_advertised_limit_fits_register() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 12203);
+    a.register("alicepw").await;
+    let password = "p".repeat(ferrixd::cap::MAX_PASSWORD_LEN);
+    a.send(&format!("REGISTER alicepw * {password}")).await;
+    let reply = a.expect("REGISTER").await;
+    assert!(reply.contains("SUCCESS"), "{reply}");
+}
+
+#[tokio::test]
 async fn secret_channel_membership_hidden_from_nonmembers() {
     let ctx = test_context();
     let mut alice = Conn::spawn(ctx.clone(), 9701);
@@ -1275,6 +1371,10 @@ async fn multiline_batch_is_delivered() {
 async fn register_creates_and_logs_in_account() {
     let mut a = Conn::spawn(test_context(), 9901);
     a.register("alice").await;
+    // An empty password would make an account anyone can log into.
+    a.send("REGISTER * * :").await;
+    let refused = a.expect("REGISTER").await;
+    assert!(refused.contains("FAIL REGISTER WEAK_PASSWORD"), "{refused}");
     a.send("REGISTER * * s3cret").await;
     let reply = a.expect("REGISTER").await;
     assert!(
@@ -1410,6 +1510,18 @@ async fn knock_notifies_channel_ops() {
         knock.contains("bob") && knock.contains("asked for an invite"),
         "op did not see the knock: {knock}"
     );
+
+    // A second knock right after is throttled, from anyone.
+    let mut c = Conn::spawn(ctx.clone(), 9953);
+    c.register("carol").await;
+    c.send("KNOCK #priv").await;
+    c.expect(" 712 ").await;
+
+    // A secret channel does not answer outsiders' knocks at all.
+    a.send("MODE #priv +s").await;
+    a.expect("+s").await;
+    c.send("KNOCK #priv").await;
+    c.expect(" 403 ").await;
 }
 
 #[tokio::test]
@@ -1693,6 +1805,34 @@ async fn event_playback_gates_join_part_replay() {
 }
 
 #[tokio::test]
+async fn a_registered_channel_replays_history_after_an_empty_period() {
+    let ctx = test_context();
+    let mut alice = Conn::spawn(ctx.clone(), 12202);
+    alice
+        .register_caps("alice", "batch draft/chathistory")
+        .await;
+    for chan in ["#keep", "#gone"] {
+        alice.send(&format!("JOIN {chan}")).await;
+        alice.expect("End of /NAMES").await;
+    }
+    assert!(ctx.server.register_channel("#keep", "alice"));
+    for chan in ["#keep", "#gone"] {
+        alice.send(&format!("PRIVMSG {chan} :said in {chan}")).await;
+        alice.send(&format!("PART {chan}")).await;
+        alice.expect("PART").await;
+        alice.send(&format!("JOIN {chan}")).await;
+        alice.expect("End of /NAMES").await;
+        alice.send(&format!("CHATHISTORY LATEST {chan} * 50")).await;
+        let replay = alice.expect("BATCH -").await;
+        assert_eq!(
+            replay.contains(&format!("said in {chan}")),
+            chan == "#keep",
+            "{chan}: {replay}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn redact_deletes_from_history_and_notifies() {
     let ctx = test_context();
     let mut op = Conn::spawn(ctx.clone(), 9951);
@@ -1783,6 +1923,87 @@ async fn rename_moves_channel_and_resyncs_noncap_members() {
     bob.expect("End of /NAMES").await;
     op.send("RENAME #after #taken").await;
     op.expect("CHANNEL_NAME_IN_USE").await;
+
+    // …and so is a rename onto a registered name nobody is in right now:
+    // it would take over that channel's registration and stored history.
+    assert!(ctx.server.register_channel("#founded", "someone"));
+    op.send("RENAME #after #founded").await;
+    op.expect("CHANNEL_NAME_IN_USE").await;
+    assert!(ctx.server.find_channel("#founded").is_none());
+}
+
+#[tokio::test]
+async fn a_recreated_channel_does_not_inherit_the_old_channels_history() {
+    let ctx = test_context();
+    let path = std::env::temp_dir().join(format!("ferrixd-it-recreate-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let (_, sink) = ferrixd::persist::open(&path.display().to_string(), 100).unwrap();
+    ctx.server.history.attach_persistence(sink);
+    ctx.server
+        .attach_search(ferrixd::search::SearchIndex::open(&path, 50).unwrap());
+
+    let mut alice = Conn::spawn(ctx.clone(), 9963);
+    alice.register("alice").await;
+    alice.send("JOIN #private").await;
+    alice.expect("End of /NAMES").await;
+    alice.send("MODE #private +sk hunter2").await;
+    alice.expect("MODE").await;
+    alice.send("PRIVMSG #private :the vault code is 0451").await;
+    alice.send("PART #private").await;
+    alice.expect("PART").await;
+    assert!(ctx.server.find_channel("#private").is_none());
+    ctx.server.history.flush_barrier().unwrap().await.unwrap();
+    // The old message is on disk (so the clean-up below is exercised).
+    let rows_with = |needle: &str| -> i64 {
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM history WHERE folded = '#private' AND body LIKE ?1",
+                [format!("%{needle}%")],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(rows_with("0451"), 1);
+    // A restart reloads the persisted rows into memory.
+    ctx.server.history.load(
+        "#private",
+        std::sync::Arc::new(ferrixd::history::StoredMessage {
+            msgid: "reloaded".to_owned(),
+            time_ms: 1,
+            source: "alice!a@h".to_owned(),
+            account: None,
+            kind: ferrixd::history::MessageKind::PrivMsg,
+            target: "#private".to_owned(),
+            text: "the vault code is 0451".to_owned(),
+        }),
+    );
+
+    // The channel is gone; mallory creates a new one under the same name.
+    let mut mallory = Conn::spawn(ctx.clone(), 9964);
+    mallory
+        .register_caps("mallory", "soju.im/search batch draft/chathistory")
+        .await;
+    mallory.send("JOIN #private").await;
+    mallory.expect("End of /NAMES").await;
+    mallory.send("CHATHISTORY LATEST #private * 100").await;
+    let replay = mallory.expect("BATCH -").await;
+    assert!(!replay.contains("0451"), "{replay}");
+    ctx.server.history.flush_barrier().unwrap().await.unwrap();
+    mallory.send("SEARCH text=vault").await;
+    let found = mallory.expect("BATCH -").await;
+    assert!(!found.contains("0451"), "{found}");
+    assert_eq!(rows_with("0451"), 0, "the old row is erased on disk");
+
+    // The new channel's own history works as before.
+    mallory.send("PRIVMSG #private :fresh").await;
+    mallory.send("PING sync").await;
+    mallory.expect("PONG").await;
+    ctx.server.history.flush_barrier().unwrap().await.unwrap();
+    mallory.send("SEARCH text=fresh").await;
+    let own = mallory.expect("BATCH -").await;
+    assert!(own.contains(":fresh"), "{own}");
+    let _ = std::fs::remove_file(&path);
 }
 
 // ------------------------------------------------- audit-backlog fixes ---
@@ -1960,7 +2181,7 @@ async fn metadata_subscribers_are_notified() {
     );
 
     bob.send("METADATA * SUBS").await;
-    let subs = bob.expect("End of metadata subscriptions").await;
+    let subs = bob.sync().await;
     assert!(subs.contains("avatar"), "SUBS did not list the key: {subs}");
 }
 
@@ -2208,6 +2429,22 @@ async fn webirc_rewrites_apparent_host() {
         whois.contains("198.51.100.7"),
         "WEBIRC IP was not applied: {whois}"
     );
+}
+
+#[tokio::test]
+async fn webirc_host_that_would_break_hostmasks_falls_back_to_the_ip() {
+    let ctx = test_context();
+    ctx.server
+        .set_webirc_gateways(vec![ferrixd::config::WebircConfig {
+            name: "gw".to_owned(),
+            password: "s3cret".to_owned(),
+            hosts: vec!["127.0.0.1".to_owned()],
+        }]);
+    let mut bob = Conn::spawn(ctx, 9651);
+    bob.send("WEBIRC s3cret gw evil!x@trusted.example 198.51.100.8")
+        .await;
+    let welcome = bob.register("bob").await;
+    assert!(welcome.contains("bob!~bob@198.51.100.8"), "{welcome}");
 }
 
 #[tokio::test]
@@ -3155,6 +3392,42 @@ async fn drain_refuses_newcomers_and_moves_clients_off() {
     );
 }
 
+#[tokio::test]
+async fn control_notice_and_announce_reach_local_users() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 9962);
+    a.register("alice").await;
+    let mut b = Conn::spawn(ctx.clone(), 9963);
+    b.register("bob").await;
+    let opts = ferrixd::control::Options::default();
+    let one = ferrixd::control::execute(
+        &ctx.server,
+        "notice",
+        &["alice".to_owned(), "just".to_owned(), "you".to_owned()],
+        opts,
+    )
+    .await
+    .unwrap();
+    assert_eq!(one["noticed"], "alice");
+    let line = a.expect("just you").await;
+    assert!(line.contains("NOTICE alice"), "{line}");
+    let all = ferrixd::control::execute(
+        &ctx.server,
+        "announce",
+        &["restart".to_owned(), "at".to_owned(), "noon".to_owned()],
+        opts,
+    )
+    .await
+    .unwrap();
+    assert_eq!(all["recipients"], 2);
+    a.expect("restart at noon").await;
+    b.expect("restart at noon").await;
+    let channels = ferrixd::control::execute(&ctx.server, "channels", &[], opts)
+        .await
+        .unwrap();
+    assert!(channels.as_array().unwrap().is_empty());
+}
+
 // ---------------------------------------------------------------------------
 // Plugin ABI v4: bot pseudo-client + outbound HTTP (#51), network audit (#35)
 // ---------------------------------------------------------------------------
@@ -3217,7 +3490,7 @@ async fn plugin_bot_answers_a_mention_through_an_http_round_trip() {
     )]));
     host.set_http_allow(&HashMap::from([(
         "llm".to_owned(),
-        vec!["127.0.0.1".to_owned()],
+        vec![format!("127.0.0.1:{port}")],
     )]));
     host.load_bytes("llm", &wat::parse_str(&wat).unwrap())
         .unwrap();
@@ -3283,6 +3556,12 @@ async fn plugin_network_actions_are_audited_to_operators() {
     .await
     .unwrap();
     assert_eq!(bans["klines"][0]["set_by"], "plugin:netguard");
+    // An administrator's ban on the same mask is not the plugin's to lift.
+    ctx.server.add_kline(
+        "*!*@botnet.example".to_owned(),
+        "manual".to_owned(),
+        "server administrator".to_owned(),
+    );
     // Everything one plugin set can be removed in one go.
     let purged = ferrixd::control::execute(
         &ctx.server,
@@ -3293,6 +3572,9 @@ async fn plugin_network_actions_are_audited_to_operators() {
     .await
     .unwrap();
     assert_eq!(purged["removed"], 1);
+    let left = ctx.server.klines_snapshot();
+    assert_eq!(left.len(), 1, "the other setter's ban stays");
+    assert_eq!(left[0].set_by, "server administrator");
 }
 
 // ---------------------------------------------------------------------------
@@ -4593,7 +4875,13 @@ async fn admin_api_requires_an_operator_session() {
     tokio::spawn(ferrixd::httpd::serve(
         listener,
         None,
-        ferrixd::admin::AdminService::new(ctx.server.clone(), std::env::temp_dir(), false, 3600),
+        ferrixd::admin::AdminService::new(
+            ctx.server.clone(),
+            std::env::temp_dir(),
+            false,
+            3600,
+            None,
+        ),
     ));
     let csrf = ("X-Ferrixd-Admin", "1");
     let json = ("Content-Type", "application/json");
@@ -4684,6 +4972,37 @@ async fn admin_api_requires_an_operator_session() {
     c.register_caps("newbie", "standard-replies").await;
     c.send("REGISTER newbie * hunter2hunter2").await;
     c.expect("FAIL REGISTER TEMPORARILY_UNAVAILABLE").await;
+
+    // A change that names another session than the cookie's is refused
+    // (another tab logged in meanwhile); naming this one is fine.
+    let body: serde_json::Value = serde_json::from_slice(&ok.body).unwrap();
+    let mine = body["session"].as_str().unwrap().to_owned();
+    let stale = request(
+        "POST",
+        &format!("{base}/api/control"),
+        &[
+            cookie,
+            csrf,
+            json,
+            ("X-Ferrixd-Session", "0000000000000000"),
+        ],
+        Some(br#"{"cmd":"set","args":["registration","on"]}"#),
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(stale.status, 409);
+    assert!(!ctx.server.registration_open());
+    let named = request(
+        "POST",
+        &format!("{base}/api/control"),
+        &[cookie, csrf, json, ("X-Ferrixd-Session", mine.as_str())],
+        Some(br#"{"cmd":"set","args":["registration","off"]}"#),
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(named.status, 200);
 
     let drain = request(
         "POST",
@@ -4930,6 +5249,40 @@ async fn inbound_links_follow_rehashed_link_config() {
         .expect("refused dial should end promptly");
     assert!(refused.is_err(), "a peer removed by REHASH must be refused");
     assert!(hub.server.direct_link("leaf.test").is_none());
+}
+
+#[tokio::test]
+async fn silent_connections_cannot_pile_up_on_the_link_port() {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::{TcpListener, TcpStream};
+
+    let hub = LinkNode::new("hub.test", "1HB", "pending");
+    hub.write_config_and_rehash("");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hub_tls = ferrixd::tls::SharedServerTls::new(
+        ferrixd::tls::build_server_config(&hub.tls_config()).unwrap(),
+    );
+    tokio::spawn(ferrixd::link::run_link_listener(
+        listener,
+        hub_tls,
+        hub.server.clone(),
+    ));
+
+    // Connections that never speak TLS hold every pending slot…
+    let mut silent = Vec::new();
+    for _ in 0..ferrixd::link::MAX_PENDING_LINK_HANDSHAKES {
+        silent.push(TcpStream::connect(addr).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // …so the next one is closed at once instead of waiting forever.
+    let mut extra = TcpStream::connect(addr).await.unwrap();
+    let mut buf = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(2), extra.read(&mut buf))
+        .await
+        .expect("an excess link connection must be closed promptly");
+    assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+    drop(silent);
 }
 
 /// Two linked servers with calls on: `hub` (1HB, accepting) and `leaf`
@@ -5482,17 +5835,20 @@ async fn drain_waits_for_persistence_and_the_last_message_survives_a_restart() {
     assert_eq!(done["persistence"]["pending"], 0, "{done}");
     assert_eq!(done["persistence"]["failed_during_drain"], 0, "{done}");
 
-    // "Restart": a new server on the same database.
+    // "Restart": a new server on the same database. The message is back in
+    // memory, with its msgid. (Nobody joins: #d is not registered, so a new
+    // #d would start with an empty history.)
     let restarted = persistent_context(&db);
-    let mut bob = Conn::spawn(restarted.clone(), 11012);
-    bob.register_caps("bob", "batch draft/chathistory message-tags")
-        .await;
-    bob.send("JOIN #d").await;
-    bob.expect("366").await;
-    bob.send("CHATHISTORY LATEST #d * 10").await;
-    let history = bob.expect("BATCH -").await;
-    assert!(history.contains("last words"), "{history}");
-    assert_eq!(msgid_of(&history, "last words"), msgid);
+    let history =
+        restarted
+            .server
+            .history
+            .latest("#d", &ferrixd::history::Selector::Latest, 10, false);
+    let last = history
+        .iter()
+        .find(|m| m.text == "last words")
+        .unwrap_or_else(|| panic!("last words lost: {history:?}"));
+    assert_eq!(last.msgid, msgid);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -5806,6 +6162,12 @@ async fn search_and_chathistory_share_one_visibility_rule() {
     .await;
 
     // The same rule after a restart, from the persisted history and index.
+    // (Registered channels keep their history across a restart; an
+    // unregistered one would start empty when it is created again.)
+    for chan in ["#pub", "#sec"] {
+        alice.send(&format!("REGISTER {chan}")).await;
+        alice.expect("Channel registered to alice").await;
+    }
     let restarted = persistent_context(&db);
     assert!(restarted.server.search_index().is_some());
     let mut alice = login(11111, &restarted);
@@ -6495,17 +6857,17 @@ async fn metadata_clear_removes_the_profile_from_the_account() {
     assert!(b.expect("761").await.contains("Alice Liddell"));
 
     a.send("METADATA * CLEAR").await;
-    a.expect("762").await;
+    a.expect(" 766 ").await; // RPL_KEYNOTSET per cleared key
 
     // Cleared on the account's other session …
     b.send("METADATA * GET display-name").await;
-    let got = b.expect("FAIL").await;
-    assert!(got.contains("KEY_NOT_SET"), "{got}");
+    let got = b.expect(" 766 ").await; // RPL_KEYNOTSET
+    assert!(!got.contains("FAIL"), "{got}");
     // … and on the account: a new login does not bring it back.
     let mut c = login(&ctx, 9736, "alice3").await;
     c.send("METADATA * GET pronouns").await;
-    let got = c.expect("FAIL").await;
-    assert!(got.contains("KEY_NOT_SET"), "{got}");
+    let got = c.expect(" 766 ").await; // RPL_KEYNOTSET
+    assert!(!got.contains("FAIL"), "{got}");
 }
 
 /// Log in to `account` with SASL PLAIN while registering `nick`.
@@ -6583,14 +6945,14 @@ async fn reauthentication_does_not_copy_a_profile_between_accounts() {
         .await;
     x.expect("903").await;
     x.send("METADATA * GET pronouns").await;
-    let got = x.expect("FAIL").await;
-    assert!(got.contains("KEY_NOT_SET"), "{got}");
+    let got = x.expect(" 766 ").await; // RPL_KEYNOTSET
+    assert!(!got.contains("FAIL"), "{got}");
 
     // bert's account did not get anna's pronouns.
     let mut y = sasl_login(&ctx, 9008, "yvonne", "bert").await;
     y.send("METADATA * GET pronouns").await;
-    let got = y.expect("FAIL").await;
-    assert!(got.contains("KEY_NOT_SET"), "{got}");
+    let got = y.expect(" 766 ").await; // RPL_KEYNOTSET
+    assert!(!got.contains("FAIL"), "{got}");
 }
 
 #[tokio::test]
@@ -7042,4 +7404,963 @@ async fn webpush_registers_and_pushes_dms_and_mentions_only() {
         });
     ctx.server.announce_cap_changes(&before);
     bob.expect(&format!(" 005 bob VAPID={vapid} ")).await;
+}
+
+#[tokio::test]
+async fn a_guests_dms_do_not_pass_to_the_next_holder_of_its_nick() {
+    let ctx = test_context();
+    let mut alice = Conn::spawn(ctx.clone(), 9911);
+    let mut bob = Conn::spawn(ctx.clone(), 9912);
+    alice.register("alice").await;
+    bob.register_caps("bob", "batch draft/chathistory message-tags server-time")
+        .await;
+    bob.send("PRIVMSG alice :my secret is 1234").await;
+    alice.expect("my secret").await;
+    alice.send("PRIVMSG bob :got it, bob").await;
+    bob.expect("got it").await;
+    // The guest's own history holds both messages (so their absence for
+    // the next holder of the nick below means something).
+    bob.send("CHATHISTORY LATEST alice * 10").await;
+    let own = bob.expect("BATCH -").await;
+    assert!(own.contains("my secret") && own.contains("got it"), "{own}");
+    bob.send("QUIT").await;
+    bob.expect("ERROR").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let mut mallory = Conn::spawn(ctx.clone(), 9913);
+    mallory
+        .register_caps("bob", "batch draft/chathistory message-tags server-time")
+        .await;
+    mallory.send("CHATHISTORY LATEST alice * 10").await;
+    let hist = mallory.expect("BATCH -").await;
+    assert!(
+        !hist.contains("secret"),
+        "a new bob read the old bob's DMs: {hist}"
+    );
+    assert!(!hist.contains("got it"), "{hist}");
+}
+
+#[tokio::test]
+async fn repeated_sasl_failures_close_the_connection_and_lock_the_source_out() {
+    let ctx = test_context_with_account("victim", "correct horse");
+    let mut c = Conn::spawn_from(ctx.clone(), "192.0.2.50:1000", false);
+    c.send("CAP REQ :sasl").await;
+    c.expect("ACK").await;
+    for i in 0..3 {
+        c.send("AUTHENTICATE PLAIN").await;
+        c.expect("AUTHENTICATE +").await;
+        c.send(&format!(
+            "AUTHENTICATE {}",
+            plain_payload("victim", &format!("guess{i}"))
+        ))
+        .await;
+        c.expect("904").await;
+    }
+    c.expect("ERROR").await;
+
+    // Reconnecting does not reset the count for the source network.
+    for _ in 0..7 {
+        ctx.server
+            .auth_throttle
+            .record_failure("192.0.2.50".parse().unwrap());
+    }
+    let mut again = Conn::spawn_from(ctx.clone(), "192.0.2.50:1001", false);
+    again.send("CAP REQ :sasl").await;
+    again.expect("ACK").await;
+    again.send("AUTHENTICATE PLAIN").await;
+    let refused = again.expect("904").await;
+    assert!(refused.contains("Too many failed"), "{refused}");
+}
+
+#[tokio::test]
+async fn login_tokens_log_in_until_revoked_and_never_change_the_password() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 9960);
+    a.register_caps("alice", "standard-replies").await;
+    a.send("REGISTER * * pw1").await;
+    a.expect("REGISTER SUCCESS alice").await;
+
+    let issue = |line: &str| -> String {
+        line.lines()
+            .find(|l| l.contains("NOTE ACCOUNT LOGINTOKEN alice"))
+            .and_then(|l| l.split_whitespace().nth(5))
+            .unwrap()
+            .to_owned()
+    };
+    a.send("ACCOUNT LOGINTOKEN").await;
+    let token = issue(&a.expect("LOGINTOKEN").await);
+    assert!(token.starts_with("fxlt1."), "{token}");
+    // Only the hash is kept.
+    let record = ctx.server.accounts.record("alice").unwrap();
+    assert_eq!(record.login_tokens.len(), 1);
+    assert_ne!(record.login_tokens[0].hash, token);
+
+    // The token logs in as the SASL PLAIN password.
+    let mut b = Conn::spawn_from(ctx.clone(), "192.0.2.61:1", false);
+    sasl_register(&mut b, "alice", &token, "alice2").await;
+    // …but is not the current password for self-service changes.
+    b.send("CAP REQ :standard-replies").await;
+    b.expect("ACK").await;
+    b.send(&format!("ACCOUNT PASSWORD {token} hijacked")).await;
+    b.expect("INVALID_PASSWORD").await;
+
+    // Revoked: it no longer logs in.
+    a.send(&format!("ACCOUNT LOGINTOKEN REVOKE {token}")).await;
+    a.expect("LOGINTOKEN_REVOKED").await;
+    let mut c = Conn::spawn_from(ctx.clone(), "192.0.2.62:1", false);
+    c.send("CAP REQ :sasl").await;
+    c.expect("ACK").await;
+    c.send("AUTHENTICATE PLAIN").await;
+    c.expect("AUTHENTICATE +").await;
+    c.send(&format!("AUTHENTICATE {}", plain_payload("alice", &token)))
+        .await;
+    c.expect("904").await;
+
+    // A password change ends every token.
+    a.send("ACCOUNT LOGINTOKEN").await;
+    issue(&a.expect("LOGINTOKEN").await);
+    a.send("ACCOUNT PASSWORD pw1 pw2").await;
+    a.expect("PASSWORD_CHANGED").await;
+    assert!(
+        ctx.server
+            .accounts
+            .record("alice")
+            .unwrap()
+            .login_tokens
+            .is_empty()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Fourth security audit (R4)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn watch_shares_the_monitor_limit() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 12001);
+    a.register("alice").await;
+    // WATCH used to accept any number of entries.
+    for line in 0..8 {
+        let batch: Vec<String> = (0..14).map(|i| format!("+w{}", line * 14 + i)).collect();
+        a.send(&format!("WATCH {}", batch.join(" "))).await;
+    }
+    let full = a.expect("512").await;
+    assert!(full.contains("512 alice w100 "), "{full}");
+    a.send("WATCH L").await;
+    let listed = a.expect("607").await;
+    assert_eq!(listed.matches(" 606 ").count(), 100, "{listed}");
+    // MONITOR refuses more too.
+    a.send("MONITOR + extra").await;
+    a.expect("734").await;
+}
+
+#[tokio::test]
+async fn usernames_cannot_shape_the_hostmask() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 12011);
+    let mut b = Conn::spawn(ctx.clone(), 12012);
+    a.send("NICK alice").await;
+    a.send("USER x@staff.example!\u{202E}* 0 * :Alice").await;
+    a.expect("001").await;
+    b.register("bob").await;
+    a.send("PRIVMSG bob :hi").await;
+    let got = b.expect("PRIVMSG bob").await;
+    assert!(
+        got.contains(":alice!~xstaff.exa@127.0.0.1 PRIVMSG"),
+        "{got}"
+    );
+
+    let mut c = Conn::spawn(ctx.clone(), 12013);
+    c.send("NICK carol").await;
+    c.send("USER @@@ 0 * :Carol").await;
+    c.expect("001").await;
+    c.send("PRIVMSG bob :yo").await;
+    let got = b.expect("PRIVMSG bob :yo").await;
+    assert!(got.contains(":carol!~user@127.0.0.1 PRIVMSG"), "{got}");
+}
+
+#[tokio::test]
+async fn redact_does_not_trust_a_reused_nick() {
+    let ctx = test_context();
+    let mut op = Conn::spawn(ctx.clone(), 12021);
+    op.register_caps("opal", "message-tags draft/message-redaction")
+        .await;
+    op.send("JOIN #r").await;
+    op.expect("End of /NAMES").await;
+
+    let mut alice = Conn::spawn_from(ctx.clone(), "127.0.0.1:12022", false);
+    alice.register("alice").await;
+    alice.send("JOIN #r").await;
+    alice.expect("End of /NAMES").await;
+    alice.send("PRIVMSG #r :first words").await;
+    let seen = op.expect("first words").await;
+    let msgid = seen
+        .split(';')
+        .flat_map(|part| part.split('@'))
+        .find_map(|part| part.strip_prefix("msgid="))
+        .map(|rest| rest.split_whitespace().next().unwrap().to_owned())
+        .expect("msgid");
+    alice.send("QUIT").await;
+    op.expect("QUIT").await;
+
+    // Someone else takes the nick and tries to erase alice's message.
+    let mut mallory = Conn::spawn_from(ctx.clone(), "127.0.0.9:12023", false);
+    mallory
+        .register_caps("alice", "message-tags draft/message-redaction")
+        .await;
+    mallory.send("JOIN #r").await;
+    mallory.expect("End of /NAMES").await;
+    mallory.send(&format!("REDACT #r {msgid}")).await;
+    mallory.expect("REDACT_FORBIDDEN").await;
+
+    // An author can still redact their own message.
+    mallory.send("PRIVMSG #r :oops").await;
+    let seen = op.expect("oops").await;
+    let own = seen
+        .split(';')
+        .flat_map(|part| part.split('@'))
+        .find_map(|part| part.strip_prefix("msgid="))
+        .map(|rest| rest.split_whitespace().next().unwrap().to_owned())
+        .unwrap();
+    mallory.send(&format!("REDACT #r {own}")).await;
+    op.expect(&format!("REDACT #r {own}")).await;
+
+    // Also after a case-only nick change on the same session.
+    mallory.send("PRIVMSG #r :again").await;
+    let seen = op.expect("again").await;
+    let again = seen
+        .split(';')
+        .flat_map(|part| part.split('@'))
+        .find_map(|part| part.strip_prefix("msgid="))
+        .map(|rest| rest.split_whitespace().next().unwrap().to_owned())
+        .unwrap();
+    mallory.send("NICK ALICE").await;
+    op.expect("NICK").await;
+    mallory.send(&format!("REDACT #r {again}")).await;
+    op.expect(&format!("REDACT #r {again}")).await;
+}
+
+#[tokio::test]
+async fn service_passwords_are_throttled_and_never_empty() {
+    let ctx = test_context();
+    ctx.server
+        .services
+        .set_configs(vec![ferrixd::config::ServiceConfig {
+            name: "open".to_owned(),
+            password: String::new(),
+            hosts: Vec::new(),
+        }]);
+    // An empty configured password does not admit a PASS-less service.
+    let mut svc = Conn::spawn(ctx.clone(), 12031);
+    svc.send("SERVICE open * * 0 0 :Open").await;
+    svc.expect("464").await;
+    assert!(
+        ferrixd::config::Config::from_toml(
+            "[server]\nname = \"t.example\"\nnetwork = \"n\"\ntls_bind = \"127.0.0.1:6697\"\n\
+             [tls]\nself_signed_dev = true\n[[services]]\nname = \"x\"\npassword = \"\"\n"
+        )
+        .is_err(),
+        "an empty service password must not load"
+    );
+
+    // Wrong service passwords count towards the shared failure window.
+    ctx.server
+        .services
+        .set_configs(vec![ferrixd::config::ServiceConfig {
+            name: "stats".to_owned(),
+            password: "right".to_owned(),
+            hosts: Vec::new(),
+        }]);
+    for port in 0..12u16 {
+        let mut bad = Conn::spawn(ctx.clone(), 12040 + port);
+        bad.send("PASS wrong").await;
+        bad.send("SERVICE stats * * 0 0 :Stats").await;
+        bad.expect("464").await;
+    }
+    let mut good = Conn::spawn(ctx.clone(), 12060);
+    good.send("PASS right").await;
+    good.send("SERVICE stats * * 0 0 :Stats").await;
+    let refused = good.expect("464").await;
+    assert!(refused.contains("Too many failed attempts"), "{refused}");
+}
+
+#[tokio::test]
+async fn a_banned_member_listens_in_channel_calls() {
+    let ctx = group_calls_context();
+    let mut config = ctx.server.calls.config();
+    config.start_level = ferrixd::config::ChannelLevel::Member;
+    ctx.server.calls.set_config(config);
+    let mut alice = Conn::spawn(ctx.clone(), 12071);
+    tagged_login(&mut alice, "alice").await;
+    let mut bob = Conn::spawn(ctx.clone(), 12072);
+    tagged_login(&mut bob, "bob").await;
+    alice.send("JOIN #room").await;
+    alice.expect("366").await;
+    bob.send("JOIN #room").await;
+    bob.expect("366").await;
+    alice.send("MODE #room +b bob!*@*").await;
+    bob.expect("MODE #room +b").await;
+
+    // Banned: no starting a call that rings the whole channel.
+    bob.send("CALL START #room").await;
+    bob.expect("FAIL CALL NOT_PERMITTED").await;
+
+    alice.send("CALL START #room").await;
+    let started = bob.expect("CALL STARTED #room").await;
+    let id = word_after(&started, "STARTED #room ");
+    bob.send(&format!("CALL JOIN {id}")).await;
+    bob.expect("CALL JOINED").await;
+    let event = alice.expect("bob JOIN").await;
+    let line = event.lines().find(|l| l.contains("bob JOIN")).unwrap();
+    assert!(line.contains("muted=yes"), "{line}");
+}
+
+// ------------------------------------------------- IRCv3 conformance ---
+
+#[tokio::test]
+async fn isupport_advertises_accountextban_and_namelen() {
+    let mut a = Conn::spawn(test_context(), 12001);
+    let burst = a.register("alice").await;
+    let burst = burst + &a.expect(" 422 ").await;
+    assert!(burst.contains("EXTBAN=~,a"), "{burst}");
+    assert!(burst.contains("ACCOUNTEXTBAN=a"), "{burst}");
+    assert!(burst.contains("NAMELEN=150"), "{burst}");
+}
+
+#[tokio::test]
+async fn setname_refuses_invalid_names_and_rate_limits() {
+    let mut a = Conn::spawn(test_context(), 12002);
+    a.register_caps("alice", "setname standard-replies").await;
+    a.send(&format!("SETNAME :{}", "x".repeat(151))).await;
+    assert!(
+        a.expect("FAIL")
+            .await
+            .contains("FAIL SETNAME INVALID_REALNAME")
+    );
+    for i in 0..5 {
+        a.send(&format!("SETNAME :Name {i}")).await;
+        a.expect(&format!("SETNAME :Name {i}")).await;
+    }
+    a.send("SETNAME :One too many").await;
+    let refused = a.expect("FAIL").await;
+    assert!(
+        refused.contains("FAIL SETNAME CANNOT_CHANGE_REALNAME"),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
+async fn user_realname_is_held_to_namelen() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 12003);
+    let mut b = Conn::spawn(ctx.clone(), 12004);
+    a.send("NICK alice").await;
+    a.send(&format!("USER alice 0 * :{}", "r".repeat(400)))
+        .await;
+    a.expect("001").await;
+    b.register("bob").await;
+    b.send("WHOIS alice").await;
+    let whois = b.expect("318").await;
+    let line = whois.lines().find(|l| l.contains(" 311 ")).unwrap();
+    let realname = line.rsplit(" :").next().unwrap();
+    assert_eq!(realname.chars().count(), 150, "{line}");
+}
+
+#[tokio::test]
+async fn unknown_sasl_mechanism_lists_the_available_ones() {
+    let mut a = Conn::spawn(test_context(), 12005);
+    a.send("CAP REQ :sasl").await;
+    a.expect("ACK").await;
+    a.send("AUTHENTICATE DIGEST-MD5").await;
+    let reply = a.expect(" 904 ").await;
+    assert!(
+        reply.contains(" 908 * PLAIN,EXTERNAL,SCRAM-SHA-256 :are available SASL mechanisms"),
+        "{reply}"
+    );
+}
+
+#[tokio::test]
+async fn isupport_command_works_before_registration_and_is_batched() {
+    let mut a = Conn::spawn(test_context(), 12006);
+    // Without the cap, ISUPPORT needs registration.
+    a.send("ISUPPORT").await;
+    a.expect(" 451 ").await;
+    a.send("CAP LS 302").await;
+    a.expect("LS").await;
+    a.send("CAP REQ :batch draft/extended-isupport").await;
+    a.expect("ACK").await;
+    a.send("ISUPPORT").await;
+    let reply = a.expect("BATCH -").await;
+    let open = reply.lines().find(|l| l.contains("BATCH +")).unwrap();
+    assert!(open.ends_with("draft/isupport"), "{reply}");
+    let reference = open.split('+').nth(1).unwrap().split(' ').next().unwrap();
+    let isupport: Vec<&str> = reply.lines().filter(|l| l.contains(" 005 ")).collect();
+    assert!(!isupport.is_empty(), "{reply}");
+    assert!(
+        isupport
+            .iter()
+            .all(|l| l.starts_with(&format!("@batch={reference} "))),
+        "{reply}"
+    );
+    // Sent already: the registration burst does not repeat it.
+    a.send("NICK alice").await;
+    a.send("USER alice 0 * :A").await;
+    a.send("CAP END").await;
+    let burst = a.expect(" 422 ").await;
+    assert!(!burst.contains(" 005 "), "{burst}");
+    // After registration it answers, batched as well.
+    a.send("ISUPPORT").await;
+    let again = a.expect("BATCH -").await;
+    assert!(
+        again.contains("draft/isupport") && again.contains("NETWORK=TestNet"),
+        "{again}"
+    );
+}
+
+#[tokio::test]
+async fn client_batches_with_a_bad_reference_or_type_are_refused() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 12007);
+    let mut b = Conn::spawn(ctx.clone(), 12008);
+    a.register_caps(
+        "alice",
+        "batch draft/multiline message-tags standard-replies",
+    )
+    .await;
+    b.register("bob").await;
+
+    a.send("BATCH +bad_ref draft/multiline bob").await;
+    assert!(
+        a.expect("FAIL")
+            .await
+            .contains("FAIL BATCH INVALID_REFTAG bad_ref")
+    );
+    a.send("@batch=bad_ref PRIVMSG bob :dropped one").await;
+    a.send("BATCH -bad_ref").await;
+
+    a.send("BATCH +x1 example.org/unknown bob").await;
+    let fail = a.expect("FAIL").await;
+    assert!(
+        fail.contains("FAIL BATCH UNKNOWN_TYPE x1 example.org/unknown"),
+        "{fail}"
+    );
+    a.send("@batch=x1 PRIVMSG bob :dropped two").await;
+    a.send("BATCH -x1").await;
+
+    a.send("PRIVMSG bob :after").await;
+    let seen = b.expect("after").await;
+    assert!(!seen.contains("dropped"), "{seen}");
+}
+
+#[tokio::test]
+async fn refused_batches_stay_suppressed_and_cannot_steal_a_close() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 12200);
+    let mut b = Conn::spawn(ctx.clone(), 12201);
+    a.register_caps(
+        "alice",
+        "batch draft/multiline message-tags standard-replies",
+    )
+    .await;
+    b.register("bob").await;
+
+    // Two refused batches: the first one's lines stay dropped although a
+    // second refusal came after it.
+    a.send("BATCH +badone example.org/unknown bob").await;
+    a.expect("UNKNOWN_TYPE").await;
+    a.send("BATCH +badtwo example.org/unknown bob").await;
+    a.expect("UNKNOWN_TYPE").await;
+    a.send("@batch=badone PRIVMSG bob :dropped one").await;
+
+    // A nested open is refused and its lines do not escape.
+    a.send("BATCH +m1 draft/multiline bob").await;
+    a.send("BATCH +m2 draft/multiline bob").await;
+    a.expect("Another batch is still open").await;
+    a.send("@batch=m2 PRIVMSG bob :dropped two").await;
+    // A duplicate of the open reference, whatever its type, fails that
+    // batch (ambiguous) instead of being refused on its own: its close
+    // then ends it, and nothing of it is delivered.
+    a.send("BATCH +m1 example.org/unknown bob").await;
+    a.expect("opened twice").await;
+    a.send("@batch=m1 PRIVMSG bob :dropped three").await;
+    a.send("BATCH -m1").await;
+    a.send("PRIVMSG bob :after").await;
+    let seen = b.expect("after").await;
+    assert!(!seen.contains("dropped"), "{seen}");
+}
+
+#[tokio::test]
+async fn refused_batch_references_are_never_forgotten_early() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 12202);
+    let mut b = Conn::spawn(ctx.clone(), 12203);
+    a.register_caps(
+        "alice",
+        "batch draft/multiline message-tags standard-replies",
+    )
+    .await;
+    b.register("bob").await;
+    // Fill the list of refused references that are still open...
+    for i in 0..8 {
+        a.send(&format!("BATCH +r{i} example.org/unknown bob"))
+            .await;
+        a.expect("UNKNOWN_TYPE").await;
+    }
+    // ...a reference still open is refused as in use...
+    a.send("BATCH +r0 draft/multiline bob").await;
+    a.expect("still in use").await;
+    // ...a close frees room...
+    a.send("BATCH -r0").await;
+    a.send("BATCH +ok draft/multiline bob").await;
+    a.send("@batch=ok PRIVMSG bob :fine").await;
+    a.send("BATCH -ok").await;
+    b.expect("fine").await;
+    // ...and a refusal there is no room to remember ends the connection
+    // rather than forgetting a reference whose close may still come.
+    a.send("BATCH +r0 example.org/unknown bob").await;
+    a.expect("UNKNOWN_TYPE").await;
+    a.send("BATCH +r8 example.org/unknown bob").await;
+    a.expect("Too many unfinished batches").await;
+    a.expect("ERROR").await;
+}
+
+#[tokio::test]
+async fn multiline_without_the_cap_is_an_unknown_batch_type() {
+    let mut a = Conn::spawn(test_context(), 12009);
+    a.register_caps("alice", "batch standard-replies").await;
+    a.send("BATCH +m1 draft/multiline alice").await;
+    assert!(
+        a.expect("FAIL")
+            .await
+            .contains("UNKNOWN_TYPE m1 draft/multiline")
+    );
+    // A missing or malformed type is not echoed as one.
+    a.send("BATCH +m2").await;
+    assert!(a.expect("FAIL").await.contains("UNKNOWN_TYPE m2 * :"));
+    a.send("BATCH +m3 :two words").await;
+    assert!(a.expect("FAIL").await.contains("UNKNOWN_TYPE m3 * :"));
+}
+
+#[tokio::test]
+async fn multiline_checks_targets_commands_and_counts_line_feeds() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 12010);
+    let mut b = Conn::spawn(ctx.clone(), 12011);
+    a.register_caps(
+        "alice",
+        "batch draft/multiline message-tags standard-replies",
+    )
+    .await;
+    b.register("bob").await;
+
+    a.send("BATCH +t1 draft/multiline bob").await;
+    a.send("@batch=t1 PRIVMSG carol :wrong target").await;
+    a.send("BATCH -t1").await;
+    let fail = a.expect("FAIL").await;
+    assert!(
+        fail.contains("FAIL BATCH MULTILINE_INVALID_TARGET bob carol"),
+        "{fail}"
+    );
+
+    a.send("BATCH +t2 draft/multiline bob").await;
+    a.send("@batch=t2 PRIVMSG bob :one").await;
+    a.send("@batch=t2 NOTICE bob :two").await;
+    a.send("BATCH -t2").await;
+    let mixed = a.expect("FAIL").await;
+    // The whole code, not a longer one that starts with it.
+    assert!(mixed.contains("FAIL BATCH MULTILINE_INVALID :"), "{mixed}");
+
+    // Nine lines of 455 bytes are 4095 bytes of text; the eight joining
+    // line feeds make it 4103, over `max-bytes`.
+    let chunk = "y".repeat(455);
+    a.send("BATCH +t3 draft/multiline bob").await;
+    for _ in 0..9 {
+        a.send(&format!("@batch=t3 PRIVMSG bob :{chunk}")).await;
+    }
+    a.send("BATCH -t3").await;
+    assert!(a.expect("FAIL").await.contains("MULTILINE_MAX_BYTES 4096"));
+    // With the concat tag there are no line feeds: it fits.
+    a.send("BATCH +t4 draft/multiline bob").await;
+    a.send(&format!("@batch=t4 PRIVMSG bob :{chunk}")).await;
+    for _ in 0..8 {
+        a.send(&format!(
+            "@batch=t4;draft/multiline-concat PRIVMSG bob :{chunk}"
+        ))
+        .await;
+    }
+    a.send("BATCH -t4").await;
+    a.send("PRIVMSG bob :done").await;
+    let seen = b.expect("done").await;
+    assert!(
+        !seen.contains("wrong target") && !seen.contains(":two"),
+        "{seen}"
+    );
+    assert_eq!(
+        seen.matches(&chunk).count(),
+        9,
+        "the fitting batch was not delivered"
+    );
+}
+
+#[tokio::test]
+async fn oper_tag_marks_what_an_operator_sends() {
+    let ctx = test_context_with_oper("admin", "secret");
+    let mut a = Conn::spawn(ctx.clone(), 12012);
+    let mut b = Conn::spawn(ctx.clone(), 12013);
+    let mut c = Conn::spawn(ctx.clone(), 12014);
+    a.register("alice").await;
+    b.register_caps("bob", "draft/oper-tag").await;
+    c.register_caps("carol", "message-tags").await;
+    a.send("PRIVMSG bob :before").await;
+    let before = b.expect("before").await;
+    assert!(!before.contains("draft/oper"), "{before}");
+    a.send("OPER admin secret").await;
+    a.expect("381").await;
+    a.send("PRIVMSG bob :hello").await;
+    let line = b.expect("hello").await;
+    assert!(line.contains("@draft/oper :alice!"), "{line}");
+    // Only clients that asked for the cap see it.
+    a.send("PRIVMSG carol :hi carol").await;
+    let other = c.expect("hi carol").await;
+    assert!(!other.contains("draft/oper"), "{other}");
+}
+
+#[tokio::test]
+async fn metadata_replies_follow_the_spec() {
+    let mut a = Conn::spawn(test_context(), 12015);
+    a.send("CAP LS 302").await;
+    let ls = a.expect("LS :").await;
+    assert!(
+        ls.split([' ', ':', '\r', '\n'])
+            .any(|cap| cap == "draft/metadata-2=max-subs=20"),
+        "{ls}"
+    );
+    a.send("CAP REQ :draft/metadata-2 batch standard-replies")
+        .await;
+    a.expect("ACK").await;
+    a.send("NICK alice").await;
+    a.send("USER alice 0 * :A").await;
+    a.send("CAP END").await;
+    // The registration burst brings the (empty) own metadata in a batch.
+    let burst = a.expect(" 422 ").await;
+    assert!(
+        burst.contains("BATCH +") && burst.contains("metadata alice"),
+        "{burst}"
+    );
+
+    // GET: one reply per key, in a `metadata` batch, 766 for an unset key.
+    a.send("METADATA * SET homepage :https://example.org").await;
+    a.expect(" 761 ").await;
+    a.send("METADATA * GET homepage status BAD!").await;
+    let got = a.expect("BATCH -").await;
+    assert!(got.contains("metadata *"), "{got}");
+    assert!(
+        got.contains(" 761 alice * homepage * :https://example.org"),
+        "{got}"
+    );
+    assert!(got.contains(" 766 alice * status :"), "{got}");
+    assert!(got.contains("FAIL METADATA KEY_INVALID BAD!"), "{got}");
+    assert!(
+        got.lines()
+            .filter(|l| !l.contains("BATCH"))
+            .all(|l| l.starts_with("@batch=")),
+        "{got}"
+    );
+
+    // Removing a key that is not set fails; removing a set one answers 766.
+    a.send("METADATA * SET status").await;
+    assert!(
+        a.expect("FAIL")
+            .await
+            .contains("FAIL METADATA KEY_NOT_SET * status")
+    );
+    a.send("METADATA * SET homepage").await;
+    assert!(a.expect(" 766 ").await.contains(" 766 alice * homepage :"));
+
+    // SUBS comes in a `metadata-subs` batch; SYNC in a `metadata` batch.
+    a.send("METADATA * SUB status").await;
+    a.expect(" 770 ").await;
+    a.send("METADATA * SUBS").await;
+    let subs = a.expect("BATCH -").await;
+    assert!(
+        subs.contains("metadata-subs") && subs.contains(" 772 alice status"),
+        "{subs}"
+    );
+    a.send("METADATA * SET status :busy").await;
+    a.expect(" 761 ").await;
+    a.send("METADATA * SYNC").await;
+    let sync = a.expect("BATCH -").await;
+    assert!(sync.contains("METADATA alice status * :busy"), "{sync}");
+
+    // CLEAR answers 766 per cleared key, in a batch.
+    a.send("METADATA * CLEAR").await;
+    let cleared = a.expect("BATCH -").await;
+    assert!(cleared.contains(" 766 alice * status :"), "{cleared}");
+
+    // An unknown subcommand.
+    a.send("METADATA * EXPLODE").await;
+    assert!(
+        a.expect("FAIL")
+            .await
+            .contains("SUBCOMMAND_INVALID EXPLODE")
+    );
+}
+
+#[tokio::test]
+async fn a_metadata_sync_larger_than_the_sendq_room_is_streamed_whole() {
+    // A small SendQ: every SYNC reply is larger than the room it leaves.
+    let mut ctx = test_context();
+    ctx.sendq_lines = 60;
+    let mut a = Conn::spawn(ctx.clone(), 12016);
+    a.register_caps("alice", "draft/metadata-2 batch labeled-response")
+        .await;
+    // Three members with 20 keys each: the snapshot (60 values plus its
+    // batch) cannot fit a 60-line SendQ at all, so it must be streamed.
+    let keys: Vec<String> = (1..=20).map(|i| format!("k{i}")).collect();
+    for key in &keys {
+        a.send(&format!("METADATA * SUB {key}")).await;
+        a.expect(" 770 ").await;
+    }
+    a.send("JOIN #big").await;
+    a.expect("366").await;
+    let mut members = Vec::new();
+    for (nick, port) in [("bob", 12017), ("carol", 12018), ("dave", 12019)] {
+        let mut m = Conn::spawn(ctx.clone(), port);
+        m.register(nick).await;
+        for key in &keys {
+            m.send(&format!("METADATA * SET {key} :{nick}-{key}")).await;
+        }
+        m.sync().await;
+        m.send("JOIN #big").await;
+        m.expect("366").await;
+        a.expect(&format!("{nick}!")).await;
+        a.sync().await;
+        members.push(m);
+    }
+    a.send("@label=s1 METADATA #big SYNC").await;
+    let sync = a.expect("BATCH -").await;
+    let open = sync
+        .lines()
+        .find(|l| l.contains("BATCH +"))
+        .expect("a batch");
+    assert!(
+        open.starts_with("@label=s1 ") && open.contains(" metadata #big"),
+        "{sync}"
+    );
+    // Every row is in the labelled batch, and the closer ends that batch.
+    let reference = open
+        .split_whitespace()
+        .find_map(|w| w.strip_prefix('+'))
+        .expect("a batch reference");
+    let rows: Vec<&str> = sync.lines().filter(|l| l.contains(" METADATA ")).collect();
+    for nick in ["bob", "carol", "dave"] {
+        for key in &keys {
+            let wanted = format!("METADATA {nick} {key} * :{nick}-{key}");
+            let row = rows
+                .iter()
+                .find(|l| l.ends_with(&wanted))
+                .unwrap_or_else(|| panic!("{nick} {key}"));
+            assert!(row.starts_with(&format!("@batch={reference} ")), "{row}");
+        }
+    }
+    assert!(
+        sync.lines()
+            .last()
+            .is_some_and(|l| l.ends_with(&format!("BATCH -{reference}"))),
+        "{sync}"
+    );
+    assert!(
+        sync.lines()
+            .filter(|l| l.contains(" METADATA ") || l.contains("BATCH "))
+            .count()
+            > 60,
+        "larger than the whole SendQ"
+    );
+    // No ACK for the label: the batch answered it.
+    a.send("PING :after").await;
+    let rest = a.expect("PONG").await;
+    for read in [&sync, &rest] {
+        assert!(!read.contains(" ACK"), "{read}");
+    }
+}
+
+#[tokio::test]
+async fn chathistory_marks_the_last_page() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 12016);
+    a.register_caps("alice", "batch message-tags draft/chathistory")
+        .await;
+    a.send("JOIN #h").await;
+    a.expect("End of /NAMES").await;
+    for i in 0..3 {
+        a.send(&format!("PRIVMSG #h :m{i}")).await;
+    }
+    a.send("CHATHISTORY LATEST #h * 2").await;
+    let page = a.expect("BATCH -").await;
+    let open = page.lines().find(|l| l.contains("BATCH +")).unwrap();
+    assert!(!open.contains("chathistory-end"), "{page}");
+    a.send("CHATHISTORY LATEST #h * 10").await;
+    let all = a.expect("BATCH -").await;
+    let open = all.lines().find(|l| l.contains("BATCH +")).unwrap();
+    assert!(open.starts_with("@draft/chathistory-end :"), "{all}");
+    // A cursor the history cannot find is not the end of it.
+    a.send("CHATHISTORY BEFORE #h msgid=no-such-message 10")
+        .await;
+    let unknown = a.expect("BATCH -").await;
+    let open = unknown.lines().find(|l| l.contains("BATCH +")).unwrap();
+    assert!(!open.contains("chathistory-end"), "{unknown}");
+}
+
+#[tokio::test]
+async fn account_registration_advertises_the_password_limit() {
+    let mut a = Conn::spawn(test_context(), 12017);
+    a.send("CAP LS 302").await;
+    let ls = a.expect("LS :").await;
+    assert!(ls.contains("max-password-length=256"), "{ls}");
+}
+
+#[tokio::test]
+async fn anonymous_channels_hide_account_and_oper_tags_everywhere() {
+    let ctx = test_context_with_account("alice", "hunter2");
+    let hash = AccountStore::hash_password("secret", "admin").unwrap();
+    ctx.server.opers.upsert_password("admin", hash);
+    let mut a = Conn::spawn(ctx.clone(), 12101);
+    a.send("CAP REQ :sasl message-tags echo-message batch draft/multiline draft/message-redaction")
+        .await;
+    a.expect("ACK").await;
+    a.send("AUTHENTICATE PLAIN").await;
+    a.expect("AUTHENTICATE +").await;
+    a.send(&format!(
+        "AUTHENTICATE {}",
+        plain_payload("alice", "hunter2")
+    ))
+    .await;
+    a.expect("903").await;
+    a.send("NICK alice").await;
+    a.send("USER alice 0 * :Alice").await;
+    a.send("CAP END").await;
+    a.expect("001").await;
+    a.send("OPER admin secret").await;
+    a.expect("381").await;
+    a.send("JOIN &anon").await;
+    a.expect("366").await;
+    a.send("MODE &anon +a").await;
+    a.expect("MODE &anon +a").await;
+
+    let mut b = Conn::spawn(ctx.clone(), 12102);
+    b.register_caps(
+        "bob",
+        "message-tags account-tag draft/oper-tag batch draft/multiline draft/message-redaction server-time",
+    )
+    .await;
+    b.send("JOIN &anon").await;
+    b.expect("366").await;
+    a.sync().await;
+
+    let mut seen = String::new();
+    a.send("TOPIC &anon :hidden").await;
+    seen += &b.expect("TOPIC &anon").await;
+    a.send("MODE &anon +v bob").await;
+    seen += &b.expect("MODE &anon").await;
+    a.send("BATCH +ml1 draft/multiline &anon").await;
+    a.send("@batch=ml1 PRIVMSG &anon :one").await;
+    a.send("@batch=ml1 PRIVMSG &anon :two").await;
+    a.send("BATCH -ml1").await;
+    seen += &b.expect("BATCH -").await;
+    a.send("PRIVMSG &anon :to be redacted").await;
+    let echo = a.expect("to be redacted").await;
+    let msgid = echo
+        .lines()
+        .find(|l| l.contains("to be redacted"))
+        .and_then(|l| l.split("msgid=").nth(1))
+        .and_then(|s| s.split([';', ' ']).next())
+        .expect("msgid")
+        .to_owned();
+    a.send(&format!("REDACT &anon {msgid}")).await;
+    seen += &b.expect("REDACT &anon").await;
+    seen += &b.sync().await;
+    assert!(seen.contains("draft/multiline"), "{seen}");
+    // Everything bob received since joining, nothing may name alice.
+    for leak in ["alice", "account=", "draft/oper"] {
+        assert!(
+            !seen.contains(leak),
+            "anonymous channel leaked {leak}: {seen}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_withdrawn_reaction_stays_withdrawn_in_history() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 12103);
+    a.register_caps("alice", "message-tags").await;
+    a.send("JOIN #r").await;
+    a.expect("366").await;
+    a.send("@+draft/react=x;+reply=m1 TAGMSG #r").await;
+    a.send("@+draft/unreact=x;+reply=m1 TAGMSG #r").await;
+    a.sync().await;
+
+    let mut b = Conn::spawn(ctx.clone(), 12104);
+    b.register_caps(
+        "bob",
+        "batch draft/chathistory message-tags draft/event-playback",
+    )
+    .await;
+    b.send("JOIN #r").await;
+    b.expect("366").await;
+    b.send("CHATHISTORY LATEST #r * 10").await;
+    let hist = b.expect("BATCH -").await;
+    let react = hist.find("+draft/react=x").expect("reaction replayed");
+    let unreact = hist
+        .find("+draft/unreact=x")
+        .unwrap_or_else(|| panic!("the unreact is lost: {hist}"));
+    assert!(react < unreact, "{hist}");
+    // Both still name the message they react to.
+    for tag in ["+draft/react=x", "+draft/unreact=x"] {
+        let line = hist.lines().find(|l| l.contains(tag)).unwrap();
+        assert!(line.contains("+reply=m1"), "{line}");
+    }
+}
+
+#[tokio::test]
+async fn renaming_keeps_the_channel_type_and_anonymity() {
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 12105);
+    a.register_caps("alice", "draft/channel-rename").await;
+    let mut b = Conn::spawn(ctx.clone(), 12106);
+    b.register_caps("bob", "draft/channel-rename").await;
+    let mut c = Conn::spawn(ctx.clone(), 12107);
+    c.register("carol").await;
+    a.send("JOIN &anon").await;
+    a.expect("366").await;
+    a.send("MODE &anon +a").await;
+    a.expect("MODE &anon +a").await;
+    b.send("JOIN &anon").await;
+    b.expect("366").await;
+    c.send("JOIN &anon").await;
+    c.expect("366").await;
+    a.sync().await;
+
+    // A local channel cannot become a network one (or the reverse).
+    a.send("RENAME &anon #anon").await;
+    a.expect("CANNOT_RENAME").await;
+    a.send("JOIN #net").await;
+    a.expect("366").await;
+    a.send("RENAME #net &net").await;
+    a.expect("CANNOT_RENAME").await;
+
+    // Within its type it may be renamed, without naming the renamer or the
+    // members.
+    a.send("RENAME &anon &masked").await;
+    let rename = b.expect("RENAME &anon &masked").await;
+    assert!(
+        !rename.contains("alice"),
+        "RENAME named the renamer: {rename}"
+    );
+    let resync = c.expect("366").await;
+    for nick in ["alice", "bob"] {
+        assert!(!resync.contains(nick), "resync listed {nick}: {resync}");
+    }
+    assert!(resync.contains("JOIN &masked"), "{resync}");
 }

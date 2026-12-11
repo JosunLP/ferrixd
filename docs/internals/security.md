@@ -97,7 +97,11 @@ plaintext never needs to touch a production config.
   sign counter that must increase (a cloned authenticator is refused).
   Only public keys are stored.
 - Upload tokens (`ACCOUNT TOKEN`) are 256-bit random, expire after 12 hours,
-  and are revoked when the account is dropped; each is bound to the
+  at most 8 are live per account (a new one replaces the oldest), and they
+  are revoked when the account is dropped, its password changes, a passkey
+  or certificate is removed, or `ACCOUNT TOKEN REVOKE` is sent (which ends
+  the tokens of the server it is sent to only: upload tokens are not
+  synced between linked servers); each is bound to the
   account's creation time, so it never authenticates a later account
   registered under the same name.
 - Passkey origins are compared as browsers serialize them (lower-case, no
@@ -115,7 +119,8 @@ consequence and a metric:
 | Registration        | `registration_timeout_secs`              | disconnect                  | `ferrixd_registration_timeouts_total` |
 | TLS handshake       | `handshake_timeout_secs`                 | abort                       | —                                     |
 | Idle                | `ping_interval_secs` ×2                  | disconnect `Ping timeout`   | —                                     |
-| Per-IP connections  | `max_clients_per_ip`                     | refuse                      | —                                     |
+| Per-source connections (IPv4 address, IPv6 /64) | `max_clients_per_ip` | refuse | —                         |
+| Failed logins (SASL, OPER, VERIFY, web, admin) | 10 per source per 10 min (shared); per connection 3 for SASL/OPER, 5 for VERIFY | refuse the source; SASL/OPER close the connection, VERIFY refuses further codes. A check still running counts until it passes: with ten checks from one source in progress (all admitted), a further request gets a temporary refusal (HTTP 429) | — |
 | Channels per client | `max_channels`                           | `405`                       | —                                     |
 | History memory      | `history_len` × `history_max_targets`    | LRU eviction                | —                                     |
 | Frame length        | `max_line_bytes`                         | disconnect                  | —                                     |

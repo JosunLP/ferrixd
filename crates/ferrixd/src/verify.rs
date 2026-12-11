@@ -23,12 +23,25 @@ use crate::config::{RegistrationConfig, VerificationMode};
 /// `0`/`O`, `1`/`I`/`L` — codes are typed by hand.
 const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 
+/// Most source networks whose registrations are tracked at once.
+const MAX_SOURCES: usize = 100_000;
+
 /// The live registration policy plus its rate-limit state.
 #[derive(Debug, Default)]
 pub struct Registration {
     config: RwLock<RegistrationConfig>,
-    /// Recent registration times (epoch secs) per source address.
-    recent: DashMap<IpAddr, VecDeque<u64>>,
+    /// Recent registrations per source network (the IPv4 address or the
+    /// IPv6 /64, see [`crate::authlimit::source_key`]): their time (epoch
+    /// secs) and the [`Reservation`] that counted them.
+    recent: DashMap<IpAddr, VecDeque<(u64, u64)>>,
+    /// Numbers [`Reservation`]s.
+    next_reservation: std::sync::atomic::AtomicU64,
+    /// When a full table was last swept on demand (epoch secs), so refused
+    /// sources cannot make every request scan the whole table.
+    last_full_purge: std::sync::atomic::AtomicU64,
+    /// Held while a new source is checked against [`MAX_SOURCES`] and
+    /// added, so parallel new sources cannot overrun the table.
+    admission: parking_lot::Mutex<()>,
 }
 
 impl Registration {
@@ -51,33 +64,118 @@ impl Registration {
 
     /// Count a registration attempt from `ip`; `false` when it exceeds the
     /// hourly limit (the attempt is then not counted).
+    ///
+    /// The limit is per source network, like the login throttle: one IPv6
+    /// /64 is a single subscriber, and counting its addresses one by one
+    /// would let it register without limit (and grow this table without
+    /// bound within the hour).
     pub fn allow(&self, ip: IpAddr) -> bool {
+        self.reserve(ip).is_ok()
+    }
+
+    /// [`Self::allow`], returning the place it counted, for
+    /// [`Self::refund`], or why it was refused.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Quota`] when the source used its hourly allowance,
+    /// [`Refusal::Busy`] when the server tracks as many sources as it can.
+    pub fn reserve(&self, ip: IpAddr) -> Result<Reservation, Refusal> {
         let limit = self.config.read().max_per_ip_per_hour;
         if limit == 0 {
-            return true;
+            return Ok(Reservation(0));
         }
         let now = crate::state::now_unix();
-        let mut recent = self.recent.entry(ip).or_default();
-        while recent
-            .front()
-            .is_some_and(|&t| now.saturating_sub(t) >= 3600)
-        {
-            recent.pop_front();
+        let key = crate::authlimit::source_key(ip);
+        if self.recent.len() >= MAX_SOURCES && !self.recent.contains_key(&key) {
+            // Sweep at most once a minute here (housekeeping does it too);
+            // until then a full table refuses new sources.
+            let last = self
+                .last_full_purge
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if now.saturating_sub(last) >= 60
+                && self
+                    .last_full_purge
+                    .compare_exchange(
+                        last,
+                        now,
+                        std::sync::atomic::Ordering::Relaxed,
+                        std::sync::atomic::Ordering::Relaxed,
+                    )
+                    .is_ok()
+            {
+                self.purge();
+            }
+            if self.recent.len() >= MAX_SOURCES {
+                return Err(Refusal::Busy);
+            }
         }
+        // A new source is checked and added in one step (a known one takes
+        // the indexed path below).
+        // (A known source is updated in place, never re-inserted: a refund
+        // may remove it meanwhile, and a re-insert outside the admission
+        // lock could then pass the cap.)
+        let _admission;
+        let mut recent = match self.recent.get_mut(&key) {
+            Some(known) => known,
+            None => {
+                let guard = self.admission.lock();
+                if self.recent.len() >= MAX_SOURCES && !self.recent.contains_key(&key) {
+                    return Err(Refusal::Busy);
+                }
+                _admission = guard;
+                self.recent.entry(key).or_default()
+            }
+        };
+        // By time, not position: two addresses of one /64 may append out
+        // of order.
+        recent.retain(|&(t, _)| now.saturating_sub(t) < 3600);
         if recent.len() >= limit as usize {
-            return false;
+            return Err(Refusal::Quota);
         }
-        recent.push_back(now);
-        true
+        let id = self
+            .next_reservation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        recent.push_back((now, id));
+        Ok(Reservation(id))
+    }
+
+    /// Give back the registration `reservation` counted for `ip` (the
+    /// server was too busy to try it): that one, not a later request's.
+    pub fn refund(&self, ip: IpAddr, reservation: Reservation) {
+        let key = crate::authlimit::source_key(ip);
+        if let Some(mut recent) = self.recent.get_mut(&key) {
+            recent.retain(|&(_, id)| id != reservation.0);
+        }
+        // Its last reservation gone, the source frees its place in the
+        // table (checked again under the map's lock: a reservation made
+        // meanwhile keeps it).
+        self.recent.remove_if(&key, |_, recent| recent.is_empty());
     }
 
     /// Forget rate-limit windows that have fully elapsed (housekeeping).
     pub fn purge(&self) {
         let now = crate::state::now_unix();
-        self.recent
-            .retain(|_, times| times.back().is_some_and(|&t| now.saturating_sub(t) < 3600));
+        self.recent.retain(|_, times| {
+            times.retain(|&(t, _)| now.saturating_sub(t) < 3600);
+            !times.is_empty()
+        });
     }
 }
+
+/// Why [`Registration::reserve`] refused a registration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// The source used its hourly allowance.
+    Quota,
+    /// The server tracks as many sources as it can (none expired yet).
+    Busy,
+}
+
+/// A registration [`Registration::reserve`] counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reservation(u64);
 
 /// A fresh verification code of `len` characters.
 ///
@@ -276,6 +374,47 @@ mod tests {
         assert!(reg.allow(ip));
         assert!(!reg.allow(ip));
         assert!(reg.allow("192.0.2.2".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_refund_gives_back_the_callers_own_place() {
+        let reg = Registration::default();
+        reg.set_config(RegistrationConfig {
+            max_per_ip_per_hour: 2,
+            ..RegistrationConfig::default()
+        });
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let first = reg.reserve(ip).unwrap();
+        let second = reg.reserve(ip).unwrap();
+        // The first finishes last (busy): its place is given back, the
+        // second's (a registration that went through) stays counted.
+        reg.refund(ip, first);
+        let key = crate::authlimit::source_key(ip);
+        let left: Vec<u64> = reg
+            .recent
+            .get(&key)
+            .unwrap()
+            .iter()
+            .map(|&(_, id)| id)
+            .collect();
+        assert_eq!(left, vec![second.0]);
+        assert!(reg.reserve(ip).is_ok());
+        assert!(reg.reserve(ip).is_err());
+    }
+
+    #[test]
+    fn registrations_are_counted_per_ipv6_prefix() {
+        let reg = Registration::default();
+        reg.set_config(RegistrationConfig {
+            max_per_ip_per_hour: 2,
+            ..RegistrationConfig::default()
+        });
+        assert!(reg.allow("2001:db8:1:2::1".parse().unwrap()));
+        assert!(reg.allow("2001:db8:1:2::2".parse().unwrap()));
+        // A third address in the same /64 is the same subscriber.
+        assert!(!reg.allow("2001:db8:1:2:ffff::3".parse().unwrap()));
+        assert!(reg.allow("2001:db8:1:3::1".parse().unwrap()));
+        assert_eq!(reg.recent.len(), 2);
     }
 
     #[tokio::test]

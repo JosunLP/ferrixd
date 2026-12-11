@@ -62,6 +62,13 @@ pub struct Session {
     pub registered: bool,
     /// Failed `VERIFY` attempts on this connection (brute-force guard).
     pub verify_failures: u8,
+    /// Failed SASL/`OPER` credential checks on this connection; the
+    /// connection is closed after a few (see [`crate::authlimit`] for the
+    /// per-network count that survives reconnects).
+    pub auth_failures: u8,
+    /// The place this connection holds in its source's failure window while
+    /// a secret is being checked (see [`Session::with_auth_slot`]).
+    pub auth_slot: Option<crate::authlimit::Reservation>,
     /// The last nick refused as in use before registration: `REGISTER *`
     /// then means that name (and is refused, since someone holds it).
     pub attempted_nick: Option<String>,
@@ -82,6 +89,9 @@ pub struct Session {
     /// Whether `RPL_ISUPPORT` has already been sent (draft/extended-isupport
     /// sends it during CAP negotiation; the registration burst then skips it).
     pub isupport_sent: bool,
+    /// When this connection's recent `SETNAME` changes happened (rate limit,
+    /// see [`crate::command::SETNAME_BURST`]).
+    pub setname_times: Vec<std::time::Instant>,
     /// Set by a handler to end the connection with this quit reason.
     pub quit: Option<String>,
     /// Whether any command (or numeric) has been received on this connection —
@@ -90,12 +100,24 @@ pub struct Session {
     pub first_command_received: bool,
     /// An in-progress inbound `draft/multiline` batch, if any.
     pub multiline: Option<MultilineBatch>,
+    /// References of client batches the server refused (or let expire):
+    /// their messages are dropped until they close. Bounded by
+    /// [`MAX_IGNORED_BATCHES`]: when full, no new batch is opened until a
+    /// close frees room (none is forgotten early).
+    pub ignored_batches: std::collections::VecDeque<String>,
     /// The multiline batch currently being delivered, if any.
     pub multiline_send: Option<MultilineSend>,
     /// When a labeled command is in progress, its label and a buffer capturing
     /// the direct replies so they can be tagged/batched (labeled-response).
     label: RefCell<Option<String>>,
     label_buffer: RefCell<Option<Vec<Bytes>>>,
+    /// A reply too large for the SendQ, sent with backpressure once the
+    /// command is done ([`Session::finish_snapshot`]).
+    stream: RefCell<Option<Vec<Bytes>>>,
+    /// The reference of a reply batch this connection's handler has open
+    /// (see [`Session::open_reply_batch`]): every reply sent meanwhile is
+    /// tagged with it.
+    reply_batch: RefCell<Option<String>>,
 }
 
 /// An inbound `draft/multiline` batch being assembled.
@@ -122,6 +144,26 @@ pub struct MultilineBatch {
     /// Client-only tags on the opening `BATCH`: they belong to the whole
     /// message (on the relayed batch start, and on every fallback line).
     pub client_tags: Option<String>,
+    /// When the batch was opened (client-batch `TIMEOUT`).
+    pub opened: std::time::Instant,
+}
+
+/// Refused client batches remembered at once per connection.
+pub const MAX_IGNORED_BATCHES: usize = 8;
+
+/// How long a client-initiated batch may stay open before it is dropped
+/// with `FAIL BATCH TIMEOUT` (IRCv3 client-batch).
+pub const CLIENT_BATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether `reference` is a valid batch reference tag: ASCII letters,
+/// digits and hyphens only (IRCv3 batch), and not empty.
+#[must_use]
+pub fn valid_batch_reference(reference: &str) -> bool {
+    !reference.is_empty()
+        && reference.len() <= 64
+        && reference
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 /// A multiline batch being delivered (see `Session::flush_multiline`).
@@ -186,17 +228,51 @@ impl Session {
             registered: false,
             is_service: false,
             verify_failures: 0,
+            auth_failures: 0,
+            auth_slot: None,
             attempted_nick: None,
             password_failures: 0,
             passkey_reg: None,
             account_created_ms: None,
             isupport_sent: false,
+            setname_times: Vec::new(),
             quit: None,
             first_command_received: false,
             multiline: None,
+            ignored_batches: std::collections::VecDeque::new(),
             multiline_send: None,
             label: RefCell::new(None),
             label_buffer: RefCell::new(None),
+            stream: RefCell::new(None),
+            reply_batch: RefCell::new(None),
+        }
+    }
+
+    /// Remember a refused client batch so its messages are dropped, never
+    /// the reference of the batch that is open (a refused duplicate must not
+    /// take over its close).
+    pub fn ignore_batch(&mut self, reference: &str) {
+        if self
+            .multiline
+            .as_ref()
+            .is_some_and(|m| m.reference == reference)
+            || self.ignored_batches.iter().any(|r| r == reference)
+        {
+            return;
+        }
+        // Full (an expired batch took the last place before its opener was
+        // refused, say): a reference that cannot be remembered must not be
+        // forgotten while its close may still come, so the connection ends.
+        if self.ignored_batches.len() < MAX_IGNORED_BATCHES {
+            self.ignored_batches.push_back(reference.to_owned());
+        } else if self.quit.is_none() {
+            self.fail(
+                "BATCH",
+                "MULTILINE_INVALID",
+                &[],
+                "Too many unfinished batches",
+            );
+            self.quit = Some("Too many unfinished batches".to_owned());
         }
     }
 
@@ -210,18 +286,51 @@ impl Session {
         let Some(batch) = msg.tag("batch").flatten() else {
             return false;
         };
-        let Some(multiline) = self.multiline.as_mut() else {
-            return false;
+        // A message tagged for a batch that is not the open one (refused,
+        // already closed, never opened) belongs to no batch the server
+        // accepted: it is ignored, never delivered on its own (IRCv3
+        // client-batch). This holds however many refusals the bounded
+        // `ignored_batches` list has forgotten.
+        let Some(multiline) = self
+            .multiline
+            .as_mut()
+            .filter(|m| m.reference == batch.as_ref())
+        else {
+            return true;
         };
-        if multiline.reference != batch.as_ref() {
-            return false;
+        if !multiline.failed && multiline.opened.elapsed() > CLIENT_BATCH_TIMEOUT {
+            multiline.failed = true;
+            let batch_label = multiline.label.take();
+            let reference = multiline.reference.clone();
+            self.under_label(batch_label, |this| {
+                this.fail(
+                    "BATCH",
+                    "TIMEOUT",
+                    &[&reference],
+                    "Batch was left open for too long",
+                );
+            });
+            return true;
         }
         let Command::Named(name) = msg.command else {
             return false;
         };
         let is_notice = name.eq_ignore_ascii_case("NOTICE");
         if !is_notice && !name.eq_ignore_ascii_case("PRIVMSG") {
-            return false;
+            if multiline.failed {
+                return true;
+            }
+            multiline.failed = true;
+            let batch_label = multiline.label.take();
+            self.under_label(batch_label, |this| {
+                this.fail(
+                    "BATCH",
+                    "MULTILINE_INVALID",
+                    &[],
+                    "A multiline batch may only contain PRIVMSG or NOTICE",
+                );
+            });
+            return true;
         }
         if multiline.failed {
             return true; // already told the client; swallow the rest
@@ -229,25 +338,60 @@ impl Session {
         let Some(text) = msg.params.get(1) else {
             return true;
         };
-        // The command type is fixed by the batch's first line.
+        // Every line goes to the batch's own target.
+        let line_target = msg.params.first().copied().unwrap_or_default();
+        if self.server.fold(line_target) != self.server.fold(&multiline.target) {
+            multiline.failed = true;
+            let batch_label = multiline.label.take();
+            let batch_target = multiline.target.clone();
+            self.under_label(batch_label, |this| {
+                this.fail(
+                    "BATCH",
+                    "MULTILINE_INVALID_TARGET",
+                    &[&batch_target, line_target],
+                    "Mismatched target in a multiline batch",
+                );
+            });
+            return true;
+        }
+        // The command type is fixed by the batch's first line; mixing
+        // PRIVMSG and NOTICE is not allowed.
         if multiline.lines.is_empty() {
             multiline.is_notice = is_notice;
+        } else if multiline.is_notice != is_notice {
+            multiline.failed = true;
+            let batch_label = multiline.label.take();
+            self.under_label(batch_label, |this| {
+                this.fail(
+                    "BATCH",
+                    "MULTILINE_INVALID",
+                    &[],
+                    "A multiline batch may not mix PRIVMSG and NOTICE",
+                );
+            });
+            return true;
         }
         let concat = msg.tag("draft/multiline-concat").is_some();
+        // Each line feed that joins a line to the previous one counts
+        // towards `max-bytes` as well.
+        let joiner = usize::from(!multiline.lines.is_empty() && !concat);
         let over_lines = multiline.lines.len() >= cap::MULTILINE_MAX_LINES;
-        let over_bytes = multiline.bytes + text.len() > cap::MULTILINE_MAX_BYTES;
+        let over_bytes = multiline.bytes + joiner + text.len() > cap::MULTILINE_MAX_BYTES;
         if over_lines || over_bytes {
             multiline.failed = true;
+            let batch_label = multiline.label.take();
             let (code, limit) = if over_lines {
                 ("MULTILINE_MAX_LINES", cap::MULTILINE_MAX_LINES)
             } else {
                 ("MULTILINE_MAX_BYTES", cap::MULTILINE_MAX_BYTES)
             };
             let limit = limit.to_string();
-            self.fail("BATCH", code, &[&limit], "Multiline batch is too large");
+            self.under_label(batch_label, |this| {
+                this.fail("BATCH", code, &[&limit], "Multiline batch is too large");
+            });
             return true;
         }
-        multiline.bytes += text.len();
+        multiline.bytes += joiner + text.len();
         multiline.lines.push(((*text).to_owned(), concat));
         true
     }
@@ -257,6 +401,24 @@ impl Session {
     pub fn take_label(&self) -> Option<String> {
         self.label_buffer.borrow_mut().take();
         self.label.borrow_mut().take()
+    }
+
+    /// Send what `f` sends under `label` (a labeled response of its own), or
+    /// unlabeled with `None` — either way outside the current command's
+    /// label and buffer, which are left as they were. For the answer to a
+    /// client batch opened earlier (a timeout or a refusal).
+    pub fn under_label(&mut self, label: Option<String>, f: impl FnOnce(&mut Self)) {
+        let saved_label = self.label.borrow_mut().take();
+        let saved_buffer = self.label_buffer.borrow_mut().take();
+        if let Some(label) = label {
+            self.resume_label(label);
+            f(self);
+            self.end_label();
+        } else {
+            f(self);
+        }
+        *self.label.borrow_mut() = saved_label;
+        *self.label_buffer.borrow_mut() = saved_buffer;
     }
 
     /// Start buffering replies under `label` (see [`Session::end_label`]).
@@ -297,7 +459,7 @@ impl Session {
                 self.conn.send_direct(prepend_tag(&ack, &label_tag));
             }
             1 => self.conn.send_direct(prepend_tag(&buffer[0], &label_tag)),
-            _ if opens_batch(&buffer[0]) => {
+            _ if one_batch(&buffer) => {
                 self.conn.send_direct(prepend_tag(&buffer[0], &label_tag));
                 for line in &buffer[1..] {
                     self.conn.send_direct(line.clone());
@@ -313,7 +475,14 @@ impl Session {
                 self.conn.send_direct(prepend_tag(&open, &label_tag));
                 let batch_tag = format!("batch={reference}");
                 for line in &buffer {
-                    self.conn.send_direct(prepend_tag(line, &batch_tag));
+                    // A line inside a nested batch (the `metadata` batch of
+                    // a registration burst, say) keeps its inner reference;
+                    // the nested batch's own markers join the outer one.
+                    if in_batch(line) {
+                        self.conn.send_direct(line.clone());
+                    } else {
+                        self.conn.send_direct(prepend_tag(line, &batch_tag));
+                    }
                 }
                 self.conn.send_direct(
                     Line::server(self.server_name())
@@ -361,11 +530,121 @@ impl Session {
     /// Queue bytes, capturing them into the labeled-response buffer if one is
     /// open.
     fn emit(&self, bytes: Bytes) {
+        let bytes = match self.reply_batch.borrow().as_deref() {
+            Some(reference) => prepend_tag(&bytes, &format!("batch={reference}")),
+            None => bytes,
+        };
         if let Some(buffer) = self.label_buffer.borrow_mut().as_mut() {
             buffer.push(bytes);
         } else {
             self.conn.send_direct(bytes);
         }
+    }
+
+    /// Open the `kind` batch of a snapshot reply (`METADATA SYNC`) on the
+    /// connection itself, before the snapshot is read: a live update queued
+    /// after the read then arrives inside the open batch, where the client
+    /// can tell it is newer than the batch's values (an update queued
+    /// before the opener would look older than them). The batch carries
+    /// the command's label; whatever the command queued before goes first.
+    /// `None` without `batch` (nor a label): the reply goes out plain.
+    /// Finish with [`Session::finish_snapshot`].
+    pub fn open_snapshot(&self, kind: &str, params: &[&str]) -> Option<String> {
+        let label = self.label.borrow_mut().take();
+        if let Some(buffer) = self.label_buffer.borrow_mut().take() {
+            for line in buffer {
+                self.conn.send_direct(line);
+            }
+        }
+        // A labelled request is answered in a batch that carries the label,
+        // as [`Session::end_label`] frames a labelled multi-line reply.
+        if !self.caps().has(Cap::Batch) && label.is_none() {
+            return None;
+        }
+        let reference = self.server.history.next_msgid();
+        let mut open = Line::server(self.server_name())
+            .command("BATCH")
+            .param(&format!("+{reference}"))
+            .param(kind);
+        for param in params {
+            open = open.param(param);
+        }
+        let open = open.build();
+        self.conn.send_direct(match &label {
+            Some(label) => prepend_tag(&open, &format!("label={label}")),
+            None => open,
+        });
+        Some(reference)
+    }
+
+    /// Send the rows of a snapshot [`Session::open_snapshot`] opened, and
+    /// close its batch. With `stream` the rows wait for room in the
+    /// connection's queue line by line instead of overflowing the SendQ:
+    /// the connection sends them once the command is done, before it reads
+    /// its next line, so at most one such reply is ever pending.
+    pub fn finish_snapshot(&self, reference: Option<String>, lines: Vec<Bytes>, stream: bool) {
+        let mut out = Vec::with_capacity(lines.len() + 1);
+        if let Some(reference) = &reference {
+            let tag = format!("batch={reference}");
+            out.extend(lines.iter().map(|line| prepend_tag(line, &tag)));
+            out.push(
+                Line::server(self.server_name())
+                    .command("BATCH")
+                    .param(&format!("-{reference}"))
+                    .build(),
+            );
+        } else {
+            out.extend(lines);
+        }
+        if stream {
+            // Sent by the connection before it reads its next line (see
+            // [`Session::take_stream`]).
+            self.stream
+                .borrow_mut()
+                .get_or_insert_with(Vec::new)
+                .extend(out);
+        } else {
+            for line in out {
+                self.conn.send_direct(line);
+            }
+        }
+    }
+
+    /// The streamed reply [`Session::finish_snapshot`] left for the
+    /// connection to send, waiting for room, before it reads on.
+    pub fn take_stream(&self) -> Option<Vec<Bytes>> {
+        self.stream.borrow_mut().take()
+    }
+
+    /// Open a reply batch of `kind` (with `params`) around the replies that
+    /// follow, for a client that negotiated `batch`; without it the replies
+    /// go out plain. Close it with [`Session::close_reply_batch`].
+    pub fn open_reply_batch(&self, kind: &str, params: &[&str]) {
+        if !self.caps().has(Cap::Batch) || self.reply_batch.borrow().is_some() {
+            return;
+        }
+        let reference = self.server.history.next_msgid();
+        let mut line = Line::server(self.server_name())
+            .command("BATCH")
+            .param(&format!("+{reference}"))
+            .param(kind);
+        for param in params {
+            line = line.param(param);
+        }
+        self.send(line);
+        *self.reply_batch.borrow_mut() = Some(reference);
+    }
+
+    /// Close the reply batch [`Session::open_reply_batch`] opened, if any.
+    pub fn close_reply_batch(&self) {
+        let Some(reference) = self.reply_batch.borrow_mut().take() else {
+            return;
+        };
+        self.send(
+            Line::server(self.server_name())
+                .command("BATCH")
+                .param(&format!("-{reference}")),
+        );
     }
 
     /// The client's logged-in account name, if any.
@@ -388,6 +667,9 @@ impl Session {
         };
         let network = &self.server.info.network;
         let mut d = self.entry.data.lock();
+        if d.registered {
+            d.remember_mask();
+        }
         d.host = match &d.account {
             Some(account) => format!("{account}.{network}"),
             None => crate::cloak::cloak_ip(key, &d.real_ip, network),
@@ -490,7 +772,10 @@ impl Session {
                 | "SEARCH"
                 | "WEBPUSH"
         );
-        if caps.has(Cap::StandardReplies) || spec_mandated {
+        // The setname spec defines `FAIL SETNAME` itself: a client that
+        // negotiated `setname` handles it without `standard-replies`.
+        let setname = command == "SETNAME" && caps.has(Cap::SetName);
+        if caps.has(Cap::StandardReplies) || spec_mandated || setname {
             let mut line = Line::server(self.server_name())
                 .command(kind)
                 .param(command)
@@ -746,6 +1031,33 @@ impl Session {
             self.isupport_sent = true;
         }
         self.send_lusers();
+        // draft/metadata-2: a client that negotiated the cap gets its own
+        // metadata (profile included) in a `metadata` batch before the end
+        // of the MOTD, an empty batch when there is none.
+        if self.caps().has(Cap::Metadata) {
+            let nick = self.nick_or_star();
+            let mut own: Vec<(String, String)> = self
+                .entry
+                .data
+                .lock()
+                .metadata
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            own.sort();
+            self.open_reply_batch("metadata", &[&nick]);
+            for (key, value) in &own {
+                self.send(
+                    Line::server(self.server_name())
+                        .command("METADATA")
+                        .param(&nick)
+                        .param(key)
+                        .param("*")
+                        .trailing(value),
+                );
+            }
+            self.close_reply_batch();
+        }
         self.send_motd();
     }
 
@@ -770,9 +1082,11 @@ impl Session {
             "INVEX=I".to_owned(),
             // Account extban (`~a:<account>`), honoured in +b/+e/+I matching.
             "EXTBAN=~,a".to_owned(),
+            // IRCv3 account-extban: `a` is the extban that matches accounts.
+            "ACCOUNTEXTBAN=a".to_owned(),
             "MAXLIST=b:100,e:100,I:100".to_owned(),
-            "MONITOR=100".to_owned(),
-            "WATCH=100".to_owned(),
+            format!("MONITOR={}", crate::command::MONITOR_LIMIT),
+            format!("WATCH={}", crate::command::MONITOR_LIMIT),
             format!("SILENCE={}", crate::command::MAX_SILENCE_ENTRIES),
             "WHOX".to_owned(),
             "NICKLEN=30".to_owned(),
@@ -780,6 +1094,7 @@ impl Session {
             format!("TOPICLEN={}", crate::command::MAX_TOPIC_LEN),
             format!("KICKLEN={}", crate::command::MAX_KICK_LEN),
             format!("AWAYLEN={}", crate::command::MAX_AWAY_LEN),
+            format!("NAMELEN={}", crate::command::MAX_REALNAME_LEN),
             format!("CHANLIMIT={chantypes}:{max_ch}"),
             format!("MAXCHANNELS={max_ch}"),
             "CHATHISTORY=100".to_owned(),
@@ -833,9 +1148,40 @@ impl Session {
             }
             fits
         });
+        // draft/extended-isupport: with `batch` as well, every 005 travels in
+        // a `draft/isupport` batch (the spec forbids unbatched ones then).
+        let caps = self.caps();
+        let batch = (caps.has(Cap::Batch) && caps.has(Cap::ExtendedIsupport))
+            .then(|| self.server.history.next_msgid());
+        if let Some(reference) = &batch {
+            self.send(
+                Line::server(self.server_name())
+                    .command("BATCH")
+                    .param(&format!("+{reference}"))
+                    .param("draft/isupport"),
+            );
+        }
         for chunk in crate::cap::group_tokens(&tokens, 13, budget) {
-            let refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
-            self.numeric(RPL_ISUPPORT, &refs, Some("are supported by this server"));
+            let mut line = Line::server(self.server_name())
+                .code(RPL_ISUPPORT)
+                .param(&self.nick_or_star());
+            for token in &chunk {
+                line = line.param(token);
+            }
+            let line = line.trailing("are supported by this server").build();
+            match &batch {
+                Some(reference) => {
+                    self.send_bytes(prepend_tag(&line, &format!("batch={reference}")));
+                }
+                None => self.send_bytes(line),
+            }
+        }
+        if let Some(reference) = &batch {
+            self.send(
+                Line::server(self.server_name())
+                    .command("BATCH")
+                    .param(&format!("-{reference}")),
+            );
         }
     }
 
@@ -913,10 +1259,9 @@ impl Session {
 /// Whether a rendered line opens a batch (`… BATCH +<ref> …`) — the handler
 /// framed its own batch, so a labeled response labels that reference instead of
 /// nesting another batch around it.
-fn opens_batch(line: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(line) else {
-        return false;
-    };
+/// The first parameter of a `BATCH` line (`+ref` or `-ref`), if it is one.
+fn batch_marker(line: &[u8]) -> Option<&str> {
+    let text = std::str::from_utf8(line).ok()?;
     // Skip any tag section, then the source prefix, then look at the verb.
     let rest = match text.strip_prefix('@') {
         Some(tagged) => tagged.split_once(' ').map_or("", |(_, r)| r),
@@ -926,9 +1271,40 @@ fn opens_batch(line: &[u8]) -> bool {
         Some(prefixed) => prefixed.split_once(' ').map_or("", |(_, r)| r),
         None => rest,
     };
-    let mut tokens = rest.split(' ');
-    tokens.next().is_some_and(|verb| verb == "BATCH")
-        && tokens.next().is_some_and(|arg| arg.starts_with('+'))
+    let mut tokens = rest.trim_end_matches(['\r', '\n']).split(' ');
+    (tokens.next()? == "BATCH").then(|| tokens.next()).flatten()
+}
+
+/// Whether `buffer` is one batch from start to end: it opens a batch first
+/// and closes that same batch last, so labelling the opening line labels
+/// the whole reply.
+fn one_batch(buffer: &[Bytes]) -> bool {
+    let (Some(first), Some(last)) = (buffer.first(), buffer.last()) else {
+        return false;
+    };
+    let (Some(open), Some(close)) = (batch_marker(first), batch_marker(last)) else {
+        return false;
+    };
+    let Some(reference) = open.strip_prefix('+') else {
+        return false;
+    };
+    close.strip_prefix('-') == Some(reference)
+        && buffer[1..buffer.len() - 1]
+            .iter()
+            .all(|line| in_batch(line))
+}
+
+/// Whether a rendered line already carries a `batch` tag.
+fn in_batch(line: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(line) else {
+        return false;
+    };
+    text.strip_prefix('@')
+        .and_then(|tagged| tagged.split_once(' '))
+        .is_some_and(|(tags, _)| {
+            tags.split(';')
+                .any(|tag| tag.split_once('=').map_or(tag, |(k, _)| k) == "batch")
+        })
 }
 
 /// Prepend a message tag to an already-rendered line, merging with any existing
@@ -945,4 +1321,37 @@ pub(crate) fn prepend_tag(line: &[u8], tag: &str) -> Bytes {
         out.extend_from_slice(line);
     }
     Bytes::from(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lines_in_a_nested_batch_are_recognised() {
+        assert!(in_batch(b"@batch=m1 :irc.test 761 a * bio * :hi"));
+        assert!(in_batch(b"@time=x;batch=m1 :irc.test 761 a * bio * :hi"));
+        assert!(!in_batch(b":irc.test BATCH -m1"));
+        assert!(!in_batch(b"@batchy=1 :irc.test 001 a :hi"));
+        assert!(!in_batch(b":irc.test 001 a :@batch=x"));
+    }
+
+    #[test]
+    fn only_a_reply_that_is_one_batch_skips_the_label_batch() {
+        let line = |s: &str| Bytes::from(format!("{s}\r\n"));
+        let whole = [
+            line(":irc.test BATCH +i1 draft/isupport"),
+            line("@batch=i1 :irc.test 005 a X=1 :are supported"),
+            line(":irc.test BATCH -i1"),
+        ];
+        assert!(one_batch(&whole));
+        // CAP END: the ISUPPORT batch first, then the rest of the burst.
+        let more = [
+            whole[0].clone(),
+            whole[1].clone(),
+            whole[2].clone(),
+            line(":irc.test 251 a :There are 1 users"),
+        ];
+        assert!(!one_batch(&more));
+    }
 }

@@ -12,7 +12,8 @@ import { isMessage } from '../state';
 import { UploadError, upload, type UploadTarget } from '../upload';
 import { VOICE_TAG, encodeVoice, voiceMime } from '../voice';
 import { Scope, h, icon } from './dom';
-import { previews, renderText } from './format';
+import { closeEmojiPicker, insertAtCaret, openEmojiPicker } from './emoji';
+import { previews, previewsOf, renderText } from './format';
 import { avatar, openProfileCard } from './profile';
 import { startRecording } from './voice';
 
@@ -42,6 +43,8 @@ export interface ComposerState {
 export interface MessageContext {
   chat: Chat;
   showEvents: () => boolean;
+  /** Whether message text is formatted as Markdown. */
+  markdown: () => boolean;
   canUpload: () => boolean;
   uploadTarget: () => UploadTarget | null;
 }
@@ -92,10 +95,21 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     scope.onCleanup(() => io.disconnect());
   }
 
-  const cache = new WeakMap<Line, { el: HTMLElement; sig: string }>();
+  // Each rendered row has its own scope for its effects (avatar, name), so
+  // a row that is rendered again or leaves the buffer gives them up.
+  const cache = new Map<Line, { el: HTMLElement; sig: string; scope: Scope }>();
+  scope.onCleanup(() => {
+    for (const entry of cache.values()) entry.scope.dispose();
+    cache.clear();
+  });
   const byMsgid = (msgid: string) => buffer.lines.peek().find((l) => l.msgid === msgid);
+  // External previews a reader asked to load, by message (or row) and URL,
+  // for the pane's lifetime: a row rebuilt for a reaction keeps them.
+  const loadedExternal = new Set<string>();
+  // The message the open reaction picker reacts to.
+  let pickerTarget: { msgid: string; close: () => void } | null = null;
 
-  const renderLine = (line: Line, continuation: boolean): HTMLElement => {
+  const renderLine = (line: Line, continuation: boolean, markdown: boolean, rowScope: Scope): HTMLElement => {
     if (!isMessage(line.kind)) {
       return h('li', { class: `line event ${line.kind}` }, h('time', { datetime: new Date(line.time).toISOString() }, time(line.time)), h('span', { class: 'text' }, eventText(line)));
     }
@@ -115,16 +129,16 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
         setTimeout(() => target?.classList.remove('flash'), 1600);
       };
       const quoteName = h('strong', { class: parent ? `nick c${nickColour(parent.nick)}` : 'nick' });
-      if (parent) scope.text(quoteName, () => chat.profiles.displayName(parent.nick));
+      if (parent) rowScope.text(quoteName, () => chat.profiles.displayName(parent.nick));
       content.append(
         h('button', { type: 'button', class: 'quote', onclick: jump }, icon('reply'), parent ? quoteName : null, ' ', h('span', { class: 'quote-text' }, parent ? (parent.redacted ? t('chat.deleted') : parent.voice ? t('voice.message') : parent.text.slice(0, 140)) : '…')),
       );
     }
     if (!continuation || line.replyTo) {
-      gutter.append(h('button', { type: 'button', class: 'avatar-button', tabindex: '-1', 'aria-hidden': 'true', onclick: showProfile }, avatar(scope, chat, line.nick, 'md')));
+      gutter.append(h('button', { type: 'button', class: 'avatar-button', tabindex: '-1', 'aria-hidden': 'true', onclick: showProfile }, avatar(rowScope, chat, line.nick, 'md')));
       const name = h('button', { class: `nick c${nickColour(line.nick)}`, type: 'button', onclick: showProfile });
       const handle = h('span', { class: 'handle' });
-      scope.effect(() => {
+      rowScope.effect(() => {
         const p = chat.profiles.get(line.nick);
         const display = p['display-name']?.trim();
         name.textContent = display || line.nick;
@@ -144,18 +158,36 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
         ),
       );
     } else {
-      gutter.append(h('time', { class: 'hover-time', datetime: new Date(line.time).toISOString(), title: new Date(line.time).toLocaleString() }, time(line.time)));
+      // Focusable where the row has actions: a continuation row has no
+      // other control outside its toolbar, which shows on focus-within.
+      const reachable = !!line.msgid && !line.redacted && buffer.kind !== 'server';
+      gutter.append(
+        h(
+          'time',
+          { class: 'hover-time', datetime: new Date(line.time).toISOString(), title: new Date(line.time).toLocaleString(), ...(reachable ? { tabindex: '0' } : {}) },
+          time(line.time),
+        ),
+      );
     }
     const body = h('div', { class: 'body' });
     if (line.redacted) {
       body.append(h('em', { class: 'muted' }, t('chat.deleted')));
     } else {
       if (line.kind === 'action') body.append(h('span', { class: 'muted' }, `* ${line.nick} `));
-      body.append(...renderText(line.text));
+      body.append(...renderText(line.text, markdown));
     }
     content.append(body);
     if (!line.redacted) {
-      const media = previews(line.text, line.voice ?? null, scope);
+      const consentKey = (url: string) => `${line.msgid ?? line.key}\0${url}`;
+      const consent = {
+        has: (url: string) => loadedExternal.has(consentKey(url)),
+        add: (url: string) => { loadedExternal.add(consentKey(url)); },
+      };
+      // With Markdown the rendered links are the targets: formatting
+      // markers around a URL are not part of it.
+      const media = markdown
+        ? previewsOf(Array.from(body.querySelectorAll('a[href]'), (a) => a.getAttribute('href') ?? ''), line.voice ?? null, rowScope, consent)
+        : previews(line.text, line.voice ?? null, rowScope, consent);
       if (media.length) content.append(h('div', { class: 'media' }, ...media));
       // A voice message's URL is shown by its player.
       if (line.voice && media.some((m) => m.classList.contains('voice-player'))) body.hidden = true;
@@ -190,13 +222,33 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
       );
       if (chat.client.has('message-tags')) {
         const palette = h('div', { class: 'palette', hidden: true });
+        const toggle = h('button', { type: 'button', class: 'react-toggle', title: t('chat.react'), 'aria-label': t('chat.react'), onclick: () => (palette.hidden = !palette.hidden) }, icon('smile'));
+        // Done reacting: close the palette and leave focus on a control that
+        // is still visible.
+        const done = () => {
+          palette.hidden = true;
+          focusReactToggle(line.key);
+        };
         for (const emoji of QUICK_REACTIONS) {
-          palette.append(h('button', { type: 'button', onclick: () => { chat.react(buffer, msgid, emoji); palette.hidden = true; } }, emoji));
+          palette.append(h('button', { type: 'button', onclick: () => { chat.react(buffer, msgid, emoji); done(); } }, emoji));
         }
-        actions.append(
-          h('button', { type: 'button', title: t('chat.react'), 'aria-label': t('chat.react'), onclick: () => (palette.hidden = !palette.hidden) }, icon('smile')),
-          palette,
-        );
+        const more = h('button', { type: 'button', title: t('chat.moreReactions'), 'aria-label': t('chat.moreReactions'), 'aria-haspopup': 'dialog', 'aria-expanded': 'false' }, icon('plus'));
+        more.addEventListener('click', () => {
+          if (more.getAttribute('aria-expanded') === 'true') closeEmojiPicker();
+          else {
+            const close = openEmojiPicker(more, (emoji, keepOpen) => {
+              chat.react(buffer, msgid, emoji);
+              // Shift picks several: the palette (and the picker's anchor)
+              // stays until the last one.
+              if (!keepOpen) done();
+            }, scope, () => focusReactToggle(line.key));
+            // Bound to the message, not to this row (a reaction echo
+            // rebuilds the row): it closes once the message is gone.
+            pickerTarget = { msgid, close };
+          }
+        });
+        palette.append(more);
+        actions.append(toggle, palette);
       }
       if (line.self && chat.client.has('draft/message-redaction')) {
         actions.append(h('button', { type: 'button', title: t('chat.delete'), 'aria-label': t('chat.delete'), onclick: () => chat.redact(buffer, msgid) }, icon('trash')));
@@ -206,11 +258,36 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     return li;
   };
 
+  /** Focus the react button of the row now showing the line `key` (an echo
+   * may have replaced the row the picker was opened from), showing its
+   * toolbar while it has focus. */
+  function focusReactToggle(key: string): void {
+    const row = [...list.children].find((el): el is HTMLElement => el instanceof HTMLElement && el.dataset.key === key);
+    const target = row?.querySelector<HTMLElement>('.actions .react-toggle');
+    if (!row || !target) return;
+    row.classList.add('show-actions');
+    target.focus();
+    row.addEventListener('focusout', (e) => {
+      if (!row.contains(e.relatedTarget as Node | null)) row.classList.remove('show-actions');
+    });
+  }
+
   const atBottom = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 40;
 
   scope.effect(() => {
     const lines = buffer.lines.value;
+    // The reaction picker's message was redacted or left the buffer: a
+    // pick would react to something no longer shown.
+    if (pickerTarget) {
+      const { msgid, close } = pickerTarget;
+      const target = lines.find((l) => l.msgid === msgid);
+      if (!target || target.redacted) {
+        pickerTarget = null;
+        close();
+      }
+    }
     const showEvents = ctx.showEvents();
+    const markdown = ctx.markdown();
     const marker = buffer.readMarker.peek();
     const stick = atBottom() || list.childElementCount === 0;
     const firstBefore = list.firstElementChild;
@@ -228,16 +305,33 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
         markerShown = true;
       }
       const cont = Boolean(prev && isMessage(prev.kind) && isMessage(line.kind) && prev.nick === line.nick && line.time - prev.time < GROUP_MS && !line.replyTo);
-      const sig = `${cont}`;
+      const sig = `${cont}|${markdown}`;
       let cached = cache.get(line);
       if (!cached || cached.sig !== sig) {
-        cached = { el: renderLine(line, cont), sig };
+        cached?.scope.dispose();
+        const rowScope = new Scope();
+        cached = { el: renderLine(line, cont, markdown, rowScope), sig, scope: rowScope };
         cache.set(line, cached);
       }
       nodes.push(cached.el);
       prev = line;
     }
+    // Rows of lines that left the buffer (replaced by an echo, trimmed).
+    const present = new Set(lines);
+    for (const [line, entry] of cache) {
+      if (!present.has(line)) {
+        entry.scope.dispose();
+        cache.delete(line);
+      }
+    }
+    // A focused react button whose row is replaced (its reaction's echo
+    // arrives) keeps the focus on the new row, unless the user moved on.
+    const focused = document.activeElement;
+    const focusedKey = focused instanceof HTMLElement && focused.classList.contains('react-toggle') && list.contains(focused) ? focused.closest<HTMLElement>('li[data-key]')?.dataset.key : undefined;
     list.replaceChildren(...nodes);
+    // The focus is lost when the old row left the list (focus fell back
+    // to the body); a focus still on the same node needs no restore.
+    if (focusedKey && document.activeElement !== focused) focusReactToggle(focusedKey);
     if (stick) {
       scroller.scrollTop = scroller.scrollHeight;
     } else if (firstBefore && list.firstElementChild !== firstBefore) {
@@ -377,6 +471,40 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
     mic.hidden = !allowed || voiceMime() === null;
   });
 
+  const emojiButton = h('button', { type: 'button', class: 'icon-button emoji-button', title: t('chat.emoji'), 'aria-label': t('chat.emoji'), 'aria-haspopup': 'dialog', 'aria-expanded': 'false' }, icon('smile'));
+  emojiButton.addEventListener('click', () => {
+    if (emojiButton.getAttribute('aria-expanded') === 'true') {
+      closeEmojiPicker();
+      input.focus();
+      return;
+    }
+    // Remember the caret: the picker's search field takes the focus.
+    noteCaret();
+    openEmojiPicker(emojiButton, (emoji, keepOpen) => {
+      // Offsets taken from another draft (keyboard focus can return to it
+      // with the picker still open, and edit it) mean nothing.
+      if (input.value === caret.draft) input.setSelectionRange(caret.start, caret.end);
+      insertAtCaret(input, emoji);
+      // Shift+click keeps the picker open: the next emoji goes after this one.
+      noteCaret();
+      if (!keepOpen) input.focus();
+    }, scope);
+  });
+  // The caret the operator chose last, with the draft it belongs to: kept
+  // up to date while the picker is open, so moving the caret (without
+  // editing) before picking an emoji puts the emoji there.
+  let caret = { start: 0, end: 0, draft: '' };
+  function noteCaret(): void {
+    const start = input.selectionStart ?? input.value.length;
+    caret = { start, end: input.selectionEnd ?? start, draft: input.value };
+  }
+  for (const type of ['select', 'keyup', 'mouseup', 'input'] as const) input.addEventListener(type, noteCaret);
+  const onSelectionChange = () => {
+    if (document.activeElement === input) noteCaret();
+  };
+  document.addEventListener('selectionchange', onSelectionChange);
+  scope.onCleanup(() => document.removeEventListener('selectionchange', onSelectionChange));
+
   const sendButton = h('button', { type: 'button', class: 'icon-button primary', title: t('chat.send'), 'aria-label': t('chat.send'), onclick: send }, icon('send'));
 
   const replyBanner = h('div', { class: 'reply-banner' });
@@ -396,7 +524,7 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
   scope.text(status, () => busy.value);
 
   // Drag and drop onto the composer.
-  const row = h('div', { class: 'composer-row' }, attach, input, mic, sendButton);
+  const row = h('div', { class: 'composer-row' }, attach, input, emojiButton, mic, sendButton);
   const form = h('div', { class: 'composer' }, replyBanner, status, row, fileInput);
   form.addEventListener('dragover', (e) => {
     if (ctx.canUpload()) e.preventDefault();
