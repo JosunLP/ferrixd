@@ -697,6 +697,7 @@ impl AccountRecord {
                     || p.starts_with("ltr=")
                     || p.starts_with("ltf=")
                     || p.starts_with("ltg=")
+                    || p.starts_with("lth=")
             })
             .collect::<Vec<_>>()
             .join(";")
@@ -2292,6 +2293,32 @@ mod tests {
         assert_eq!(record.revoked_tokens.len(), 1);
         prune_revoked(&mut record, expires + 2 * MAX_CLOCK_SKEW_MS);
         assert!(record.revoked_tokens.is_empty());
+    }
+
+    #[test]
+    fn the_generation_history_survives_a_restart() {
+        let store = AccountStore::new(CaseMapping::Ascii);
+        store.register("rio", "pw", None, None).unwrap();
+        assert!(store.update_managed("rio", void_login_tokens));
+        assert!(store.update_managed("rio", void_login_tokens));
+        let before = store.record("rio").unwrap();
+        assert!(!before.tokens_gen_seen.is_empty());
+        // The accounts table keeps the record's base columns plus `extra`.
+        let mut loaded = before.clone();
+        loaded.tokens_gen_seen.clear();
+        loaded.tokens_gen = 0;
+        loaded.apply_extra(&before.encode_extra());
+        assert_eq!(loaded.tokens_gen, before.tokens_gen);
+        assert_eq!(loaded.tokens_gen_seen, before.tokens_gen_seen);
+        // An older generation it has seen still loses the merge after the
+        // restart instead of reading as independent.
+        let old = *before.tokens_gen_seen.last().unwrap();
+        assert_ne!(old, 0);
+        let (merged, _) = merge_generations(
+            (loaded.tokens_gen, &loaded.tokens_gen_seen),
+            (old, &Vec::new()),
+        );
+        assert_eq!(merged, before.tokens_gen);
     }
 
     #[test]
