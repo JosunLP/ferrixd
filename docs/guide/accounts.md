@@ -96,6 +96,16 @@ plaintext `password` gets its SCRAM credentials derived automatically and
 needs nothing extra.
 :::
 
+An unknown account name gets a SCRAM challenge too (a stable fake salt,
+4096 iterations), so the challenge does not tell whether an account
+exists. That holds for every account with the default profile (4096
+iterations, 16-byte salt), which is what `hash-password` and self-service
+registration produce. A `scram` line minted elsewhere with another
+iteration count or salt length still works, but its challenge stands out
+from an unknown name's; to hide that account too, mint it again with
+`ferrixd hash-password --toml` (or set a new password).
+
+
 ```
 /set irc.server.ferrix.sasl_mechanism scram-sha-256
 ```
@@ -241,7 +251,7 @@ Self-registered accounts are managed from IRC. Replies are standard replies
 | Command | What it does |
 | --- | --- |
 | `ACCOUNT INFO` | your account's type, registration time, e-mail and certificate fingerprints |
-| `ACCOUNT PASSWORD <old> <new>` | change the password (re-derives both the Argon2id hash and the SCRAM credentials) |
+| `ACCOUNT PASSWORD <old> <new>` | change the password (re-derives both the Argon2id hash and the SCRAM credentials); the new one is 1–256 bytes, like at `REGISTER` |
 | `ACCOUNT CERT ADD [fingerprint]` | allow a client certificate for SASL EXTERNAL — without an argument, the one you are connected with. At most 16 per account; a fingerprint belongs to one account |
 | `ACCOUNT CERT DEL <fingerprint>` / `ACCOUNT CERT LIST` | remove / list them |
 | `ACCOUNT EMAIL <address\|*>` | change (or with `*` remove) the address; with verification on, the new address takes effect after `VERIFY` |

@@ -145,6 +145,14 @@ function dashboard(scope: Scope, admin: string, webClient: string | null): HTMLE
   const rates = computed<Rate[]>(() => ratesOf(samples.value));
   const online = signal(true);
   const updated = signal(0);
+  // Per section: switching shows the new section's own time (or none),
+  // never the previous section's.
+  const updatedAt = new Map<string, number>();
+  const markUpdated = (which: string) => {
+    const at = Date.now();
+    updatedAt.set(which, at);
+    if (tab.peek() === which) updated.value = at;
+  };
   const loading = signal(false);
   const now = signal(Date.now());
   const content = h('section', { class: 'content', id: 'content', tabindex: -1, 'aria-live': 'polite', 'aria-busy': 'false' });
@@ -178,7 +186,7 @@ function dashboard(scope: Scope, admin: string, webClient: string | null): HTMLE
       overview.value = data;
       online.value = true;
       // The overview shows this sample now: "Updated" says so.
-      if (tab.peek() === 'overview') updated.value = Date.now();
+      markUpdated('overview');
       const s = data.status as Json;
       const sample: Sample = { time: Number(data.time_ms), messages: Number(s.messages_total), commands: Number(s.commands_total), connections: Number(s.connections_total) };
       samples.value = [...samples.peek(), sample].slice(-(SLOTS + 1));
@@ -223,6 +231,7 @@ function dashboard(scope: Scope, admin: string, webClient: string | null): HTMLE
     const seq = ++renderSeq;
     const which = tab.peek();
     const nextScope = new Scope();
+    if (!soft) updated.value = updatedAt.get(which) ?? 0;
     const ctx: SectionContext = {
       // Reloads the section that asked; if the operator has moved on, the
       // shown section stays, and this one loads anew on return anyway.
@@ -269,14 +278,17 @@ function dashboard(scope: Scope, admin: string, webClient: string | null): HTMLE
       const active = document.activeElement;
       const same = soft && active instanceof HTMLElement && content.contains(active) ? equivalentField(active) : null;
       content.replaceChildren(view);
-      if (fresh) updated.value = Date.now();
+      if (fresh) markUpdated(which);
       if (same) content.querySelector<HTMLElement>(same)?.focus();
     } catch (err) {
       nextScope.dispose();
       if (seq !== renderSeq) return;
       if (err instanceof ApiError && err.unauthorised) return;
-      // The banner replaces the old view: its effects end with it.
+      // The banner replaces the old view: its effects end with it, and
+      // no data is shown, so neither is a time.
       sectionScope.dispose();
+      updatedAt.delete(which);
+      updated.value = 0;
       sectionScope = new Scope();
       content.replaceChildren(
         h('div', { class: 'banner danger', role: 'alert' }, icon('alert'), h('span', {}, `Could not load ${TABS[which].label.toLowerCase()}: ${errorText(err)}`), h('button', { type: 'button', onclick: () => void renderTab() }, 'Try again')),
@@ -444,9 +456,15 @@ function dashboard(scope: Scope, admin: string, webClient: string | null): HTMLE
           // browser no longer applies its reply (a login waits for this).
           // The session is gone when the server says so: it ended it, it
           // no longer knows it (401), or another tab replaced it (409).
+          // 409: another tab logged in meanwhile; that session (and the
+          // cookie) stay, and this dashboard is stale.
+          let replaced = false;
           const request = api('POST', '/api/logout', undefined, { timeoutMs: POLL_TIMEOUT_MS }).then(
             () => true,
-            (err: unknown) => err instanceof ApiError && (err.status === 401 || err.status === 409),
+            (err: unknown) => {
+              replaced = err instanceof ApiError && err.status === 409;
+              return err instanceof ApiError && (err.status === 401 || err.status === 409);
+            },
           );
           pendingLogout = request;
           const ended = await request;
@@ -464,6 +482,10 @@ function dashboard(scope: Scope, admin: string, webClient: string | null): HTMLE
           resetTableState();
           clearConsoleHistory();
           toasts.value = [];
+          if (replaced) {
+            show(() => noticeScreen('Not logged out: another tab logged in meanwhile, and that session stays. Reload to use it.', 'Reload', () => location.reload()));
+            return;
+          }
           show(() => loginScreen());
         },
       }, icon('logout'), h('span', { class: 'nav-label' }, 'Log out')),
@@ -527,8 +549,23 @@ async function boot(): Promise<void> {
   } catch (err) {
     // A newer login is on its way: its own session read shows the result.
     if (err instanceof StaleReply) return;
-    show(() => loginScreen());
+    // Only a server that does not know the session asks for credentials;
+    // a read that failed (unreachable, timed out) is offered again.
+    if (err instanceof ApiError && err.status === 401) return show(() => loginScreen());
+    if (err instanceof ApiError && err.status === 409) return show(() => noticeScreen(errorText(err), 'Reload', () => location.reload()));
+    show(() => noticeScreen(`The dashboard could not be loaded: ${errorText(err)}`, 'Try again', () => void boot()));
   }
+}
+
+/** A message with one action (no credentials asked). */
+function noticeScreen(text: string, action: string, run: () => void): HTMLElement {
+  const button = h('button', { type: 'button', class: 'primary', onclick: run }, action);
+  queueMicrotask(() => button.focus());
+  return h(
+    'main',
+    { class: 'login-screen' },
+    h('div', { class: 'card login', role: 'alert' }, h('div', { class: 'brand' }, h('img', { src: '/icon.svg', alt: '', width: 48, height: 48 }), h('div', {}, h('h1', {}, 'ferrixd admin'))), h('p', {}, text), button),
+  );
 }
 
 void boot();

@@ -21,7 +21,7 @@ recommended for every public server.
   can stop 1.8 from starting.
 - **Keep a long control-socket directory private.** The control socket
   is now created through a staging directory. If `control.socket` sits in
-  a directory longer than 93 bytes that group or others can open, Linux
+  a directory longer than 97 bytes that group or others can open, Linux
   needs `/proc/self/fd` inside the service; `ferrixd check` warns about
   that case. `chmod 0700` the directory (or shorten it) to avoid it.
 - **Deploy the new web client together with the server** and reload open
@@ -48,6 +48,9 @@ recommended for every public server.
   value, so a `REGISTER` line with a typical account name and address fits
   512 bytes. It is an upper bound: the whole line still has to fit, so with
   a very long account name and address the usable password is shorter.
+  The same 256-byte limit now applies to new passwords set with `ACCOUNT
+  PASSWORD` and `ACCOUNT SET … PASSWORD` (1.7 accepted up to 512); a longer
+  password set before still works for login until it is changed.
 - **`RENAME` can no longer change a channel's prefix** (a `&` channel stays
   local, a `#` channel stays a network channel; `FAIL RENAME CANNOT_RENAME`),
   and it is refused onto a registered channel's name.

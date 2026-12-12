@@ -256,6 +256,11 @@ export class IrcClient {
     this.openBatches.clear();
     this.triedPlain = false;
     this.submittedSecret = null;
+    // A new connection starts without the previous attempt's rejection.
+    // (`authRetry` stays: the server said the credential was not checked,
+    // so a network failure before its next answer keeps reconnecting; any
+    // SASL answer on this connection sets it afresh.)
+    this.authRejected = false;
     this.state.value = 'connecting';
     let ws: WebSocket;
     try {

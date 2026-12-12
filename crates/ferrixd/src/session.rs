@@ -276,6 +276,43 @@ impl Session {
         }
     }
 
+    /// When the open multiline batch times out (`None` without one, or once
+    /// it failed): the connection loop wakes then, so the `TIMEOUT` comes
+    /// on time even when the client sends nothing for the batch.
+    #[must_use]
+    pub fn multiline_deadline(&self) -> Option<tokio::time::Instant> {
+        self.multiline
+            .as_ref()
+            .filter(|m| !m.failed)
+            .map(|m| tokio::time::Instant::from_std(m.opened + CLIENT_BATCH_TIMEOUT))
+    }
+
+    /// Fail the open multiline batch if it has been open too long: `FAIL
+    /// BATCH TIMEOUT` under the opener's label, and its buffered lines are
+    /// released. The batch stays as a failed reference, so its late lines
+    /// and its close are still absorbed (never delivered on their own).
+    pub fn expire_multiline(&mut self) {
+        let Some(multiline) = self.multiline.as_mut() else {
+            return;
+        };
+        if multiline.failed || multiline.opened.elapsed() < CLIENT_BATCH_TIMEOUT {
+            return;
+        }
+        multiline.failed = true;
+        multiline.lines = Vec::new();
+        multiline.bytes = 0;
+        let batch_label = multiline.label.take();
+        let reference = multiline.reference.clone();
+        self.under_label(batch_label, |this| {
+            this.fail(
+                "BATCH",
+                "TIMEOUT",
+                &[&reference],
+                "Batch was left open for too long",
+            );
+        });
+    }
+
     /// If `msg` is a PRIVMSG/NOTICE tagged for the open multiline batch, absorb
     /// its text into the batch and return `true` (so dispatch skips it).
     ///
@@ -298,18 +335,8 @@ impl Session {
         else {
             return true;
         };
-        if !multiline.failed && multiline.opened.elapsed() > CLIENT_BATCH_TIMEOUT {
-            multiline.failed = true;
-            let batch_label = multiline.label.take();
-            let reference = multiline.reference.clone();
-            self.under_label(batch_label, |this| {
-                this.fail(
-                    "BATCH",
-                    "TIMEOUT",
-                    &[&reference],
-                    "Batch was left open for too long",
-                );
-            });
+        if !multiline.failed && multiline.opened.elapsed() >= CLIENT_BATCH_TIMEOUT {
+            self.expire_multiline();
             return true;
         }
         let Command::Named(name) = msg.command else {
@@ -1036,6 +1063,10 @@ impl Session {
         // of the MOTD, an empty batch when there is none.
         if self.caps().has(Cap::Metadata) {
             let nick = self.nick_or_star();
+            // The opener goes out before the snapshot is read (as for
+            // METADATA SYNC): a change queued meanwhile then follows the
+            // batch on the wire instead of preceding the older value.
+            self.open_reply_batch("metadata", &[&nick]);
             let mut own: Vec<(String, String)> = self
                 .entry
                 .data
@@ -1045,7 +1076,6 @@ impl Session {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             own.sort();
-            self.open_reply_batch("metadata", &[&nick]);
             for (key, value) in &own {
                 self.send(
                     Line::server(self.server_name())

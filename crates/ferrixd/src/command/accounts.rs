@@ -156,16 +156,18 @@ impl Session {
         } else {
             None
         };
-        let pending = code.as_ref().map(|code| PendingVerification {
-            code_hash: verify::hash_code(code),
-            expires_ms: state::now_millis()
-                .saturating_add(policy.code_ttl_secs.saturating_mul(1000)),
-            new_email: None,
-        });
+        let ttl_ms = policy.code_ttl_secs.saturating_mul(1000);
         // Argon2 + SCRAM derivation: off the async worker and through the
-        // same bounded gate as password checks.
+        // same bounded gate as password checks. The code's lifetime starts
+        // once the registration is committed (`register` moves it past the
+        // derivation), not while the request waits for a slot.
         let accounts = &self.server.accounts;
         let registered = crate::authlimit::blocking(|| {
+            let pending = code.as_ref().map(|code| PendingVerification {
+                code_hash: verify::hash_code(code),
+                expires_ms: state::now_millis().saturating_add(ttl_ms),
+                new_email: None,
+            });
             accounts.register(&name, password, email.clone(), pending)
         });
         if registered.is_err() {
@@ -874,10 +876,9 @@ impl Session {
             return;
         }
         let accounts = &self.server.accounts;
-        if !matches!(
-            crate::authlimit::blocking(|| accounts.change_password_if(account, new, checked)),
-            Ok(Ok(()))
-        ) {
+        let Ok(Ok(set)) =
+            crate::authlimit::blocking(|| accounts.change_password_if(account, new, checked))
+        else {
             self.fail(
                 "ACCOUNT",
                 "TEMPORARILY_UNAVAILABLE",
@@ -885,9 +886,27 @@ impl Session {
                 "Password change failed",
             );
             return;
-        }
-        let saved = self.server.sync_account(account);
-        self.server.revoke_web_tokens(account);
+        };
+        // Saved only while the record still is the registration and the
+        // password just set: a linked server's replacement (or newer
+        // password) that won meanwhile is neither acknowledged as this
+        // change nor robbed of its upload tokens.
+        let io = self.server.account_io_guard();
+        let saved = self
+            .server
+            .persist_account_held_if(account, |r| set.holds(r));
+        drop(io);
+        let Some(saved) = saved else {
+            self.fail(
+                "ACCOUNT",
+                "TEMPORARILY_UNAVAILABLE",
+                &[account],
+                "The account changed on another server meanwhile; try again",
+            );
+            return;
+        };
+        self.server.announce_account(account);
+        self.server.revoke_web_tokens_of(account, set.created_ms());
         if !saved {
             // In effect here (old tokens stay revoked), but not on disk: a
             // restart would bring back the old password and its tokens.
@@ -1216,9 +1235,30 @@ impl Session {
                     );
                     return;
                 }
-                // Acknowledge only a change that is stored: if the database
-                // write fails, restore the passkeys so a retry works.
-                if !self.server.persist_account_held(account) {
+                // Acknowledge only a change that is stored, and only while
+                // the record still shows it (a linked server's replacement
+                // or newer record may have won meanwhile: nothing to save
+                // or undo then, and its upload tokens stay).
+                let shows_change = |r: &crate::account::AccountRecord| {
+                    login == Some(r.created_ms)
+                        && match &old_name {
+                            Some(_) => r.passkeys.iter().any(|c| c.id == id && c.name == new_name),
+                            None => !r.passkeys.iter().any(|c| c.id == id),
+                        }
+                };
+                let Some(stored) = self.server.persist_account_held_if(account, shows_change) else {
+                    drop(io);
+                    self.fail(
+                        "ACCOUNT",
+                        "TEMPORARILY_UNAVAILABLE",
+                        &[account],
+                        "The account changed on another server meanwhile; try again",
+                    );
+                    return;
+                };
+                // If the database write fails, restore the passkeys so a
+                // retry works.
+                if !stored {
                     self.server.accounts.update_managed_at(account, |r, rev| {
                         // Only into the registration it came from.
                         if login != Some(r.created_ms) {
@@ -1252,7 +1292,9 @@ impl Session {
                 if rename {
                     self.note("ACCOUNT", "PASSKEY_RENAMED", &[account, shown], "Passkey renamed");
                 } else {
-                    self.server.revoke_web_tokens(account);
+                    if let Some(created_ms) = login {
+                        self.server.revoke_web_tokens_of(account, created_ms);
+                    }
                     self.note("ACCOUNT", "PASSKEY_REMOVED", &[account, shown], "Passkey removed");
                 }
             }
@@ -1433,7 +1475,21 @@ impl Session {
                     );
                     return;
                 }
-                if !self.server.persist_account_held(account) {
+                let Some(stored) = self.server.persist_account_held_if(account, |r| {
+                    r.created_ms == registration && !r.fingerprints.contains(&fp)
+                }) else {
+                    // A linked server's replacement or newer record won
+                    // meanwhile: not this change, and not its tokens.
+                    drop(io);
+                    self.fail(
+                        "ACCOUNT",
+                        "TEMPORARILY_UNAVAILABLE",
+                        &[account],
+                        "The account changed on another server meanwhile; try again",
+                    );
+                    return;
+                };
+                if !stored {
                     self.server.accounts.update_managed_at(account, |r, rev| {
                         // Only into the registration it came from.
                         if r.created_ms == registration && !r.fingerprints.contains(&fp) {
@@ -1453,7 +1509,7 @@ impl Session {
                 }
                 drop(io);
                 self.server.announce_account(account);
-                self.server.revoke_web_tokens(account);
+                self.server.revoke_web_tokens_of(account, registration);
                 self.note(
                     "ACCOUNT",
                     "CERT_REMOVED",

@@ -763,6 +763,10 @@ pub struct Server {
     /// Failed-authentication throttle per source network (SASL, OPER,
     /// VERIFY, web and admin logins), see [`crate::authlimit`].
     pub auth_throttle: crate::authlimit::AuthThrottle,
+    /// Failed-login windows of HTTP uploads (Basic/bearer): kept apart
+    /// from [`Server::auth_throttle`] because behind a reverse proxy every
+    /// upload shares the proxy's address.
+    pub web_auth_throttle: crate::authlimit::AuthThrottle,
     /// File uploads (`[filehost]`), set at startup when enabled.
     pub filehost: std::sync::OnceLock<Arc<crate::filehost::FileHost>>,
     /// Runtime setting overrides and where they persist.
@@ -970,6 +974,7 @@ impl Server {
             passkeys: crate::passkey::Passkeys::default(),
             web_tokens: crate::passkey::WebTokens::default(),
             auth_throttle: crate::authlimit::AuthThrottle::default(),
+            web_auth_throttle: crate::authlimit::AuthThrottle::default(),
             filehost: std::sync::OnceLock::new(),
             overrides: RwLock::new(crate::overrides::Overrides::default()),
             overrides_path: RwLock::new(None),
@@ -4825,9 +4830,22 @@ impl Server {
         let records = store.load_accounts();
         let count = records.len();
         for record in records {
+            // A network drop whose row delete is still pending stays
+            // dropped (a later registration of the name is restored).
+            if self.drop_pending(&record.display, record.created_ms) {
+                continue;
+            }
             self.accounts.restore_record(record);
         }
         count
+    }
+
+    /// Whether the network dropped this registration of `account` (created
+    /// at `created_ms`) and its stored row is still waiting to be deleted.
+    fn drop_pending(&self, account: &str, created_ms: u64) -> bool {
+        self.pending_account_deletes
+            .get(&self.fold(account))
+            .is_some_and(|c| *c == created_ms)
     }
 
     /// Persist an account's current record (no-op without a backend, or for
@@ -4857,6 +4875,34 @@ impl Server {
             Some(record) => store.upsert_account(&self.fold(name), &record),
             None => false,
         }
+    }
+
+    /// [`Server::persist_account_held`] for a change the caller made to one
+    /// registration: `None` (nothing written) when the record no longer
+    /// shows that change (`holds` is false: a linked server's replacement
+    /// or newer record won meanwhile, since it changes memory before it
+    /// takes the save lock), else whether the write succeeded.
+    pub fn persist_account_held_if(
+        &self,
+        name: &str,
+        holds: impl FnOnce(&crate::account::AccountRecord) -> bool,
+    ) -> Option<bool> {
+        let record = self.accounts.record(name)?;
+        if !holds(&record) {
+            return None;
+        }
+        Some(
+            self.chanreg
+                .get()
+                .is_none_or(|store| store.upsert_account(&self.fold(name), &record)),
+        )
+    }
+
+    /// Revoke the upload tokens of one registration of `account` (created
+    /// at `created_ms`), never those of a later one under the same name.
+    pub fn revoke_web_tokens_of(&self, account: &str, created_ms: u64) {
+        self.web_tokens
+            .revoke_registration(&self.fold(account), created_ms, |a| self.fold(a));
     }
 
     /// Persist an account's current record only if it is still the
@@ -4928,6 +4974,12 @@ impl Server {
         let extensions = crate::account::AccountRecord::carries_extensions(fields);
         let login_tokens = crate::account::AccountRecord::carries_login_tokens(fields);
         let current = self.accounts.record(account);
+        // A late copy of a registration the network dropped (its row delete
+        // still pending here) does not bring it back; a newer registration
+        // of the name does.
+        if current.is_none() && self.drop_pending(account, record.created_ms) {
+            return false;
+        }
         let before = current.as_ref().map(Credentials::of);
         // A newer record that drops a credential ends the upload tokens
         // before it takes effect, so no upload slips in between.

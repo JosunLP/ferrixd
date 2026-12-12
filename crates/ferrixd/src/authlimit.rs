@@ -1,6 +1,7 @@
 //! Throttling of failed authentication attempts, shared by every surface that
-//! checks a secret: SASL, `OPER`, `VERIFY`, the web upload API and the admin
-//! dashboard.
+//! checks a secret: SASL, `OPER`, `VERIFY` and the admin dashboard. (The web
+//! upload API uses a throttle of its own, since behind a reverse proxy all
+//! its requests share the proxy's address.)
 //!
 //! Failures are counted per source network ([`source_key`]: the IPv4 address,
 //! or the IPv6 /64), so an attacker cannot reset the count by reconnecting or
@@ -98,7 +99,7 @@ impl AuthThrottle {
         }
         // A source without its own window shares the overflow one while the
         // table is full, as `reserve_at` would place it.
-        if self.failures.len() >= MAX_SOURCES
+        if self.dedicated() >= MAX_SOURCES
             && let Some(mut window) = self.failures.get_mut(&OVERFLOW_KEY)
         {
             prune(&mut window, now);
@@ -181,14 +182,22 @@ impl AuthThrottle {
             return (key, window);
         }
         let _admit = self.admit.lock();
-        if self.failures.len() >= MAX_SOURCES && !self.failures.contains_key(&key) {
+        if self.dedicated() >= MAX_SOURCES && !self.failures.contains_key(&key) {
             self.purge_full_at(now);
-            if self.failures.len() >= MAX_SOURCES {
+            if self.dedicated() >= MAX_SOURCES {
                 // (The one entry past the cap the overflow window may add.)
                 return (OVERFLOW_KEY, self.failures.entry(OVERFLOW_KEY).or_default());
             }
         }
         (key, self.failures.entry(key).or_default())
+    }
+
+    /// Windows of single sources (the shared overflow window takes no
+    /// source's place).
+    fn dedicated(&self) -> usize {
+        self.failures
+            .len()
+            .saturating_sub(usize::from(self.failures.contains_key(&OVERFLOW_KEY)))
     }
 
     /// [`AuthThrottle::purge_at`] for a full table, at most once a minute.

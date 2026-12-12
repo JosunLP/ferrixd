@@ -26,6 +26,18 @@ describe('Markdown parsing', () => {
     ]);
   });
 
+  it('keeps a bracket inside a code span out of the link label', () => {
+    expect(parseInline('[`]`](https://example.org)')).toEqual([
+      { t: 'link', href: 'https://example.org', c: [{ t: 'code', v: ']' }] },
+    ]);
+  });
+
+  it('does not close emphasis inside a link destination', () => {
+    expect(parseInline('*[x](https://example.org/a*b)*')).toEqual([
+      { t: 'em', c: [{ t: 'link', href: 'https://example.org/a*b', c: [{ t: 'text', v: 'x' }] }] },
+    ]);
+  });
+
   it('nests and handles triple delimiters', () => {
     expect(parseInline('***x***')).toEqual([{ t: 'strong', c: [{ t: 'em', c: [{ t: 'text', v: 'x' }] }] }]);
     expect(parseInline('*a **b** c*')).toEqual([{ t: 'em', c: [{ t: 'text', v: 'a ' }, { t: 'strong', c: [{ t: 'text', v: 'b' }] }, { t: 'text', v: ' c' }] }]);

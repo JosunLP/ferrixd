@@ -401,6 +401,11 @@ fn prune_revoked(record: &mut AccountRecord, now_ms: u64) {
         record.tokens_gen =
             (((record.tokens_gen >> 32) + 1) << 32) | ((low ^ record.tokens_gen) & 0xffff_ffff);
         record.login_tokens.clear();
+        // The floor moves with it, as for any invalidation: a merge reads an
+        // old floor as evidence that a peer already saw this generation (see
+        // `merge_generations_at`), and the token the dropped marker named
+        // must end on every server, not be kept as a known ancestor's.
+        record.tokens_floor_ms = record.tokens_floor_ms.max(now_ms);
     }
 }
 
@@ -1002,11 +1007,19 @@ impl AccountStore {
         name: &str,
         password: &str,
         email: Option<String>,
-        pending: Option<PendingVerification>,
+        mut pending: Option<PendingVerification>,
     ) -> Result<(), String> {
+        let started = crate::state::now_millis();
         let hash = Self::hash_password_random(password)?;
         let creds = scram::derive(password, &random_salt_bytes()?, SCRAM_ITERATIONS);
         let now = crate::state::now_millis();
+        // A code's lifetime counts from the commit, not from before the
+        // (slow) derivation.
+        if let Some(pending) = pending.as_mut() {
+            pending.expires_ms = pending
+                .expires_ms
+                .saturating_add(now.saturating_sub(started));
+        }
         match self.accounts.entry(self.casemapping.fold(name)) {
             dashmap::mapref::entry::Entry::Occupied(_) => Err("account exists".to_owned()),
             dashmap::mapref::entry::Entry::Vacant(v) => {
@@ -1362,6 +1375,28 @@ impl AccountStore {
         name: &str,
         change: impl FnOnce(&mut AccountRecord, u64) -> bool,
     ) -> Option<u64> {
+        self.update_inner_clocked(name, true, change)
+    }
+
+    /// A change of the login-token state only (issue, revocation, their
+    /// rollback): a new revision, but the account-fields clock
+    /// (`updated_ms`) stays, so a linked server's later edit of the email or
+    /// another field still wins over this record. (Token state merges on
+    /// its own, whatever the clocks say.)
+    fn update_tokens_inner(
+        &self,
+        name: &str,
+        change: impl FnOnce(&mut AccountRecord) -> bool,
+    ) -> Option<u64> {
+        self.update_inner_clocked(name, false, |r, _| change(r))
+    }
+
+    fn update_inner_clocked(
+        &self,
+        name: &str,
+        bump: bool,
+        change: impl FnOnce(&mut AccountRecord, u64) -> bool,
+    ) -> Option<u64> {
         let mut entry = self.accounts.get_mut(&self.casemapping.fold(name))?;
         if !entry.managed {
             return None;
@@ -1374,7 +1409,11 @@ impl AccountStore {
         let now = crate::state::now_millis();
         // Tokens the change took away stay revoked on every server.
         note_revocations(&before, &mut record, now);
-        record.updated_ms = now.max(entry.updated_ms + 1);
+        record.updated_ms = if bump {
+            now.max(entry.updated_ms + 1)
+        } else {
+            entry.updated_ms
+        };
         *entry = Account::from_record(record);
         Some(entry.rev)
     }
@@ -1386,7 +1425,7 @@ impl AccountStore {
     /// Returns an error string if hashing fails or the account is not
     /// self-managed.
     pub fn change_password(&self, name: &str, password: &str) -> Result<(), String> {
-        self.change_password_if(name, password, None)
+        self.change_password_if(name, password, None).map(|_| ())
     }
 
     /// [`AccountStore::change_password`], and with `checked` only while the
@@ -1402,23 +1441,31 @@ impl AccountStore {
         name: &str,
         password: &str,
         checked: Option<&CheckedPassword>,
-    ) -> Result<(), String> {
+    ) -> Result<CheckedPassword, String> {
         let hash = Self::hash_password_random(password)?;
         let creds = scram::derive(password, &random_salt_bytes()?, SCRAM_ITERATIONS);
+        let mut set = None;
         if self.try_update_managed(name, |r| {
             if checked.is_some_and(|c| {
                 c.created_ms != r.created_ms || r.password_hash.as_deref() != Some(c.hash.as_str())
             }) {
                 return false;
             }
+            set = Some(CheckedPassword {
+                created_ms: r.created_ms,
+                hash: hash.clone(),
+            });
             r.password_hash = Some(hash);
             r.scram = Some(creds);
             // A new password ends every "stay logged in" session, also
             // those a linked server issued that this one has not seen.
             void_login_tokens(r);
             true
-        }) {
-            Ok(())
+        }) && let Some(set) = set
+        {
+            // The registration and hash now set: a caller binds its save to
+            // them.
+            Ok(set)
         } else {
             Err("not a self-managed account".to_owned())
         }
@@ -1455,7 +1502,7 @@ impl AccountStore {
         let mut evicted = Vec::new();
         let mut too_big = false;
         let mut prior = (Vec::new(), Vec::new(), 0);
-        let issued = self.update_inner(name, |r| {
+        let issued = self.update_tokens_inner(name, |r| {
             if !r.verified || r.created_ms != created_ms {
                 return false;
             }
@@ -1529,7 +1576,7 @@ impl AccountStore {
             account.login_tokens = tokens.into_iter().filter(|t| t.expires_ms > now).collect();
             account.revoked_tokens = revoked;
             account.tokens_floor_ms = floor;
-            account.updated_ms = now.max(account.updated_ms + 1);
+            // Token state only: the account-fields clock stays.
             account.rev = next_rev();
             return;
         }
@@ -1538,8 +1585,9 @@ impl AccountStore {
         // told apart from a revocation of the same token a linked server
         // merged in since, and reviving a revoked token is worse than losing
         // an old one after a failed save.
-        self.update_managed(name, |r| {
+        self.update_tokens_inner(name, |r| {
             r.login_tokens.retain(|t| t.hash != issued.entry.hash);
+            true
         });
     }
 
@@ -1557,7 +1605,7 @@ impl AccountStore {
         let hash = token.map(token_hash);
         let (mut current, mut removed) = (false, false);
         let now = crate::state::now_millis();
-        self.try_update_managed(name, |r| {
+        self.update_tokens_inner(name, |r| {
             current = r.created_ms == created_ms;
             if !current {
                 return false;
@@ -1948,6 +1996,19 @@ pub struct CheckedPassword {
 }
 
 impl CheckedPassword {
+    /// The registration the password belongs to.
+    #[must_use]
+    pub fn created_ms(&self) -> u64 {
+        self.created_ms
+    }
+
+    /// Whether `record` is that registration with that password.
+    #[must_use]
+    pub fn holds(&self, record: &AccountRecord) -> bool {
+        record.created_ms == self.created_ms
+            && record.password_hash.as_deref() == Some(self.hash.as_str())
+    }
+
     fn matches(&self, account: &Account) -> bool {
         account.created_ms == self.created_ms
             && account.password_hash.as_deref() == Some(self.hash.as_str())
@@ -2078,6 +2139,31 @@ mod tests {
             .unwrap();
         assert!(store.verify_login("carol", "fxlt1.not-a-token").is_ok());
         assert!(store.verify_login("carol", "fxlt1.wrong").is_err());
+    }
+
+    #[test]
+    fn token_only_changes_leave_the_account_fields_clock_alone() {
+        let store = AccountStore::new(CaseMapping::Ascii);
+        store.register("tess", "pw", None, None).unwrap();
+        let before = store.record("tess").unwrap();
+        let now = crate::state::now_millis();
+        let issued = store
+            .issue_login_token("tess", before.created_ms, now)
+            .unwrap();
+        assert_eq!(store.record("tess").unwrap().updated_ms, before.updated_ms);
+        store
+            .revoke_login_tokens("tess", Some(&issued.token), before.created_ms)
+            .unwrap();
+        assert_eq!(store.record("tess").unwrap().updated_ms, before.updated_ms);
+        // A linked server's later email edit (made without these tokens)
+        // wins over this record, and the revocation survives the merge.
+        let mut edit = before.clone();
+        edit.email = Some("new@example.org".to_owned());
+        edit.updated_ms = before.updated_ms + 1;
+        assert!(store.apply_record_with(edit, true, true));
+        let merged = store.record("tess").unwrap();
+        assert_eq!(merged.email.as_deref(), Some("new@example.org"));
+        assert!(store.login_token_holder("tess", &issued.token).is_none());
     }
 
     #[test]
@@ -2484,6 +2570,18 @@ mod tests {
             (a.tokens_gen, &a.revoked_tokens),
             (b.tokens_gen, &b.revoked_tokens)
         );
+        // The floor moved too: a peer whose history is full of newer
+        // counters cannot take this invalidation for one it already saw.
+        assert!(a.tokens_floor_ms >= now);
+        let peer_seen: Vec<u64> = (1..=GEN_HISTORY as u64)
+            .map(|c| ((before >> 32) + 1 + c) << 32)
+            .collect();
+        let peer = ((before >> 32) + 2 + GEN_HISTORY as u64) << 32;
+        let (merged, _) = merge_generations_at(
+            (peer, &peer_seen, now - 3 * MAX_CLOCK_SKEW_MS),
+            (a.tokens_gen, &a.tokens_gen_seen, a.tokens_floor_ms),
+        );
+        assert_ne!(merged, peer, "the overflow invalidation is not an ancestor");
     }
 
     #[test]

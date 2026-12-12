@@ -203,7 +203,19 @@ pub async fn serve<S>(
         // The user this connection acts as — itself, or (multiclient) the
         // user it attached to. Server-forced changes are addressed to it.
         let user = session.entry.clone();
+        let batch_deadline = session.multiline_deadline();
         tokio::select! {
+            // An open multiline batch times out on its own clock, whatever
+            // else the client sends meanwhile.
+            () = async move {
+                match batch_deadline {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                session.expire_multiline();
+            }
+
             // Slot guard: a connection that never registers is closed.
             () = &mut reg_deadline, if !session.registered => {
                 break "Registration timeout".to_owned();

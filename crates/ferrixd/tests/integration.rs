@@ -882,8 +882,14 @@ async fn metadata_on_channel_requires_op() {
         b.send(query).await;
         // Through the barrier: a later line must not leak either.
         let reply = b.expect("#hidden").await + &b.sync().await;
+        // Neither the mode list (324), the ban list (367/368) nor a mode
+        // change may come with the denial.
         assert!(
-            reply.contains(" 403 ") && !reply.contains("evil"),
+            reply.contains(" 403 ")
+                && !reply.contains("evil")
+                && ![" 324 ", " 367 ", " 368 ", " MODE #hidden "]
+                    .iter()
+                    .any(|leak| reply.contains(leak)),
             "{query}: {reply}"
         );
     }
@@ -4997,12 +5003,15 @@ async fn admin_api_requires_an_operator_session() {
         "POST",
         &format!("{base}/api/control"),
         &[cookie, csrf, json, ("X-Ferrixd-Session", mine.as_str())],
-        Some(br#"{"cmd":"set","args":["registration","off"]}"#),
+        Some(br#"{"cmd":"set","args":["registration","on"]}"#),
         Limits::default(),
     )
     .await
     .unwrap();
     assert_eq!(named.status, 200);
+    let named: serde_json::Value = serde_json::from_slice(&named.body).unwrap();
+    assert_eq!(named["ok"], true, "{named}");
+    assert!(ctx.server.registration_open());
 
     let drain = request(
         "POST",

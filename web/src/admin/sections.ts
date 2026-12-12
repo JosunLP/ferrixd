@@ -254,6 +254,7 @@ export async function overviewSection(ctx: SectionContext): Promise<HTMLElement>
   const footer = h('p', { class: 'muted small' });
   const commandsBox = h('div', {});
   let settingsKey = '';
+  const toggles = new Map<string, HTMLInputElement>();
   let commandsKey = '';
 
   ctx.effect(() => {
@@ -304,23 +305,48 @@ export async function overviewSection(ctx: SectionContext): Promise<HTMLElement>
       commandsBox.replaceChildren(commandsTable(commandRows));
     }
 
-    // Settings re-render only when they change, so a toggle keeps focus.
+    // Settings re-render only when their set changes, so a toggle keeps
+    // focus; every snapshot still sets each idle switch to the server's
+    // value (one that a failed write left flipped comes back).
     const settings = (data.settings as Json[] | undefined) ?? [];
-    const key = JSON.stringify(settings);
-    if (key === settingsKey) return;
+    const busy = (t: HTMLInputElement) => t.disabled || document.activeElement === t;
+    const key = JSON.stringify(settings.map((st) => ({ ...st, value: undefined })));
+    const sync = () => {
+      for (const setting of settings) {
+        const toggle = toggles.get(str(setting.key));
+        if (toggle && !busy(toggle)) toggle.checked = setting.value === true;
+      }
+    };
+    // (A switch in use is never replaced: the next snapshot rebuilds.)
+    if (key === settingsKey || [...toggles.values()].some(busy)) return sync();
     settingsKey = key;
+    toggles.clear();
     settingsBox.replaceChildren(
       ...(settings.length
         ? settings.map((setting) => {
             const id = `set-${str(setting.key)}`;
             const toggle = h('input', { type: 'checkbox', role: 'switch', id, checked: setting.value === true });
+            toggles.set(str(setting.key), toggle);
             toggle.addEventListener('change', () => {
               const wanted = toggle.checked;
               toggle.disabled = true;
-              void act(`set ${str(setting.key)}`, () => control('set', str(setting.key), wanted ? 'on' : 'off'), () => ctx.pollNow(), () => (wanted ? 'on' : 'off')).then((ok) => {
+              // In effect but not saved: the server applied it (the
+              // warning stays in the log), so the switch keeps it.
+              let applied = false;
+              const write = async () => {
+                try {
+                  return await control('set', str(setting.key), wanted ? 'on' : 'off');
+                } catch (err) {
+                  if (err instanceof ApiError && /but not persisted/.test(err.message)) applied = true;
+                  throw err;
+                }
+              };
+              void act(`set ${str(setting.key)}`, write, () => ctx.pollNow(), () => (wanted ? 'on' : 'off')).then((ok) => {
                 toggle.disabled = false;
-                // Refused: show what the server still has.
-                if (!ok) toggle.checked = !wanted;
+                // Refused before it applied: show what the server still has.
+                if (!ok && !applied) toggle.checked = !wanted;
+                // Either way the next snapshot shows the effective value.
+                if (!ok) ctx.pollNow();
               });
             });
             const reset = setting.overridden === true
@@ -508,13 +534,13 @@ export async function channelsSection(ctx: SectionContext): Promise<HTMLElement>
   // A failed registration list must not look like "nothing registered":
   // keep the live rows and say so, with a way to try again.
   let registrationError: string | null = null;
-  const [live, registered] = await Promise.all([
-    control<Json[]>('channels'),
-    control<Json[]>('channel', 'list').catch((err: unknown) => {
-      registrationError = errorText(err);
-      return [] as Json[];
-    }),
-  ]);
+  // Registrations are read after the live snapshot: a channel registered
+  // meanwhile then shows as registered rather than the other way round.
+  const live = await control<Json[]>('channels');
+  const registered = await control<Json[]>('channel', 'list').catch((err: unknown) => {
+    registrationError = errorText(err);
+    return [] as Json[];
+  });
   const rows: Channel[] = (live ?? []).map((c) => ({
     name: str(c.name),
     members: num(c.members),
@@ -649,7 +675,13 @@ export async function accountsSection(ctx: SectionContext): Promise<HTMLElement>
   // A failed client list leaves the sessions unknown, not zero.
   const [list, clients] = await Promise.all([control<Json[]>('accounts'), control<Json[]>('clients').catch(() => null)]);
   const sessions = new Map<string, number>();
-  for (const c of clients ?? []) if (c.account) sessions.set(str(c.account).toLowerCase(), (sessions.get(str(c.account).toLowerCase()) ?? 0) + 1);
+  // A user row stands for all its connections (multiclient): count those.
+  for (const c of clients ?? []) {
+    if (!c.account) continue;
+    const key = str(c.account).toLowerCase();
+    const connections = Array.isArray(c.connections) ? c.connections.length : 1;
+    sessions.set(key, (sessions.get(key) ?? 0) + Math.max(1, connections));
+  }
   const rows: Account[] = (list ?? []).map((a) => ({
     name: str(a.name),
     managed: a.managed === true,
@@ -780,12 +812,23 @@ export async function bansSection(ctx: SectionContext): Promise<HTMLElement> {
     });
     if (!values) return;
     const kindOf = (b: Ban) => (b.kind === 'dline' ? 'dline' : values.network === 'on' ? 'gline' : 'kline');
+    // A G-line lift is sent to the network; what the reply tells is only
+    // this server's removal, never whether the peers applied it.
+    const local = (r: Json) => (r.removed === false ? 'was not set here' : 'removed here');
     if (removable.length === 1 && removable[0]) {
       const b = removable[0];
-      await act(`unban ${b.mask}`, () => control<Json>('bans', 'del', kindOf(b), b.mask), ctx.refresh, (r) => (r.removed === false ? 'was not set' : 'removed'));
+      const gline = kindOf(b) === 'gline';
+      await act(`unban ${b.mask}`, () => control<Json>('bans', 'del', kindOf(b), b.mask), ctx.refresh, (r) => (gline ? `network lift requested; ${local(r)}` : local(r).replace(' here', '')));
     } else {
       // `removed: false`: another operator lifted it first; reported apart.
-      await bulk('unban', removable, (b) => b.mask, async (b) => (await control<Json>('bans', 'del', kindOf(b), b.mask)).removed !== false, ctx.refresh);
+      const glines = removable.some((b) => kindOf(b) === 'gline');
+      await bulk(
+        glines ? 'unban (network lift requested for G-lines; counts are this server\'s)' : 'unban',
+        removable,
+        (b) => b.mask,
+        async (b) => (await control<Json>('bans', 'del', kindOf(b), b.mask)).removed !== false,
+        ctx.refresh,
+      );
     }
   };
   const purge = async () => {

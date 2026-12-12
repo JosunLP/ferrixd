@@ -5476,49 +5476,42 @@ impl Session {
                 .unwrap_or(50)
                 .clamp(1, 100)
         };
-        // draft/event-playback: only capable clients get JOIN/PART/… events
-        // replayed; everyone else sees pure PRIVMSG/NOTICE history.
-        let events = self.caps().has(Cap::EventPlayback);
-        // One snapshot for resolving the cursor and selecting the page: a
-        // message appended between the two must not evict the cursor.
-        let view = self.server.history.view(&folded, events);
-        let mut limit = 0;
-        let mut limit_at = |idx: usize| {
-            limit = limit_at(idx);
-            limit
-        };
-        // A cursor the history cannot find gives an empty answer, which is
-        // not the end of the history.
-        let mut resolved = true;
-        let mut resolve = |sel: &Selector| {
-            resolved &= History::resolves_in(&view, sel);
-        };
-        let messages = match sub.as_str() {
-            "LATEST" => {
-                let sel = rest
-                    .first()
-                    .and_then(|s| parse_selector(s))
-                    .unwrap_or(Selector::Latest);
-                resolve(&sel);
-                History::latest_in(&view, &sel, limit_at(1))
-            }
+        // Parse and validate first: a malformed request is refused without
+        // copying the history.
+        enum Query {
+            Latest(Selector),
+            Before(Selector),
+            After(Selector),
+            Around(Selector),
+            Between(Selector, Selector),
+        }
+        let selector = |idx: usize| rest.get(idx).and_then(|s| parse_selector(s));
+        let query = match sub.as_str() {
+            // `*` (or nothing) is the unbounded latest page; anything else
+            // must be a valid selector, like for BEFORE.
+            "LATEST" => match rest.first().copied() {
+                None | Some("*") => Query::Latest(Selector::Latest),
+                Some(_) => match selector(0) {
+                    Some(sel) => Query::Latest(sel),
+                    None => {
+                        self.fail("CHATHISTORY", "INVALID_PARAMS", &[&sub], "Invalid selector");
+                        return;
+                    }
+                },
+            },
             "BEFORE" | "AFTER" | "AROUND" => {
-                let Some(sel) = rest.first().and_then(|s| parse_selector(s)) else {
+                let Some(sel) = selector(0) else {
                     self.fail("CHATHISTORY", "INVALID_PARAMS", &[&sub], "Invalid selector");
                     return;
                 };
-                resolve(&sel);
                 match sub.as_str() {
-                    "BEFORE" => History::before_in(&view, &sel, limit_at(1)),
-                    "AFTER" => History::after_in(&view, &sel, limit_at(1)),
-                    _ => History::around_in(&view, &sel, limit_at(1)),
+                    "BEFORE" => Query::Before(sel),
+                    "AFTER" => Query::After(sel),
+                    _ => Query::Around(sel),
                 }
             }
             "BETWEEN" => {
-                let (Some(a), Some(b)) = (
-                    rest.first().and_then(|s| parse_selector(s)),
-                    rest.get(1).and_then(|s| parse_selector(s)),
-                ) else {
+                let (Some(a), Some(b)) = (selector(0), selector(1)) else {
                     self.fail(
                         "CHATHISTORY",
                         "INVALID_PARAMS",
@@ -5527,9 +5520,7 @@ impl Session {
                     );
                     return;
                 };
-                resolve(&a);
-                resolve(&b);
-                History::between_in(&view, &a, &b, limit_at(2))
+                Query::Between(a, b)
             }
             _ => {
                 self.fail(
@@ -5539,6 +5530,41 @@ impl Session {
                     "Unknown subcommand",
                 );
                 return;
+            }
+        };
+        // draft/event-playback: only capable clients get JOIN/PART/… events
+        // replayed; everyone else sees pure PRIVMSG/NOTICE history.
+        let events = self.caps().has(Cap::EventPlayback);
+        // One snapshot for resolving the cursor and selecting the page: a
+        // message appended between the two must not evict the cursor.
+        let view = self.server.history.view(&folded, events);
+        // A cursor the history cannot find gives an empty answer, which is
+        // not the end of the history.
+        let resolves = |sel: &Selector| History::resolves_in(&view, sel);
+        let (messages, limit, resolved) = match &query {
+            Query::Latest(sel) => {
+                let limit = limit_at(1);
+                (History::latest_in(&view, sel, limit), limit, resolves(sel))
+            }
+            Query::Before(sel) => {
+                let limit = limit_at(1);
+                (History::before_in(&view, sel, limit), limit, resolves(sel))
+            }
+            Query::After(sel) => {
+                let limit = limit_at(1);
+                (History::after_in(&view, sel, limit), limit, resolves(sel))
+            }
+            Query::Around(sel) => {
+                let limit = limit_at(1);
+                (History::around_in(&view, sel, limit), limit, resolves(sel))
+            }
+            Query::Between(a, b) => {
+                let limit = limit_at(2);
+                (
+                    History::between_in(&view, a, b, limit),
+                    limit,
+                    resolves(a) && resolves(b),
+                )
             }
         };
 

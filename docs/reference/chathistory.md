@@ -129,7 +129,7 @@ connection may see through either, evaluated **at query time**:
 | direct message | anyone else | ❌ |
 | direct message | second device of a party's account ([multiclient](/guide/accounts)) | ✅ — the device *is* that user, with its channels |
 | direct message of account A | connection that switched from A to B (SASL re-authentication) | ❌ — only B's conversations; channel access still follows the connection's membership |
-| guest (no account) direct message | whoever holds that nick later | ❌ — a guest's conversations belong to its session and end with it. To keep a conversation, log in before it starts: logging in afterwards does not move the guest messages to the account's history |
+| guest (no account) direct message | whoever holds that nick later | ❌ — the guest reaches its conversations only during its session. Disconnecting does not delete them: an account holder it talked to keeps them in its own history (persisted, and found by `SEARCH` without `in=`). To keep a conversation on the guest's side, log in before it starts: logging in afterwards does not move the guest messages to the account's history |
 
 Hidden messages appear neither as results nor in any count: `SEARCH`
 returns no totals, and `CHATHISTORY TARGETS` lists only channels you are in

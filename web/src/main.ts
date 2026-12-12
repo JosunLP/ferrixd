@@ -48,6 +48,18 @@ function saveLogin(login: SavedLogin | null): boolean {
   }
 }
 
+/** Whether the browser storage takes a write the size of a saved login
+ * right now (a separate key: other tabs watch the login itself). */
+function storageWritable(): boolean {
+  try {
+    localStorage.setItem('ferrix.probe', JSON.stringify({ ...savedLogin(), token: 'x'.repeat(64) }));
+    localStorage.removeItem('ferrix.probe');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** The saved login token, if it belongs to this server and account. */
 function savedTokenFor(url: string, account: string | null | undefined): string | undefined {
   const saved = savedLogin();
@@ -132,6 +144,9 @@ async function main(): Promise<void> {
         saved.account?.toLowerCase() === creds.account.toLowerCase()
       ) {
         client.setCredentials({ account: creds.account, password: saved.token, token: true });
+        // This session now holds the adopted token: a logout revokes it
+        // even if storage changes again before then.
+        sessionToken = saved.token;
       }
     };
     // Bound to this login: an attempt that is given up (back to the login
@@ -147,6 +162,10 @@ async function main(): Promise<void> {
     let sessionToken: string | null = usingToken && login.password ? login.password : null;
     const requestLoginToken = () => {
       if (!login.remember || tokenRequested || !client.account.peek()) return;
+      // Issuing a token may evict the oldest one, which can be the token
+      // saved here: with a storage that refuses writes, the replacement
+      // could not be saved and the saved one would be gone. Keep it then.
+      if (savedTokenFor(login.url, client.account.peek()) && !storageWritable()) return;
       tokenRequested = true;
       client.send('ACCOUNT', ['LOGINTOKEN']);
     };

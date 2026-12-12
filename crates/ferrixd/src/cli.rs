@@ -466,11 +466,21 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
     }
     // Fake SCRAM salts for unknown accounts must stay as stable as the real
     // ones: the secret persistence stored (seeded above, first seed wins),
-    // else the cloak key, else the configured SCRAM credentials themselves
-    // (which survive restarts as they are); only without any of these do
-    // both change with every start.
+    // else the cloak key, else a private key the server already keeps (the
+    // ACME account key, which renewals do not replace, or the TLS key),
+    // which does not change when accounts are added, removed or edited.
+    // Only then the configured SCRAM credentials themselves; without any of
+    // these the salts change with every start.
+    let stable_key = || {
+        let acme = config.tls.acme.as_ref().map(|a| a.dir.join("account.key"));
+        acme.into_iter()
+            .chain(config.tls.key.clone())
+            .find_map(|path| std::fs::read(path).ok().filter(|b| !b.is_empty()))
+    };
     if let Some(key) = &config.server.cloak_key {
         crate::scram::seed_fake_salts(key);
+    } else if let Some(bytes) = stable_key() {
+        crate::scram::seed_fake_salts_from(&bytes);
     } else {
         let configured: Vec<&str> = config
             .accounts
@@ -574,6 +584,7 @@ async fn serve(config: Config, config_path: PathBuf) -> Result<bool> {
                 housekeeping.nicks.purge_expired();
                 housekeeping.registration.purge();
                 housekeeping.auth_throttle.purge();
+                housekeeping.web_auth_throttle.purge();
                 let pending = housekeeping.retry_account_deletes();
                 if pending > 0 {
                     warn!(

@@ -41,6 +41,10 @@ let generation = 0;
  * every change, so one made after another tab logged in (the cookie is
  * shared) is refused instead of running as that other session. */
 let sessionId: string | null = null;
+/** The session a login just opened, until the session read that follows
+ * it confirms it (see `api`). A cold page load has none and adopts the
+ * cookie's session. */
+let loginSession: string | null = null;
 
 /** The current session's number: compare it before and after an awaited
  * request to tell whether the session that made it is still the one shown. */
@@ -98,7 +102,19 @@ export async function api(method: 'GET' | 'POST', path: string, body?: unknown, 
     throw err;
   }
   if (!response.ok) throw new ApiError(String(data.error ?? response.statusText), response.status);
-  if (path === '/api/login') generation++;
+  if (path === '/api/login') {
+    generation++;
+    // The bootstrap read that follows must return this login's session:
+    // another tab may have replaced the shared cookie in between.
+    loginSession = typeof data.session === 'string' ? data.session : null;
+  }
+  if (path === '/api/session') {
+    const expected = loginSession;
+    loginSession = null;
+    if (expected !== null && data.session !== expected) {
+      throw new ApiError('another tab logged in meanwhile; reload the dashboard to use that session', 409);
+    }
+  }
   if ((path === '/api/login' || path === '/api/session') && typeof data.session === 'string') sessionId = data.session;
   return data;
 }
@@ -108,6 +124,7 @@ export async function api(method: 'GET' | 'POST', path: string, body?: unknown, 
 export function endSession(): void {
   generation++;
   sessionId = null;
+  loginSession = null;
 }
 
 /** Control commands that only read (with their subcommand, where the
@@ -120,6 +137,8 @@ const READ_COMMANDS = new Set(['help', 'status', 'settings', 'clients', 'channel
  * did not apply it. */
 export function isReadCommand(cmd: string, args: readonly string[]): boolean {
   const sub = args[0]?.toLowerCase();
+  // `log-level` alone shows the filter; with one it sets it.
+  if (cmd === 'log-level') return sub === undefined;
   if (cmd === 'bans') return sub === undefined || sub === 'list';
   return READ_COMMANDS.has(cmd) || (sub !== undefined && READ_COMMANDS.has(`${cmd} ${sub}`));
 }

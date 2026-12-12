@@ -140,7 +140,11 @@ impl WebService {
         }
         // The attempt holds its place in the failure window while the secret
         // is checked, so parallel requests cannot overrun it.
-        let Some(attempt) = self.server.auth_throttle.begin(ip) else {
+        // Uploads have their own failure windows: behind the documented
+        // reverse proxy every HTTP request comes from the proxy's address,
+        // and failed uploads there must not lock IRC logins (which may come
+        // from the same address) out of the shared window.
+        let Some(attempt) = self.server.web_auth_throttle.begin(ip) else {
             return Err(cors(Response::text(429, "too many failed logins")));
         };
         let busy = || cors(Response::text(503, "busy, try again shortly"));
@@ -173,6 +177,8 @@ impl WebService {
             v.strip_prefix("Basic ")
                 .or_else(|| v.strip_prefix("basic "))
         }) else {
+            // An unsupported scheme checks no secret: not a failed login.
+            attempt.passed();
             return Err(unauthorized());
         };
         let decoded = base64::engine::general_purpose::STANDARD
@@ -180,6 +186,8 @@ impl WebService {
             .ok()
             .and_then(|b| String::from_utf8(b).ok());
         let Some((user, password)) = decoded.as_deref().and_then(|d| d.split_once(':')) else {
+            // Malformed credentials check no secret either.
+            attempt.passed();
             return Err(unauthorized());
         };
         let accounts = &self.server.accounts;

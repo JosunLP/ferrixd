@@ -89,7 +89,7 @@ impl Registration {
         let key = crate::authlimit::source_key(ip);
         if self.recent.len() >= MAX_SOURCES && !self.recent.contains_key(&key) {
             // Sweep at most once a minute here (housekeeping does it too);
-            // until then a full table refuses new sources.
+            // until then a full table refuses new sources (below).
             let last = self
                 .last_full_purge
                 .load(std::sync::atomic::Ordering::Relaxed);
@@ -106,9 +106,8 @@ impl Registration {
             {
                 self.purge();
             }
-            if self.recent.len() >= MAX_SOURCES {
-                return Err(Refusal::Busy);
-            }
+            // The admission below decides (under its lock): a source that
+            // another request added meanwhile is still admitted.
         }
         // A new source is checked and added in one step (a known one takes
         // the indexed path below).

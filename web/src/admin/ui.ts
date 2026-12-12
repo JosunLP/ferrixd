@@ -427,7 +427,9 @@ export function dataTable<T>(options: TableOptions<T>): HTMLElement {
     bulkBar.replaceChildren(
       h('strong', {}, `${chosen.length} selected`),
       ...(options.bulk ?? []).map((action) => h('button', { type: 'button', class: action.danger ? 'danger' : '', onclick: () => void Promise.resolve(action.run(chosen)) }, action.label)),
-      h('button', { type: 'button', class: 'link', onclick: () => { selected.clear(); render(); } }, 'Clear selection'),
+      // The bar (and this button) hides: focus goes to the search field
+      // rather than being lost.
+      h('button', { type: 'button', class: 'link', onclick: () => { selected.clear(); render(); search.focus(); } }, 'Clear selection'),
     );
   };
 

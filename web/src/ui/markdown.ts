@@ -210,6 +210,15 @@ function findCloser(s: string, from: number, ch: string, len: number, budget: Sc
       j = span.close === -1 ? j + span.len : span.close + span.len;
       continue;
     }
+    if (c === '[' && ch !== '[') {
+      // A complete link is one unit (links bind tighter than emphasis): a
+      // delimiter inside its destination cannot close the emphasis.
+      const link = linkAt(s, j, budget);
+      if (link) {
+        j = link.end;
+        continue;
+      }
+    }
     if (c !== ch) {
       j++;
       continue;
@@ -237,7 +246,16 @@ function linkAt(s: string, i: number, budget: ScanBudget): { label: string; url:
     if (--budget.left < 0) return null;
     const c = s[j];
     if (c === '\\') j++;
-    else if (c === '[') depth++;
+    else if (c === '`') {
+      // A bracket inside a code span is code, not the label's end.
+      let span = budget.spans.get(j);
+      if (!span) {
+        span = codeSpanEnd(s, j);
+        budget.left -= (span.close === -1 ? s.length : span.close) - j;
+        budget.spans.set(j, span);
+      }
+      j = (span.close === -1 ? j + span.len : span.close + span.len) - 1;
+    } else if (c === '[') depth++;
     else if (c === ']' && --depth === 0) break;
     else if (c === '\n') return null;
   }

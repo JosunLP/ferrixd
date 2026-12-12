@@ -155,7 +155,7 @@ impl AdminService {
             return self.login(&request);
         }
         // Logging out needs no valid session: a cookie whose host is no
-        // longer allowed can still be ended (and cleared).
+        // longer allowed can still be ended.
         if request.path == "/api/logout" && request.method == "POST" {
             // A tab ends only the session it was shown: if another tab
             // logged in meanwhile, that newer session stays.
@@ -171,8 +171,12 @@ impl AdminService {
                 }
                 self.sessions.remove(token);
             }
-            return Response::json(200, &json!({"ok": true}))
-                .with("Set-Cookie", &self.cookie("", 0));
+            // No cookie deletion: if another tab logged in while this
+            // request was on its way, the browser already holds that newer
+            // cookie, and clearing it would log that tab out. The ended
+            // session's cookie is simply invalid now; the next login
+            // replaces it.
+            return Response::json(200, &json!({"ok": true}));
         }
         let Some(session) = self.session(&request) else {
             return Response::json(401, &json!({"error": "not logged in"}));
