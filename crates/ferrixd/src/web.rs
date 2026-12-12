@@ -125,12 +125,7 @@ impl WebService {
     /// [`Self::still_authorized`]).
     fn authenticate(&self, request: &Request) -> Result<(String, u64, String), Response> {
         let ip = request.peer.ip();
-        let unauthorized = || {
-            cors(Response::text(401, "authentication required")).with(
-                "WWW-Authenticate",
-                "Basic realm=\"ferrixd\", charset=\"UTF-8\"",
-            )
-        };
+        let unauthorized = || challenge(cors(Response::text(401, "authentication required")));
         // A bearer upload token (`ACCOUNT TOKEN`), for sessions that logged
         // in without a password (passkeys, client certificates).
         // A request without credentials (a browser's first try) checks
@@ -289,7 +284,7 @@ impl WebService {
                 // the token or the account may have ended meanwhile (and its
                 // files been purged), so check again before storing.
                 if !self.still_authorized(&request, &account, created_ms, &stamp) {
-                    return cors(Response::text(401, "authentication required"));
+                    return challenge(cors(Response::text(401, "authentication required")));
                 }
                 let Some(mime) = request.header("content-type").map(str::to_owned) else {
                     return cors(Response::text(415, "Content-Type required"));
@@ -321,7 +316,13 @@ impl WebService {
                     }
                     Err(err) => {
                         let (status, text) = err.status();
-                        cors(Response::text(status, &text))
+                        let response = cors(Response::text(status, &text));
+                        // Every 401 names the scheme to retry with.
+                        if status == 401 {
+                            challenge(response)
+                        } else {
+                            response
+                        }
                     }
                 }
             }
@@ -506,6 +507,14 @@ fn inline_type(mime: &str) -> bool {
 
 /// Allow cross-origin web clients (credentials travel in `Authorization`,
 /// never cookies, so a wildcard origin is safe).
+/// Add the upload endpoint's `WWW-Authenticate` challenge to a 401.
+fn challenge(response: Response) -> Response {
+    response.with(
+        "WWW-Authenticate",
+        "Basic realm=\"ferrixd\", charset=\"UTF-8\"",
+    )
+}
+
 fn cors(response: Response) -> Response {
     response
         .with("Access-Control-Allow-Origin", "*")

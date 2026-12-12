@@ -104,8 +104,20 @@ async function main(): Promise<void> {
   document.title = `${network} · ${t('app.title')}`;
 
   let loginError: string | null = null;
-  const showLogin = () =>
-    show((scope) => loginView(scope, config, savedLogin(), () => loginError, (result) => start(result)));
+  // A remembered login whose connection failed before the server checked
+  // its token: offered again as is (the token was not rejected).
+  let retryLogin: LoginResult | null = null;
+  const showLogin = () => {
+    const retry = retryLogin;
+    retryLogin = null;
+    show((scope) =>
+      loginView(scope, config, savedLogin(), () => loginError, (result) => start(result), retry ? () => {
+        // The token another tab saved meanwhile, if any, is the one to use.
+        const token = savedTokenFor(retry.url, retry.account);
+        start(token ? { ...retry, password: token, retried: false } : retry);
+      } : undefined),
+    );
+  };
 
   const start = (login: LoginResult) => {
     const client = new IrcClient();
@@ -125,7 +137,13 @@ async function main(): Promise<void> {
     // note below, which revokes the old one): a mistyped password must not
     // cost the working token.
     const kept = login.remember && !usingToken ? savedTokenFor(login.url, login.account) : undefined;
-    const remembered = login.remember && usingToken && login.password ? { token: login.password } : kept ? { token: kept } : {};
+    let remembered: { token?: string } = login.remember && usingToken && login.password ? { token: login.password } : kept ? { token: kept } : {};
+    // Another tab may have replaced the token since this one read it (a
+    // renewal revokes the old one): the stored token wins over ours.
+    const stored = savedLogin();
+    if (remembered.token && stored.token && stored.token !== remembered.token && stored.url === login.url && stored.account === login.account) {
+      remembered = { token: stored.token };
+    }
     saveLogin({ url: login.url, nick: login.nick, ...(login.account ? { account: login.account } : {}), ...remembered, ...passkey });
     // Another tab that logs in with the shared token renews it and revokes
     // the old one: follow it, so this tab's next reconnect uses the token
@@ -167,7 +185,20 @@ async function main(): Promise<void> {
       // could not be saved and the saved one would be gone. Keep it then.
       if (savedTokenFor(login.url, client.account.peek()) && !storageWritable()) return;
       tokenRequested = true;
-      client.send('ACCOUNT', ['LOGINTOKEN']);
+      // The reply to this request (labelled where the server can): a
+      // refusal that will not change (configured account, not logged in)
+      // is shown once and not asked again; a temporary one is asked again
+      // after the next welcome. The token itself arrives as a NOTE below.
+      void client.request('ACCOUNT', ['LOGINTOKEN']).then((reply) => {
+        const fail = reply.find((m) => m.command === 'FAIL' && m.params[0] === 'ACCOUNT');
+        if (!fail) return;
+        if (fail.params[1] === 'TEMPORARILY_UNAVAILABLE') {
+          tokenRequested = false;
+          return;
+        }
+        tokenReceived = true;
+        chat.toast(t('login.tokenRefused', { reason: fail.params.at(-1) ?? fail.params[1] ?? '' }));
+      });
     };
 
     const logout = async () => {
@@ -327,6 +358,9 @@ async function main(): Promise<void> {
           start({ ...login, password: saved, fromToken: true, retried: true });
           return;
         }
+        // A transport failure before SASL (server down, network gone) says
+        // nothing about the token: keep it and offer to try again with it.
+        if (usingToken && !client.authRejected && savedTokenFor(login.url, login.account)) retryLogin = login;
         loginError = error;
         showLogin();
       }

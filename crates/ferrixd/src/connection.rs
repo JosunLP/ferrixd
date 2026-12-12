@@ -296,9 +296,22 @@ pub async fn serve<S>(
                             });
                             // A KILL (or K-Line) while the client is slow to
                             // read ends it now, with its own reason.
-                            let sent = tokio::select! {
-                                sent = drain => Some(sent),
-                                () = entry.kill.notified() => None,
+                            // An open multiline batch keeps its own clock
+                            // meanwhile: its TIMEOUT is not held back by
+                            // the drain.
+                            tokio::pin!(drain);
+                            let sent = loop {
+                                let batch_deadline = session.multiline_deadline();
+                                tokio::select! {
+                                    sent = &mut drain => break Some(sent),
+                                    () = entry.kill.notified() => break None,
+                                    () = async move {
+                                        match batch_deadline {
+                                            Some(at) => tokio::time::sleep_until(at).await,
+                                            None => std::future::pending().await,
+                                        }
+                                    } => session.expire_multiline(),
+                                }
                             };
                             match sent {
                                 // The client read the whole reply: the

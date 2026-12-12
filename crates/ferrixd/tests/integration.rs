@@ -652,7 +652,8 @@ async fn a_banned_member_cannot_speak_until_voiced() {
     let ctx = test_context();
     let mut a = Conn::spawn(ctx.clone(), 8203);
     let mut b = Conn::spawn(ctx.clone(), 8204);
-    a.register("alice").await;
+    // Alice takes message-tags, so a TAGMSG that got through would reach her.
+    a.register_caps("alice", "message-tags").await;
     b.register("bob").await;
     a.send("JOIN #r").await;
     a.expect("End of /NAMES").await;
@@ -672,7 +673,10 @@ async fn a_banned_member_cannot_speak_until_voiced() {
     a.send("MODE #r +v bob").await;
     b.expect("MODE #r +v").await;
     b.send("PRIVMSG #r :voiced").await;
-    a.expect("voiced").await;
+    // Everything Alice got up to the voiced line: neither refused message.
+    let seen = a.expect("voiced").await;
+    assert!(!seen.contains("still here"), "{seen}");
+    assert!(!seen.contains("TAGMSG"), "{seen}");
     a.send("MODE #r -v bob").await;
     b.expect("MODE #r -v").await;
     a.send("MODE #r +e bob!*@*").await;
@@ -7887,6 +7891,8 @@ async fn refused_batches_stay_suppressed_and_cannot_steal_a_close() {
     a.send("BATCH +m2 draft/multiline bob").await;
     a.expect("Another batch is still open").await;
     a.send("@batch=m2 PRIVMSG bob :dropped two").await;
+    // A row the batch held before the duplicate is dropped with it.
+    a.send("@batch=m1 PRIVMSG bob :dropped zero").await;
     // A duplicate of the open reference, whatever its type, fails that
     // batch (ambiguous) instead of being refused on its own: its close
     // then ends it, and nothing of it is delivered.

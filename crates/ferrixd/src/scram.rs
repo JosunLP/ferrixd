@@ -297,21 +297,32 @@ impl Exchange {
     #[must_use]
     pub fn finish(&self, client_final: &str) -> Option<String> {
         // The proof is the last attribute; everything before it is signed.
+        // RFC 5802: `c=` first, `r=` second, extensions after them, `p=`
+        // last (and only there).
         let (without_proof, proof_b64) = client_final.rsplit_once(",p=")?;
-        let mut binding = None;
-        let mut nonce = None;
-        for field in without_proof.split(',') {
-            if let Some(c) = field.strip_prefix("c=") {
-                binding = Some(c);
-            } else if let Some(r) = field.strip_prefix("r=") {
-                nonce = Some(r);
-            }
-        }
-        // `c=` must repeat the GS2 header (no channel-binding data follows it).
-        if binding? != STANDARD.encode(self.gs2_header.as_bytes()) {
+        if proof_b64.contains(',') {
             return None;
         }
-        if nonce? != self.combined_nonce {
+        let mut fields = without_proof.split(',');
+        let binding = fields.next()?.strip_prefix("c=")?;
+        let nonce = fields.next()?.strip_prefix("r=")?;
+        // Extensions are `name=value` with a one-letter name; none may
+        // repeat a standard attribute.
+        let extensions_ok = fields.all(|f| {
+            let b = f.as_bytes();
+            b.len() >= 2
+                && b[0].is_ascii_alphabetic()
+                && b[1] == b'='
+                && !matches!(b[0], b'c' | b'r' | b'p')
+        });
+        if !extensions_ok {
+            return None;
+        }
+        // `c=` must repeat the GS2 header (no channel-binding data follows it).
+        if binding != STANDARD.encode(self.gs2_header.as_bytes()) {
+            return None;
+        }
+        if nonce != self.combined_nonce {
             return None;
         }
         let proof = STANDARD.decode(proof_b64).ok()?;
@@ -395,6 +406,28 @@ mod tests {
         let cfin = client_final(&creds, "n=alice,r=clientnonce", &server_first, "hunter2");
         assert!(exchange.finish(&cfin).is_some());
         assert_eq!(exchange.account, "Alice");
+    }
+
+    #[test]
+    fn the_client_final_keeps_its_attribute_order() {
+        let creds = derive("hunter2", &deterministic_salt("alice"), 4096);
+        let cf = "n,,n=alice,r=clientnonce";
+        let creds_clone = creds.clone();
+        let (exchange, server_first) = Exchange::start(cf, "servernonce", |u| {
+            (u == "alice").then(|| ("Alice".to_owned(), creds_clone.clone()))
+        })
+        .unwrap();
+        let cfin = client_final(&creds, "n=alice,r=clientnonce", &server_first, "hunter2");
+        let (without_proof, proof) = cfin.rsplit_once(",p=").unwrap();
+        let (c, r) = without_proof.split_once(',').unwrap();
+        // `r=` before `c=`, or a repeated `c=`, is malformed.
+        assert!(exchange.finish(&format!("{r},{c},p={proof}")).is_none());
+        assert!(
+            exchange
+                .finish(&format!("{without_proof},{c},p={proof}"))
+                .is_none()
+        );
+        assert!(exchange.finish(&cfin).is_some());
     }
 
     #[test]

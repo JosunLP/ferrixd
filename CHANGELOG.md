@@ -369,6 +369,15 @@ for every public server.
   metadata.
 - `[plugins.http]` entries without a port allow only 443/80; add the port
   (`"127.0.0.1:11434"`) for a model server on another port.
+- SASL `SCRAM-SHA-256` requires the client-final attributes in RFC 5802
+  order (`c=`, `r=`, extensions, `p=` last); a reordered message fails.
+- Operator `TOPIC` changes and `draft/multiline` batch openers carry
+  `draft/oper` (not in `+a` channels). `CHATHISTORY` keeps each target's
+  messages in timestamp order, so a late message from a linked server is
+  found by its time.
+- The dashboard waits at most 30 seconds for a change: a bulk action whose
+  item gets no answer stops, reports that item as unconfirmed and the rest
+  as not attempted, and refreshes the list (nothing is sent again).
 
 ## [1.7.1] — 2026-12-10
 

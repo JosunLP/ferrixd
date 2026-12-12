@@ -45,6 +45,9 @@ export function loginView(
   saved: SavedLogin,
   error: () => string | null,
   submit: (result: LoginResult) => void,
+  /** Offered after a connection failed before the saved login token was
+   * checked: tries again with it, no password needed. */
+  retrySaved?: () => void,
 ): HTMLElement {
   const mode = signal<Mode>(saved.account ? 'account' : 'guest');
   const id = (name: string) => `login-${name}`;
@@ -179,6 +182,7 @@ export function loginView(
     emailField,
     h('div', { class: 'field inline' }, remember, h('label', { for: id('remember') }, t('login.remember'))),
     errorBox,
+    retrySaved ? h('button', { type: 'button', class: 'block', onclick: retrySaved }, t('login.retrySaved')) : null,
     submitButton,
     divider,
     passkeyButton,

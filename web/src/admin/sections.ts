@@ -75,6 +75,7 @@ async function bulk<T>(action: string, items: T[], label: (item: T) => string, f
   const unchanged: string[] = [];
   let done = 0;
   let skipped = 0;
+  let unconfirmed: string | null = null;
   for (const [index, item] of items.entries()) {
     if (session !== sessionGeneration()) return;
     try {
@@ -87,6 +88,13 @@ async function bulk<T>(action: string, items: T[], label: (item: T) => string, f
         skipped = items.length - index;
         break;
       }
+      // No answer in time: this one may have been applied, so it is
+      // neither counted nor replayed, and the rest wait for a fresh look.
+      if (err instanceof ApiError && err.unconfirmed) {
+        unconfirmed = label(item);
+        skipped = items.length - index - 1;
+        break;
+      }
       failed.push(`${label(item)} (${errorText(err)})`);
     }
   }
@@ -94,10 +102,12 @@ async function bulk<T>(action: string, items: T[], label: (item: T) => string, f
   const parts = [`${done} done`];
   if (unchanged.length) parts.push(`${unchanged.length} not set any more: ${unchanged.join(', ')}`);
   if (failed.length) parts.push(`${failed.length} failed: ${failed.join(', ')}`);
-  if (skipped) parts.push(`${skipped} not attempted (session ended)`);
+  if (unconfirmed !== null) parts.push(`${unconfirmed} unconfirmed (no answer in time; check the refreshed list)`);
+  if (skipped) parts.push(`${skipped} not attempted${unconfirmed === null ? ' (session ended)' : ''}`);
   const detail = parts.join(', ');
-  record(action, failed.length === 0 && skipped === 0, detail);
-  notify(`${action}: ${detail}`, failed.length || skipped ? 'error' : 'ok');
+  const clean = failed.length === 0 && skipped === 0 && unconfirmed === null;
+  record(action, clean, detail);
+  notify(`${action}: ${detail}`, clean ? 'ok' : 'error');
   after();
 }
 
@@ -327,9 +337,16 @@ export async function overviewSection(ctx: SectionContext): Promise<HTMLElement>
             const id = `set-${str(setting.key)}`;
             const toggle = h('input', { type: 'checkbox', role: 'switch', id, checked: setting.value === true });
             toggles.set(str(setting.key), toggle);
+            // One write per setting at a time: the switch and its reset
+            // share the pending state.
+            let reset: HTMLButtonElement | null = null;
+            const pending = (on: boolean) => {
+              toggle.disabled = on;
+              if (reset) reset.disabled = on;
+            };
             toggle.addEventListener('change', () => {
               const wanted = toggle.checked;
-              toggle.disabled = true;
+              pending(true);
               // In effect but not saved: the server applied it (the
               // warning stays in the log), so the switch keeps it.
               let applied = false;
@@ -342,15 +359,26 @@ export async function overviewSection(ctx: SectionContext): Promise<HTMLElement>
                 }
               };
               void act(`set ${str(setting.key)}`, write, () => ctx.pollNow(), () => (wanted ? 'on' : 'off')).then((ok) => {
-                toggle.disabled = false;
+                pending(false);
                 // Refused before it applied: show what the server still has.
                 if (!ok && !applied) toggle.checked = !wanted;
                 // Either way the next snapshot shows the effective value.
                 if (!ok) ctx.pollNow();
               });
             });
-            const reset = setting.overridden === true
-              ? h('button', { type: 'button', class: 'link', onclick: () => void act(`reset ${str(setting.key)}`, () => control('set', str(setting.key), 'default'), () => ctx.pollNow(), () => 'back to the config value') }, 'Reset to config')
+            reset = setting.overridden === true
+              ? h('button', {
+                  type: 'button',
+                  class: 'link',
+                  onclick: () => {
+                    if (toggle.disabled) return;
+                    pending(true);
+                    void act(`reset ${str(setting.key)}`, () => control('set', str(setting.key), 'default'), () => ctx.pollNow(), () => 'back to the config value').then(() => {
+                      pending(false);
+                      ctx.pollNow();
+                    });
+                  },
+                }, 'Reset to config')
               : null;
             return h(
               'div',
@@ -428,7 +456,15 @@ function toClient(u: Json): Client {
 }
 
 export async function usersSection(ctx: SectionContext): Promise<HTMLElement> {
-  const clients = ((await control<Json[]>('clients')) ?? []).map(toClient);
+  // One row per connection: a snapshot taken mid-registration can repeat
+  // an id, or show two connections under one temporary nick.
+  const seen = new Set<number>();
+  const clients = ((await control<Json[]>('clients')) ?? []).map(toClient).filter((u) => {
+    if (u.id < 0) return true;
+    if (seen.has(u.id)) return false;
+    seen.add(u.id);
+    return true;
+  });
   const showUser = (u: Client) =>
     void infoDialog(
       u.nick,
@@ -476,9 +512,9 @@ export async function usersSection(ctx: SectionContext): Promise<HTMLElement> {
     dataTable({
       id: 'users',
       rows: clients,
-      rowKey: (u) => u.nick,
-      // A nick is not a connection: after a refresh it may belong to
-      // someone else, who must not inherit a pending kill.
+      // Selected by connection, not nick: two connections can show one
+      // nick while registering, and a nick can pass to someone else.
+      rowKey: (u) => (u.id >= 0 ? `id:${u.id}` : `nick:${u.nick}`),
       freshSelection: true,
       query: ctx.query,
       onQuery: ctx.setQuery,
@@ -679,8 +715,11 @@ export async function accountsSection(ctx: SectionContext): Promise<HTMLElement>
   for (const c of clients ?? []) {
     if (!c.account) continue;
     const key = str(c.account).toLowerCase();
+    // An empty list means none left; only an older server without the
+    // field counts the row as one.
     const connections = Array.isArray(c.connections) ? c.connections.length : 1;
-    sessions.set(key, (sessions.get(key) ?? 0) + Math.max(1, connections));
+    if (connections === 0) continue;
+    sessions.set(key, (sessions.get(key) ?? 0) + connections);
   }
   const rows: Account[] = (list ?? []).map((a) => ({
     name: str(a.name),

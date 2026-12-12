@@ -2374,8 +2374,18 @@ mod tests {
         ))
         .unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let shared = config.check_socket_staging().unwrap();
-        assert!(shared.is_some_and(|note| note.contains("/proc/self/fd")));
+        // A shared directory needs /proc/self/fd: a note where it exists,
+        // an error where it does not (some sandboxes hide /proc).
+        let shared = config.check_socket_staging();
+        if std::path::Path::new("/proc/self/fd").is_dir() {
+            assert!(
+                shared
+                    .unwrap()
+                    .is_some_and(|note| note.contains("/proc/self/fd"))
+            );
+        } else {
+            assert!(shared.is_err());
+        }
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(config.check_socket_staging().unwrap(), None);
         let _ = std::fs::remove_dir_all(&base);

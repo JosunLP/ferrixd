@@ -4827,6 +4827,10 @@ impl Server {
         let Some(store) = self.chanreg.get() else {
             return 0;
         };
+        // The snapshot and the pending-drop checks happen under the save
+        // lock: a pending row delete cannot commit (and clear its marker)
+        // between reading the row and checking the marker.
+        let _io = self.account_io.lock();
         let records = store.load_accounts();
         let count = records.len();
         for record in records {
@@ -4910,6 +4914,17 @@ impl Server {
     /// `token_hash`: what is saved is what the caller is about to hand out.
     pub fn persist_account_holding(&self, name: &str, created_ms: u64, token_hash: &str) -> bool {
         let _io = self.account_io.lock();
+        self.persist_account_holding_held(name, created_ms, token_hash)
+    }
+
+    /// [`Server::persist_account_holding`] for a caller that holds
+    /// [`Server::account_io_guard`].
+    pub fn persist_account_holding_held(
+        &self,
+        name: &str,
+        created_ms: u64,
+        token_hash: &str,
+    ) -> bool {
         let Some(record) = self.accounts.record(name) else {
             return false;
         };

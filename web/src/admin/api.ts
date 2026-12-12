@@ -10,6 +10,9 @@ export class ApiError extends Error {
   constructor(
     message: string,
     readonly status = 0,
+    /** A change that got no answer in time: it may or may not have been
+     * applied (never retried on its own). */
+    readonly unconfirmed = false,
   ) {
     super(message);
   }
@@ -34,6 +37,14 @@ export function setUnauthorisedHandler(fn: () => void): void {
   onUnauthorised = fn;
 }
 
+/** Called once when a change is refused because another tab replaced the
+ * session (409): the tab must be reloaded to act for the newer one. */
+let onReplaced: () => void = () => undefined;
+
+export function setReplacedHandler(fn: () => void): void {
+  onReplaced = fn;
+}
+
 /** Counts sessions: a login and an ended session each start a new one, so a
  * late 401 from a request of an earlier session ends nothing. */
 let generation = 0;
@@ -55,6 +66,11 @@ export function sessionGeneration(): number {
 /** How long a read (`GET`) may take, body included, unless the caller
  * says otherwise: a stalled section load must not keep later ones waiting. */
 export const READ_TIMEOUT_MS = 15_000;
+
+/** How long a change may wait for its answer: a stalled one is reported
+ * as unconfirmed (it may have been applied), so a bulk action can stop and
+ * say so instead of waiting for good. */
+export const CHANGE_TIMEOUT_MS = 30_000;
 
 export async function api(method: 'GET' | 'POST', path: string, body?: unknown, options: { timeoutMs?: number } = {}): Promise<Json> {
   const started = generation;
@@ -80,10 +96,11 @@ export async function api(method: 'GET' | 'POST', path: string, body?: unknown, 
         ...(abort ? { signal: abort.signal } : {}),
       });
     } catch {
+      if (abort?.signal.aborted && method === 'POST') throw timedOutChange();
       throw new ApiError(abort?.signal.aborted ? 'the server did not answer in time' : 'the server is unreachable', 0);
     }
     data = (await response.json().catch(() => ({}))) as Json;
-    if (abort?.signal.aborted) throw new ApiError('the server did not answer in time', 0);
+    if (abort?.signal.aborted) throw method === 'POST' ? timedOutChange() : new ApiError('the server did not answer in time', 0);
   } finally {
     clearTimeout(timer);
   }
@@ -101,6 +118,17 @@ export async function api(method: 'GET' | 'POST', path: string, body?: unknown, 
     }
     throw err;
   }
+  if (response.status === 409 && path !== '/api/login' && path !== '/api/session' && path !== '/api/logout') {
+    // This tab's session was replaced by another tab's login: a session
+    // transition, not a failed command. Nothing is retried and the shared
+    // cookie (the newer session's) is left alone.
+    if (started === generation) {
+      generation++;
+      sessionId = null;
+      onReplaced();
+    }
+    throw new ApiError(String(data.error ?? 'the session changed in another tab'), 409);
+  }
   if (!response.ok) throw new ApiError(String(data.error ?? response.statusText), response.status);
   if (path === '/api/login') {
     generation++;
@@ -109,14 +137,20 @@ export async function api(method: 'GET' | 'POST', path: string, body?: unknown, 
     loginSession = typeof data.session === 'string' ? data.session : null;
   }
   if (path === '/api/session') {
+    // The expectation stays until a read confirms it (or the login attempt
+    // ends): a retry after a failed or mismatched read is checked too.
     const expected = loginSession;
-    loginSession = null;
     if (expected !== null && data.session !== expected) {
       throw new ApiError('another tab logged in meanwhile; reload the dashboard to use that session', 409);
     }
+    loginSession = null;
   }
   if ((path === '/api/login' || path === '/api/session') && typeof data.session === 'string') sessionId = data.session;
   return data;
+}
+
+function timedOutChange(): ApiError {
+  return new ApiError('no answer in time; the change may or may not have been applied', 0, true);
 }
 
 /** End the current session on this side (a logout): requests it started
@@ -133,8 +167,9 @@ const READ_COMMANDS = new Set(['help', 'status', 'settings', 'clients', 'channel
 
 /** Whether `cmd args…` only reads: such a call gets the read deadline
  * (body included), so a stalled one ends and the section can be loaded
- * again. A change gets none: a reply that is late does not mean the server
- * did not apply it. */
+ * again. A change gets the longer change deadline, and a late one is
+ * reported as unconfirmed, never as failed: a reply that is late does not
+ * mean the server did not apply it. */
 export function isReadCommand(cmd: string, args: readonly string[]): boolean {
   const sub = args[0]?.toLowerCase();
   // `log-level` alone shows the filter; with one it sets it.
@@ -145,7 +180,7 @@ export function isReadCommand(cmd: string, args: readonly string[]): boolean {
 
 /** Run a control command; throws its error message. */
 export async function control<T = unknown>(cmd: string, ...args: string[]): Promise<T> {
-  const reply = await api('POST', '/api/control', { cmd, args }, isReadCommand(cmd, args) ? { timeoutMs: READ_TIMEOUT_MS } : {});
+  const reply = await api('POST', '/api/control', { cmd, args }, { timeoutMs: isReadCommand(cmd, args) ? READ_TIMEOUT_MS : CHANGE_TIMEOUT_MS });
   if (reply.ok !== true) throw new ApiError(String(reply.error ?? 'failed'), 200);
   return reply.data as T;
 }

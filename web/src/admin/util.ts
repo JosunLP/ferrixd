@@ -272,7 +272,9 @@ export function linePath(values: readonly number[], width: number, height: numbe
   }
   const newest = times.at(-1) ?? 0;
   const span = Math.max(1, slots - 1) * stepMs;
-  const parts: string[] = [];
+  // Runs of points joined by line segments; a point alone (gaps on both
+  // sides) gets a short tick, since a bare move draws nothing.
+  const runs: { x: number; y: string }[][] = [];
   let prev: number | undefined;
   values.forEach((v, i) => {
     const t = times[i] ?? newest;
@@ -282,8 +284,18 @@ export function linePath(values: readonly number[], width: number, height: numbe
       return;
     }
     const jump = prev === undefined || t - prev > stepMs * 2.5;
-    parts.push(`${jump ? 'M' : 'L'}${x.toFixed(1)},${y(v)}`);
+    if (jump) runs.push([]);
+    runs.at(-1)?.push({ x, y: y(v) });
     prev = t;
+  });
+  const parts = runs.map((run) => {
+    const [only] = run;
+    if (run.length === 1 && only) {
+      const right = Math.min(width, only.x + 1.5);
+      const left = Math.max(0, right - 3);
+      return `M${left.toFixed(1)},${only.y} L${right.toFixed(1)},${only.y}`;
+    }
+    return run.map((p, i) => `${i ? 'L' : 'M'}${p.x.toFixed(1)},${p.y}`).join(' ');
   });
   return parts.length ? parts.join(' ') : `M0,${height - 2} L${width},${height - 2}`;
 }

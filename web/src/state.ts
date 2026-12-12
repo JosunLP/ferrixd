@@ -166,6 +166,9 @@ export class Chat {
    * emoji: the state each one asked for, so a second click before the echo
    * takes the first one back instead of repeating it. */
   private readonly pendingReacts = new Map<string, { want: boolean; id: number; timer: ReturnType<typeof setTimeout> }>();
+  /** The toggles sent and not yet echoed, per reaction, oldest first: an
+   * echo answers the oldest (echoes come in the order the sends went). */
+  private readonly sentReacts = new Map<string, { want: boolean; id: number }[]>();
   private nextReactId = 0;
   /** Reactions this client knows to be its own (acknowledged by the
    * server), by buffer, message and emoji: an anonymous channel's echo does
@@ -185,8 +188,12 @@ export class Chat {
     client.onMessage((msg) => this.handle(msg));
     client.onBatch((b) => this.handleBatch(b));
     // A toggle still waiting when the connection drops is not coming back.
+    // Acknowledged ownership belongs to that connection, too.
     effect(() => {
-      if (client.state.value !== 'connected') this.clearPendingReact();
+      if (client.state.value !== 'connected') {
+        this.clearPendingReact();
+        this.ownReacts.clear();
+      }
     });
   }
 
@@ -196,6 +203,7 @@ export class Chat {
       clearTimeout(pending.timer);
       this.pendingReacts.delete(k);
     }
+    if (key === undefined) this.sentReacts.clear();
   }
 
   /** A refused send to `target` (no such nick or channel, cannot send):
@@ -208,6 +216,17 @@ export class Chat {
       if (k.startsWith(prefix) && (!oldest || pending.id < oldest[1])) oldest = [k, pending.id];
     }
     if (oldest) this.clearPendingReact(oldest[0]);
+    // The refused send is never echoed: it leaves the queue of sends.
+    let first: [string, number] | undefined;
+    for (const [k, sent] of this.sentReacts) {
+      const head = sent[0];
+      if (k.startsWith(prefix) && head && (!first || head.id < first[1])) first = [k, head.id];
+    }
+    if (first) {
+      const sent = this.sentReacts.get(first[0]);
+      sent?.shift();
+      if (!sent?.length) this.sentReacts.delete(first[0]);
+    }
   }
 
   /** Note when `nick`'s `emoji` reaction to `msgid` in `buffer` was seen. */
@@ -392,9 +411,18 @@ export class Chat {
           const ownKey = `${bufferKey}\0${target}\0${emoji}`;
           // Mine: by nick, or the echo of my own waiting toggle (in an
           // anonymous channel the echo's sender is not my nick).
-          const pending = this.pendingReacts.get(ownKey);
           const anonymousEcho = msg.source?.user === 'anonymous' && this.client.fold(nick) === 'anonymous';
-          if (this.me(nick) || (anonymousEcho && pending?.want === !!react)) {
+          // The oldest toggle still unechoed: this echo answers it when it
+          // matches (rapid clicks queue several).
+          const sent = this.sentReacts.get(ownKey);
+          const answers = (this.me(nick) || anonymousEcho) && sent?.[0]?.want === !!react;
+          if (answers) {
+            sent?.shift();
+            if (!sent?.length) this.sentReacts.delete(ownKey);
+            // The last one answered: nothing waits any more.
+            if (!sent?.length && this.pendingReacts.get(ownKey)?.want === !!react) this.clearPendingReact(ownKey);
+          }
+          if (this.me(nick) || (anonymousEcho && answers)) {
             if (react) this.ownReacts.add(ownKey);
             else this.ownReacts.delete(ownKey);
           }
@@ -498,6 +526,15 @@ export class Chat {
           // made before by an earlier holder of the nick stays with it).
           const bufferKey = this.key(buffer.name.peek());
           const joined = member && !selfRename ? this.joinSeen.get(`${bufferKey}\0${folded}`) : undefined;
+          // The membership boundary moves with the member (whether or not
+          // they reacted); a boundary left under the new nick by an
+          // earlier holder is not theirs. A case-only rename keeps it.
+          if (member && !selfRename && this.client.fold(to) !== folded) {
+            const newKey = `${bufferKey}\0${this.client.fold(to)}`;
+            this.joinSeen.delete(`${bufferKey}\0${folded}`);
+            if (joined !== undefined) this.joinSeen.set(newKey, joined);
+            else this.joinSeen.delete(newKey);
+          }
           const ofThisMembership = (msgid: string | undefined, emoji: string) =>
             joined === undefined || (msgid !== undefined && (this.reactSeen.get(`${bufferKey}\0${msgid}\0${emoji}\0${folded}`) ?? -1) > joined);
           const reactedBy = (l: Line) =>
@@ -807,7 +844,9 @@ export class Chat {
     // Mine by nick (an ordinary echo), or acknowledged as mine (an
     // anonymous channel's echo names no one).
     const listed = line && Object.hasOwn(line.reactions, emoji) ? line.reactions[emoji] : undefined;
-    const shown = (listed?.some((n) => this.client.fold(n) === this.client.fold(me)) ?? false) || (!!listed?.length && this.ownReacts.has(key));
+    // Acknowledged ownership only stands in for a reaction that names no
+    // one (an anonymous channel's); an ordinary one is mine by my nick.
+    const shown = (listed?.some((n) => this.client.fold(n) === this.client.fold(me)) ?? false) || (!!listed?.some((n) => this.client.fold(n) === 'anonymous') && this.ownReacts.has(key));
     // A toggle whose result shows already was answered.
     if (this.pendingReacts.get(key)?.want === shown) this.clearPendingReact(key);
     const mine = this.pendingReacts.get(key)?.want ?? shown;
@@ -827,7 +866,14 @@ export class Chat {
     };
     if (this.client.has('echo-message')) {
       // The echo shows the change once the server has taken it.
-      if (this.client.send('TAGMSG', params, tags)) expect();
+      if (this.client.send('TAGMSG', params, tags)) {
+        expect();
+        const sent = this.sentReacts.get(key) ?? [];
+        // Bounded: echoes that never came (a refusal) are not kept forever.
+        sent.push({ want: !mine, id });
+        if (sent.length > 16) sent.shift();
+        this.sentReacts.set(key, sent);
+      }
       return;
     }
     // No echo: show the change here, an addition as well as a removal (so

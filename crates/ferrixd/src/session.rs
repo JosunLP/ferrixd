@@ -111,6 +111,10 @@ pub struct Session {
     /// the direct replies so they can be tagged/batched (labeled-response).
     label: RefCell<Option<String>>,
     label_buffer: RefCell<Option<Vec<Bytes>>>,
+    /// The reference of a `labeled-response` batch already opened on the
+    /// wire ([`Session::open_label_batch`]): replies go out at once inside
+    /// it instead of being buffered, and [`Session::end_label`] closes it.
+    label_open: RefCell<Option<String>>,
     /// A reply too large for the SendQ, sent with backpressure once the
     /// command is done ([`Session::finish_snapshot`]).
     stream: RefCell<Option<Vec<Bytes>>>,
@@ -243,6 +247,7 @@ impl Session {
             multiline_send: None,
             label: RefCell::new(None),
             label_buffer: RefCell::new(None),
+            label_open: RefCell::new(None),
             stream: RefCell::new(None),
             reply_batch: RefCell::new(None),
         }
@@ -426,6 +431,11 @@ impl Session {
     /// Take the active label away from the current command (its response is
     /// produced later, e.g. by a multiline batch's close).
     pub fn take_label(&self) -> Option<String> {
+        // A label whose batch is already on the wire is spent: close it.
+        if self.label_open.borrow().is_some() {
+            self.end_label();
+            return None;
+        }
         self.label_buffer.borrow_mut().take();
         self.label.borrow_mut().take()
     }
@@ -437,6 +447,7 @@ impl Session {
     pub fn under_label(&mut self, label: Option<String>, f: impl FnOnce(&mut Self)) {
         let saved_label = self.label.borrow_mut().take();
         let saved_buffer = self.label_buffer.borrow_mut().take();
+        let saved_open = self.label_open.borrow_mut().take();
         if let Some(label) = label {
             self.resume_label(label);
             f(self);
@@ -446,6 +457,40 @@ impl Session {
         }
         *self.label.borrow_mut() = saved_label;
         *self.label_buffer.borrow_mut() = saved_buffer;
+        *self.label_open.borrow_mut() = saved_open;
+    }
+
+    /// Put the current labeled reply on the wire now, in a
+    /// `labeled-response` batch that stays open until [`Session::end_label`]:
+    /// what was buffered goes first, later replies follow inside it at once.
+    /// For a reply part that must reach the connection before a snapshot is
+    /// read (the registration burst's `metadata` batch), so a live update
+    /// queued after the read cannot overtake it. No-op without a label.
+    pub fn open_label_batch(&self) {
+        if self.label_open.borrow().is_some() || self.label.borrow().is_none() {
+            return;
+        }
+        let Some(buffer) = self.label_buffer.borrow_mut().take() else {
+            return;
+        };
+        let label = self.label.borrow().clone().unwrap_or_default();
+        let reference = self.server.history.next_msgid();
+        let open = Line::server(self.server_name())
+            .command("BATCH")
+            .param(&format!("+{reference}"))
+            .param("labeled-response")
+            .build();
+        self.conn
+            .send_direct(prepend_tag(&open, &format!("label={label}")));
+        let batch_tag = format!("batch={reference}");
+        for line in buffer {
+            if in_batch(&line) {
+                self.conn.send_direct(line);
+            } else {
+                self.conn.send_direct(prepend_tag(&line, &batch_tag));
+            }
+        }
+        *self.label_open.borrow_mut() = Some(reference);
     }
 
     /// Start buffering replies under `label` (see [`Session::end_label`]).
@@ -473,6 +518,17 @@ impl Session {
     /// belongs on that `BATCH` reference itself — wrapping it in a second batch
     /// would put two `batch` tags on the same line.
     pub fn end_label(&self) {
+        if let Some(reference) = self.label_open.borrow_mut().take() {
+            self.label.borrow_mut().take();
+            self.label_buffer.borrow_mut().take();
+            self.conn.send_direct(
+                Line::server(self.server_name())
+                    .command("BATCH")
+                    .param(&format!("-{reference}"))
+                    .build(),
+            );
+            return;
+        }
         let Some(label) = self.label.borrow_mut().take() else {
             return;
         };
@@ -561,7 +617,16 @@ impl Session {
             Some(reference) => prepend_tag(&bytes, &format!("batch={reference}")),
             None => bytes,
         };
-        if let Some(buffer) = self.label_buffer.borrow_mut().as_mut() {
+        if let Some(reference) = self.label_open.borrow().as_deref() {
+            // Inside an open labeled-response batch; a nested batch's own
+            // lines keep their inner reference.
+            if in_batch(&bytes) {
+                self.conn.send_direct(bytes);
+            } else {
+                self.conn
+                    .send_direct(prepend_tag(&bytes, &format!("batch={reference}")));
+            }
+        } else if let Some(buffer) = self.label_buffer.borrow_mut().as_mut() {
             buffer.push(bytes);
         } else {
             self.conn.send_direct(bytes);
@@ -577,6 +642,10 @@ impl Session {
     /// `None` without `batch` (nor a label): the reply goes out plain.
     /// Finish with [`Session::finish_snapshot`].
     pub fn open_snapshot(&self, kind: &str, params: &[&str]) -> Option<String> {
+        // A labeled batch already on the wire has spent the label.
+        if self.label_open.borrow().is_some() {
+            self.end_label();
+        }
         let label = self.label.borrow_mut().take();
         if let Some(buffer) = self.label_buffer.borrow_mut().take() {
             for line in buffer {
@@ -1065,7 +1134,12 @@ impl Session {
             let nick = self.nick_or_star();
             // The opener goes out before the snapshot is read (as for
             // METADATA SYNC): a change queued meanwhile then follows the
-            // batch on the wire instead of preceding the older value.
+            // batch on the wire instead of preceding the older value. A
+            // labeled burst goes out first, in its own open batch, so the
+            // opener is not held back in the label buffer.
+            if self.caps().has(Cap::Batch) {
+                self.open_label_batch();
+            }
             self.open_reply_batch("metadata", &[&nick]);
             let mut own: Vec<(String, String)> = self
                 .entry

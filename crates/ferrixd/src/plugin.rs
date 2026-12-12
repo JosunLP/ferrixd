@@ -2460,8 +2460,11 @@ fn register_bot_api(linker: &mut Linker<HostState>) -> Result<()> {
                     return 1;
                 };
                 let state = caller.data_mut();
+                // The lexical check only: the bot's JOIN goes through the
+                // server's own check, which admits a registered channel
+                // named before 1.8 and refuses new invisible names.
                 if !state.require_cap(Capability::Bot, "bot_join")
-                    || !crate::casemap::is_valid_channel(&channel)
+                    || !crate::casemap::is_valid_existing_channel(&channel)
                     || !state.take_action_slot()
                 {
                     return 1;

@@ -78,6 +78,26 @@ describe('chat model', () => {
     expect(sent.at(-1)).toContain('+draft/react=👍');
   });
 
+  it('recognises my anonymous echoes in order when clicking fast', () => {
+    const { chat, feed, sent } = fakeChat();
+    feed(':me!u@h JOIN #a', ':srv 353 me = #a :me bob', ':srv 366 me #a :End', '@msgid=m1 :bob!u@h PRIVMSG #a :hi');
+    const c = chat.find('#a')!;
+    chat.react(c, 'm1', '👍');
+    chat.react(c, 'm1', '👍');
+    expect(sent.at(-1)).toContain('+draft/unreact=👍');
+    // Both echoes name no one; the first answers the react.
+    feed('@+draft/react=👍;+reply=m1 :anonymous!anonymous@anonymous. TAGMSG #a');
+    expect(c.lines.peek().find((l) => l.msgid === 'm1')!.reactions['👍']).toEqual(['anonymous']);
+    feed('@+draft/unreact=👍;+reply=m1 :anonymous!anonymous@anonymous. TAGMSG #a');
+    expect(c.lines.peek().find((l) => l.msgid === 'm1')!.reactions).toEqual({});
+    // All answered: the next click reacts, and its echo is mine to undo.
+    chat.react(c, 'm1', '👍');
+    expect(sent.at(-1)).toContain('+draft/react=👍');
+    feed('@+draft/react=👍;+reply=m1 :anonymous!anonymous@anonymous. TAGMSG #a');
+    chat.react(c, 'm1', '👍');
+    expect(sent.at(-1)).toContain('+draft/unreact=👍');
+  });
+
   it('forgets a reaction toggle the server refused', () => {
     const { chat, feed, sent } = fakeChat();
     feed('@msgid=q1 :bob!u@h PRIVMSG me :hi');

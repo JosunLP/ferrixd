@@ -2,7 +2,7 @@ import { auditA11y } from '@bquery/bquery/a11y';
 import { signal } from '@bquery/bquery/reactive';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { type SectionContext, accountsSection, bansSection, channelsSection, overviewSection, serverSection, topology, usersSection } from '../src/admin/sections';
+import { type SectionContext, accountsSection, clearConsoleHistory, bansSection, channelsSection, overviewSection, serverSection, topology, usersSection } from '../src/admin/sections';
 import { Scope } from '../src/ui/dom';
 import { isReadCommand } from '../src/admin/api';
 import { activity, confirmDialog, dataTable, formDialog, resetTableState, setTableQuery, toasts } from '../src/admin/ui';
@@ -148,9 +148,9 @@ describe('admin helpers', () => {
 
   it('places timed points by age and breaks the line at a gap', () => {
     // 5 slots of 1 s: points 0 s, 1 s, then a 3 s gap to 4 s.
-    expect(linePath([0, 1, 1], 100, 50, 1, 5, [0, 1000, 4000], 1000)).toBe('M0.0,47.0 L25.0,3.0 M100.0,3.0');
+    expect(linePath([0, 1, 1], 100, 50, 1, 5, [0, 1000, 4000], 1000)).toBe('M0.0,47.0 L25.0,3.0 M97.0,3.0 L100.0,3.0');
     // A point older than the window is left out.
-    expect(linePath([1, 0], 100, 50, 1, 2, [0, 5000], 1000)).toBe('M100.0,47.0');
+    expect(linePath([1, 0], 100, 50, 1, 2, [0, 5000], 1000)).toBe('M97.0,47.0 L100.0,47.0');
   });
 
   it('round-trips the address bar', () => {
@@ -354,8 +354,12 @@ function fakeApi(handler: Handler, calls: [string, string[]][] = []) {
   return calls;
 }
 
+/** The scope of the current test's sections, disposed after the test so
+ * their cleanups (timers, effects) run as when a section is left. */
+let testScope = new Scope();
+
 function context(extra: Partial<SectionContext> = {}): SectionContext {
-  const cleanups: (() => void)[] = [];
+  const scope = testScope;
   return {
     refresh: vi.fn(),
     go: vi.fn(),
@@ -365,8 +369,8 @@ function context(extra: Partial<SectionContext> = {}): SectionContext {
     rates: signal<Rate[]>([]),
     slots: 10,
     pollNow: vi.fn(),
-    onCleanup: (fn) => cleanups.push(fn),
-    effect: (fn) => fn(),
+    onCleanup: (fn) => scope.onCleanup(fn),
+    effect: (fn) => scope.effect(fn),
     ...extra,
   };
 }
@@ -378,11 +382,14 @@ const CLIENTS = [
 
 describe('admin sections', () => {
   beforeEach(() => {
+    testScope = new Scope();
     resetTableState();
+    clearConsoleHistory();
     activity.value = [];
     toasts.value = [];
   });
   afterEach(() => {
+    testScope.dispose();
     vi.unstubAllGlobals();
     document.body.replaceChildren();
   });

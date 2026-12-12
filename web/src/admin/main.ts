@@ -14,7 +14,7 @@ import '../styles.css';
 import './admin.css';
 import { applyTheme, theme } from '../ui/app';
 import { Scope, h, icon } from '../ui/dom';
-import { ApiError, StaleReply, api, endSession, errorText, sessionGeneration, setUnauthorisedHandler } from './api';
+import { ApiError, StaleReply, api, endSession, errorText, sessionGeneration, setReplacedHandler, setUnauthorisedHandler } from './api';
 import {
   type SectionContext,
   accountsSection,
@@ -531,7 +531,11 @@ function showShortcuts(): Promise<void> {
   return infoDialog('Keyboard shortcuts', h('dl', { class: 'details shortcuts' }, ...SHORTCUTS.flatMap(([key, what]) => [h('dt', {}, h('kbd', {}, key)), h('dd', {}, what)])));
 }
 
+/** Counts bootstrap attempts: only the latest may fill the screen. */
+let bootAttempt = 0;
+
 async function boot(): Promise<void> {
+  const attempt = ++bootAttempt;
   applyTheme(theme.peek());
   setUnauthorisedHandler(() => {
     if (!root.querySelector('.login-screen')) {
@@ -542,13 +546,20 @@ async function boot(): Promise<void> {
       show(() => loginScreen('Your session has ended. Please log in again.'));
     }
   });
+  setReplacedHandler(() => {
+    closeAllDialogs();
+    resetTableState();
+    toasts.value = [];
+    show(() => noticeScreen('Another tab logged in meanwhile, so this dashboard no longer acts for its session. Reload to use the new one.', 'Reload', () => location.reload()));
+  });
   try {
     const session = await api('GET', '/api/session');
+    if (attempt !== bootAttempt) return;
     const webClient = typeof session.web_client === 'string' && /^https?:\/\//.test(session.web_client) ? session.web_client : null;
     show((scope) => dashboard(scope, String(session.name), webClient));
   } catch (err) {
     // A newer login is on its way: its own session read shows the result.
-    if (err instanceof StaleReply) return;
+    if (err instanceof StaleReply || attempt !== bootAttempt) return;
     // Only a server that does not know the session asks for credentials;
     // a read that failed (unreachable, timed out) is offered again.
     if (err instanceof ApiError && err.status === 401) return show(() => loginScreen());
@@ -559,7 +570,17 @@ async function boot(): Promise<void> {
 
 /** A message with one action (no credentials asked). */
 function noticeScreen(text: string, action: string, run: () => void): HTMLElement {
-  const button = h('button', { type: 'button', class: 'primary', onclick: run }, action);
+  // One attempt at a time: the button stays disabled once pressed (a
+  // retry that fails replaces this screen with a fresh one).
+  const button: HTMLButtonElement = h('button', {
+    type: 'button',
+    class: 'primary',
+    onclick: () => {
+      if (button.disabled) return;
+      button.disabled = true;
+      run();
+    },
+  }, action);
   queueMicrotask(() => button.focus());
   return h(
     'main',

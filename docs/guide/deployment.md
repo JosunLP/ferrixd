@@ -302,8 +302,9 @@ Restore = stop, put everything back, start.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/josunlp/ferrixd/main/scripts/install.sh | sh -s -- update
-sudo -u ferrixd ferrixd -c /etc/ferrixd/ferrixd.toml check   # stop here if the new version rejects the config
-systemctl restart ferrixd
+# restarts only if the new version accepts the config
+sudo -u ferrixd /usr/local/bin/ferrixd -c /etc/ferrixd/ferrixd.toml check \
+  && systemctl restart ferrixd
 ```
 
 The installer replaces the binary atomically (safe while running), the

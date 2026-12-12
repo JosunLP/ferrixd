@@ -2142,7 +2142,8 @@ impl Session {
             event = event
                 .with_msgid(send.msgid.clone())
                 .with_time(state::format_server_time(send.time_ms))
-                .with_account(if anonymous { None } else { self.account() });
+                .with_account(if anonymous { None } else { self.account() })
+                .with_oper(!anonymous && self.entry.data.lock().oper);
             if let Some(tags) = &send.client_tags {
                 event = event.with_client_tags(tags.clone());
             }
@@ -3037,6 +3038,7 @@ impl Session {
                 let event = Event::new(body)
                     .with_time(state::format_server_time(now_ms))
                     .with_account(if anonymous { None } else { self.account() })
+                    .with_oper(!anonymous && self.entry.data.lock().oper)
                     .with_msgid(msgid.clone());
                 deliver::to_channel(&channel, &event, Some(self.entry.id));
                 self.deliver_self(&event);

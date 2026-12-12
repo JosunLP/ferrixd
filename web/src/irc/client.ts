@@ -132,7 +132,9 @@ export class IrcClient {
   /** SCRAM failed once this connection: PLAIN was tried as a fallback. */
   private triedPlain = false;
   private saslBuffer = '';
-  private readonly openBatches = new Map<string, Batch & { parent?: string; live?: Set<string> }>();
+  /** `renames`: nick changes seen while the batch was open (folded old
+   * nick to new nick), applied to the snapshot rows that arrive later. */
+  private readonly openBatches = new Map<string, Batch & { parent?: string; live?: Set<string>; renames?: Map<string, string> }>();
   private readonly messageListeners = new Set<Listener<Message>>();
   private readonly batchListeners = new Set<Listener<Batch>>();
   private labelSeq = 0;
@@ -318,17 +320,37 @@ export class IrcClient {
     return this.fold(target === '*' ? this.nick.value : target);
   }
 
+  /** A metadata row's target moved to `to` (or the row as is). */
+  private retargetRow(m: Message, old: string, to: string): Message {
+    const at = m.command === 'METADATA' ? 0 : m.command === '761' || m.command === '766' ? 1 : -1;
+    if (at < 0 || this.fold(m.params[at] ?? '') !== old) return m;
+    const params = [...m.params];
+    params[at] = to;
+    return { ...m, params };
+  }
+
+  /** A row arriving in an open batch, moved along the nick changes seen
+   * since the batch opened: it was captured before them. */
+  private reconcileRow(b: { renames?: Map<string, string> }, m: Message): Message {
+    if (!b.renames?.size) return m;
+    let row = m;
+    for (const [old, to] of b.renames) row = this.retargetRow(row, old, to);
+    return row;
+  }
+
   private retargetBufferedMetadata(from: string, to: string): void {
     const old = this.fold(from);
-    if (old === this.fold(to)) return;
+    const next = this.fold(to);
+    if (old === next) return;
     for (const b of this.openBatches.values()) {
-      b.messages = b.messages.map((m) => {
-        const at = m.command === 'METADATA' ? 0 : m.command === '761' || m.command === '766' ? 1 : -1;
-        if (at < 0 || this.fold(m.params[at] ?? '') !== old) return m;
-        const params = [...m.params];
-        params[at] = to;
-        return { ...m, params };
-      });
+      b.messages = b.messages.map((m) => this.retargetRow(m, old, to));
+      // Later rows of this batch follow too (a chain ends at the latest
+      // nick); a nick taken over by someone else no longer moves rows,
+      // which from now on are the new holder's.
+      const renames = (b.renames ??= new Map());
+      for (const [key, target] of renames) if (this.fold(target) === old) renames.set(key, to);
+      renames.delete(next);
+      renames.set(old, to);
       if (b.live) b.live = new Set([...b.live].map((k) => (k.startsWith(`${old}\0`) ? `${this.fold(to)}${k.slice(old.length)}` : k)));
     }
   }
@@ -380,7 +402,7 @@ export class IrcClient {
         this.handle({ ...msg, tags });
         return;
       }
-      open.messages.push(msg);
+      open.messages.push(this.reconcileRow(open, msg));
       return;
     }
     const label = msg.tags.label;

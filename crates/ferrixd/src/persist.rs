@@ -332,9 +332,15 @@ fn settle_deferred(
     } else {
         unmoved.clone()
     };
+    // The fences of failed renames that moved rows of an erasure still
+    // pending: released by the recovery that finishes both.
+    let mut rename_fences = Vec::new();
     for op in batch {
         match op {
-            PersistOp::Rename { old, new, .. } if !committed => {
+            PersistOp::Rename { old, new, fence } if !committed => {
+                if let Some((map, seq)) = fence {
+                    rename_fences.push((old.clone(), new.clone(), map.clone(), *seq));
+                }
                 for target in seen.values_mut() {
                     if target == old {
                         new.clone_into(target);
@@ -394,6 +400,20 @@ fn settle_deferred(
             _ => {}
         }
     }
+    // A failed rename's fence rides on the deferred erasure of its source
+    // (or else of its destination): `retry_deferred` settles the two, and
+    // the re-key between them, in one commit, and releases it only then
+    // (by exact sequence, so a newer erasure's mark stays). Without either
+    // it stays (fail closed) until an erasure of the new name commits.
+    for (old, new, map, seq) in rename_fences {
+        let at = deferred
+            .iter()
+            .position(|d| d.folded == old)
+            .or_else(|| deferred.iter().position(|d| d.folded == new));
+        if let Some(i) = at {
+            deferred[i].fences.push((map, new, seq));
+        }
+    }
 }
 
 /// How long one sweep of deferred erasures may take before the writer
@@ -418,75 +438,115 @@ fn retry_deferred(
     let started = std::time::Instant::now();
     let mut kept = Vec::new();
     let mut queue: std::collections::VecDeque<DeferredErase> = deferred.drain(..).collect();
-    while let Some(d) = queue.pop_front() {
+    while let Some(first) = queue.pop_front() {
         if started.elapsed() >= RETRY_SWEEP_BUDGET {
-            kept.push(d);
+            kept.push(first);
             continue;
         }
-        let upto = i64::try_from(d.upto).unwrap_or(i64::MAX);
-        // Renames into this name made after the erasure: their re-key is
-        // completed here, never deleted.
-        let later_in: Vec<String> = unmoved
+        // Erasures linked by a failed rename (source and destination) are
+        // settled together: every cutoff is applied before any row moves,
+        // so no retry deletes rows another one just moved to its name.
+        let mut group = vec![first];
+        loop {
+            let linked = queue.iter().position(|e| {
+                group.iter().any(|g| {
+                    unmoved.get(&g.folded) == Some(&e.folded)
+                        || unmoved.get(&e.folded) == Some(&g.folded)
+                })
+            });
+            match linked.and_then(|i| queue.remove(i)) {
+                Some(e) => group.push(e),
+                None => break,
+            }
+        }
+        let names: Vec<String> = group.iter().map(|g| g.folded.clone()).collect();
+        // Renames into a name made after its erasure: their re-key is
+        // completed here, never deleted (a source in the group moves by
+        // its own range instead).
+        let later_in: Vec<Vec<String>> = group
             .iter()
-            .filter(|(old, new)| **new == d.folded && !d.moved_in.contains(old))
-            .map(|(old, _)| old.clone())
+            .map(|g| {
+                unmoved
+                    .iter()
+                    .filter(|(old, new)| {
+                        **new == g.folded && !g.moved_in.contains(old) && !names.contains(old)
+                    })
+                    .map(|(old, _)| old.clone())
+                    .collect()
+            })
             .collect();
-        let moved_out = unmoved.get(&d.folded).cloned();
+        let targets: Vec<Option<String>> = group
+            .iter()
+            .map(|g| unmoved.get(&g.folded).cloned())
+            .collect();
         let erased = (|| -> rusqlite::Result<()> {
             let tx = connection.unchecked_transaction()?;
-            if let Some(new) = &moved_out {
-                // Up to the erasure the rows belong to the renamed channel
-                // only if its rename came first; after it, they do anyway.
-                // (After it, the name's own rows up to then are the
-                // erased channel's, and later ones the renamed channel's.)
-                let (lo, hi) = if d.moved_out {
+            // First every cutoff: what each erased channel left is deleted.
+            for (g, target) in group.iter().zip(&targets) {
+                let upto = i64::try_from(g.upto).unwrap_or(i64::MAX);
+                // Rows up to a rename that came before the erasure belong
+                // to the renamed channel: they move below, not deleted.
+                if !(target.is_some() && g.moved_out) {
+                    tx.execute(
+                        "DELETE FROM history WHERE folded = ?1 AND id <= ?2",
+                        params![g.folded, upto],
+                    )?;
+                }
+                for old in &g.moved_in {
+                    if unmoved.get(old) == Some(&g.folded) {
+                        tx.execute(
+                            "DELETE FROM history WHERE folded = ?1 AND id <= ?2",
+                            params![old, upto],
+                        )?;
+                    }
+                }
+            }
+            // Then the moves: up to the erasure the rows belong to the
+            // renamed channel only if its rename came first; after it,
+            // they do anyway.
+            for (g, target) in group.iter().zip(&targets) {
+                let Some(new) = target else { continue };
+                let upto = i64::try_from(g.upto).unwrap_or(i64::MAX);
+                let (lo, hi) = if g.moved_out {
                     (i64::MIN, upto)
                 } else {
                     (upto, i64::MAX)
                 };
                 tx.execute(
                     "UPDATE history SET folded = ?2 WHERE folded = ?1 AND id > ?3 AND id <= ?4",
-                    params![d.folded, new, lo, hi],
+                    params![g.folded, new, lo, hi],
                 )?;
-            }
-            tx.execute(
-                "DELETE FROM history WHERE folded = ?1 AND id <= ?2",
-                params![d.folded, upto],
-            )?;
-            for old in &d.moved_in {
-                if unmoved.get(old) == Some(&d.folded) {
-                    tx.execute(
-                        "DELETE FROM history WHERE folded = ?1 AND id <= ?2",
-                        params![old, upto],
-                    )?;
-                }
             }
             // With the predecessor's rows gone, the renamed channel's
-            // backlog takes the name: both in one commit.
-            for old in &later_in {
-                tx.execute(
-                    "UPDATE history SET folded = ?2 WHERE folded = ?1",
-                    params![old, d.folded],
-                )?;
+            // backlog takes the name: all in one commit.
+            for (g, olds) in group.iter().zip(&later_in) {
+                for old in olds {
+                    tx.execute(
+                        "UPDATE history SET folded = ?2 WHERE folded = ?1",
+                        params![old, g.folded],
+                    )?;
+                }
             }
             tx.commit()
         })();
         match erased {
             Ok(()) => {
-                stuck.remove(&d.folded);
-                for (pending, name, seq) in &d.fences {
-                    crate::history::erase_committed(pending, name, *seq);
-                }
-                if moved_out.is_some() {
-                    unmoved.remove(&d.folded);
-                }
-                for old in d.moved_in.iter().chain(&later_in) {
-                    unmoved.remove_entry(old);
+                for ((g, target), olds) in group.iter().zip(&targets).zip(&later_in) {
+                    stuck.remove(&g.folded);
+                    for (pending, name, seq) in &g.fences {
+                        crate::history::erase_committed(pending, name, *seq);
+                    }
+                    if target.is_some() {
+                        unmoved.remove(&g.folded);
+                    }
+                    for old in g.moved_in.iter().chain(olds) {
+                        unmoved.remove_entry(old);
+                    }
                 }
             }
             Err(err) => {
-                warn!(%err, target = %d.folded, "history erasure still failing; will retry");
-                kept.push(d);
+                warn!(%err, targets = ?names, "history erasure still failing; will retry");
+                kept.extend(group);
             }
         }
     }
@@ -1081,7 +1141,8 @@ mod tests {
             })
             .unwrap();
         assert_eq!(kept, "backlog");
-        // (The rename's own fence stays: it failed, and fails closed.)
+        // The failed rename's fence rode on the cleanup: released with it.
+        assert!(!pending.contains_key("#b"));
 
         // Only the cleanup fails; the re-key commits in a later batch.
         let (connection, progress) = failed_together();
@@ -1122,5 +1183,39 @@ mod tests {
             })
             .unwrap();
         assert_eq!((count(&connection, "#b"), kept.as_str()), (1, "backlog"));
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn linked_retries_apply_every_cutoff_before_moving_rows() {
+        // #a's creation erasure failed at row 1; the live #a then wrote
+        // row 2. The rename onto #b fails with #b's cleanup (cutoff 2).
+        let connection = history_with(&[("#a", "old-a"), ("#a", "live-a")]);
+        let progress = PersistProgress::default();
+        let pending = ErasePending::default();
+        let (mut deferred, mut stuck, mut unmoved) =
+            (Vec::new(), Default::default(), HashMap::new());
+        progress.last_row.store(1, Ordering::SeqCst);
+        let first = [erase(&pending, "#a", 1)];
+        settle_deferred(&first, false, &mut deferred, &progress, &unmoved);
+        settle_erasures(&first, false, &mut stuck);
+        settle_renames(&first, false, &mut unmoved);
+        progress.last_row.store(2, Ordering::SeqCst);
+        let second = [erase(&pending, "#b", 2), rename(&pending, "#a", "#b", 3)];
+        settle_deferred(&second, false, &mut deferred, &progress, &unmoved);
+        settle_erasures(&second, false, &mut stuck);
+        settle_renames(&second, false, &mut unmoved);
+        retry_deferred(&connection, &mut deferred, &mut stuck, &mut unmoved);
+        assert!(deferred.is_empty() && unmoved.is_empty());
+        // The old #a row is gone; the live one moved with the rename.
+        let kept: Vec<(String, String)> = connection
+            .prepare("SELECT folded, msgid FROM history ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(kept, [("#b".to_owned(), "live-a".to_owned())]);
+        assert!(pending.is_empty(), "every fence released");
     }
 }

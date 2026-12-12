@@ -419,7 +419,19 @@ impl History {
             .or_default()
             .clone();
         let mut ring = ring.lock();
-        ring.push_back(message);
+        // The ring stays in timestamp order, which the timestamp bounds of
+        // CHATHISTORY rely on: a message that arrives late (a linked
+        // server's, with its origin time) goes after every one stamped at
+        // or before it, so equal times keep their arrival order.
+        if ring
+            .back()
+            .is_none_or(|last| last.time_ms <= message.time_ms)
+        {
+            ring.push_back(message);
+        } else {
+            let at = ring.partition_point(|m| m.time_ms <= message.time_ms);
+            ring.insert(at, message);
+        }
         while ring.len() > self.max_per_target {
             ring.pop_front();
         }
@@ -875,6 +887,27 @@ mod tests {
         assert_eq!(
             texts(&h.after("#c", &Selector::MsgId(mid), 10, true)),
             ["m4", "m5"]
+        );
+    }
+
+    #[test]
+    fn a_late_message_takes_its_place_by_time() {
+        let h = seeded();
+        // Arrives last, stamped between m2 and m3.
+        h.record("#c", msg(6, 25));
+        assert_eq!(
+            texts(&h.before("#c", &Selector::Timestamp(30), 10, true)),
+            ["m1", "m2", "m6"]
+        );
+        assert_eq!(
+            texts(&h.between(
+                "#c",
+                &Selector::Timestamp(20),
+                &Selector::Timestamp(40),
+                10,
+                true
+            )),
+            ["m6", "m3"]
         );
     }
 

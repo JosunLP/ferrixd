@@ -563,6 +563,9 @@ impl Session {
                     );
                     return;
                 }
+                // Issuing, saving and a rollback are one step for link
+                // bursts and announcements: none sends the unsaved token.
+                let io = self.server.account_io_guard();
                 match self.server.accounts.issue_login_token(
                     account,
                     created_ms,
@@ -571,12 +574,13 @@ impl Session {
                     Ok(issued) => {
                         // A token is only handed out once it is stored: an
                         // isolated server that restarts must still know it.
-                        if !self.server.persist_account_holding(
+                        if !self.server.persist_account_holding_held(
                             account,
                             created_ms,
                             &issued.entry.hash,
                         ) {
                             self.server.accounts.withdraw_login_token(account, &issued);
+                            drop(io);
                             self.fail(
                                 "ACCOUNT",
                                 "TEMPORARILY_UNAVAILABLE",
@@ -585,6 +589,7 @@ impl Session {
                             );
                             return;
                         }
+                        drop(io);
                         self.server.announce_account(account);
                         // A revocation that came in meanwhile (here or from a
                         // linked server) already ended it: say so.
@@ -1371,21 +1376,31 @@ impl Session {
                     return;
                 }
                 let (mut full, mut too_big, mut other_account) = (false, false, false);
-                self.server.accounts.update_managed(account, |r| {
+                // A refused addition leaves the record and its clock alone,
+                // so an empty edit never outranks a peer's real one.
+                let added = self.server.accounts.try_update_managed(account, |r| {
                     if !mine(r.created_ms) {
                         other_account = true;
+                        false
                     } else if r.fingerprints.len() >= MAX_FINGERPRINTS {
                         full = true;
+                        false
                     } else {
                         r.fingerprints.push(fp.clone());
                         // The record must still reach linked servers in one
                         // SACCT line, with room for its tokens and profile.
-                        if !crate::account::fits_sync_line(r) {
+                        if crate::account::fits_sync_line(r) {
+                            true
+                        } else {
                             r.fingerprints.pop();
                             too_big = true;
+                            false
                         }
                     }
                 });
+                if !added && !full && !too_big {
+                    other_account = true;
+                }
                 if other_account {
                     self.fail(
                         "ACCOUNT",
