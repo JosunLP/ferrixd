@@ -79,8 +79,14 @@ export class Scope {
     });
   }
 
-  onCleanup(fn: () => void): void {
+  /** Run `fn` when the scope is disposed. Returns a function that takes it
+   * back (for something that ends earlier on its own). */
+  onCleanup(fn: () => void): () => void {
     this.cleanups.push(fn);
+    return () => {
+      const index = this.cleanups.indexOf(fn);
+      if (index !== -1) this.cleanups.splice(index, 1);
+    };
   }
 
   dispose(): void {

@@ -71,6 +71,13 @@ caveats:
   to come from the proxy's address. Per-IP limits (`max_clients_per_ip`,
   registration and login limits), D-lines and host cloaks all see that one
   address, so raise `max_clients_per_ip` and moderate by account instead.
+  The web listener lets one source hold 64 HTTP connections plus
+  `max_clients_per_ip` (with `irc = true`), so that setting also makes room
+  for the proxy's WebSocket sessions. The listener as a whole takes at most
+  8,192 connections: raising `max_clients_per_ip` reserves nothing, and
+  once WebSocket sessions fill the listener, further connections (page
+  loads, uploads and other HTTP requests too) are closed at once rather
+  than kept waiting for a free slot.
 - Uploads are capped by the proxy as well (nginx: `client_max_body_size`).
 - `/files/…` answers a browser tab (`Sec-Fetch-Dest: document`) with the
   decrypting viewer and everything else with the ciphertext, marked
@@ -162,16 +169,52 @@ Open `http://127.0.0.1:8080/` (from the server, or through an SSH tunnel:
 [`[[operators]]`](/reference/config)
 credential.
 
-- **Overview**: users, channels, servers, messages and commands per second
-  (live), uptime, certificate expiry, the busiest commands with their mean
-  latency.
+- **Overview**: users, channels, servers, accounts, messages, commands and
+  new connections (live chart with current, average and peak values),
+  uptime, certificate expiry (with a warning banner when it runs low, and a
+  drain banner), quick actions and the busiest commands with their mean
+  latency. The cards for users, channels, servers, accounts and the
+  certificate open the matching section.
 - **Runtime switches**: open/close account registration, calls, E2EE and
   multiclient without editing the config. A switch overrides the file across
   `REHASH`; with `overrides` set it also survives restarts. The same switches
   are available as `ferrixd ctl settings` / `ferrixd ctl set`.
-- **Users** (kill), **Channels** (register, drop), **Accounts** (create,
-  set password, delete), **Bans** (K/G/D-lines), **Links** (connect, SQUIT)
-  and **Plugins** (revoke grants).
+- **Users**: filters (operators, guests, away, without TLS, idle, new),
+  details, server notices, kill and ban (the ban dialog suggests the mask and
+  previews which local users it would hit); several users at once.
+- **Channels**: registered channels with their founder (also empty ones),
+  register, drop, set modes as the server.
+- **Accounts**: create (with a password generator and optional e-mail),
+  set password, delete, and who is online with each account.
+- **Bans**: all K/G/D-lines in one table with who set them and when, how many
+  local users each matches now, bulk removal, and purging everything a
+  plugin set. D-lines match the IP address with wildcards (`203.0.113.*`);
+  CIDR ranges are refused (by the form, the console and `ferrixd ctl`
+  alike) because the server does not evaluate them.
+- **Links**: the server tree, connect, SQUIT. **Plugins**: counters, revoke
+  grants, jump to a plugin's bans.
+- **Server**: rehash, certificate reload, log filter, announcements to every
+  user, a console for `ferrixd ctl` commands (all but `drain` and `backup`,
+  which need the local control socket; for `account create` and
+  `account set-password` everything after the account name is kept out of
+  its history and Activity). The console splits on spaces, so a password
+  is one word there and a password with spaces is refused. `account
+  create` takes only a name and a password in the console (anything more
+  is refused, an e-mail address too, since it could not be told apart
+  from a second password word): create an account with an e-mail address
+  in the Accounts form, and set passwords with spaces with `ferrixd ctl`,
+  quoted. Also there: the command reference.
+- **Activity**: what this browser did through the dashboard (kept locally,
+  exportable as CSV).
+
+Every table can be searched (`-word` excludes) and sorted; the data tables
+(users, channels, accounts, bans and the like) also export as CSV.
+Irreversible actions ask in a dialog; deleting an account or dropping a
+channel needs its name typed. The address bar keeps the section and search
+(`#users?q=alice`), so views can be bookmarked and the back button works.
+Keyboard: `1`–`9` switch sections, `/` searches, `r` refreshes, `a` toggles
+auto-refresh, `t` cycles the theme, `?` lists the shortcuts. When the session
+ends the dashboard returns to the login form.
 
 `[admin]` needs no `[control]` section; the dashboard runs the operations
 in-process. It serves `admin.html` from `[admin] root` (default: `[web]
@@ -187,8 +230,11 @@ which stay on the local control socket.
 - Loopback-only unless `tls = true` (the config is refused otherwise).
 - Sessions are 256-bit random tokens in an `HttpOnly`, `SameSite=Strict`
   cookie (`Secure` with TLS), expiring after `session_secs`.
-- Five failed logins from one IP within 15 minutes lock that IP out for the
-  rest of the window; failures are logged as `admin.login_failed`.
+- An operator block's `hosts` restriction applies to the dashboard too: the
+  peer address must match (masks naming a nick or user never do).
+- Failed logins count towards the server-wide throttle (10 per IPv4 address
+  or IPv6 /64 within 10 minutes); failures are logged as
+  `admin.login_failed`.
 - Every state-changing request must carry an `X-Ferrixd-Admin: 1` header and
   no CORS is ever granted, so other sites cannot forge requests.
 - Every command is logged as `admin.command` with the operator's name.

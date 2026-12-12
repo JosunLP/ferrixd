@@ -118,12 +118,25 @@ impl Http01 {
 /// but a pending challenge URL gets a 404; requests are size- and
 /// time-bounded.
 pub async fn serve_http01(listener: TcpListener, responder: Arc<Http01>) {
+    // Port 80 is public by necessity: bound the requests in flight, so silent
+    // connections cannot pile up tasks and descriptors (which the IRC
+    // listeners share). A CA validates with a handful of requests.
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_HTTP01_CONNECTIONS));
     loop {
-        let Ok((mut stream, peer)) = listener.accept().await else {
+        let (mut stream, peer) = match listener.accept().await {
+            Ok(pair) => pair,
+            Err(_) => {
+                tokio::time::sleep(crate::listener::ACCEPT_ERROR_PAUSE).await;
+                continue;
+            }
+        };
+        let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
+            debug!(%peer, "too many HTTP-01 connections; dropping one");
             continue;
         };
         let responder = responder.clone();
         tokio::spawn(async move {
+            let _slot = slot;
             let mut buf = vec![0u8; 4096];
             let mut used = 0;
             let read = tokio::time::timeout(Duration::from_secs(10), async {
@@ -158,11 +171,17 @@ pub async fn serve_http01(listener: TcpListener, responder: Arc<Http01>) {
                 _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                     .to_owned(),
             };
-            let _ = stream.write_all(reply.as_bytes()).await;
-            let _ = stream.shutdown().await;
+            let _ = tokio::time::timeout(Duration::from_secs(10), async {
+                let _ = stream.write_all(reply.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            })
+            .await;
         });
     }
 }
+
+/// HTTP-01 requests served at once (see [`serve_http01`]).
+const MAX_HTTP01_CONNECTIONS: usize = 64;
 
 // ---------------------------------------------------------------------------
 // ACME client
@@ -577,6 +596,41 @@ fn jwk_of(key: &EcdsaKeyPair) -> Result<(Value, String)> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn silent_connections_cannot_pile_up_on_the_http01_port() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let responder = Arc::new(Http01::default());
+        responder
+            .tokens
+            .insert("tok".to_owned(), "tok.key".to_owned());
+        tokio::spawn(serve_http01(listener, responder));
+        let mut silent = Vec::new();
+        for _ in 0..MAX_HTTP01_CONNECTIONS {
+            silent.push(tokio::net::TcpStream::connect(addr).await.unwrap());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut extra = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut buf = [0u8; 64];
+        let n = tokio::time::timeout(Duration::from_secs(2), extra.read(&mut buf))
+            .await
+            .expect("an over-limit connection must be closed, not held")
+            .unwrap_or(0);
+        assert_eq!(n, 0);
+        drop(silent);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut ca = tokio::net::TcpStream::connect(addr).await.unwrap();
+        ca.write_all(b"GET /.well-known/acme-challenge/tok HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut out = String::new();
+        ca.read_to_string(&mut out).await.unwrap();
+        assert!(
+            out.starts_with("HTTP/1.1 200") && out.ends_with("tok.key"),
+            "{out}"
+        );
+    }
 
     #[test]
     fn jwk_thumbprint_is_canonical() {

@@ -133,11 +133,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             if n == 0 {
                 bail!("SMTP server closed the connection");
             }
-            if line.len() < 4 {
+            // `line` is UTF-8 but arbitrary: slice by bytes, never by `str`
+            // index (a multi-byte character at the start would panic, and a
+            // panic aborts the whole server).
+            let bytes = line.as_bytes();
+            if bytes.len() < 4 || !bytes[..3].iter().all(u8::is_ascii_digit) {
                 bail!("malformed SMTP reply {line:?}");
             }
-            let code: u16 = line[..3].parse().context("malformed SMTP reply code")?;
-            if line.as_bytes()[3] != b'-' {
+            let code = bytes[..3]
+                .iter()
+                .fold(0u16, |acc, d| acc * 10 + u16::from(d - b'0'));
+            if bytes[3] != b'-' {
                 return Ok(code);
             }
         }
@@ -301,6 +307,20 @@ mod tests {
         };
         let err = send(&config, &mail).await.unwrap_err();
         assert!(err.to_string().contains("line break"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_reply_with_multibyte_characters_is_an_error_not_a_panic() {
+        for greeting in ["2€0 hi\r\n", "€ hi\r\n", "abc hi\r\n"] {
+            let (client, mut server) = tokio::io::duplex(1024);
+            server.write_all(greeting.as_bytes()).await.unwrap();
+            let mut session = Session::new(client);
+            let err = session.reply().await.unwrap_err();
+            assert!(err.to_string().contains("malformed SMTP reply"), "{err}");
+        }
+        let (client, mut server) = tokio::io::duplex(1024);
+        server.write_all(b"250-a\r\n250 b\r\n").await.unwrap();
+        assert_eq!(Session::new(client).reply().await.unwrap(), 250);
     }
 
     #[test]

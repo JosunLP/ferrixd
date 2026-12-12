@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import { CHUNK, MAX_CHUNKS, Reassembler, decodePayload, encodePayload, frameTags, parseFlags, readFrame } from '../src/calls/frames';
 import { parse } from '../src/irc/message';
+import type { SfuSession } from '../src/calls/sfu';
 import { fakeCalls } from './helpers';
 
 /** The tags of the TAGMSGs a client sent. */
@@ -183,6 +184,50 @@ describe('call manager', () => {
     expect(calls.call.peek()).toMatchObject({ peer: '#a', status: 'connecting' });
     feed(':srv FAIL CALL NO_SUCH_CALL JOIN #a :No such call');
     expect(calls.call.peek()).toBeNull();
+  });
+
+  it('keeps the SFU session for the same seat and replaces it when the rights change', async () => {
+    const sessions: { connects: number; disconnects: unknown[] }[] = [];
+    const { calls, feed } = fakeCalls('me', {
+      sfu: (events) => {
+        const record = { connects: 0, disconnects: [] as unknown[] };
+        sessions.push(record);
+        return {
+          connect: async () => {
+            record.connects++;
+            events.onState('connected');
+          },
+          disconnect: (options?: unknown) => {
+            record.disconnects.push(options ?? null);
+          },
+          setTrack: async () => undefined,
+          setScreen: async () => undefined,
+          setScreenAudio: async () => undefined,
+          setKey: async () => undefined,
+          setOutput: async () => undefined,
+        } as unknown as SfuSession;
+      },
+    });
+    const joined = (muted: boolean) =>
+      `:srv CALL JOINED s1 #c :{"channel":"#c","media":"audio","mode":"sfu","sfu":{"url":"wss://sfu","token":"t"},"self":{"nick":"me","sid":"me~1","audio":true,"video":false,"muted":${muted},"conn":"ok"},"participants":[],"ice":{"iceServers":[]}}`;
+    await calls.joinGroup('#c', false);
+    feed(joined(false));
+    await Promise.resolve();
+    expect(sessions).toHaveLength(1);
+    // A resume with the same seat and rights: the session carries on.
+    feed(joined(false));
+    await Promise.resolve();
+    expect(sessions).toHaveLength(1);
+    // Muted by a moderator meanwhile: a new token, a new session; the old
+    // one is replaced, not hung up (the local tracks stay).
+    feed(joined(true));
+    await Promise.resolve();
+    expect(sessions).toHaveLength(2);
+    expect(sessions[0]?.disconnects).toEqual([{ keepTracks: true }]);
+    // An ordinary hang-up ends the session and its tracks.
+    calls.hangup();
+    expect(sessions[1]?.disconnects.at(-1)).not.toEqual({ keepTracks: true });
+    expect(calls.local.peek().stream).toBeNull();
   });
 
   it('resumes a channel call after reconnecting', async () => {

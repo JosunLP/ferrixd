@@ -100,6 +100,8 @@ pub enum UploadError {
     MalformedCiphertext,
     /// The storage backend failed.
     Storage(String),
+    /// The uploading account was deleted while the upload was stored.
+    AccountGone,
 }
 
 impl UploadError {
@@ -121,6 +123,7 @@ impl UploadError {
             ),
             Self::MalformedCiphertext => (400, "malformed encrypted upload".to_owned()),
             Self::Storage(_) => (503, "storage unavailable".to_owned()),
+            Self::AccountGone => (401, "authentication required".to_owned()),
         }
     }
 }
@@ -205,7 +208,10 @@ impl FileHost {
                     created_ms INTEGER NOT NULL
                  );
                  CREATE INDEX IF NOT EXISTS uploads_account ON uploads(account);
-                 CREATE INDEX IF NOT EXISTS uploads_created ON uploads(created_ms);",
+                 CREATE INDEX IF NOT EXISTS uploads_created ON uploads(created_ms);
+                 -- Stored objects of refused uploads whose deletion failed:
+                 -- never served, retried until the storage lets them go.
+                 CREATE TABLE IF NOT EXISTS pending_deletes (id TEXT PRIMARY KEY);",
             )
             .context("initialising the upload index")?;
         Ok(Arc::new(Self {
@@ -297,6 +303,27 @@ impl FileHost {
         mime: &str,
         body: Vec<u8>,
     ) -> Result<Upload, UploadError> {
+        self.upload_for(account, filename, mime, body, &|| true)
+            .await
+    }
+
+    /// [`FileHost::upload`] for an account that may be deleted meanwhile:
+    /// `owner_live` is asked under the index lock right before the upload is
+    /// published. If it says no, the stored object is discarded (a purge
+    /// that started already would miss it); if it says yes, a purge that
+    /// follows the deletion sees the new row.
+    ///
+    /// # Errors
+    ///
+    /// As [`FileHost::upload`], and [`UploadError::AccountGone`].
+    pub async fn upload_for(
+        &self,
+        account: &str,
+        filename: &str,
+        mime: &str,
+        body: Vec<u8>,
+        owner_live: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<Upload, UploadError> {
         let config = self.config();
         let mime = base_mime(mime);
         if body.len() > config.max_bytes {
@@ -328,7 +355,9 @@ impl FileHost {
         if !self.reserve(account, size, config.quota_bytes) {
             return Err(UploadError::QuotaExceeded);
         }
-        let result = self.store(account, filename, mime, body, &config).await;
+        let result = self
+            .store(account, filename, mime, body, &config, owner_live)
+            .await;
         self.release(account, size);
         result
     }
@@ -363,6 +392,7 @@ impl FileHost {
         mime: String,
         body: Vec<u8>,
         config: &FilehostConfig,
+        owner_live: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<Upload, UploadError> {
         if !self.allow_upload(account, config.uploads_per_hour) {
             return Err(UploadError::RateLimited);
@@ -382,20 +412,32 @@ impl FileHost {
                 warn!(err = %e, "filehost: storing an upload failed");
                 UploadError::Storage(e.to_string())
             })?;
-        let inserted = self.index.lock().execute(
-            "INSERT INTO uploads (id, account, name, mime, size, created_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                upload.id,
-                upload.account,
-                upload.name,
-                upload.mime,
-                upload.size as i64,
-                upload.created_ms as i64
-            ],
-        );
+        let inserted = {
+            // Checked and published in one step under the index lock, which
+            // a purge of the account takes to find its uploads.
+            let index = self.index.lock();
+            if owner_live() {
+                index
+                    .execute(
+                        "INSERT INTO uploads (id, account, name, mime, size, created_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![
+                            upload.id,
+                            upload.account,
+                            upload.name,
+                            upload.mime,
+                            upload.size as i64,
+                            upload.created_ms as i64
+                        ],
+                    )
+                    .map(|_| ())
+                    .map_err(|err| UploadError::Storage(err.to_string()))
+            } else {
+                Err(UploadError::AccountGone)
+            }
+        };
         if let Err(err) = inserted {
-            let _ = self.storage.delete(&upload.id).await;
-            return Err(UploadError::Storage(err.to_string()));
+            self.discard(&upload.id).await;
+            return Err(err);
         }
         info!(
             event = "filehost.upload",
@@ -455,23 +497,38 @@ impl FileHost {
         }
     }
 
-    /// Delete an upload; only its owner (or `force`) may. Returns whether
-    /// it existed and was deleted.
-    pub async fn delete(&self, id: &str, account: &str, force: bool) -> bool {
+    /// Delete an upload; only its owner (or `force`) may. If the storage
+    /// or the index refuses, the upload stays listed so the deletion can be
+    /// tried again.
+    pub async fn delete(&self, id: &str, account: &str, force: bool) -> DeleteOutcome {
         let Some(upload) = self.find(id) else {
-            return false;
+            return DeleteOutcome::NotFound;
         };
         if !force && upload.account != account {
-            return false;
+            return DeleteOutcome::NotFound;
         }
-        self.remove(&upload).await;
-        true
-    }
-
-    async fn remove(&self, upload: &Upload) {
         if let Err(err) = self.storage.delete(&upload.id).await {
             warn!(%err, id = %upload.id, "filehost: deleting an upload failed");
+            return DeleteOutcome::Failed;
         }
+        match self
+            .index
+            .lock()
+            .execute("DELETE FROM uploads WHERE id = ?1", params![upload.id])
+        {
+            Ok(_) => DeleteOutcome::Deleted,
+            Err(err) => {
+                warn!(%err, id = %upload.id, "filehost: unlisting a deleted upload failed");
+                DeleteOutcome::Failed
+            }
+        }
+    }
+
+    /// Remove an upload nobody asked for by hand (retention, a dropped
+    /// account): it is unlisted either way, and an object the storage
+    /// refuses to delete is retried by [`FileHost::retry_pending_deletes`].
+    async fn remove(&self, upload: &Upload) {
+        self.discard(&upload.id).await;
         let _ = self
             .index
             .lock()
@@ -488,13 +545,57 @@ impl FileHost {
             .unwrap_or_default()
     }
 
+    /// Delete the stored object of a refused or unlisted upload (not
+    /// served). If the storage refuses, it is noted and retried by
+    /// [`FileHost::retry_pending_deletes`].
+    async fn discard(&self, id: &str) {
+        if let Err(err) = self.storage.delete(id).await {
+            warn!(event = "filehost.discard_failed", id = %id, error = %err, "could not delete a refused upload; will retry");
+            let noted = self.index.lock().execute(
+                "INSERT OR IGNORE INTO pending_deletes (id) VALUES (?1)",
+                params![id],
+            );
+            if let Err(err) = noted {
+                warn!(event = "filehost.discard_unrecorded", id = %id, error = %err, "could not record a refused upload for deletion");
+            }
+        }
+    }
+
+    /// Retry the deletions [`FileHost::discard`] could not finish. Returns
+    /// how many went through.
+    pub async fn retry_pending_deletes(&self) -> usize {
+        let ids: Vec<String> = {
+            let index = self.index.lock();
+            index
+                .prepare("SELECT id FROM pending_deletes")
+                .and_then(|mut stmt| {
+                    stmt.query_map([], |row| row.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .unwrap_or_default()
+        };
+        let mut done = 0;
+        for id in ids {
+            if self.storage.delete(&id).await.is_ok() {
+                let _ = self
+                    .index
+                    .lock()
+                    .execute("DELETE FROM pending_deletes WHERE id = ?1", params![id]);
+                done += 1;
+            }
+        }
+        done
+    }
+
     /// Delete uploads past `retention_days`. Returns how many.
     pub async fn purge_expired(&self) -> usize {
         let days = self.config.read().retention_days;
         if days == 0 {
             return 0;
         }
-        let cutoff = crate::state::now_millis().saturating_sub(days * 86_400_000);
+        // Saturating: an absurd retention must mean "keep", never wrap
+        // around to a cutoff in the future (which would delete every file).
+        let cutoff = crate::state::now_millis().saturating_sub(days.saturating_mul(86_400_000));
         let expired = self.select(
             "SELECT id, account, name, mime, size, created_ms FROM uploads WHERE created_ms < ?1",
             rusqlite::types::Value::Integer(cutoff as i64),
@@ -518,6 +619,17 @@ impl FileHost {
     }
 }
 
+/// What [`FileHost::delete`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteOutcome {
+    /// The object and its index row are gone.
+    Deleted,
+    /// No such upload of that account.
+    NotFound,
+    /// The storage or the index refused; the upload is still listed.
+    Failed,
+}
+
 fn row_to_upload(row: &rusqlite::Row<'_>) -> rusqlite::Result<Upload> {
     Ok(Upload {
         id: row.get(0)?,
@@ -529,12 +641,13 @@ fn row_to_upload(row: &rusqlite::Row<'_>) -> rusqlite::Result<Upload> {
     })
 }
 
-/// Purge expired uploads hourly, forever.
+/// Purge expired uploads (and retry failed deletions) hourly, forever.
 pub fn spawn_retention(host: Arc<FileHost>) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
         loop {
             tick.tick().await;
+            host.retry_pending_deletes().await;
             let purged = host.purge_expired().await;
             if purged > 0 {
                 info!(event = "filehost.purge", purged, "expired uploads deleted");
@@ -560,7 +673,12 @@ pub fn sanitize_filename(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
     let mut out = String::new();
     for c in base.chars() {
-        if c.is_control() || matches!(c, '"' | '\'' | '<' | '>' | ':' | '|' | '?' | '*') {
+        // Bidi overrides would let `invoice\u{202E}fdp.exe` pass for
+        // `invoiceexe.pdf`; zero-width characters hide what a name is.
+        if c.is_control()
+            || crate::casemap::is_invisible(c)
+            || matches!(c, '"' | '\'' | '<' | '>' | ':' | '|' | '?' | '*')
+        {
             continue;
         }
         if out.len() + c.len_utf8() > 128 {
@@ -947,6 +1065,11 @@ mod tests {
         assert_eq!(sanitize_filename(".hidden"), "hidden");
         assert_eq!(sanitize_filename("\u{0}\n"), "upload");
         assert_eq!(
+            sanitize_filename("invoice\u{202E}fdp.exe"),
+            "invoicefdp.exe"
+        );
+        assert_eq!(sanitize_filename("a\u{200B}b\u{2066}.png"), "ab.png");
+        assert_eq!(
             disposition_filename("attachment; filename=\"cat.png\"").as_deref(),
             Some("cat.png")
         );
@@ -1055,8 +1178,15 @@ mod tests {
             Ok(1)
         );
 
-        assert!(!host.delete(&up.id, "bob", false).await, "not the owner");
-        assert!(host.delete(&up.id, "alice", false).await);
+        assert_eq!(
+            host.delete(&up.id, "bob", false).await,
+            DeleteOutcome::NotFound,
+            "not the owner"
+        );
+        assert_eq!(
+            host.delete(&up.id, "alice", false).await,
+            DeleteOutcome::Deleted
+        );
         assert!(host.get(&up.id).await.is_none());
         assert_eq!(host.purge_account("alice").await, 1);
         assert_eq!(host.usage("alice"), 0);

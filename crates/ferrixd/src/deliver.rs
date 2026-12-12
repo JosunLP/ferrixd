@@ -10,8 +10,130 @@
 use bytes::Bytes;
 use smallvec::SmallVec;
 
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::sync::Arc;
+
 use crate::cap::{Cap, CapSet};
 use crate::state::{ChannelEntry, ClientEntry};
+use crate::wire::Line;
+
+/// A server-initiated `netsplit` or `netjoin` batch (IRCv3 batch types):
+/// opened lazily for each local connection with `batch` that receives one of
+/// its QUITs or JOINs, and closed for all of them at the end.
+///
+/// Opening, delivery through the batch and closing all happen under one
+/// lock, so a batch closed by its safety timer while a JOIN is on its way
+/// cannot leave a client with an end before the start, or a tagged JOIN
+/// after the end: once closed, events go out plain.
+#[derive(Debug)]
+pub struct NetBatch {
+    /// The batch reference tag.
+    pub reference: String,
+    kind: &'static str,
+    server: String,
+    state: parking_lot::Mutex<NetBatchState>,
+}
+
+#[derive(Debug, Default)]
+struct NetBatchState {
+    /// Connection ids the batch was opened on.
+    opened: HashSet<u64>,
+    /// Those connections, to close the batch on.
+    connections: Vec<Arc<ClientEntry>>,
+    closed: bool,
+}
+
+impl NetBatch {
+    /// A `netsplit` (`*.net *.split`) or `netjoin` (`*.net *.join`) batch;
+    /// links are hidden, so the server names are the conventional masks.
+    #[must_use]
+    pub fn new(reference: String, kind: &'static str, server: &str) -> Arc<Self> {
+        Arc::new(Self {
+            reference,
+            kind,
+            server: server.to_owned(),
+            state: parking_lot::Mutex::new(NetBatchState::default()),
+        })
+    }
+
+    /// The second parameter of the batch: `*.split` or `*.join`.
+    fn tail(&self) -> &'static str {
+        if self.kind == "netsplit" {
+            "*.split"
+        } else {
+            "*.join"
+        }
+    }
+
+    /// Deliver `event` (without a batch tag) to `entry`: inside the batch on
+    /// each of its connections that negotiated `batch` (opening it there
+    /// first), plain on the others and once the batch is closed. A
+    /// multiclient user's connections are judged one by one, since a batch
+    /// marker is not a tag that a connection without `batch` could drop.
+    pub fn deliver(&self, entry: &Arc<ClientEntry>, event: &Event) {
+        let mut state = self.state.lock();
+        if state.closed {
+            drop(state);
+            to_client(entry, event);
+            return;
+        }
+        let batched = event.clone().with_batch(Cap::Batch, self.reference.clone());
+        for conn in entry.connections() {
+            let caps = conn.own_caps();
+            if !caps.has(Cap::Batch) {
+                conn.send_direct(event.render_for(caps));
+                continue;
+            }
+            if state.opened.insert(conn.id) {
+                state.connections.push(conn.clone());
+                conn.send_direct(
+                    Line::server(&self.server)
+                        .command("BATCH")
+                        .param(&format!("+{}", self.reference))
+                        .param(self.kind)
+                        .param("*.net")
+                        .param(self.tail())
+                        .build(),
+                );
+            }
+            conn.send_direct(batched.render_for(caps));
+        }
+    }
+
+    /// Close the batch on every connection it was opened on; later events
+    /// are delivered plain.
+    pub fn close(&self) {
+        let mut state = self.state.lock();
+        state.closed = true;
+        let connections = std::mem::take(&mut state.connections);
+        let line = Line::server(&self.server)
+            .command("BATCH")
+            .param(&format!("-{}", self.reference))
+            .build();
+        for conn in connections {
+            conn.send_direct(line.clone());
+        }
+    }
+}
+
+thread_local! {
+    static NET_BATCH: RefCell<Option<Arc<NetBatch>>> = const { RefCell::new(None) };
+}
+
+/// The netsplit batch the current (synchronous) split runs in, if any.
+#[must_use]
+pub fn current_net_batch() -> Option<Arc<NetBatch>> {
+    NET_BATCH.with(|b| b.borrow().clone())
+}
+
+/// Run `f` with `batch` as the current netsplit batch.
+pub fn with_net_batch<R>(batch: &Arc<NetBatch>, f: impl FnOnce() -> R) -> R {
+    let previous = NET_BATCH.with(|b| b.replace(Some(batch.clone())));
+    let result = f();
+    NET_BATCH.with(|b| *b.borrow_mut() = previous);
+    result
+}
 
 /// A message whose leading tags — and optionally a body suffix — depend on the
 /// recipient's capabilities.
@@ -42,6 +164,9 @@ pub struct Event {
     /// IRCv3 bot-mode: when the source is a bot (`+B`), a bare `@bot` tag is
     /// added for recipients with `message-tags`.
     bot: bool,
+    /// IRCv3 `draft/oper-tag`: when the source is an IRC operator, a bare
+    /// `@draft/oper` tag is added for recipients with that capability.
+    oper: bool,
 }
 
 impl Event {
@@ -58,6 +183,7 @@ impl Event {
             batch: None,
             fallback_tags: None,
             bot: false,
+            oper: false,
         }
     }
 
@@ -66,6 +192,13 @@ impl Event {
     #[must_use]
     pub fn with_bot(mut self, bot: bool) -> Self {
         self.bot = bot;
+        self
+    }
+
+    /// Mark this event as sent by an IRC operator (`draft/oper-tag`).
+    #[must_use]
+    pub fn with_oper(mut self, oper: bool) -> Self {
+        self.oper = oper;
         self
     }
 
@@ -134,6 +267,9 @@ impl Event {
         {
             mask |= Cap::MessageTags.bit();
         }
+        if self.oper {
+            mask |= Cap::OperTag.bit();
+        }
         if let Some((cap, _)) = &self.suffix {
             mask |= cap.bit();
         }
@@ -199,6 +335,10 @@ impl Event {
         if self.bot && caps.has(Cap::MessageTags) {
             sep(&mut out, &mut wrote_tag);
             out.push_str("bot");
+        }
+        if self.oper && caps.has(Cap::OperTag) {
+            sep(&mut out, &mut wrote_tag);
+            out.push_str("draft/oper");
         }
         if wrote_tag {
             out.push(' ');
@@ -306,6 +446,7 @@ pub fn filter_tags(line: &Bytes, caps: CapSet) -> Bytes {
             b"account" => caps.has(Cap::AccountTag),
             b"batch" => caps.has(Cap::Batch),
             b"label" => caps.has(Cap::LabeledResponse),
+            b"draft/oper" => caps.has(Cap::OperTag),
             _ => caps.has(Cap::MessageTags),
         }
     };
@@ -332,6 +473,23 @@ pub fn filter_tags(line: &Bytes, caps: CapSet) -> Bytes {
 #[cfg(test)]
 mod filter_tests {
     use super::*;
+
+    #[test]
+    fn the_oper_tag_follows_its_own_cap() {
+        let line = Bytes::from_static(b"@draft/oper;msgid=1 :n!u@h PRIVMSG #c :hi\r\n");
+        let mut oper_only = CapSet::default();
+        oper_only.insert(Cap::OperTag);
+        assert_eq!(
+            filter_tags(&line, oper_only),
+            Bytes::from_static(b"@draft/oper :n!u@h PRIVMSG #c :hi\r\n")
+        );
+        let mut tags_only = CapSet::default();
+        tags_only.insert(Cap::MessageTags);
+        assert_eq!(
+            filter_tags(&line, tags_only),
+            Bytes::from_static(b"@msgid=1 :n!u@h PRIVMSG #c :hi\r\n")
+        );
+    }
 
     #[test]
     fn tags_are_trimmed_to_the_connection_caps() {

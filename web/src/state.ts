@@ -4,7 +4,7 @@
  * signals and driven by an {@link IrcClient}.
  */
 
-import { batch, signal, type Signal } from '@bquery/bquery/reactive';
+import { batch, effect, signal, type Signal } from '@bquery/bquery/reactive';
 
 import { CALL_FAIL_CODES } from './calls/codes';
 import type { Batch, IrcClient } from './irc/client';
@@ -162,12 +162,85 @@ export class Chat {
   /** Everyone's profiles (`draft/metadata-2`). */
   readonly profiles: Profiles;
 
+  /** Reaction toggles sent but not answered yet, by buffer, message and
+   * emoji: the state each one asked for, so a second click before the echo
+   * takes the first one back instead of repeating it. */
+  private readonly pendingReacts = new Map<string, { want: boolean; id: number; timer: ReturnType<typeof setTimeout> }>();
+  /** The toggles sent and not yet echoed, per reaction, oldest first: an
+   * echo answers the oldest (echoes come in the order the sends went). */
+  private readonly sentReacts = new Map<string, { want: boolean; id: number }[]>();
+  private nextReactId = 0;
+  /** Reactions this client knows to be its own (acknowledged by the
+   * server), by buffer, message and emoji: an anonymous channel's echo does
+   * not name me, so my nick in the list cannot tell. */
+  private readonly ownReacts = new Set<string>();
+  /** When each reaction was seen and when each member joined (a running
+   * count), so a rename moves only the reactions of the member's own
+   * membership, never those of an earlier holder of the nick. */
+  private reactSeq = 0;
+  private readonly reactSeen = new Map<string, number>();
+  private readonly joinSeen = new Map<string, number>();
+
   constructor(readonly client: IrcClient) {
     this.profiles = new Profiles(client);
     this.server = this.buffer('*', 'server');
     this.active.value = this.key('*');
     client.onMessage((msg) => this.handle(msg));
     client.onBatch((b) => this.handleBatch(b));
+    // A toggle still waiting when the connection drops is not coming back.
+    // Acknowledged ownership belongs to that connection, too.
+    effect(() => {
+      if (client.state.value !== 'connected') {
+        this.clearPendingReact();
+        this.ownReacts.clear();
+      }
+    });
+  }
+
+  private clearPendingReact(key?: string): void {
+    for (const [k, pending] of this.pendingReacts) {
+      if (key !== undefined && k !== key) continue;
+      clearTimeout(pending.timer);
+      this.pendingReacts.delete(k);
+    }
+    if (key === undefined) this.sentReacts.clear();
+  }
+
+  /** A refused send to `target` (no such nick or channel, cannot send):
+   * replies come in the order the requests went out, so it answers the
+   * oldest toggle still waiting there, and only that one. */
+  private clearOldestPendingReactTo(target: string): void {
+    const prefix = `${this.key(target)}\0`;
+    let oldest: [string, number] | undefined;
+    for (const [k, pending] of this.pendingReacts) {
+      if (k.startsWith(prefix) && (!oldest || pending.id < oldest[1])) oldest = [k, pending.id];
+    }
+    if (oldest) this.clearPendingReact(oldest[0]);
+    // The refused send is never echoed: it leaves the queue of sends.
+    let first: [string, number] | undefined;
+    for (const [k, sent] of this.sentReacts) {
+      const head = sent[0];
+      if (k.startsWith(prefix) && head && (!first || head.id < first[1])) first = [k, head.id];
+    }
+    if (first) {
+      const sent = this.sentReacts.get(first[0]);
+      sent?.shift();
+      if (!sent?.length) this.sentReacts.delete(first[0]);
+    }
+  }
+
+  /** Note when `nick`'s `emoji` reaction to `msgid` in `buffer` was seen. */
+  private noteReaction(bufferKey: string, msgid: string, emoji: string, nick: string): void {
+    const key = `${bufferKey}\0${msgid}\0${emoji}\0${this.client.fold(nick)}`;
+    this.reactSeen.delete(key);
+    this.reactSeen.set(key, ++this.reactSeq);
+    // Bounded: the oldest notes go first (a rename then leaves those
+    // reactions where they are, the safe side).
+    while (this.reactSeen.size > 5000) {
+      const first = this.reactSeen.keys().next().value;
+      if (first === undefined) break;
+      this.reactSeen.delete(first);
+    }
   }
 
   key(name: string): string {
@@ -330,13 +403,35 @@ export class Chat {
         const typing = msg.tags['+typing'];
         if (typing !== undefined && !this.me(nick)) buffer.setTyping(nick, typing === 'active');
         const react = msg.tags['+draft/react'];
+        const unreact = msg.tags['+draft/unreact'];
         const target = replyTag(msg.tags);
-        if (react && target) {
-          buffer.update(target, (l) => {
-            const who = l.reactions[react] ?? [];
-            if (who.includes(nick)) return l;
-            return { ...l, reactions: { ...l.reactions, [react]: [...who, nick] } };
-          });
+        if ((react || unreact) && target) {
+          const emoji = (react || unreact) as string;
+          const bufferKey = this.key(buffer.name.peek());
+          const ownKey = `${bufferKey}\0${target}\0${emoji}`;
+          // Mine: by nick, or the echo of my own waiting toggle (in an
+          // anonymous channel the echo's sender is not my nick).
+          const anonymousEcho = msg.source?.user === 'anonymous' && this.client.fold(nick) === 'anonymous';
+          // The oldest toggle still unechoed: this echo answers it when it
+          // matches (rapid clicks queue several).
+          const sent = this.sentReacts.get(ownKey);
+          const answers = (this.me(nick) || anonymousEcho) && sent?.[0]?.want === !!react;
+          if (answers) {
+            sent?.shift();
+            if (!sent?.length) this.sentReacts.delete(ownKey);
+            // The last one answered: nothing waits any more.
+            if (!sent?.length && this.pendingReacts.get(ownKey)?.want === !!react) this.clearPendingReact(ownKey);
+          }
+          if (this.me(nick) || (anonymousEcho && answers)) {
+            if (react) this.ownReacts.add(ownKey);
+            else this.ownReacts.delete(ownKey);
+          }
+          if (react) {
+            this.noteReaction(bufferKey, target, react, nick);
+            buffer.update(target, (l) => withReaction(l, react, nick, (n) => this.client.fold(n)));
+          } else if (unreact) {
+            buffer.update(target, (l) => withoutReaction(l, unreact, nick, (n) => this.client.fold(n)));
+          }
         }
         break;
       }
@@ -365,6 +460,8 @@ export class Chat {
             if (account && account !== '*') member.account = account;
             m.set(this.client.fold(nick), member);
           });
+          // A new membership: reactions seen before it are not this user's.
+          this.joinSeen.set(`${this.key(channel)}\0${this.client.fold(nick)}`, this.reactSeq);
           buffer.add([this.line(msg, 'join', '')], false);
         }
         break;
@@ -404,6 +501,9 @@ export class Chat {
         const from = msg.source?.name ?? '';
         const to = p[0] ?? '';
         const folded = this.client.fold(from);
+        // (The client may have taken the new nick already.)
+        const me = this.client.fold(this.client.nick.peek());
+        const selfRename = folded === me || this.client.fold(to) === me;
         for (const buffer of this.buffers.peek()) {
           const member = buffer.members.peek().get(folded);
           if (member) {
@@ -412,6 +512,54 @@ export class Chat {
               m.set(this.client.fold(to), { ...member, nick: to });
             });
             buffer.add([this.line(msg, 'nick', to)], false);
+          }
+          // Reactions follow the nick, so the renamed user can still take
+          // theirs back (and is not counted twice): one pass, one update.
+          // Only where that user is known to be (a channel they are in,
+          // their query): an old reaction elsewhere may be of someone who
+          // held the nick before.
+          // Oneself reacts in every query (whose name is the peer's).
+          // (Oneself also in a channel kept after leaving it, whose member
+          // list is empty.)
+          const theirs = !!member || (selfRename && buffer.kind !== 'server') || (buffer.kind === 'query' && this.client.fold(buffer.name.peek()) === folded);
+          // In a channel, only reactions seen since the member joined (one
+          // made before by an earlier holder of the nick stays with it).
+          const bufferKey = this.key(buffer.name.peek());
+          const joined = member && !selfRename ? this.joinSeen.get(`${bufferKey}\0${folded}`) : undefined;
+          // The membership boundary moves with the member (whether or not
+          // they reacted); a boundary left under the new nick by an
+          // earlier holder is not theirs. A case-only rename keeps it.
+          if (member && !selfRename && this.client.fold(to) !== folded) {
+            const newKey = `${bufferKey}\0${this.client.fold(to)}`;
+            this.joinSeen.delete(`${bufferKey}\0${folded}`);
+            if (joined !== undefined) this.joinSeen.set(newKey, joined);
+            else this.joinSeen.delete(newKey);
+          }
+          const ofThisMembership = (msgid: string | undefined, emoji: string) =>
+            joined === undefined || (msgid !== undefined && (this.reactSeen.get(`${bufferKey}\0${msgid}\0${emoji}\0${folded}`) ?? -1) > joined);
+          const reactedBy = (l: Line) =>
+            Object.entries(l.reactions).some(([emoji, nicks]) => ofThisMembership(l.msgid, emoji) && nicks.some((n) => this.client.fold(n) === folded));
+          const lines = buffer.lines.peek();
+          if (theirs && lines.some(reactedBy)) {
+            buffer.lines.value = lines.map((l) => {
+              if (!reactedBy(l)) return l;
+              const reactions = Object.fromEntries(
+                Object.entries(l.reactions).map(([emoji, nicks]) => {
+                  if (!ofThisMembership(l.msgid, emoji)) return [emoji, nicks];
+                  if (l.msgid !== undefined) {
+                    const from = `${bufferKey}\0${l.msgid}\0${emoji}\0${folded}`;
+                    const seen = this.reactSeen.get(from);
+                    if (seen !== undefined) {
+                      this.reactSeen.delete(from);
+                      this.reactSeen.set(`${bufferKey}\0${l.msgid}\0${emoji}\0${this.client.fold(to)}`, seen);
+                    }
+                  }
+                  const renamed = nicks.map((n) => (this.client.fold(n) === folded ? to : n));
+                  return [emoji, renamed.filter((n, i) => renamed.findIndex((m) => this.client.fold(m) === this.client.fold(n)) === i)];
+                }),
+              );
+              return { ...l, reactions };
+            });
           }
         }
         const query = this.byKey.get(folded);
@@ -526,6 +674,10 @@ export class Chat {
 
   private numeric(msg: Message): void {
     const code = Number(msg.command);
+    // A refused send to a target (no such nick or channel, cannot send to
+    // it) answers the reaction toggles waiting on that target: none of
+    // them will come back as an echo.
+    if ((code === 401 || code === 403 || code === 404) && msg.params[1]) this.clearOldestPendingReactTo(msg.params[1]);
     const text = msg.params.slice(1).join(' ');
     // Errors (4xx/5xx) surface as toasts; the rest goes to the server buffer.
     // 422 (no MOTD) and 433 (nick in use, handled during registration) are
@@ -684,8 +836,69 @@ export class Chat {
     }
   }
 
+  /** React with `emoji`, or take my reaction back when I already gave it. */
   react(buffer: Buffer, msgid: string, emoji: string): void {
-    this.client.send('TAGMSG', [buffer.name.peek()], { '+draft/react': emoji, ...replyTags(msgid) });
+    const me = this.client.nick.peek();
+    const line = buffer.lines.peek().find((l) => l.msgid === msgid);
+    const key = `${this.key(buffer.name.peek())}\0${msgid}\0${emoji}`;
+    // Mine by nick (an ordinary echo), or acknowledged as mine (an
+    // anonymous channel's echo names no one).
+    const listed = line && Object.hasOwn(line.reactions, emoji) ? line.reactions[emoji] : undefined;
+    // Acknowledged ownership only stands in for a reaction that names no
+    // one (an anonymous channel's); an ordinary one is mine by my nick.
+    const shown = (listed?.some((n) => this.client.fold(n) === this.client.fold(me)) ?? false) || (!!listed?.some((n) => this.client.fold(n) === 'anonymous') && this.ownReacts.has(key));
+    // A toggle whose result shows already was answered.
+    if (this.pendingReacts.get(key)?.want === shown) this.clearPendingReact(key);
+    const mine = this.pendingReacts.get(key)?.want ?? shown;
+    const tag = mine ? '+draft/unreact' : '+draft/react';
+    const params = [buffer.name.peek()];
+    const tags = { [tag]: emoji, ...replyTags(msgid) };
+    // Each request has its own id: an older request's answer (or timeout)
+    // never clears a newer one's entry.
+    const id = ++this.nextReactId;
+    const settle = () => {
+      if (this.pendingReacts.get(key)?.id === id) this.clearPendingReact(key);
+    };
+    const expect = () => {
+      this.clearPendingReact(key);
+      // Refused or lost answers clear it too, after a while.
+      this.pendingReacts.set(key, { want: !mine, id, timer: setTimeout(settle, 15_000) });
+    };
+    if (this.client.has('echo-message')) {
+      // The echo shows the change once the server has taken it.
+      if (this.client.send('TAGMSG', params, tags)) {
+        expect();
+        const sent = this.sentReacts.get(key) ?? [];
+        // Bounded: echoes that never came (a refusal) are not kept forever.
+        sent.push({ want: !mine, id });
+        if (sent.length > 16) sent.shift();
+        this.sentReacts.set(key, sent);
+      }
+      return;
+    }
+    // No echo: show the change here, an addition as well as a removal (so
+    // the next click takes it back), but only one the server accepted.
+    const fold = (n: string) => this.client.fold(n);
+    const apply = () => {
+      if (mine) this.ownReacts.delete(key);
+      else {
+        this.ownReacts.add(key);
+        this.noteReaction(this.key(buffer.name.peek()), msgid, emoji, me);
+      }
+      buffer.update(msgid, (l) => (mine ? withoutReaction(l, emoji, me, fold) : withReaction(l, emoji, me, fold)));
+    };
+    if (this.client.has('labeled-response')) {
+      // Its labelled answer: an ACK, or the error that refused it (a ban,
+      // say). No answer at all (not connected, timed out) changes nothing.
+      expect();
+      void this.client.request('TAGMSG', params, tags).then((replies) => {
+        settle();
+        if (replies.length && !replies.some((m) => m.command === 'FAIL' || /^[45]\d\d$/.test(m.command))) apply();
+      });
+      return;
+    }
+    // Not sent (no connection): leave the line as it is.
+    if (this.client.send('TAGMSG', params, tags)) apply();
   }
 
   redact(buffer: Buffer, msgid: string): void {
@@ -728,6 +941,38 @@ function sortBuffers(buffers: Buffer[]): Buffer[] {
   return buffers.sort(
     (a, b) => rank[a.kind] - rank[b.kind] || a.name.peek().localeCompare(b.name.peek(), undefined, { sensitivity: 'base' }),
   );
+}
+
+/** `line` with `nick`'s `emoji` reaction (`+draft/react`), once. */
+export function withReaction<T extends { reactions: Record<string, string[]> }>(
+  line: T,
+  emoji: string,
+  nick: string,
+  fold: (name: string) => string = (name) => name.toLowerCase(),
+): T {
+  // Own keys only: an "emoji" such as `constructor` or `__proto__` must not
+  // resolve to something inherited.
+  const who = Object.hasOwn(line.reactions, emoji) ? (line.reactions[emoji] ?? []) : [];
+  if (who.some((n) => fold(n) === fold(nick))) return line;
+  // In place, so the reactions keep their order.
+  return { ...line, reactions: { ...line.reactions, [emoji]: [...who, nick] } };
+}
+
+/** `line` without `nick`'s `emoji` reaction (`+draft/unreact`). */
+export function withoutReaction<T extends { reactions: Record<string, string[]> }>(
+  line: T,
+  emoji: string,
+  nick: string,
+  fold: (name: string) => string = (name) => name.toLowerCase(),
+): T {
+  const who = Object.hasOwn(line.reactions, emoji) ? line.reactions[emoji] : undefined;
+  if (!who) return line;
+  // The server's case mapping: `[me]` and `{me}` are one nick under rfc1459.
+  const rest = who.filter((n) => fold(n) !== fold(nick));
+  // Rebuilt rather than assigned: `reactions['__proto__'] = …` would set
+  // the object's prototype instead of a key.
+  const reactions = Object.fromEntries(Object.entries(line.reactions).filter(([e]) => e !== emoji));
+  return { ...line, reactions: rest.length ? { ...reactions, [emoji]: rest } : reactions };
 }
 
 /** The message a line replies to: the ratified `+reply`, or the draft name

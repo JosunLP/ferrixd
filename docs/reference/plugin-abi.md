@@ -159,7 +159,10 @@ general one).
 | --- | --- | --- | --- |
 | `http_request` | `http` | `(ptr, len) -> i32` | JSON `{"method","url","headers":{…},"body"}` (method `GET`/`POST`/`PUT`/`PATCH`/`DELETE`, default `GET`). Returns a request id `> 0`; the answer arrives later through `ferrix_on_http_response`. `-1` not granted, `-2` malformed or host not allow-listed, `-3` too many in flight or budget spent |
 
-The URL's host must be listed for the plugin in `[plugins.http]`. The
+The URL's host must be listed for the plugin in `[plugins.http]`: a bare
+host allows the scheme's default port (443/80) only, `host:port` that port
+(e.g. `"127.0.0.1:11434"` for a local model server). URLs whose path
+contains spaces or control characters are refused. The
 server performs the request off the hot path with a 30 s timeout, a 256 KiB
 response cap and at most **4** requests in flight per plugin; `Host`,
 `Content-Length`, `Connection` and `Transfer-Encoding` cannot be set by the

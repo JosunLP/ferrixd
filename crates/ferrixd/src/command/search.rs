@@ -100,6 +100,11 @@ impl Session {
             }
         }
 
+        // Rows an earlier channel of the same name left behind are being
+        // deleted; until that is committed the target is left out.
+        query
+            .targets
+            .retain(|folded| !self.server.history.erase_pending(folded));
         let results = match index.search(&query) {
             Ok(results) => results,
             Err(err) => {

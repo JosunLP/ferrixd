@@ -14,6 +14,18 @@ use tracing::{Instrument, debug, info, info_span, warn};
 use crate::connection::{self, ConnContext};
 use crate::tls::SharedServerTls;
 
+/// How long a listener pauses after a failed `accept`. The usual cause is
+/// descriptor exhaustion (`EMFILE`), and the listening socket then stays
+/// readable: retrying at once spins a core and writes a warning per spin
+/// until the disk is full, while the pause lets connections close.
+pub(crate) const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(50);
+
+/// Log a failed `accept` and pause before the next one.
+pub(crate) async fn accept_failed(addr: SocketAddr, err: &std::io::Error) {
+    warn!(%addr, %err, "accept failed");
+    tokio::time::sleep(ACCEPT_ERROR_PAUSE).await;
+}
+
 /// Accept TLS connections forever, terminating TLS before handing off. The
 /// acceptor is rebuilt per connection from `tls`, so a `REHASH`-triggered
 /// certificate swap takes effect for new handshakes without a restart.
@@ -34,7 +46,7 @@ pub async fn run_tls(
             Err(err) => {
                 // Transient accept errors (e.g. fd exhaustion) must not kill the
                 // listener.
-                warn!(%addr, %err, "accept failed");
+                accept_failed(addr, &err).await;
                 continue;
             }
         };
@@ -83,7 +95,7 @@ pub async fn run_plain(listener: TcpListener, params: ConnContext) -> Result<()>
         let (stream, peer) = match listener.accept().await {
             Ok(pair) => pair,
             Err(err) => {
-                warn!(%addr, %err, "accept failed");
+                accept_failed(addr, &err).await;
                 continue;
             }
         };
@@ -115,7 +127,7 @@ pub async fn run_ws(
         let (stream, peer) = match listener.accept().await {
             Ok(pair) => pair,
             Err(err) => {
-                warn!(%addr, %err, "accept failed");
+                accept_failed(addr, &err).await;
                 continue;
             }
         };
@@ -167,7 +179,7 @@ pub async fn run_wss(
         let (stream, peer) = match listener.accept().await {
             Ok(pair) => pair,
             Err(err) => {
-                warn!(%addr, %err, "accept failed");
+                accept_failed(addr, &err).await;
                 continue;
             }
         };

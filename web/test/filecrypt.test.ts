@@ -15,6 +15,7 @@ import {
   sanitizeName,
 } from '../src/filecrypt';
 import { mediaKind, previews } from '../src/ui/format';
+import { setTrustedOrigins } from '../src/trust';
 import { upload } from '../src/upload';
 
 const bytes = (n: number, seed = 7) => Uint8Array.from({ length: n }, (_, i) => (i * 31 + seed) & 0xff);
@@ -121,11 +122,25 @@ describe('encrypted links', () => {
   });
 
   it('render previews without fetching plaintext URLs', () => {
+    setTrustedOrigins('https://chat.example.org/upload');
     const [voice] = previews(`listen ${encryptedLink(url, 'audio', key)}`);
     expect(voice?.classList.contains('voice-player')).toBe(true);
     expect(voice?.querySelector('audio')?.getAttribute('src')).toBeNull();
     const [file] = previews(encryptedLink(url, 'file', key));
     expect(file?.classList.contains('encrypted-file')).toBe(true);
+  });
+
+  it('load media from other sites only on request', () => {
+    setTrustedOrigins('https://chat.example.org/upload');
+    const [image] = previews('look https://tracker.example.net/pixel.png');
+    expect(image?.classList.contains('external-media')).toBe(true);
+    expect(image?.querySelector('img')).toBeNull();
+    const container = document.createElement('div');
+    container.append(image as HTMLElement);
+    (container.firstElementChild as HTMLButtonElement).click();
+    expect(container.querySelector('img')?.getAttribute('src')).toBe('https://tracker.example.net/pixel.png');
+    const [own] = previews('https://chat.example.org/files/abc/cat.png');
+    expect(own?.querySelector('img')?.getAttribute('src')).toBe('https://chat.example.org/files/abc/cat.png');
   });
 });
 

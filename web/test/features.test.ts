@@ -28,6 +28,33 @@ function wiredClient() {
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
 
+describe('login tokens ("stay logged in")', () => {
+  it('are sent as PLAIN passwords, never through SCRAM', () => {
+    const { raw, client, sent } = wiredClient();
+    raw.options = { url: 'wss://x/irc', nick: 'alice', credentials: { account: 'alice', password: 'fxlt1.abc', token: true } };
+    raw.caps.add('sasl');
+    client.available.set('sasl', 'PLAIN,SCRAM-SHA-256');
+    raw.finishCap();
+    expect(sent.at(-1)).toBe('AUTHENTICATE PLAIN');
+
+    const password = wiredClient();
+    password.raw.options = { url: 'wss://x/irc', nick: 'alice', credentials: { account: 'alice', password: 'hunter2' } };
+    password.raw.caps.add('sasl');
+    password.client.available.set('sasl', 'PLAIN,SCRAM-SHA-256');
+    password.raw.finishCap();
+    expect(password.sent.at(-1)).toBe('AUTHENTICATE SCRAM-SHA-256');
+
+    // A typed password that merely looks like a token still uses SCRAM:
+    // only a token the client saved itself is marked as one.
+    const lookalike = wiredClient();
+    lookalike.raw.options = { url: 'wss://x/irc', nick: 'alice', credentials: { account: 'alice', password: 'fxlt1.typed' } };
+    lookalike.raw.caps.add('sasl');
+    lookalike.client.available.set('sasl', 'PLAIN,SCRAM-SHA-256');
+    lookalike.raw.finishCap();
+    expect(lookalike.sent.at(-1)).toBe('AUTHENTICATE SCRAM-SHA-256');
+  });
+});
+
 describe('passkey login (SASL WEBAUTHN)', () => {
   it('names the account, answers the challenge and chunks the assertion', async () => {
     const { client, raw, sent, feed } = wiredClient();
@@ -138,6 +165,30 @@ describe('profiles', () => {
     // Other METADATA failures still surface.
     feed(':srv FAIL METADATA RATE_LIMITED bot * :Slow down');
     expect(chat.toasts.peek().map((t) => t.kind)).toEqual(['error']);
+  });
+
+  it('reads the current metadata replies: a batch with 761 and 766', () => {
+    const { chat, feed } = fakeChat();
+    (chat.client as unknown as { caps: Set<string> }).caps.add('draft/metadata-2');
+    feed(':srv 001 me :Welcome');
+    feed(':srv METADATA bob status * :old');
+    feed(
+      ':srv BATCH +m1 metadata bob',
+      '@batch=m1 :srv 761 me bob display-name * :Bob B.',
+      '@batch=m1 :srv 766 me bob status :key not set',
+      ':srv BATCH -m1',
+    );
+    expect(chat.profiles.peek('bob')).toEqual({ 'display-name': 'Bob B.' });
+    expect(chat.toasts.peek()).toEqual([]);
+  });
+
+  it('counts clearing an already empty field as saved', async () => {
+    const { chat, feed, sent } = fakeChat();
+    (chat.client as unknown as { caps: Set<string> }).caps.add('labeled-response');
+    const clearing = chat.profiles.set('status', '');
+    const label = /label=([^; ]+)/.exec(sent.at(-1) ?? '')?.[1];
+    feed(`@label=${label} :srv FAIL METADATA KEY_NOT_SET * status :Key not set`);
+    expect(await clearing).toBe('saved');
   });
 
   it('sets and clears my keys', async () => {

@@ -20,12 +20,19 @@ export interface LoginResult {
   /** Register this account (with this e-mail or `*`) once connected. */
   register?: { email: string };
   remember: boolean;
+  /** `password` is a saved login token, not something the user typed. */
+  fromToken?: boolean;
+  /** Already a retry with a token another tab saved (tried only once). */
+  retried?: boolean;
 }
 
 export interface SavedLogin {
   url?: string;
   nick?: string;
   account?: string;
+  /** A login token ("stay logged in"), never the password. */
+  token?: string;
+  /** Stored by older versions; read once to trade it for a token. */
   password?: string;
   passkey?: boolean;
 }
@@ -38,6 +45,9 @@ export function loginView(
   saved: SavedLogin,
   error: () => string | null,
   submit: (result: LoginResult) => void,
+  /** Offered after a connection failed before the saved login token was
+   * checked: tries again with it, no password needed. */
+  retrySaved?: () => void,
 ): HTMLElement {
   const mode = signal<Mode>(saved.account ? 'account' : 'guest');
   const id = (name: string) => `login-${name}`;
@@ -72,11 +82,10 @@ export function loginView(
   const password = h('input', {
     id: id('password'),
     type: 'password',
-    value: saved.password ?? '',
     autocomplete: 'current-password',
   });
   const email = h('input', { id: id('email'), type: 'email', autocomplete: 'email' });
-  const remember = h('input', { id: id('remember'), type: 'checkbox', checked: Boolean(saved.password) });
+  const remember = h('input', { id: id('remember'), type: 'checkbox', checked: Boolean(saved.token || saved.password) });
 
   const serverField = field('url', t('login.server'), url);
   if (config.websocketUrl) serverField.hidden = true;
@@ -173,6 +182,7 @@ export function loginView(
     emailField,
     h('div', { class: 'field inline' }, remember, h('label', { for: id('remember') }, t('login.remember'))),
     errorBox,
+    retrySaved ? h('button', { type: 'button', class: 'block', onclick: retrySaved }, t('login.retrySaved')) : null,
     submitButton,
     divider,
     passkeyButton,
