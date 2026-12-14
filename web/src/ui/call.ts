@@ -51,7 +51,14 @@ export function callButtons(scope: Scope, calls: CallManager, active: () => Buff
     const buf = active();
     const call = calls.call.value;
     const running = buf.kind === 'channel' ? calls.channelCalls.value.get(chat.key(buf.name.value)) : undefined;
-    const usable = calls.client.state.value === 'connected' && calls.available() && (buf.kind === 'query' || (buf.kind === 'channel' && buf.joined.value && calls.groupAvailable()));
+    const client = calls.client;
+    // A server that wants an account for calls refuses a guest's: no
+    // buttons then (rather than ones that fail), nor for a query with
+    // oneself.
+    const allowed = !(calls.info.value?.requireAccount && !client.account.value);
+    const self = buf.kind === 'query' && client.fold(buf.name.value) === client.fold(client.nick.value);
+    const usable =
+      client.state.value === 'connected' && calls.available() && allowed && !self && (buf.kind === 'query' || (buf.kind === 'channel' && buf.joined.value && calls.groupAvailable()));
     const inThis = call?.kind === 'group' && running && call.id === running.id;
     wrap.hidden = !usable;
     join.hidden = !running || !!inThis;
@@ -82,7 +89,7 @@ export type PreviewTarget =
  * user's click that opened the dialog. */
 export function previewDialog(calls: CallManager, target: PreviewTarget): void {
   const scope = new Scope();
-  const dialog = h('dialog', { class: 'settings call-preview', 'aria-labelledby': 'call-preview-title' });
+  const dialog = h('dialog', { class: 'sheet call-preview', 'aria-labelledby': 'call-preview-title' });
   const withVideo = signal(target.video);
   const withAudio = signal(true);
   const preview = h('video', { autoplay: true, playsinline: true, class: 'preview-video', 'aria-hidden': 'true' });
@@ -189,6 +196,8 @@ export function previewDialog(calls: CallManager, target: PreviewTarget): void {
     dialog.remove();
   });
   dialog.showModal();
+  // Start at the top (the focus trap may have scrolled to a later control).
+  form.scrollTop = 0;
   if (!mediaSupported()) {
     error.textContent = t('call.errors.unsupported');
     go.disabled = true;
@@ -242,7 +251,7 @@ async function fillDevices(selects: Selects, calls: CallManager): Promise<void> 
 
 /** Switch devices during a call. */
 function devicesDialog(calls: CallManager): void {
-  const dialog = h('dialog', { class: 'settings', 'aria-labelledby': 'call-devices-title' });
+  const dialog = h('dialog', { class: 'sheet', 'aria-labelledby': 'call-devices-title' });
   const selects = deviceSelects(calls, (kind) => {
     const value = (kind === 'audioInput' ? selects.mic : kind === 'videoInput' ? selects.cam : selects.out).value;
     return calls.useDevice(kind, value);

@@ -456,6 +456,9 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
       bar = started.el;
       row.hidden = true;
       row.after(bar);
+      // The bar's send button takes the focus (the mic button just hid):
+      // Enter sends, Escape discards.
+      bar.querySelector<HTMLButtonElement>('button.primary')?.focus();
     } finally {
       starting = false;
     }

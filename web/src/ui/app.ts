@@ -16,7 +16,7 @@ import { callButtons, callPanel, ringingView } from './call';
 import { Scope, h, icon } from './dom';
 import { messagePane, nickColour } from './messages';
 import { avatar, openProfileCard } from './profile';
-import { type Density, type Theme, settingsView } from './settings';
+import { type Density, type SettingsTab, type Theme, settingsView } from './settings';
 
 export type { Theme } from './settings';
 
@@ -29,6 +29,10 @@ export interface AppOptions {
   logout: () => void;
   /** A guest's ways to an account (see `GuestActions`). */
   guest?: GuestActions;
+  /** Build the app again (in a newly chosen language). */
+  relocalize?: () => void;
+  /** Open the settings on this tab once shown. */
+  settingsTab?: SettingsTab;
 }
 
 /** What a guest can do to get an account without losing the session. */
@@ -302,13 +306,13 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
   const settings = h('dialog', { class: 'settings', 'aria-label': t('settings.heading') });
   let trap: ReturnType<typeof trapFocus> | null = null;
   let settingsScope: Scope | null = null;
-  const openSettings = (tab?: 'profile') => {
+  const openSettings = (tab?: SettingsTab) => {
     settingsScope?.dispose();
     settingsScope = new Scope();
     settings.replaceChildren(
       settingsView(
         settingsScope,
-        { chat, calls: options.calls, uploadTarget: options.uploadTarget, theme, applyTheme, density, showEvents, markdown, logout: options.logout, ...(options.guest ? { guest: options.guest } : {}) },
+        { chat, calls: options.calls, uploadTarget: options.uploadTarget, theme, applyTheme, density, showEvents, markdown, logout: options.logout, ...(options.guest ? { guest: options.guest } : {}), ...(options.relocalize ? { relocalize: options.relocalize } : {}) },
         () => settings.close(),
         tab,
       ),
@@ -393,6 +397,14 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
     else if (dx < -70 && touchX > window.innerWidth - 30 && active.peek().kind === 'channel') membersOpen.value = true;
     else if (dx > 70 && membersOpen.peek()) membersOpen.value = false;
   }, { passive: true });
+
+  if (options.settingsTab) {
+    const tab = options.settingsTab;
+    // Once the shell is in the document (a dialog opens only there).
+    setTimeout(() => {
+      if (shell.isConnected) openSettings(tab);
+    });
+  }
 
   return shell;
 }

@@ -13,6 +13,7 @@ import type { CallManager } from '../calls/manager';
 import { disablePush, enablePush, pushRevokePending, pushSupported, pushWanted, serverVapidKey } from '../webpush';
 import { privacyField } from './call';
 import { Scope, h, icon } from './dom';
+import { validNick } from './login';
 import { profileEditor } from './profile';
 import type { GuestActions } from './app';
 
@@ -30,10 +31,12 @@ export interface SettingsOptions {
   markdown: { value: boolean; peek(): boolean };
   logout: () => void;
   guest?: GuestActions;
+  /** Show the app again in the current language (after a switch). */
+  relocalize?: () => void;
 }
 
-type Tab = 'profile' | 'appearance' | 'notifications' | 'calls' | 'security';
-const TABS: { id: Tab; icon: string }[] = [
+export type SettingsTab = 'profile' | 'appearance' | 'notifications' | 'calls' | 'security';
+const TABS: { id: SettingsTab; icon: string }[] = [
   { id: 'profile', icon: 'user' },
   { id: 'appearance', icon: 'palette' },
   { id: 'notifications', icon: 'bell' },
@@ -41,8 +44,8 @@ const TABS: { id: Tab; icon: string }[] = [
   { id: 'security', icon: 'shield' },
 ];
 
-export function settingsView(scope: Scope, options: SettingsOptions, close: () => void, initial: Tab = 'profile'): HTMLElement {
-  const tab = signal<Tab>(initial);
+export function settingsView(scope: Scope, options: SettingsOptions, close: () => void, initial: SettingsTab = 'profile'): HTMLElement {
+  const tab = signal<SettingsTab>(initial);
   const panel = h('div', { class: 'settings-panel', role: 'tabpanel', id: 'settings-panel', tabindex: '0' });
   let panelScope: Scope | null = null;
   scope.onCleanup(() => panelScope?.dispose());
@@ -97,7 +100,7 @@ function logoutButton(scope: Scope, options: SettingsOptions, close: () => void)
   return button;
 }
 
-function section(scope: Scope, options: SettingsOptions, tab: Tab): HTMLElement {
+function section(scope: Scope, options: SettingsOptions, tab: SettingsTab): HTMLElement {
   switch (tab) {
     case 'profile':
       return h('div', {}, accountSection(scope, options), guestSection(scope, options), profileEditor(scope, options.chat, options.uploadTarget));
@@ -114,33 +117,73 @@ function section(scope: Scope, options: SettingsOptions, tab: Tab): HTMLElement 
 
 function accountSection(scope: Scope, options: SettingsOptions): HTMLElement {
   const client = options.chat.client;
-  const nick = h('input', { id: 'set-nick', value: client.nick.peek(), autocapitalize: 'off', spellcheck: 'false', autocomplete: 'nickname' });
-  const away = h('input', { id: 'set-away', placeholder: t('settings.awayPlaceholder') });
+  const nick = h('input', { id: 'set-nick', value: client.nick.peek(), autocapitalize: 'off', spellcheck: 'false', autocomplete: 'nickname', required: true, maxlength: client.maxNickLength() });
+  const away = h('input', { id: 'set-away', placeholder: t('settings.awayPlaceholder'), maxlength: 200 });
   const who = h('p', { class: 'muted' });
   scope.text(who, () => (client.account.value ? t('settings.loggedInAs', { account: client.account.value }) : t('settings.guest')));
+  // The nick field follows renames (a forced one, a change elsewhere)
+  // unless it is being edited.
+  scope.effect(() => {
+    const current = client.nick.value;
+    if (document.activeElement !== nick) nick.value = current;
+  });
+  const nickStatus = h('p', { class: 'muted small', role: 'status' });
+  const awayStatus = h('p', { class: 'muted small', role: 'status' });
+  // The server's answers: 305/306 for away, a NICK echo or an error for
+  // the nick (errors also show as toasts).
+  let pendingNick: string | null = null;
+  const off = client.onMessage((msg) => {
+    if (msg.command === '306') awayStatus.textContent = t('settings.awayOn');
+    else if (msg.command === '305') awayStatus.textContent = t('settings.awayOff');
+    else if (pendingNick && msg.command === 'NICK' && msg.source && client.fold(msg.params[0] ?? '') === client.fold(pendingNick)) {
+      nickStatus.textContent = t('settings.nickChanged', { nick: msg.params[0] ?? '' });
+      pendingNick = null;
+    } else if (pendingNick && /^4(3[1-7]|84)$/.test(msg.command)) {
+      nickStatus.textContent = msg.params.at(-1) ?? '';
+      pendingNick = null;
+    }
+  });
+  scope.onCleanup(off);
+  const nickForm = h(
+    'form',
+    {
+      class: 'row',
+      onsubmit: (e: Event) => {
+        e.preventDefault();
+        const value = nick.value.trim();
+        if (!value || client.fold(value) === client.fold(client.nick.peek())) return;
+        if (!validNick(value, client.maxNickLength())) {
+          nickStatus.textContent = t('login.nickHint');
+          return;
+        }
+        pendingNick = value;
+        nickStatus.textContent = '';
+        client.send('NICK', [value]);
+      },
+    },
+    nick,
+    h('button', { type: 'submit' }, t('settings.changeNick')),
+  );
+  const awayForm = h(
+    'form',
+    {
+      class: 'row',
+      onsubmit: (e: Event) => {
+        e.preventDefault();
+        if (away.value.trim()) client.send('AWAY', [away.value.trim()]);
+      },
+    },
+    away,
+    h('button', { type: 'submit' }, t('settings.setAway')),
+    h('button', { type: 'button', class: 'ghost', onclick: () => { away.value = ''; client.send('AWAY', []); } }, t('settings.back')),
+  );
   return h(
     'section',
     { class: 'settings-section' },
     h('h3', {}, t('settings.identity')),
     who,
-    h(
-      'div',
-      { class: 'field' },
-      h('label', { for: 'set-nick' }, t('settings.nick')),
-      h('div', { class: 'row' }, nick, h('button', { type: 'button', onclick: () => nick.value.trim() && client.send('NICK', [nick.value.trim()]) }, t('settings.changeNick'))),
-    ),
-    h(
-      'div',
-      { class: 'field' },
-      h('label', { for: 'set-away' }, t('settings.away')),
-      h(
-        'div',
-        { class: 'row' },
-        away,
-        h('button', { type: 'button', onclick: () => away.value.trim() && client.send('AWAY', [away.value.trim()]) }, t('settings.setAway')),
-        h('button', { type: 'button', class: 'ghost', onclick: () => client.send('AWAY', []) }, t('settings.back')),
-      ),
-    ),
+    h('div', { class: 'field' }, h('label', { for: 'set-nick' }, t('settings.nick')), nickForm, nickStatus),
+    h('div', { class: 'field' }, h('label', { for: 'set-away' }, t('settings.away')), awayForm, awayStatus),
   );
 }
 
@@ -228,7 +271,10 @@ function appearanceSection(options: SettingsOptions): HTMLElement {
   }
   langSelect.addEventListener('change', () => {
     setLocale(langSelect.value as Locale);
-    location.reload();
+    document.documentElement.lang = langSelect.value;
+    // Rebuild the views in the new language; the connection stays (a
+    // reload would log a guest out).
+    options.relocalize?.();
   });
   const events = h('input', { id: 'set-events', type: 'checkbox', role: 'switch', checked: options.showEvents.peek() });
   events.addEventListener('change', () => (options.showEvents.value = events.checked));

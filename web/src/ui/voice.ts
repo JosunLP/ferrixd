@@ -233,6 +233,5 @@ export async function startRecording(handlers: RecordingBarHandlers): Promise<{ 
     // On a button, Enter activates that button (Discard must discard).
     if (e.key === 'Enter' && !(e.target instanceof HTMLButtonElement)) void send();
   });
-  queueMicrotask(() => sendButton.focus());
   return { el, cancel };
 }

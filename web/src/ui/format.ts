@@ -11,10 +11,9 @@ import { t } from '../i18n';
 import { hostOf, isTrustedUrl } from '../trust';
 import type { VoiceMeta } from '../voice';
 import { type Scope, h, icon } from './dom';
-import { type Block, type Inline, MAX_MARKDOWN, blocksText, hasMarkdown, parseMarkdown, plainText } from './markdown';
+import { type Block, type Inline, MAX_MARKDOWN, blocksText, findLinks, hasMarkdown, parseMarkdown, plainText } from './markdown';
 import { voicePlayer } from './voice';
 
-const URL_RE = /\bhttps?:\/\/[^\s<>"']+[^\s<>"'.,;:!?)\]}]/g;
 
 interface Style {
   bold: boolean;
@@ -122,11 +121,12 @@ export function renderText(text: string, markdown = false): Node[] {
   const out: Node[] = [];
   for (const run of styleRuns(text)) {
     let last = 0;
-    for (const match of run.text.matchAll(URL_RE)) {
-      const index = match.index ?? 0;
-      if (index > last) out.push(styled(run.text.slice(last, index), run.style));
-      out.push(h('a', linkAttrs(match[0]), match[0]));
-      last = index + match[0].length;
+    // The same links Markdown finds (see bareLinkAt): what is a link does
+    // not depend on the Markdown setting.
+    for (const link of findLinks(run.text)) {
+      if (link.index > last) out.push(styled(run.text.slice(last, link.index), run.style));
+      out.push(h('a', linkAttrs(link.href), link.text));
+      last = link.index + link.text.length;
     }
     if (last < run.text.length) out.push(styled(run.text.slice(last), run.style));
   }
@@ -171,7 +171,7 @@ export function renderMarkdown(text: string): Node[] {
       case 'del':
         return [h('del', {}, ...inline(node.c))];
       case 'url':
-        return [h('a', linkAttrs(node.href), node.href)];
+        return [h('a', linkAttrs(node.href), node.v ?? node.href)];
       case 'link': {
         const label = inline(node.c);
         // A label can claim to be any site: name the real one beside it.
@@ -371,7 +371,7 @@ export interface PreviewConsent {
  * `consent` remembers external previews the reader loaded (for this
  * message), so a rebuilt row shows them again without another click. */
 export function previews(text: string, voice: VoiceMeta | null = null, scope?: Scope, consent?: PreviewConsent): HTMLElement[] {
-  return previewsOf(Array.from(text.matchAll(URL_RE), (m) => m[0]), voice, scope, consent);
+  return previewsOf(findLinks(text).map((link) => link.href), voice, scope, consent);
 }
 
 /** {@link previews} for URLs already picked out of the text (the link

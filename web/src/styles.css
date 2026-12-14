@@ -527,7 +527,7 @@ dialog.settings {
 .settings-shell { display: flex; flex-direction: column; height: 100%; }
 .settings-header { display: flex; align-items: center; justify-content: space-between; padding: 14px 16px 14px 24px; border-bottom: 1px solid var(--border); }
 .settings-header h2 { margin: 0; font-size: var(--fs-lg); }
-.settings-body { display: grid; grid-template-columns: 220px 1fr; flex: 1; min-height: 0; }
+.settings-body { display: grid; grid-template-columns: 220px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); flex: 1; min-height: 0; }
 .settings-nav { display: flex; flex-direction: column; gap: 2px; padding: 12px; border-right: 1px solid var(--border); background: var(--bg); overflow-y: auto; }
 .settings-tabs { display: flex; flex-direction: column; gap: 2px; }
 .settings-tabs button { justify-content: flex-start; background: none; border: none; color: var(--text-2); font-weight: 550; padding: 8px 12px; }
@@ -535,13 +535,15 @@ dialog.settings {
 .settings-tabs button[aria-selected='true'] { background: var(--surface); color: var(--text); box-shadow: var(--shadow-1); }
 .settings-tabs button[aria-selected='true'] .icon { color: var(--accent); }
 .settings-nav .logout { margin-top: auto; justify-content: flex-start; }
-.settings-panel { overflow-y: auto; padding: 8px 28px 28px; }
+.settings-panel { overflow-y: auto; overscroll-behavior: contain; min-height: 0; padding: 8px 28px 28px; }
 .settings-panel:focus { outline: none; }
 .settings-section { padding: 16px 0; border-bottom: 1px solid var(--border); }
 .settings-section:last-child { border-bottom: none; }
 .settings-section h3 { margin: 4px 0 8px; font-size: var(--fs-md); display: flex; align-items: center; gap: 8px; }
 .settings-section h3 .icon { width: 18px; height: 18px; color: var(--accent); }
 .settings-section > p { margin: 4px 0 12px; }
+.settings-section p[role='status']:empty { display: none; }
+.field > .muted.small[role='status'] { margin: 4px 0 0; }
 .avatar-editor { display: flex; align-items: center; gap: 20px; margin: 12px 0 4px; flex-wrap: wrap; }
 .profile-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 16px; }
 .profile-grid .field.wide { grid-column: 1 / -1; }
@@ -564,7 +566,7 @@ dialog.settings {
 
 dialog.profile-card {
   border: none; padding: 0; width: min(380px, calc(100vw - 24px)); background: var(--surface); border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-3); overflow: hidden;
+  box-shadow: var(--shadow-3); overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; max-height: calc(var(--app-height) - 24px);
 }
 .profile-card .banner { height: 96px; background: linear-gradient(135deg, var(--banner, var(--accent)), color-mix(in srgb, var(--banner, var(--accent)) 50%, var(--c8))); }
 .profile-card .card-body { padding: 0 20px 18px; margin-top: -48px; }
@@ -643,7 +645,7 @@ dialog.profile-card {
 .call-controls .hangup:hover { background: #b91c1c; }
 .call-controls .hangup .icon { transform: rotate(135deg); }
 .call-controls .ctl:disabled { opacity: 0.45; cursor: not-allowed; }
-.call-people-panel { padding: 0 12px 8px; max-height: 40%; overflow-y: auto; }
+.call-people-panel { padding: 0 12px 8px; max-height: min(40vh, 320px); overflow-y: auto; overscroll-behavior: contain; flex: none; }
 .call-people { list-style: none; margin: 0 0 6px; padding: 0; font-size: var(--fs-sm); }
 .call-people li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 3px 0; }
 .call-people .mod-actions { margin-left: auto; display: flex; gap: 2px; flex-wrap: wrap; }
@@ -661,6 +663,24 @@ dialog.profile-card {
 .ringing .decline { background: #dc2626; color: #fff; border-color: transparent; }
 .ringing .decline .icon { transform: rotate(135deg); }
 @keyframes ring-in { from { transform: translateY(-12px); opacity: 0; } }
+/* Small modal sheets (call preview, devices): sized to their content and
+   scrollable, so their buttons stay reachable on short screens. */
+dialog.sheet {
+  border: none; padding: 0; width: min(520px, calc(100vw - 24px)); max-height: calc(var(--app-height) - 24px);
+  background: transparent; overflow: visible; color: var(--text);
+}
+dialog.sheet > form.card {
+  max-height: calc(var(--app-height) - 24px); overflow-y: auto; overscroll-behavior: contain; margin: 0;
+  display: grid; gap: var(--sp-2); box-shadow: var(--shadow-3); padding: var(--sp-5);
+}
+dialog.sheet h2 { margin: 0 0 var(--sp-1, 4px); font-size: var(--fs-lg); }
+dialog.sheet .row.end { position: sticky; bottom: calc(-1 * var(--sp-5)); background: var(--surface); padding: var(--sp-3) 0 var(--sp-1, 4px); margin-top: var(--sp-2); }
+.call-preview .preview-frame { max-height: min(42vh, 300px); width: 100%; }
+.call-preview .preview-frame:has(> .preview-off:not([hidden])) { aspect-ratio: auto; min-height: 64px; }
+@media (max-width: 699px) {
+  dialog.sheet { width: 100vw; max-width: none; max-height: var(--app-height); margin: auto 0 0; }
+  dialog.sheet > form.card { border-radius: var(--radius-lg) var(--radius-lg) 0 0; max-height: var(--app-height); padding: var(--sp-4); padding-bottom: max(var(--sp-4), env(safe-area-inset-bottom)); }
+}
 .call-preview .preview-frame { position: relative; aspect-ratio: 16 / 9; background: #1c2029; border-radius: var(--radius); overflow: hidden; display: grid; place-items: center; color: #b8bfcc; }
 .call-preview video { width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
 .narrow .call-panel { max-height: 55%; }
@@ -691,8 +711,16 @@ dialog.profile-card {
 
 @media (max-width: 699px) {
   dialog.settings { width: 100vw; height: var(--app-height); max-width: none; border-radius: 0; }
-  .settings-body { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
-  .settings-nav { flex-direction: row; border-right: none; border-bottom: 1px solid var(--border); overflow-x: auto; padding: 8px; }
+  .settings-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .settings-nav { flex-direction: row; border-right: none; border-bottom: 1px solid var(--border); overflow-x: auto; overflow-y: hidden; padding: 8px; scroll-snap-type: x proximity; scrollbar-width: thin; }
+  .settings-tabs button { scroll-snap-align: start; }
+  .settings-tabs { flex: 1; }
+  .settings-tabs button, .settings-nav .logout { flex: 1 1 0; flex-direction: column; gap: 2px; padding: 6px 4px; min-width: 52px; font-size: 0.68rem; justify-content: center; }
+  .settings-tabs button span { overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+  /* The disconnect button keeps its icon (its name stays for screen readers). */
+  .settings-nav .logout { flex: 0 0 auto; min-width: 44px; }
+  .settings-nav .logout span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .settings-tabs button .icon, .settings-nav .logout .icon { width: 20px; height: 20px; }
   .settings-tabs { flex-direction: row; }
   .settings-tabs button span { white-space: nowrap; }
   .settings-nav .logout { margin: 0 0 0 auto; }

@@ -20,7 +20,7 @@ export type Inline =
   | { t: 'strong' | 'em' | 'del'; c: Inline[] }
   | { t: 'link'; href: string; c: Inline[]; title?: string }
   | { t: 'image'; href: string; alt: string; title?: string }
-  | { t: 'url'; href: string };
+  | { t: 'url'; href: string; v?: string };
 
 /** One list item: its blocks (the first is usually its text) and, for a
  * task item (`- [ ]` / `- [x]`), whether it is ticked. */
@@ -51,6 +51,52 @@ const MAX_DEPTH = 6;
  * `_`, `~` or `*` stays part of it: emphasis around a URL is matched before
  * the URL is looked at, so such a character never closes one here. */
 const BARE_URL = /https?:\/\/[^\s<>"'\x00-\x1f\x7f]+[^\s<>"'.,;:!?)\]}\x00-\x1f\x7f]/y;
+/** A bare `www.` address (linked as https://). The path's trailing
+ * punctuation is cut by {@link bareLinkAt}. */
+const WWW_URL = /www\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+(?:[/?#][^\s<>"'\x00-\x1f\x7f]*)?/iy;
+/** What may not come right before a bare link (it would be inside a word,
+ * an address or a path). */
+const LINK_GLUE = /[\p{L}\p{N}._\-/@:]/u;
+
+/** A bare link (`https://…`, `http://…` or `www.…`) starting at `i`: its
+ * length, shown text and target, or null. Plain text and Markdown find
+ * links with this one function, so both agree on what is a link. */
+export function bareLinkAt(s: string, i: number): { len: number; text: string; href: string } | null {
+  const c = s[i];
+  const before = s[i - 1];
+  if (before !== undefined && LINK_GLUE.test(before)) return null;
+  if (c === 'h' || c === 'H') {
+    BARE_URL.lastIndex = i;
+    const m = BARE_URL.exec(s);
+    const href = m ? safeHref(m[0]) : null;
+    return m && href ? { len: m[0].length, text: m[0], href } : null;
+  }
+  if (c === 'w' || c === 'W') {
+    WWW_URL.lastIndex = i;
+    const m = WWW_URL.exec(s);
+    if (!m) return null;
+    let text = m[0];
+    while (/[.,;:!?)\]}'*_~]$/.test(text) && text.length > 4) text = text.slice(0, -1);
+    const href = safeHref(`https://${text}`);
+    return href ? { len: text.length, text, href } : null;
+  }
+  return null;
+}
+
+/** Every bare link in `text`, in order. */
+export function findLinks(text: string): { index: number; text: string; href: string }[] {
+  const out: { index: number; text: string; href: string }[] = [];
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c !== 'h' && c !== 'H' && c !== 'w' && c !== 'W') continue;
+    const link = bareLinkAt(text, i);
+    if (!link) continue;
+    out.push({ index: i, text: link.text, href: link.href });
+    i += link.len - 1;
+  }
+  return out;
+}
+
 const ESCAPABLE_TITLE = new Set(['"', "'", ')', '(', '\\']);
 const ESCAPABLE = new Set('\\`*_~[]()#+-.!>|<'.split(''));
 
@@ -491,14 +537,12 @@ export function parseInline(s: string, depth = 0, inLink = false, budget: ScanBu
       i = span.close + span.len;
       continue;
     }
-    if (!inLink && (c === 'h' || c === 'H') && !isWordChar(s[i - 1])) {
-      BARE_URL.lastIndex = i;
-      const m = BARE_URL.exec(s);
-      const href = m ? safeHref(m[0]) : null;
-      if (m && href) {
+    if (!inLink && (c === 'h' || c === 'H' || c === 'w' || c === 'W')) {
+      const link = bareLinkAt(s, i);
+      if (link) {
         flush();
-        out.push({ t: 'url', href });
-        i += m[0].length;
+        out.push(link.text === link.href ? { t: 'url', href: link.href } : { t: 'url', href: link.href, v: link.text });
+        i += link.len;
         continue;
       }
     }
@@ -569,7 +613,7 @@ export function plainText(nodes: Inline[]): string {
         case 'code':
           return n.v;
         case 'url':
-          return n.href;
+          return n.v ?? n.href;
         case 'image':
           return n.alt;
         default:

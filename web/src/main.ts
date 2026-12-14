@@ -271,9 +271,14 @@ async function main(): Promise<void> {
       });
     };
 
-    const showApp = () =>
+    const showApp = (settingsTab?: 'appearance') =>
       show((scope) =>
         appView(scope, {
+          ...(settingsTab ? { settingsTab } : {}),
+          relocalize: () => {
+            document.title = `${network} · ${t('app.title')}`;
+            showApp('appearance');
+          },
           chat,
           calls,
           network,

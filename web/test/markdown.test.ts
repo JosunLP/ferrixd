@@ -300,3 +300,27 @@ describe('Markdown link titles', () => {
     }
   });
 });
+
+describe('Link detection', () => {
+  const links = (text: string, markdown: boolean) => {
+    const el = document.createElement('div');
+    el.append(...renderText(text, markdown));
+    return [...el.querySelectorAll('a')].map((a) => [a.getAttribute('href'), a.textContent]);
+  };
+
+  it('finds the same bare links with Markdown on and off', () => {
+    const samples = [
+      'see https://example.org/a_b, then http://example.org/x.',
+      'www.example.org/pfad?q=1). und WWW.Example.de',
+      'mail me@www.example.org or foo.www.example.org or xhttps://example.org',
+      'https://exa mple.org https://[bad https://example.org/(paren)',
+      '\x02https://example.org/x\x02 tail',
+    ];
+    for (const text of samples) expect(links(text, true)).toEqual(links(text, false));
+  });
+
+  it('links www. addresses over https and keeps their text', () => {
+    expect(links('go to www.example.org/a.', false)).toEqual([['https://www.example.org/a', 'www.example.org/a']]);
+    expect(links('foo.www.example.org me@www.example.org', false)).toEqual([]);
+  });
+});

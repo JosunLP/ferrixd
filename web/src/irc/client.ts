@@ -11,6 +11,13 @@ import { type Message, type Tags, fold, parse, serialize } from './message';
 import { t } from '../i18n';
 import { ScramSha256, chunkAuthenticate, fromBase64, plainPayload, toBase64 } from './sasl';
 
+/** Lines the client sends at once, then per second: below ferrixd's default
+ * inbound limit (a burst of 20, then 10 a second), with room for a margin. */
+const SEND_BURST = 14;
+const SEND_RATE = 6;
+/** What one line of a multiline batch costs (see `send`). */
+const BATCH_LINE_COST = 0.1;
+
 export type ConnectionState = 'disconnected' | 'connecting' | 'registering' | 'connected';
 
 export interface Credentials {
@@ -132,6 +139,11 @@ export class IrcClient {
   private scram: ScramSha256 | null = null;
   /** SCRAM failed once this connection: PLAIN was tried as a fallback. */
   private triedPlain = false;
+  /** The paced send queue (see `send`). */
+  private outQueue: { line: string; cost: number }[] = [];
+  private outTokens = SEND_BURST;
+  private outStamp = 0;
+  private outTimer: ReturnType<typeof setTimeout> | undefined;
   /** Other nicks tried for this connection after a 433 at registration. */
   private nickTries = 0;
   private saslBuffer = '';
@@ -230,11 +242,46 @@ export class IrcClient {
     }
   }
 
-  /** Send a line; false when there is no open connection to send it on. */
+  /** Send a line; false when there is no open connection to send it on.
+   * Lines go out through a token bucket below the server's inbound flood
+   * limit: joining (or rejoining after a reconnect) many channels at once
+   * queues the extra lines instead of getting the connection dropped as a
+   * flood. A PONG jumps the queue. */
   send(command: string, params: readonly string[] = [], tags: Tags = {}): boolean {
     if (this.ws?.readyState !== WebSocket.OPEN) return false;
-    this.ws.send(serialize(command, params, tags));
+    // A line of a client batch (a multiline message) is part of one message:
+    // the server charges it a fraction of a command, and so does the bucket.
+    const item = { line: serialize(command, params, tags), cost: tags.batch ? BATCH_LINE_COST : 1 };
+    if (command === 'PONG') this.outQueue.unshift(item);
+    else this.outQueue.push(item);
+    this.flushOut();
     return true;
+  }
+
+  /** Lines waiting for the send bucket (for tests and diagnostics). */
+  get queued(): number {
+    return this.outQueue.length;
+  }
+
+  private flushOut(): void {
+    const ws = this.ws;
+    clearTimeout(this.outTimer);
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      this.outQueue = [];
+      return;
+    }
+    const now = Date.now();
+    this.outTokens = Math.min(SEND_BURST, this.outTokens + (Math.max(0, now - this.outStamp) / 1000) * SEND_RATE);
+    this.outStamp = now;
+    while (this.outQueue.length) {
+      const next = this.outQueue[0];
+      if (!next || this.outTokens < next.cost) break;
+      this.outQueue.shift();
+      this.outTokens -= next.cost;
+      ws.send(next.line);
+    }
+    const next = this.outQueue[0];
+    if (next) this.outTimer = setTimeout(() => this.flushOut(), Math.max(20, ((next.cost - this.outTokens) / SEND_RATE) * 1000));
   }
 
   /** Send with a `label` and resolve with the labelled response (or after
@@ -267,6 +314,11 @@ export class IrcClient {
     this.openBatches.clear();
     this.triedPlain = false;
     this.nickTries = 0;
+    // A new connection starts with a full bucket and nothing left over.
+    this.outQueue = [];
+    this.outTokens = SEND_BURST;
+    this.outStamp = Date.now();
+    clearTimeout(this.outTimer);
     this.submittedSecret = null;
     // A new connection starts without the previous attempt's rejection.
     // (`authRetry` stays: the server said the credential was not checked,
