@@ -214,6 +214,131 @@ function interrupts(lines: string[], i: number): boolean {
   return !!item && (!isOrdered(item[2] ?? '') || Number.parseInt(item[2] ?? '', 10) === 1);
 }
 
+/** A block reader: the block that starts at `lines[i]` and the index of the
+ * line after it, or null when the line does not start such a block. */
+type Read = { block: Block | null; next: number } | null;
+
+/** A fenced code block. A backtick fence's info string cannot hold a
+ * backtick (CommonMark): "```a``` b" on one line is inline code. */
+function readFence(lines: string[], i: number): Read {
+  const line = lines[i] ?? '';
+  const fence = FENCE.exec(line);
+  if (!fence || (fence[1]?.startsWith('`') && fence[2]?.includes('`'))) return null;
+  const marker = fence[1] ?? '```';
+  // An indented fence takes that indent off its lines.
+  const indent = leading(line);
+  const body: string[] = [];
+  let j = i + 1;
+  for (; j < lines.length; j++) {
+    const raw = lines[j] ?? '';
+    const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(raw);
+    if (close && close[1]?.[0] === marker[0] && (close[1]?.length ?? 0) >= marker.length) {
+      j++;
+      break;
+    }
+    body.push(raw.slice(Math.min(indent, leading(raw))));
+  }
+  return { block: { t: 'code', v: body.join('\n') }, next: j };
+}
+
+function readQuote(lines: string[], i: number, depth: number): Read {
+  if (depth >= MAX_DEPTH || !QUOTE.test(lines[i] ?? '')) return null;
+  const inner: string[] = [];
+  let j = i;
+  for (let m = QUOTE.exec(lines[j] ?? ''); m; m = QUOTE.exec(lines[++j] ?? '')) inner.push(m[1] ?? '');
+  return { block: { t: 'quote', c: parseMarkdown(inner.join('\n'), depth + 1) }, next: j };
+}
+
+function readHeading(lines: string[], i: number, depth: number): Read {
+  const head = heading(lines[i] ?? '');
+  if (!head?.text) return null;
+  return { block: { t: 'heading', level: head.level, c: parseInline(head.text, depth) }, next: i + 1 };
+}
+
+function cellAlign(cell: string): Align {
+  const left = cell.startsWith(':');
+  const right = cell.endsWith(':');
+  if (left && right) return 'center';
+  if (right) return 'right';
+  return left ? 'left' : null;
+}
+
+function readTable(lines: string[], i: number, depth: number): Read {
+  if (!tableAt(lines, i)) return null;
+  const header = splitRow(lines[i] ?? '');
+  const align = splitRow(lines[i + 1] ?? '').map(cellAlign);
+  const rows: Inline[][][] = [];
+  let j = i + 2;
+  for (; j < lines.length; j++) {
+    const row = lines[j] ?? '';
+    if (!row.trim() || !row.includes('|') || FENCE.test(row) || QUOTE.test(row)) break;
+    const cells = splitRow(row);
+    rows.push(header.map((_, n) => parseInline(cells[n] ?? '', depth)));
+  }
+  return { block: { t: 'table', align, head: header.map((cell) => parseInline(cell, depth)), rows }, next: j };
+}
+
+/** The lines of one list item after its first: lines indented by two or
+ * more spaces (more text, a nested list, a code block), and blank lines
+ * followed by such a line. Returns the index after the item. */
+function itemBody(lines: string[], i: number, width: number, body: string[], sameList: (j: number) => boolean): number {
+  while (i < lines.length) {
+    const next = lines[i] ?? '';
+    if (!next.trim()) {
+      let j = i;
+      while (j < lines.length && !lines[j]?.trim()) j++;
+      if (j < lines.length && leading(lines[j] ?? '') >= 2) {
+        for (; i < j; i++) body.push('');
+        continue;
+      }
+      // Blank lines between two items keep one list ("loose" list).
+      return sameList(j) ? j : i;
+    }
+    const lead = leading(next);
+    if (lead < 2) return i;
+    body.push(next.slice(Math.min(lead, width)));
+    i++;
+  }
+  return i;
+}
+
+function readList(lines: string[], i: number, depth: number): Read {
+  const first = ITEM.exec(lines[i] ?? '');
+  if (!first) return null;
+  const ordered = isOrdered(first[2] ?? '');
+  const delimiter = (first[2] ?? '').slice(-1);
+  // Another kind of marker starts another list.
+  const itemAt = (j: number): RegExpExecArray | null => {
+    const m = ITEM.exec(lines[j] ?? '');
+    if (!m || RULE.test(lines[j] ?? '') || isOrdered(m[2] ?? '') !== ordered) return null;
+    return !ordered || (m[2] ?? '').endsWith(delimiter) ? m : null;
+  };
+  const items: ListItem[] = [];
+  let j = i;
+  for (let m = itemAt(j); m; m = itemAt(j)) {
+    const width = (m[1]?.length ?? 0) + (m[2]?.length ?? 0) + (m[3]?.length ?? 0);
+    const body = [m[4] ?? ''];
+    j = itemBody(lines, j + 1, width, body, (k) => !!itemAt(k));
+    const task = TASK.exec(body[0] ?? '');
+    if (task) body[0] = (body[0] ?? '').slice(task[0].length);
+    const content = body.join('\n');
+    items.push({
+      checked: task ? task[1] !== ' ' : null,
+      c: depth < MAX_DEPTH ? parseMarkdown(content, depth + 1) : [{ t: 'para', c: parseInline(content, depth) }],
+    });
+  }
+  const start = ordered ? Number.parseInt(first[2] ?? '1', 10) : 1;
+  return { block: { t: 'list', ordered, start, items }, next: j };
+}
+
+function readPara(lines: string[], i: number, depth: number): Read {
+  const para: string[] = [];
+  let j = i;
+  while (j < lines.length && (para.length === 0 || !interrupts(lines, j))) para.push(lines[j++] ?? '');
+  while (para.length && !para.at(-1)?.trim()) para.pop();
+  return { block: para.length ? { t: 'para', c: parseInline(para.join('\n'), depth) } : null, next: j };
+}
+
 /** Parse a whole message into blocks. */
 export function parseMarkdown(text: string, depth = 0): Block[] {
   const lines = text.split('\n');
@@ -221,127 +346,18 @@ export function parseMarkdown(text: string, depth = 0): Block[] {
   let i = 0;
   while (i < lines.length) {
     const line = lines[i] ?? '';
-    if (!line.trim()) {
-      // Blank lines between blocks are spacing, not content.
-      i++;
-      continue;
-    }
-    const fence = FENCE.exec(line);
-    // A backtick fence's info string cannot hold a backtick (CommonMark):
-    // "```a``` b" on one line is inline code, not a block.
-    if (fence && !(fence[1]?.startsWith('`') && fence[2]?.includes('`'))) {
-      const marker = fence[1] ?? '```';
-      // An indented fence takes that indent off its lines.
-      const indent = leading(line);
-      const body: string[] = [];
-      i++;
-      while (i < lines.length) {
-        const raw = lines[i] ?? '';
-        const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(raw);
-        if (close && close[1]?.[0] === marker[0] && (close[1]?.length ?? 0) >= marker.length) {
-          i++;
-          break;
-        }
-        body.push(raw.slice(Math.min(indent, leading(raw))));
-        i++;
-      }
-      blocks.push({ t: 'code', v: body.join('\n') });
-      continue;
-    }
-    if (RULE.test(line)) {
-      blocks.push({ t: 'hr' });
-      i++;
-      continue;
-    }
-    if (QUOTE.test(line) && depth < MAX_DEPTH) {
-      const inner: string[] = [];
-      while (i < lines.length) {
-        const m = QUOTE.exec(lines[i] ?? '');
-        if (!m) break;
-        inner.push(m[1] ?? '');
-        i++;
-      }
-      blocks.push({ t: 'quote', c: parseMarkdown(inner.join('\n'), depth + 1) });
-      continue;
-    }
-    const head = heading(line);
-    if (head && head.text) {
-      blocks.push({ t: 'heading', level: head.level, c: parseInline(head.text, depth) });
-      i++;
-      continue;
-    }
-    if (tableAt(lines, i)) {
-      const header = splitRow(line);
-      const align: Align[] = splitRow(lines[i + 1] ?? '').map((cell) => {
-        const left = cell.startsWith(':');
-        const right = cell.endsWith(':');
-        return left && right ? 'center' : right ? 'right' : left ? 'left' : null;
-      });
-      const rows: Inline[][][] = [];
-      i += 2;
-      while (i < lines.length) {
-        const row = lines[i] ?? '';
-        if (!row.trim() || !row.includes('|') || FENCE.test(row) || QUOTE.test(row)) break;
-        const cells = splitRow(row);
-        rows.push(header.map((_, n) => parseInline(cells[n] ?? '', depth)));
-        i++;
-      }
-      blocks.push({ t: 'table', align, head: header.map((cell) => parseInline(cell, depth)), rows });
-      continue;
-    }
-    const first = ITEM.exec(line);
-    if (first) {
-      const ordered = isOrdered(first[2] ?? '');
-      const delimiter = (first[2] ?? '').slice(-1);
-      const sameList = (m: RegExpExecArray | null): m is RegExpExecArray =>
-        !!m && isOrdered(m[2] ?? '') === ordered && (!ordered || (m[2] ?? '').endsWith(delimiter));
-      const items: ListItem[] = [];
-      while (i < lines.length) {
-        const m = ITEM.exec(lines[i] ?? '');
-        // Another kind of marker starts another list.
-        if (!sameList(m) || RULE.test(lines[i] ?? '')) break;
-        const width = (m[1]?.length ?? 0) + (m[2]?.length ?? 0) + (m[3]?.length ?? 0);
-        const body = [m[4] ?? ''];
-        i++;
-        // Lines indented by two or more spaces belong to the item (more
-        // text, a nested list, a code block), and so do blank lines that
-        // are followed by such a line.
-        while (i < lines.length) {
-          const next = lines[i] ?? '';
-          if (!next.trim()) {
-            let j = i;
-            while (j < lines.length && !lines[j]?.trim()) j++;
-            if (j < lines.length && leading(lines[j] ?? '') >= 2) {
-              for (; i < j; i++) body.push('');
-              continue;
-            }
-            // Blank lines between two items keep one list ("loose" list).
-            if (sameList(ITEM.exec(lines[j] ?? ''))) i = j;
-            break;
-          }
-          const lead = leading(next);
-          if (lead < 2) break;
-          body.push(next.slice(Math.min(lead, width)));
-          i++;
-        }
-        const task = TASK.exec(body[0] ?? '');
-        if (task) body[0] = (body[0] ?? '').slice(task[0].length);
-        const content = body.join('\n');
-        items.push({
-          checked: task ? task[1] !== ' ' : null,
-          c: depth < MAX_DEPTH ? parseMarkdown(content, depth + 1) : [{ t: 'para', c: parseInline(content, depth) }],
-        });
-      }
-      blocks.push({ t: 'list', ordered, start: ordered ? Number.parseInt(first[2] ?? '1', 10) : 1, items });
-      continue;
-    }
-    const para: string[] = [];
-    while (i < lines.length && (para.length === 0 || !interrupts(lines, i))) {
-      para.push(lines[i] ?? '');
-      i++;
-    }
-    while (para.length && !para.at(-1)?.trim()) para.pop();
-    if (para.length) blocks.push({ t: 'para', c: parseInline(para.join('\n'), depth) });
+    // Blank lines between blocks are spacing, not content.
+    const read: Read = !line.trim()
+      ? { block: null, next: i + 1 }
+      : (readFence(lines, i) ??
+        (RULE.test(line) ? { block: { t: 'hr' }, next: i + 1 } : null) ??
+        readQuote(lines, i, depth) ??
+        readHeading(lines, i, depth) ??
+        readTable(lines, i, depth) ??
+        readList(lines, i, depth) ??
+        readPara(lines, i, depth));
+    if (read?.block) blocks.push(read.block);
+    i = Math.max(read?.next ?? i + 1, i + 1);
   }
   return blocks;
 }

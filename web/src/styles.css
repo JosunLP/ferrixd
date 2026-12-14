@@ -675,13 +675,15 @@ dialog.sheet > form.card {
 }
 dialog.sheet h2 { margin: 0 0 var(--sp-1, 4px); font-size: var(--fs-lg); }
 dialog.sheet .row.end { position: sticky; bottom: calc(-1 * var(--sp-5)); background: var(--surface); padding: var(--sp-3) 0 var(--sp-1, 4px); margin-top: var(--sp-2); }
-.call-preview .preview-frame { max-height: min(42vh, 300px); width: 100%; }
+.call-preview .preview-frame {
+  position: relative; aspect-ratio: 16 / 9; max-height: min(42vh, 300px); width: 100%; background: #1c2029;
+  border-radius: var(--radius); overflow: hidden; display: grid; place-items: center; color: #b8bfcc;
+}
 .call-preview .preview-frame:has(> .preview-off:not([hidden])) { aspect-ratio: auto; min-height: 64px; }
 @media (max-width: 699px) {
   dialog.sheet { width: 100vw; max-width: none; max-height: var(--app-height); margin: auto 0 0; }
   dialog.sheet > form.card { border-radius: var(--radius-lg) var(--radius-lg) 0 0; max-height: var(--app-height); padding: var(--sp-4); padding-bottom: max(var(--sp-4), env(safe-area-inset-bottom)); }
 }
-.call-preview .preview-frame { position: relative; aspect-ratio: 16 / 9; background: #1c2029; border-radius: var(--radius); overflow: hidden; display: grid; place-items: center; color: #b8bfcc; }
 .call-preview video { width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
 .narrow .call-panel { max-height: 55%; }
 .narrow .tiles { grid-auto-rows: minmax(96px, 1fr); }
@@ -713,18 +715,13 @@ dialog.sheet .row.end { position: sticky; bottom: calc(-1 * var(--sp-5)); backgr
   dialog.settings { width: 100vw; height: var(--app-height); max-width: none; border-radius: 0; }
   .settings-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
   .settings-nav { flex-direction: row; border-right: none; border-bottom: 1px solid var(--border); overflow-x: auto; overflow-y: hidden; padding: 8px; scroll-snap-type: x proximity; scrollbar-width: thin; }
-  .settings-tabs button { scroll-snap-align: start; }
-  .settings-tabs { flex: 1; }
-  .settings-tabs button, .settings-nav .logout { flex: 1 1 0; flex-direction: column; gap: 2px; padding: 6px 4px; min-width: 52px; font-size: 0.68rem; justify-content: center; }
-  .settings-tabs button span { overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+  .settings-tabs { flex: 1; flex-direction: row; }
+  .settings-tabs button { flex: 1 1 0; flex-direction: column; gap: 2px; padding: 6px 4px; min-width: 52px; font-size: 0.68rem; justify-content: center; scroll-snap-align: start; }
+  .settings-tabs button span { overflow: hidden; text-overflow: ellipsis; max-width: 100%; white-space: nowrap; }
   /* The disconnect button keeps its icon (its name stays for screen readers). */
-  .settings-nav .logout { flex: 0 0 auto; min-width: 44px; }
+  .settings-nav .logout { flex: 0 0 auto; flex-direction: column; gap: 2px; padding: 6px 4px; min-width: 44px; font-size: 0.68rem; justify-content: center; margin: 0 0 0 auto; white-space: nowrap; }
   .settings-nav .logout span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .settings-tabs button .icon, .settings-nav .logout .icon { width: 20px; height: 20px; }
-  .settings-tabs { flex-direction: row; }
-  .settings-tabs button span { white-space: nowrap; }
-  .settings-nav .logout { margin: 0 0 0 auto; }
-  .settings-nav .logout { white-space: nowrap; }
   .settings-panel { padding: 4px 16px 24px; }
   .profile-grid { grid-template-columns: 1fr; }
   .login { padding: var(--sp-5) var(--sp-4); }
