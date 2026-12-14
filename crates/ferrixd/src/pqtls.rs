@@ -48,8 +48,10 @@ pub enum PostQuantum {
     Off,
 }
 
-/// The `SecP384r1MLKEM1024` code point (not yet named by rustls).
-pub const SECP384R1_MLKEM1024: NamedGroup = NamedGroup::Unknown(0x11ed);
+/// The `SecP384r1MLKEM1024` code point (0x11ed). rustls names it since 0.23.49
+/// and parses it off the wire as this variant, so `NamedGroup::Unknown(0x11ed)`
+/// would no longer match what a peer offers.
+pub const SECP384R1_MLKEM1024: NamedGroup = NamedGroup::secp384r1MLKEM1024;
 
 /// Which hybrid this is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -303,6 +305,10 @@ pub fn hybrid_groups() -> Vec<&'static dyn SupportedKxGroup> {
 /// The `ring` provider with key exchange groups per `mode`.
 #[must_use]
 pub fn provider(mode: PostQuantum) -> CryptoProvider {
+    // rustls 0.23.48 deprecates ring's provider for lacking post-quantum key
+    // exchange. This module adds exactly that (the hybrid groups above), and
+    // ring keeps the build free of cmake, so the deprecation does not apply.
+    #[allow(deprecated)]
     let mut provider = rustls::crypto::ring::default_provider();
     match mode {
         PostQuantum::Off => {}

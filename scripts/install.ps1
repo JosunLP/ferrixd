@@ -2,14 +2,14 @@
 <#
 .SYNOPSIS
 ferrixd installer for Windows — install, update, or uninstall the prebuilt
-ferrixd binary from GitHub releases (https://github.com/josunlp/ferrixd).
+ferrixd binary from GitHub releases (https://github.com/ferrixd/ferrixd).
 
 .DESCRIPTION
 One-liners (PowerShell):
 
-  install:   irm https://raw.githubusercontent.com/josunlp/ferrixd/main/scripts/install.ps1 | iex
-  update:    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/josunlp/ferrixd/main/scripts/install.ps1))) update
-  uninstall: & ([scriptblock]::Create((irm https://raw.githubusercontent.com/josunlp/ferrixd/main/scripts/install.ps1))) uninstall
+  install:   irm https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.ps1 | iex
+  update:    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.ps1))) update
+  uninstall: & ([scriptblock]::Create((irm https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.ps1))) uninstall
 
 Installs to %LOCALAPPDATA%\Programs\ferrixd (no admin rights needed) and adds
 that directory to the user PATH. The download is verified against the
@@ -37,7 +37,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$Repo = 'josunlp/ferrixd'
+$Repo = 'ferrixd/ferrixd'
 
 # Pick the native binary for this machine. PROCESSOR_ARCHITEW6432 is set when a
 # 32-bit process runs on a 64-bit OS and reports the real (64-bit) arch.

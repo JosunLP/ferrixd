@@ -8,13 +8,13 @@ No config file, no certificates, nothing to clean up afterwards.
 Either install a release build:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/josunlp/ferrixd/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.sh | sh
 ```
 
 …or run straight from a source checkout:
 
 ```sh
-git clone https://github.com/josunlp/ferrixd
+git clone https://github.com/ferrixd/ferrixd
 cd ferrixd
 cargo run -p ferrixd -- run --dev   # add `--release` for realistic performance
 ```
@@ -110,7 +110,7 @@ three-section config instead. Fetch the client bundle first:
 
 ```sh
 mkdir -p web
-curl -fsSL https://github.com/josunlp/ferrixd/releases/latest/download/ferrixd-web.tar.gz \
+curl -fsSL https://github.com/ferrixd/ferrixd/releases/latest/download/ferrixd-web.tar.gz \
   | tar -xz -C web
 # …or from a source checkout: (cd web && npm ci && npm run build), root = "web/dist"
 ```

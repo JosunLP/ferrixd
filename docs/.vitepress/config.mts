@@ -11,7 +11,7 @@ export default defineConfig({
   titleTemplate: ':title · ferrixd',
 
   sitemap: {
-    hostname: 'https://josunlp.github.io/ferrixd/',
+    hostname: 'https://ferrixd.github.io/ferrixd/',
   },
 
   head: [
@@ -123,7 +123,7 @@ export default defineConfig({
     },
 
     socialLinks: [
-      { icon: 'github', link: 'https://github.com/josunlp/ferrixd' },
+      { icon: 'github', link: 'https://github.com/ferrixd/ferrixd' },
     ],
 
     search: {
@@ -144,7 +144,7 @@ export default defineConfig({
     },
 
     editLink: {
-      pattern: 'https://github.com/josunlp/ferrixd/edit/main/docs/:path',
+      pattern: 'https://github.com/ferrixd/ferrixd/edit/main/docs/:path',
       text: 'Edit this page on GitHub',
     },
 

@@ -707,7 +707,7 @@ export function joinMultiline(batch: Batch): Message {
   });
   return {
     // The batch's own tags (msgid, time) describe the whole message.
-    tags: { ...(first?.tags ?? {}), ...batch.tags },
+    tags: { ...first?.tags, ...batch.tags },
     ...(first?.source ? { source: first.source } : {}),
     command: first?.command ?? 'PRIVMSG',
     params: [batch.params[0] ?? first?.params[0] ?? '', text],

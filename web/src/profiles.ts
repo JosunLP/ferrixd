@@ -136,7 +136,7 @@ export class Profiles {
     if (!isKey(key) || !nick) return;
     const folded = this.client.fold(nick);
     const map = new Map(this.all.peek());
-    const profile = { ...(map.get(folded) ?? {}) };
+    const profile = { ...map.get(folded) };
     if (value) profile[key] = value;
     else delete profile[key];
     map.set(folded, profile);
