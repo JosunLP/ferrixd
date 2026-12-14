@@ -324,3 +324,20 @@ describe('Link detection', () => {
     expect(links('foo.www.example.org me@www.example.org', false)).toEqual([]);
   });
 });
+
+describe('review regressions', () => {
+  it('keeps same-indented items as siblings', () => {
+    const [list] = parseMarkdown('  - a\n  - b\n    - c');
+    expect(list?.t).toBe('list');
+    if (list?.t !== 'list') return;
+    expect(list.items).toHaveLength(2);
+    expect(list.items[1]?.c.some((b) => b.t === 'list')).toBe(true);
+  });
+
+  it('checks a hostile table delimiter row in linear time', () => {
+    const rows = ['a|b\n|-' + ' '.repeat(40_000) + 'x', 'a|b\n-' + ' '.repeat(40_000) + '|x'];
+    const start = performance.now();
+    for (const text of rows) expect(parseMarkdown(text).some((b) => b.t === 'table')).toBe(false);
+    expect(performance.now() - start).toBeLessThan(200);
+  });
+});

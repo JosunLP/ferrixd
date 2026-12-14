@@ -132,8 +132,18 @@ const RULE = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
 /** A list item: indent, marker, the spaces after it, and its text. */
 const ITEM = /^( {0,3})([-*+]|\d{1,9}[.)])( +)(\S.*)$/;
 const TASK = /^\[([ xX])\][ \t]+(?=\S)/;
-/** A table's delimiter row: `---`, `:--`, `--:` or `:-:` cells. */
-const TABLE_DELIM = /^ {0,3}\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/;
+/** One delimiter-row cell: `---`, `:--`, `--:` or `:-:`. */
+const DELIM_CELL = /^:?-+:?$/;
+
+/** A table's delimiter row. Checked cell by cell: one regex over the whole
+ * row has overlapping whitespace runs that backtrack quadratically. */
+function isDelimRow(line: string): boolean {
+  if (leading(line) > 3) return false;
+  let s = line.trim();
+  if (s.startsWith('|')) s = s.slice(1);
+  if (s.endsWith('|')) s = s.slice(0, -1);
+  return s.split('|').every((cell) => DELIM_CELL.test(cell.trim()));
+}
 /** Columns beyond this are dropped (a hostile row cannot blow up the DOM). */
 const MAX_COLUMNS = 32;
 
@@ -199,7 +209,7 @@ function splitRow(line: string): string[] {
 function tableAt(lines: string[], i: number): boolean {
   const head = lines[i] ?? '';
   const delim = lines[i + 1] ?? '';
-  if (!head.includes('|') || !delim.includes('-') || !TABLE_DELIM.test(delim)) return false;
+  if (!head.includes('|') || !delim.includes('-') || !isDelimRow(delim)) return false;
   if (!delim.includes('|') && !head.trim().startsWith('|')) return false;
   return splitRow(head).length === splitRow(delim).length;
 }
@@ -281,21 +291,26 @@ function readTable(lines: string[], i: number, depth: number): Read {
 /** The lines of one list item after its first: lines indented by two or
  * more spaces (more text, a nested list, a code block), and blank lines
  * followed by such a line. Returns the index after the item. */
-function itemBody(lines: string[], i: number, width: number, body: string[], sameList: (j: number) => boolean): number {
+function itemBody(lines: string[], i: number, indent: number, width: number, body: string[], sameList: (j: number) => boolean): number {
+  // A marker no deeper than this item's own starts a sibling, not a child.
+  const continues = (line: string) => {
+    const lead = leading(line);
+    return lead >= 2 && !(lead <= indent && ITEM.test(line));
+  };
   while (i < lines.length) {
     const next = lines[i] ?? '';
     if (!next.trim()) {
       let j = i;
       while (j < lines.length && !lines[j]?.trim()) j++;
-      if (j < lines.length && leading(lines[j] ?? '') >= 2) {
+      if (j < lines.length && continues(lines[j] ?? '')) {
         for (; i < j; i++) body.push('');
         continue;
       }
       // Blank lines between two items keep one list ("loose" list).
       return sameList(j) ? j : i;
     }
+    if (!continues(next)) return i;
     const lead = leading(next);
-    if (lead < 2) return i;
     body.push(next.slice(Math.min(lead, width)));
     i++;
   }
@@ -318,7 +333,7 @@ function readList(lines: string[], i: number, depth: number): Read {
   for (let m = itemAt(j); m; m = itemAt(j)) {
     const width = (m[1]?.length ?? 0) + (m[2]?.length ?? 0) + (m[3]?.length ?? 0);
     const body = [m[4] ?? ''];
-    j = itemBody(lines, j + 1, width, body, (k) => !!itemAt(k));
+    j = itemBody(lines, j + 1, m[1]?.length ?? 0, width, body, (k) => !!itemAt(k));
     const task = TASK.exec(body[0] ?? '');
     if (task) body[0] = (body[0] ?? '').slice(task[0].length);
     const content = body.join('\n');

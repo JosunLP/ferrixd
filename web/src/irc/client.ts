@@ -95,6 +95,15 @@ type Listener<T> = (value: T) => void;
 /** Close codes/reasons that should not be retried automatically. */
 class FatalError extends Error {}
 
+interface OutLine {
+  line: string;
+  cost: number;
+  /** Goes ahead of ordinary lines (PONG, logout revocations). */
+  first?: boolean;
+  sent?: () => void;
+  dropped?: () => void;
+}
+
 export class IrcClient {
   readonly state: Signal<ConnectionState> = signal('disconnected');
   readonly nick: Signal<string> = signal('');
@@ -140,7 +149,9 @@ export class IrcClient {
   /** SCRAM failed once this connection: PLAIN was tried as a fallback. */
   private triedPlain = false;
   /** The paced send queue (see `send`). */
-  private outQueue: { line: string; cost: number }[] = [];
+  /** Lines waiting for the send bucket. `sent` runs once a line went out,
+   * `dropped` when the connection closed before it could. */
+  private outQueue: OutLine[] = [];
   private outTokens = SEND_BURST;
   private outStamp = 0;
   private outTimer: ReturnType<typeof setTimeout> | undefined;
@@ -227,8 +238,11 @@ export class IrcClient {
   disconnect(reason = 'Leaving'): void {
     this.wantReconnect = false;
     clearTimeout(this.retryTimer);
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) this.send('QUIT', [reason]);
+    // QUIT goes out at once, past the bucket: the connection ends with it.
+    // (Lines that must reach the server first are sent with `sendFirst`.)
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(serialize('QUIT', [reason]));
     this.ws?.close();
+    this.dropQueue();
     this.ws = null;
     this.state.value = 'disconnected';
   }
@@ -248,14 +262,44 @@ export class IrcClient {
    * queues the extra lines instead of getting the connection dropped as a
    * flood. A PONG jumps the queue. */
   send(command: string, params: readonly string[] = [], tags: Tags = {}): boolean {
+    return this.enqueue(command, params, tags);
+  }
+
+  /** Send a line ahead of everything waiting for the send bucket, and
+   * resolve once it went out (true) or the connection closed first
+   * (false). For lines that must reach the server before a disconnect,
+   * such as a logout's token revocations. */
+  sendFirst(command: string, params: readonly string[] = []): Promise<boolean> {
+    return new Promise((resolve) => {
+      const queued = this.enqueue(command, params, {}, { first: true, sent: () => resolve(true), dropped: () => resolve(false) });
+      if (!queued) resolve(false);
+    });
+  }
+
+  private enqueue(command: string, params: readonly string[], tags: Tags, hooks: Pick<OutLine, 'first' | 'sent' | 'dropped'> = {}): boolean {
     if (this.ws?.readyState !== WebSocket.OPEN) return false;
     // A line of a client batch (a multiline message) is part of one message:
     // the server charges it a fraction of a command, and so does the bucket.
-    const item = { line: serialize(command, params, tags), cost: tags.batch ? BATCH_LINE_COST : 1 };
-    if (command === 'PONG') this.outQueue.unshift(item);
-    else this.outQueue.push(item);
+    const item: OutLine = { line: serialize(command, params, tags), cost: tags.batch ? BATCH_LINE_COST : 1, ...hooks };
+    if (command === 'PONG') item.first = true;
+    if (item.first) {
+      // After the lines already let ahead, so they keep their order.
+      const at = this.outQueue.findIndex((queued) => !queued.first);
+      this.outQueue.splice(at === -1 ? this.outQueue.length : at, 0, item);
+    } else {
+      this.outQueue.push(item);
+    }
     this.flushOut();
     return true;
+  }
+
+  /** Forget the queued lines (the connection is gone) and tell their
+   * senders. */
+  private dropQueue(): void {
+    clearTimeout(this.outTimer);
+    const dropped = this.outQueue;
+    this.outQueue = [];
+    for (const item of dropped) item.dropped?.();
   }
 
   /** Lines waiting for the send bucket (for tests and diagnostics). */
@@ -267,7 +311,7 @@ export class IrcClient {
     const ws = this.ws;
     clearTimeout(this.outTimer);
     if (!ws || ws.readyState !== WebSocket.OPEN) {
-      this.outQueue = [];
+      this.dropQueue();
       return;
     }
     const now = Date.now();
@@ -279,6 +323,7 @@ export class IrcClient {
       this.outQueue.shift();
       this.outTokens -= next.cost;
       ws.send(next.line);
+      next.sent?.();
     }
     const next = this.outQueue[0];
     if (next) this.outTimer = setTimeout(() => this.flushOut(), Math.max(20, ((next.cost - this.outTokens) / SEND_RATE) * 1000));
@@ -293,15 +338,22 @@ export class IrcClient {
     }
     const label = `l${++this.labelSeq}`;
     return new Promise((resolve) => {
-      const timer = setTimeout(() => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const give = () => {
         this.pendingLabels.delete(label);
         resolve([]);
-      }, 15_000);
+      };
       this.pendingLabels.set(label, (messages) => {
         clearTimeout(timer);
         resolve(messages);
       });
-      this.send(command, params, { ...tags, label });
+      // The wait for an answer starts when the line goes out, not while it
+      // waits for the send bucket; a line never sent resolves empty.
+      const queued = this.enqueue(command, params, { ...tags, label }, {
+        sent: () => (timer = setTimeout(give, 15_000)),
+        dropped: give,
+      });
+      if (!queued) give();
     });
   }
 
@@ -315,7 +367,7 @@ export class IrcClient {
     this.triedPlain = false;
     this.nickTries = 0;
     // A new connection starts with a full bucket and nothing left over.
-    this.outQueue = [];
+    this.dropQueue();
     this.outTokens = SEND_BURST;
     this.outStamp = Date.now();
     clearTimeout(this.outTimer);
@@ -369,6 +421,7 @@ export class IrcClient {
       if (this.ws !== ws) return;
       clearInterval(this.pingTimer);
       this.ws = null;
+      this.dropQueue();
       this.state.value = 'disconnected';
       this.scheduleReconnect();
     };

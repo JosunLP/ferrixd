@@ -210,11 +210,14 @@ async function main(): Promise<void> {
       // End this account's upload tokens too: a logout is a logout everywhere.
       const account = client.account.peek();
       if (account) {
-        client.send('ACCOUNT', ['TOKEN', 'REVOKE']);
+        // Ahead of whatever waits for the send bucket (a logout right after
+        // joining many channels), and awaited: the connection closes next.
+        const revoked = [client.sendFirst('ACCOUNT', ['TOKEN', 'REVOKE'])];
         // The login token this session holds, and the one saved for this
         // server and account (another tab may keep one for another server).
         const tokens = new Set([sessionToken, savedTokenFor(login.url, account)]);
-        for (const token of tokens) if (token) client.send('ACCOUNT', ['LOGINTOKEN', 'REVOKE', token]);
+        for (const token of tokens) if (token) revoked.push(client.sendFirst('ACCOUNT', ['LOGINTOKEN', 'REVOKE', token]));
+        await Promise.all(revoked);
       }
       abandon();
       client.disconnect();

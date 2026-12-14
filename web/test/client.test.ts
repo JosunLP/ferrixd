@@ -47,4 +47,57 @@ describe('send pacing', () => {
     chat.say(chat.buffer('#x', 'channel'), lines);
     expect(sent.filter((l) => l.includes('PRIVMSG #x'))).toHaveLength(60);
   });
+  it('sends logout lines ahead of a full queue, in order, and reports them sent', async () => {
+    const { vi } = await import('vitest');
+    vi.useFakeTimers();
+    try {
+      const { chat, sent } = fakeChat();
+      const client = chat.client;
+      for (let i = 0; i < 60; i++) client.send('JOIN', [`#c${i}`]);
+      const first = client.sendFirst('ACCOUNT', ['TOKEN', 'REVOKE']);
+      const second = client.sendFirst('ACCOUNT', ['LOGINTOKEN', 'REVOKE', 't']);
+      vi.advanceTimersByTime(400);
+      await expect(Promise.all([first, second])).resolves.toEqual([true, true]);
+      const revokes = sent.filter((l) => l.startsWith('ACCOUNT'));
+      expect(revokes).toEqual(['ACCOUNT TOKEN REVOKE', 'ACCOUNT LOGINTOKEN REVOKE t']);
+      expect(sent.filter((l) => l.startsWith('JOIN')).length).toBeLessThan(20);
+      client.disconnect();
+      expect(sent.at(-1)).toBe('QUIT Leaving');
+      expect(client.queued).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('times a labelled request from when it is sent, and ends one never sent', async () => {
+    const { vi } = await import('vitest');
+    vi.useFakeTimers();
+    try {
+      const { chat, sent } = fakeChat();
+      const client = chat.client;
+      (client as unknown as { caps: Set<string> }).caps.add('labeled-response');
+      for (let i = 0; i < 14; i++) client.send('JOIN', [`#c${i}`]);
+      let answered: unknown = null;
+      void client.request('WHO', ['#x']).then((m) => (answered = m));
+      // Waiting for the bucket does not count against the answer's time.
+      vi.advanceTimersByTime(400);
+      expect(sent.some((l) => l.includes('WHO #x'))).toBe(true);
+      vi.advanceTimersByTime(14_000);
+      await Promise.resolve();
+      expect(answered).toBeNull();
+      vi.advanceTimersByTime(1_000);
+      await Promise.resolve();
+      expect(answered).toEqual([]);
+
+      for (let i = 0; i < 20; i++) client.send('JOIN', [`#d${i}`]);
+      let dropped: unknown = null;
+      void client.request('WHO', ['#y']).then((m) => (dropped = m));
+      client.disconnect();
+      await Promise.resolve();
+      expect(dropped).toEqual([]);
+      expect(sent.some((l) => l.includes('WHO #y'))).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

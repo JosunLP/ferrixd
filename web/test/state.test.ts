@@ -242,7 +242,7 @@ describe('chat model', () => {
 
 describe('rejoin', () => {
   it('joins saved channels in comma-separated batches', () => {
-    const names = Array.from({ length: 60 }, (_, i) => `#channel-number-${i}`);
+    const names = Array.from({ length: 60 }, (_, i) => `#kanäle-größe-ü-${i}`);
     localStorage.setItem('ferrix.channels', JSON.stringify(names));
     try {
       const { feed, sent } = fakeChat();
@@ -250,7 +250,7 @@ describe('rejoin', () => {
       const joins = sent.filter((l) => l.startsWith('JOIN '));
       expect(joins.length).toBeGreaterThan(1);
       expect(joins.length).toBeLessThan(10);
-      for (const line of joins) expect(line.length).toBeLessThan(420);
+      for (const line of joins) expect(new TextEncoder().encode(line).length).toBeLessThanOrEqual(400);
       expect(joins.flatMap((l) => l.slice(5).split(','))).toEqual(names);
     } finally {
       localStorage.removeItem('ferrix.channels');

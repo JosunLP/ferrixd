@@ -280,6 +280,7 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
   // previews, voice players), would otherwise leave it stranded mid-way.
   let pinned = true;
   let lastTop = 0;
+  let lastKey: string | undefined;
   // Instant: a smooth scroll would pass through positions that read as
   // the user scrolling up.
   const setTop = (top: number) => {
@@ -307,8 +308,10 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     const external = externalMedia.value;
     const marker = buffer.readMarker.peek();
     const last = lines.at(-1);
-    // Sending a message brings the view back to the newest one.
-    const ownNew = !!last?.self && !cache.has(last);
+    // Sending a message brings the view back to the newest one. Compared by
+    // key: a reaction or edit replaces the line object, not the message.
+    const ownNew = !!last?.self && last.key !== lastKey;
+    lastKey = last?.key;
     const stick = pinned || ownNew || list.childElementCount === 0;
     const firstBefore = list.firstElementChild;
     const prevHeight = scroller.scrollHeight;
