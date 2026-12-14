@@ -350,6 +350,14 @@ describe('second review regressions', () => {
     expect(JSON.stringify(strong)).toContain('"href":"https://www.example.org"');
   });
 
+  it('keeps a trailing ~ after a lone ~, which is no delimiter, in both modes', () => {
+    expect(findLinks('~www.example.org/a~')[0]?.href).toBe('https://www.example.org/a~');
+    expect(md('~www.example.org/a~').querySelector('a')?.getAttribute('href')).toBe('https://www.example.org/a~');
+    // Strikethrough (two tildes) still wraps the link.
+    expect(md('~~www.example.org~~').querySelector('del a')?.getAttribute('href')).toBe('https://www.example.org');
+    expect(md('**www.example.org**.').querySelector('strong a')?.getAttribute('href')).toBe('https://www.example.org');
+  });
+
   it('links www after an mIRC colour code as plain text does', () => {
     const el = md('\x0304www.example.org **ok**');
     expect(el.querySelector('a')?.getAttribute('href')).toBe('https://www.example.org');

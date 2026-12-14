@@ -25,6 +25,10 @@ export class RegisterQueue {
   private pending: RegisterOp[] = [];
   /** The request the message last passed to `take` answers, if any. */
   answered: RegisterOp | undefined;
+  /** The request whose credentials the login holds: the one just sent,
+   * until an answer that keeps credentials (SUCCESS or
+   * VERIFICATION_REQUIRED) hands them to the request it answers. */
+  private holder: RegisterOp | undefined;
 
   /** A new connection: answers do not cross connections. */
   reset(): void {
@@ -33,11 +37,23 @@ export class RegisterQueue {
 
   sent(op: RegisterOp): void {
     this.pending.push(op);
+    this.holder = op;
+  }
+
+  /** Whether the login still holds `op`'s credentials, which a failure of
+   * `op` may then clear (and no longer holds them afterwards). Another
+   * request's answer may have taken them over, even with the same
+   * password: those stay. */
+  release(op: RegisterOp): boolean {
+    if (this.holder !== op) return false;
+    this.holder = undefined;
+    return true;
   }
 
   /** Call once per incoming message, before anyone else looks at it. */
   take(msg: Message): RegisterOp | undefined {
     this.answered = isRegisterAnswer(msg) ? this.pending.shift() : undefined;
+    if (this.answered && msg.command === 'REGISTER') this.holder = this.answered;
     return this.answered;
   }
 }

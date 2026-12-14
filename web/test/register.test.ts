@@ -29,4 +29,27 @@ describe('REGISTER answer pairing', () => {
     expect(q.take(parse(':srv REGISTER VERIFICATION_REQUIRED guest1 :Check mail'))).toBe(second);
     expect(q.take(parse(':srv REGISTER SUCCESS guest1 :ok'))).toBeUndefined();
   });
+
+  it('keeps the credentials a late VERIFICATION_REQUIRED handed over when a newer attempt with the same password fails', () => {
+    const q = new RegisterQueue();
+    const a = { account: 'guest1', password: 'same', upgrade: true };
+    const b = { account: 'guest1', password: 'same', upgrade: true };
+    q.sent(a);
+    // A gives up after 180 s: it still holds the credentials and clears them.
+    expect(q.release(a)).toBe(true);
+    q.sent(b);
+    // A's late answer hands the credentials to A (for VERIFY SUCCESS).
+    expect(q.take(parse(':srv REGISTER VERIFICATION_REQUIRED guest1 :Check mail'))).toBe(a);
+    // B fails: it no longer holds them, so they stay.
+    expect(q.take(parse(':srv FAIL REGISTER ACCOUNT_EXISTS guest1 :Account exists'))).toBe(b);
+    expect(q.release(b)).toBe(false);
+  });
+
+  it('lets a failed attempt clear the credentials it still holds', () => {
+    const q = new RegisterQueue();
+    q.sent(first);
+    expect(q.take(parse(':srv FAIL REGISTER WEAK_PASSWORD guest1 :Too short'))).toBe(first);
+    expect(q.release(first)).toBe(true);
+    expect(q.release(first)).toBe(false);
+  });
 });

@@ -79,12 +79,22 @@ export function bareLinkAt(s: string, i: number): { len: number; text: string; h
     const m = WWW_URL.exec(s);
     if (!m) return null;
     let text = m[0];
-    // Trailing `*`, `_` or `~` are cut only when the same marks open right
-    // before the link (`**www.example.org**`); in a path they are kept.
+    // Trailing `*`, `_` or `~` are cut only when they close the emphasis
+    // that opens right before the link (`**www.example.org**`,
+    // `~~www.example.org~~`); otherwise they belong to the path. A lone
+    // `~` is no delimiter (strikethrough takes two).
     let open = i;
     while (open > 0 && i - open < 3 && '*_~'.includes(s[open - 1] ?? '')) open--;
     const wrap = s.slice(open, i);
-    while (text.length > 4 && (/[.,;:!?)\]}']$/.test(text) || (wrap && wrap.includes(text.at(-1) ?? '')))) text = text.slice(0, -1);
+    const close = /^(?:[*_]{1,3}|~~)$/.test(wrap) ? [...wrap].reverse().join('') : '';
+    const trimPunct = () => {
+      while (text.length > 4 && /[.,;:!?)\]}']$/.test(text)) text = text.slice(0, -1);
+    };
+    trimPunct();
+    if (close && text.endsWith(close) && text.length - close.length > 4) {
+      text = text.slice(0, -close.length);
+      trimPunct();
+    }
     const href = safeHref(`https://${text}`);
     return href ? { len: text.length, text, href } : null;
   }

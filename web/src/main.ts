@@ -294,8 +294,8 @@ async function main(): Promise<void> {
           clearTimeout(giveUp);
           registering = null;
           // Still a guest: the next login must not try these credentials
-          // (unless an earlier attempt's late answer has replaced them).
-          if (error && login.password === password) {
+          // (unless another attempt's answer has taken them over).
+          if (error && registers.release(op)) {
             delete login.account;
             delete login.password;
           }
