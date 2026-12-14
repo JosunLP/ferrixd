@@ -99,7 +99,9 @@ caveats:
   opens a profile card with the person's local time. An avatar hosted on
   another site shows initials unless Settings → Appearance → "Load images
   and avatars from other sites automatically" is on (off by default: that
-  site would see the reader's IP address).
+  site would see the reader's IP address). This server and its configured
+  `[filehost]` count as trusted and always load, even when the file host
+  is on another site, so that host receives the requests.
 - **Conversations**: channels and direct messages, member list with prefixes
   and away state, topics, nick changes, `/join`, `/msg`, `/me`, `/topic`,
   `/away`, `/nick`, `/quote`.
@@ -119,8 +121,9 @@ caveats:
   is sent as a message, and opening it in any browser decrypts it locally,
   so people on every IRC client can play it; ferrix clients add the client tag
   `+ferrix.chat/voice=<milliseconds>.<waveform>` and show a player with a
-  seekable waveform and 1×/1.5×/2× speed. Image and video links are
-  previewed inline; those on another site load after a click, or at once
+  seekable waveform and 1×/1.5×/2× speed. HTTPS image and video links are
+  previewed inline (plain `http://` links get no preview); those on another
+  site than this server or its file host load after a click, or at once
   with the setting above.
 - **Calls**: voice and video calls with users (phone and camera buttons in
   a direct conversation) and in channels (start or join from the channel
