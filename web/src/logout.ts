@@ -94,3 +94,51 @@ export function unregisterPush(client: Client, endpoint: string, options?: Param
     options,
   );
 }
+
+/** Login tokens whose revocation the server did not confirm, kept apart
+ * from the saved login and retried at the next login to that account on
+ * that server (revoking needs that account's session). */
+const PENDING_KEY = 'ferrix.revoke';
+
+interface PendingRevocation {
+  url: string;
+  account: string;
+  token: string;
+}
+
+function pendingRevocations(): PendingRevocation[] {
+  try {
+    const list: unknown = JSON.parse(localStorage.getItem(PENDING_KEY) ?? '[]');
+    return Array.isArray(list) ? list.filter((p): p is PendingRevocation => typeof p?.url === 'string' && typeof p?.account === 'string' && typeof p?.token === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function savePending(list: PendingRevocation[]): void {
+  try {
+    if (list.length) localStorage.setItem(PENDING_KEY, JSON.stringify(list));
+    else localStorage.removeItem(PENDING_KEY);
+  } catch {
+    // Storage refused: the token then expires on its own.
+  }
+}
+
+const sameAccount = (p: PendingRevocation, url: string, account: string) => p.url === url && p.account.toLowerCase() === account.toLowerCase();
+
+/** Remember a login token to revoke at the next login to `account`. */
+export function rememberRevocation(url: string, account: string, token: string): void {
+  const list = pendingRevocations().filter((p) => p.token !== token);
+  // Bounded: a token expires on its own after 30 days anyway.
+  savePending([...list, { url, account, token }].slice(-20));
+}
+
+/** Revoke, one at a time, the tokens a logout from `account` on `url` could
+ * not; those the server confirms are forgotten. `inUse` (the token this
+ * session logged in with) is never revoked here. */
+export async function retryRevocations(client: Client, url: string, account: string, inUse?: string | null): Promise<void> {
+  for (const pending of pendingRevocations().filter((p) => sameAccount(p, url, account))) {
+    if (pending.token === inUse) continue;
+    if (await revokeLoginToken(client, pending.token)) savePending(pendingRevocations().filter((p) => p.token !== pending.token));
+  }
+}

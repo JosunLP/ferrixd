@@ -13,7 +13,7 @@ import { i18n, t } from './i18n';
 import { CallManager } from './calls/manager';
 import { IrcClient } from './irc/client';
 import { assertPasskey } from './passkey';
-import { revokeLoginToken, revokeUploadTokens } from './logout';
+import { rememberRevocation, retryRevocations, revokeLoginToken, revokeUploadTokens } from './logout';
 import { logoutPush, syncPush } from './webpush';
 import { Chat } from './state';
 import { appView, applyTheme, markdownEnabled, theme } from './ui/app';
@@ -228,7 +228,13 @@ async function main(): Promise<void> {
         // The login token this session holds, and the one saved for this
         // server and account (another tab may keep one for another server).
         const tokens = new Set([sessionToken, savedTokenFor(login.url, account)]);
-        for (const token of tokens) if (token) results.push(await revokeLoginToken(client, token));
+        for (const token of tokens) {
+          if (!token) continue;
+          const revoked = await revokeLoginToken(client, token);
+          // Unconfirmed: tried again at the next login to this account.
+          if (!revoked) rememberRevocation(login.url, account, token);
+          results.push(revoked);
+        }
       }
       if (!results.every(Boolean)) {
         try {
@@ -405,6 +411,9 @@ async function main(): Promise<void> {
         welcomed = true;
         tokenRequested = tokenReceived;
         registers.reset();
+        // Tokens an earlier logout from this account could not revoke.
+        const account = client.account.peek();
+        if (account) void retryRevocations(client, login.url, account, sessionToken);
         if (pendingRegister && login.account && login.password) {
           sendRegister({ account: login.account, password: login.password, upgrade: false }, pendingRegister.email);
         }

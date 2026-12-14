@@ -60,7 +60,9 @@ pub struct ConnContext {
 
 /// What one line of an open multiline batch costs in the inbound token
 /// bucket: a full `max-lines` batch (100) costs as much as 10 commands.
-const MULTILINE_LINE_COST: f64 = 0.1;
+/// Advertised as `ISUPPORT ferrix.chat/MULTILINE-COST`, so clients pace
+/// batch lines by it only on a server that charges this.
+pub(crate) const MULTILINE_LINE_COST: f64 = 0.1;
 
 /// A simple token bucket for inbound-command rate limiting.
 struct TokenBucket {

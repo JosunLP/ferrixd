@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { revokeLoginToken, revokeUploadTokens, unregisterPush } from '../src/logout';
+import { rememberRevocation, retryRevocations, revokeLoginToken, revokeUploadTokens, unregisterPush } from '../src/logout';
 import { fakeChat } from './helpers';
 
 /** A real client on a fake socket, its send bucket used up by joins. */
@@ -86,3 +86,38 @@ describe('logout revocations', () => {
     });
   }
 });
+
+describe('revocations left over from a logout', () => {
+  afterEach(() => localStorage.removeItem('ferrix.revoke'));
+
+  it('retries them at the next login to the same account and server, then forgets them', async () => {
+    rememberRevocation('wss://a/irc', 'Alice', 'old1');
+    rememberRevocation('wss://a/irc', 'alice', 'current');
+    rememberRevocation('wss://b/irc', 'alice', 'other-server');
+    rememberRevocation('wss://a/irc', 'bob', 'other-account');
+    const { chat, feed, sent } = fakeChat();
+    const client = chat.client;
+    (client as unknown as { caps: Set<string> }).caps.add('labeled-response');
+    const done = retryRevocations(client, 'wss://a/irc', 'ALICE', 'current');
+    for (let i = 0; i < 10 && !sent.some((l) => l.includes('LOGINTOKEN')); i++) await Promise.resolve();
+    const line = sent.find((l) => l.includes('LOGINTOKEN'))!;
+    // Only this account's token on this server, never the one in use.
+    expect(line).toMatch(/ACCOUNT LOGINTOKEN REVOKE old1$/);
+    const label = /^@label=(\S+) /.exec(line)![1];
+    feed(`@label=${label} :srv NOTE ACCOUNT LOGINTOKEN_REVOKED alice :Login token revoked`);
+    await done;
+    expect(sent.filter((l) => l.includes('LOGINTOKEN'))).toHaveLength(1);
+    const left = JSON.parse(localStorage.getItem('ferrix.revoke') ?? '[]') as { token: string }[];
+    expect(left.map((p) => p.token).sort()).toEqual(['current', 'other-account', 'other-server']);
+  });
+
+  it('keeps a revocation the server still does not confirm', async () => {
+    rememberRevocation('wss://a/irc', 'alice', 'old1');
+    const { chat } = fakeChat();
+    // The connection is gone: nothing can be sent.
+    chat.client.disconnect();
+    await retryRevocations(chat.client, 'wss://a/irc', 'alice');
+    expect(localStorage.getItem('ferrix.revoke')).toContain('old1');
+  });
+});
+

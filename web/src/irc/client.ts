@@ -15,8 +15,8 @@ import { ScramSha256, chunkAuthenticate, fromBase64, plainPayload, toBase64 } fr
  * inbound limit (a burst of 20, then 10 a second), with room for a margin. */
 const SEND_BURST = 14;
 const SEND_RATE = 6;
-/** What one line of a multiline batch costs (see `send`). */
-const BATCH_LINE_COST = 0.1;
+/** The least a line of a multiline batch may cost (see `batchLineCost`). */
+const MIN_BATCH_LINE_COST = 0.1;
 
 export type ConnectionState = 'disconnected' | 'connecting' | 'registering' | 'connected';
 
@@ -276,11 +276,19 @@ export class IrcClient {
     });
   }
 
+  /** What a line of a multiline batch costs in the send bucket: what the
+   * server says it charges (`ISUPPORT ferrix.chat/MULTILINE-COST`), else a
+   * full command, as any server without that discount counts it. */
+  private batchLineCost(): number {
+    const advertised = Number(this.isupport.get('ferrix.chat/MULTILINE-COST'));
+    return Number.isFinite(advertised) && advertised > 0 ? Math.min(1, Math.max(MIN_BATCH_LINE_COST, advertised)) : 1;
+  }
+
   private enqueue(command: string, params: readonly string[], tags: Tags, hooks: Pick<OutLine, 'first' | 'sent' | 'dropped'> = {}): boolean {
     if (this.ws?.readyState !== WebSocket.OPEN) return false;
     // A line of a client batch (a multiline message) is part of one message:
     // the server charges it a fraction of a command, and so does the bucket.
-    const item: OutLine = { line: serialize(command, params, tags), cost: tags.batch ? BATCH_LINE_COST : 1, ...hooks };
+    const item: OutLine = { line: serialize(command, params, tags), cost: tags.batch ? this.batchLineCost() : 1, ...hooks };
     if (command === 'PONG') item.first = true;
     if (item.first) {
       // After the lines already let ahead, so they keep their order.

@@ -41,11 +41,25 @@ describe('send pacing', () => {
     }
   });
 
-  it('charges multiline batch lines a fraction, so a long message goes out at once', () => {
+  it('charges multiline batch lines what the server advertises, so a long message goes out at once', () => {
     const { chat, sent } = fakeChat();
+    chat.client.isupport.set('ferrix.chat/MULTILINE-COST', '0.1');
     const lines = Array.from({ length: 60 }, (_, i) => `line ${i}`).join('\n');
     chat.say(chat.buffer('#x', 'channel'), lines);
     expect(sent.filter((l) => l.includes('PRIVMSG #x'))).toHaveLength(60);
+  });
+
+  it('paces multiline batch lines as commands on a server that does not discount them', () => {
+    for (const advertised of [undefined, 'junk', '0']) {
+      const { chat, sent } = fakeChat();
+      if (advertised !== undefined) chat.client.isupport.set('ferrix.chat/MULTILINE-COST', advertised);
+      const lines = Array.from({ length: 60 }, (_, i) => `line ${i}`).join('\n');
+      chat.say(chat.buffer('#x', 'channel'), lines);
+      // The burst only: the rest waits for the bucket.
+      expect(sent.filter((l) => l.includes('PRIVMSG #x')).length).toBeLessThan(15);
+      expect(chat.client.queued).toBeGreaterThan(40);
+      chat.client.disconnect();
+    }
   });
   it('sends logout lines ahead of a full queue, in order, and reports them sent', async () => {
     const { vi } = await import('vitest');
