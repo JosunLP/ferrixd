@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- The project moved to the `ferrixd` GitHub organization: repository,
+  documentation (<https://ferrixd.github.io/ferrixd/>), install scripts and the
+  container image (`ghcr.io/ferrixd/ferrixd`) now use the new location.
+
 ## [1.8.0] — 2026-12-12
 
 The security release: the fixes from a five-round audit of the whole
@@ -208,9 +214,9 @@ for every public server.
 - **Upload tokens:** at most 8 per account (a new one replaces the oldest),
   and they are revoked on a password change and when a passkey or
   certificate is removed, also on linked servers that receive the change
-  ([#88](https://github.com/josunlp/ferrixd/issues/88)).
+  ([#88](https://github.com/ferrixd/ferrixd/issues/88)).
 - **No account enumeration through SASL**
-  ([#87](https://github.com/josunlp/ferrixd/issues/87)): `SCRAM-SHA-256`
+  ([#87](https://github.com/ferrixd/ferrixd/issues/87)): `SCRAM-SHA-256`
   answers an unknown account with a plausible salt (the same for every
   spelling of the name; stable across restarts when `[persistence]` keeps a
   secret for them, `cloak_key` is set or the accounts carry configured SCRAM
@@ -224,13 +230,13 @@ for every public server.
   such accounts precomputed default-parameter `scram` credentials where
   this matters.
 - **The control socket never exists with loose permissions**
-  ([#91](https://github.com/josunlp/ferrixd/issues/91)): it is bound in a
+  ([#91](https://github.com/ferrixd/ferrixd/issues/91)): it is bound in a
   private `0700` directory and moved into place.
 - **Outbound HTTP refuses URLs with spaces or control characters**, and a
   plugin's `[plugins.http]` entry allows the default port only unless it
-  names one (`host:port`) ([#92](https://github.com/josunlp/ferrixd/issues/92)).
+  names one (`host:port`) ([#92](https://github.com/ferrixd/ferrixd/issues/92)).
 - **The web client no longer stores the password**
-  ([#89](https://github.com/josunlp/ferrixd/issues/89)). "Remember me"
+  ([#89](https://github.com/ferrixd/ferrixd/issues/89)). "Remember me"
   keeps a login token instead, renewed at every login. Logging out forgets
   it and asks the server to revoke it (while offline, the server-side token
   stays valid until it expires or is revoked with `ACCOUNT LOGINTOKEN REVOKE`);
@@ -238,8 +244,8 @@ for every public server.
   (it is removed first: if that login fails, enter the password again).
 - Login-failure tables are bounded and pruned, and admin sessions are capped
   (sessions a password change ended do not count)
-  ([#90](https://github.com/josunlp/ferrixd/issues/90)).
-- CI runs with a read-only token ([#93](https://github.com/josunlp/ferrixd/issues/93)).
+  ([#90](https://github.com/ferrixd/ferrixd/issues/90)).
+- CI runs with a read-only token ([#93](https://github.com/ferrixd/ferrixd/issues/93)).
 - **A new channel does not inherit the history of an earlier one with the
   same name.** With persistence, whoever created a channel after its last
   member had left (or after a restart) could read the earlier channel's
@@ -337,7 +343,7 @@ for every public server.
   listen-only seat when a participant moves to another server.
 
 - **`SCRAM-SHA-256` works with every GS2 header without channel binding**
-  ([#86](https://github.com/josunlp/ferrixd/issues/86)). The server signed a
+  ([#86](https://github.com/ferrixd/ferrixd/issues/86)). The server signed a
   fixed `c=biws`, so clients sending `y,,` (channel-binding capable) or an
   authzid of their own account failed with a correct password (`p=` channel
   binding is still refused). The `c=` attribute is now checked
@@ -388,7 +394,7 @@ bundle (or the new container image) and reload open tabs.
 ### Fixed
 
 - **Web client: empty profile fields no longer show up as errors**
-  ([#84](https://github.com/josunlp/ferrixd/issues/84)). Opening the
+  ([#84](https://github.com/ferrixd/ferrixd/issues/84)). Opening the
   profile of a user without a display name (a plugin bot, for example)
   fetches the profile with `METADATA <nick> GET`, and the server answers
   `FAIL METADATA KEY_NOT_SET` for every key that is not set, as
@@ -458,7 +464,7 @@ Push, so mentions and direct messages reach a closed tab.
   video; HTML, SVG and everything else is offered as a download, so a
   malicious encrypted file cannot run script in the server's origin.
 - The container format is documented for other client developers
-  ([File Uploads → Implementing the format](https://josunlp.github.io/ferrixd/guide/uploads#encrypted-upload-format)).
+  ([File Uploads → Implementing the format](https://ferrixd.github.io/ferrixd/guide/uploads#encrypted-upload-format)).
 - **Web Push** (`[webpush]`): the `draft/webpush` capability (also
   advertised as `soju.im/webpush`, so goguma and gamja work unchanged),
   `ISUPPORT VAPID` and the `WEBPUSH REGISTER`/`UNREGISTER` command. Direct
@@ -471,14 +477,14 @@ Push, so mentions and direct messages reach a closed tab.
   `max_subscriptions` and `pushes_per_minute`; at most 256 pending pushes
   (more are dropped, never delaying chat traffic); metric
   `ferrixd_webpush_total{outcome}`
-  ([guide](https://josunlp.github.io/ferrixd/guide/web-push)).
+  ([guide](https://ferrixd.github.io/ferrixd/guide/web-push)).
 - The web client offers opt-in push notifications (Settings →
   Notifications), per account; logging out turns them off (unregistering
   at the server, then dropping the browser's subscription), so a shared
   browser stops showing that account's messages. Should both fail (no
   connection and no push service), the subscription stays until the next
   login on that browser removes it — see
-  [Web Push → shared browsers](https://josunlp.github.io/ferrixd/guide/web-push). Its service worker
+  [Web Push → shared browsers](https://ferrixd.github.io/ferrixd/guide/web-push). Its service worker
   shows them when no ferrix window is focused and opens the conversation
   on click.
 
@@ -935,7 +941,7 @@ and ignored by older peers).
 
 **Clients and the web**
 
-- **Web client** ([guide](https://josunlp.github.io/ferrixd/guide/web-client))
+- **Web client** ([guide](https://ferrixd.github.io/ferrixd/guide/web-client))
   — a self-hostable TypeScript/bQuery client served by the new `[web]`
   listener (`client = true`), also released as `ferrixd-web.tar.gz` and
   bundled in the container image. Guest, SASL (SCRAM-SHA-256 with PLAIN
@@ -1136,7 +1142,7 @@ from 1.3.0.
 
 - **Plugin ABI v3 — plugins that act.** The grants model from v2 grows from
   one capability into six, and the read-only surface roughly doubles
-  ([reference](https://josunlp.github.io/ferrixd/reference/plugin-abi)).
+  ([reference](https://ferrixd.github.io/ferrixd/reference/plugin-abi)).
   Every sandbox property is unchanged: fail-open, fuel- and memory-bounded,
   no ambient authority, deny-by-default.
   - **Capability-gated actions**: `ferrix.send_message` (server PRIVMSG),
@@ -1204,7 +1210,7 @@ from 1.3.0.
 
 - **Plugin ABI v2** — the WASM plugin system grows from "observe and veto"
   into a full extension surface, without loosening the sandbox
-  ([reference](https://josunlp.github.io/ferrixd/reference/plugin-abi)):
+  ([reference](https://ferrixd.github.io/ferrixd/reference/plugin-abi)):
   - **New veto hooks**: `ferrix_on_part`, `ferrix_on_kick`,
     `ferrix_on_mode` (channel modes, after the op check),
     `ferrix_on_invite` (local and remote-target), and
@@ -1360,16 +1366,16 @@ daemon is the product, the crates are its implementation.
 - Bounded SendQ, token-bucket rate limits, per-IP connection throttling, ping
   timeouts, K/D/G-lines, and HMAC host cloaking.
 
-[Unreleased]: https://github.com/josunlp/ferrixd/compare/v1.8.0...HEAD
-[1.8.0]: https://github.com/josunlp/ferrixd/releases/tag/v1.8.0
-[1.7.1]: https://github.com/josunlp/ferrixd/releases/tag/v1.7.1
-[1.7.0]: https://github.com/josunlp/ferrixd/releases/tag/v1.7.0
-[1.6.0]: https://github.com/josunlp/ferrixd/releases/tag/v1.6.0
-[1.5.0]: https://github.com/josunlp/ferrixd/releases/tag/v1.5.0
-[1.4.1]: https://github.com/josunlp/ferrixd/releases/tag/v1.4.1
-[1.4.0]: https://github.com/josunlp/ferrixd/releases/tag/v1.4.0
-[1.3.1]: https://github.com/josunlp/ferrixd/releases/tag/v1.3.1
-[1.3.0]: https://github.com/josunlp/ferrixd/releases/tag/v1.3.0
-[1.2.0]: https://github.com/josunlp/ferrixd/releases/tag/v1.2.0
-[1.1.0]: https://github.com/josunlp/ferrixd/releases/tag/v1.1.0
-[1.0.0]: https://github.com/josunlp/ferrixd/releases/tag/v1.0.0
+[Unreleased]: https://github.com/ferrixd/ferrixd/compare/v1.8.0...HEAD
+[1.8.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.8.0
+[1.7.1]: https://github.com/ferrixd/ferrixd/releases/tag/v1.7.1
+[1.7.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.7.0
+[1.6.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.6.0
+[1.5.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.5.0
+[1.4.1]: https://github.com/ferrixd/ferrixd/releases/tag/v1.4.1
+[1.4.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.4.0
+[1.3.1]: https://github.com/ferrixd/ferrixd/releases/tag/v1.3.1
+[1.3.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.3.0
+[1.2.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.2.0
+[1.1.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.1.0
+[1.0.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.0.0

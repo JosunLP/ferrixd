@@ -1,10 +1,10 @@
 #!/bin/sh
 # ferrixd installer — one-line install / update / uninstall of the prebuilt
-# ferrixd binary from GitHub releases (https://github.com/josunlp/ferrixd).
+# ferrixd binary from GitHub releases (https://github.com/ferrixd/ferrixd).
 #
-#   install:   curl -fsSL https://raw.githubusercontent.com/josunlp/ferrixd/main/scripts/install.sh | sh
-#   update:    curl -fsSL https://raw.githubusercontent.com/josunlp/ferrixd/main/scripts/install.sh | sh -s -- update
-#   uninstall: curl -fsSL https://raw.githubusercontent.com/josunlp/ferrixd/main/scripts/install.sh | sh -s -- uninstall
+#   install:   curl -fsSL https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.sh | sh
+#   update:    curl -fsSL https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.sh | sh -s -- update
+#   uninstall: curl -fsSL https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.sh | sh -s -- uninstall
 #
 # Supported platforms: Linux x86_64/aarch64/i686/armv7/armv6 (fully static
 # musl — runs on any distro and any libc/kernel vintage), macOS (Apple Silicon
@@ -18,7 +18,7 @@
 
 set -u
 
-REPO="josunlp/ferrixd"
+REPO="ferrixd/ferrixd"
 BIN="ferrixd"
 
 say()  { printf '%s\n' "$*"; }

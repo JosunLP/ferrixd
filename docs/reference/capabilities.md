@@ -119,7 +119,7 @@ Draft capabilities, ISUPPORT tokens and tags (`draft/` prefix) follow their
 upstream specifications and are excluded from the stability promise. They
 are tracked systematically:
 
-- [`ci/ircv3-drafts.toml`](https://github.com/JosunLP/ferrixd/blob/main/ci/ircv3-drafts.toml)
+- [`ci/ircv3-drafts.toml`](https://github.com/ferrixd/ferrixd/blob/main/ci/ircv3-drafts.toml)
   lists every draft ferrixd implements with its spec file in
   [ircv3-specifications](https://github.com/ircv3/ircv3-specifications) and
   the upstream commit it was last checked against. A unit test fails when a
