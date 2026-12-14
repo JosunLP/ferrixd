@@ -174,5 +174,5 @@ Plugins are **untrusted code by contract**
 ## Reporting
 
 If you believe you've found a security issue, please use
-[GitHub's private vulnerability reporting](https://github.com/josunlp/ferrixd/security)
+[GitHub's private vulnerability reporting](https://github.com/ferrixd/ferrixd/security)
 rather than a public issue.

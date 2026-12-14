@@ -10,9 +10,9 @@ body:
         fixed; one that can't be reproduced usually can't.
 
         **Not a bug report?** Usage questions go to
-        [Discussions](https://github.com/josunlp/ferrixd/discussions); security problems go
-        through [private reporting](https://github.com/josunlp/ferrixd/security/advisories/new),
-        **never** a public issue (see [SECURITY.md](https://github.com/josunlp/ferrixd/blob/main/SECURITY.md)).
+        [Discussions](https://github.com/ferrixd/ferrixd/discussions); security problems go
+        through [private reporting](https://github.com/ferrixd/ferrixd/security/advisories/new),
+        **never** a public issue (see [SECURITY.md](https://github.com/ferrixd/ferrixd/blob/main/SECURITY.md)).
 
   - type: input
     id: version
@@ -111,9 +111,9 @@ body:
     attributes:
       label: Before submitting
       options:
-        - label: I searched [existing issues](https://github.com/josunlp/ferrixd/issues?q=is%3Aissue) and this is not a duplicate.
+        - label: I searched [existing issues](https://github.com/ferrixd/ferrixd/issues?q=is%3Aissue) and this is not a duplicate.
           required: true
-        - label: This is **not** a security vulnerability (those go through [private reporting](https://github.com/josunlp/ferrixd/security/advisories/new)).
+        - label: This is **not** a security vulnerability (those go through [private reporting](https://github.com/ferrixd/ferrixd/security/advisories/new)).
           required: true
         - label: I have redacted all secrets (passwords, tokens, private keys) from the details above.
           required: true

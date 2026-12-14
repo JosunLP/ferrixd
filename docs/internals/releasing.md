@@ -3,7 +3,7 @@
 Cutting a release is publishing a GitHub Release. Everything else — building for
 13 targets, checksumming, attaching the assets, and pushing a multi-arch
 container image to ghcr.io — is done by
-[`release.yml`](https://github.com/josunlp/ferrixd/blob/main/.github/workflows/release.yml),
+[`release.yml`](https://github.com/ferrixd/ferrixd/blob/main/.github/workflows/release.yml),
 which is triggered by the `release: published` event (a bare tag push does
 nothing).
 
@@ -52,7 +52,7 @@ For each of the 13 targets, a version-less archive plus its checksum
 (`ferrixd-<target>.tar.gz` / `.zip`, and `.sha256`), attached to a GitHub
 release along with a `SHA256SUMS` file. The names carry no version so that
 `releases/latest/download/…` stays a stable URL — which is exactly what
-[`scripts/install.sh`](https://github.com/josunlp/ferrixd/blob/main/scripts/install.sh)
+[`scripts/install.sh`](https://github.com/ferrixd/ferrixd/blob/main/scripts/install.sh)
 downloads and verifies.
 
 ## Publishing to crates.io (optional)

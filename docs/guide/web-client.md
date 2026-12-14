@@ -12,7 +12,7 @@ contains it at `/usr/share/ferrixd/web`) and unpack it:
 
 ```sh
 mkdir -p /usr/share/ferrixd/web
-curl -fsSL https://github.com/josunlp/ferrixd/releases/latest/download/ferrixd-web.tar.gz \
+curl -fsSL https://github.com/ferrixd/ferrixd/releases/latest/download/ferrixd-web.tar.gz \
   | tar -xz -C /usr/share/ferrixd/web
 ```
 

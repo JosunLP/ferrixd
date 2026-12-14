@@ -1,4 +1,4 @@
-"""irctest controller for ferrixd (https://github.com/JosunLP/ferrixd).
+"""irctest controller for ferrixd (https://github.com/ferrixd/ferrixd).
 
 Copied into irctest/controllers/ by the `irctest` CI job; intended for
 upstreaming to progval/irctest. Expects the `ferrixd` binary on PATH (or in

@@ -194,7 +194,7 @@ api_key = "$env:OPENAI_API_KEY"          # read from the server's environment
 ```
 
 A complete, buildable example lives in
-[`examples/plugins/llm-assistant`](https://github.com/josunlp/ferrixd/tree/main/examples/plugins/llm-assistant):
+[`examples/plugins/llm-assistant`](https://github.com/ferrixd/ferrixd/tree/main/examples/plugins/llm-assistant):
 it answers mentions through any OpenAI-compatible chat API, with a per-user
 cooldown.
 
