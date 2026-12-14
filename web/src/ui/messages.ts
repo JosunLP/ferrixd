@@ -9,6 +9,7 @@ import { signal } from '@bquery/bquery/reactive';
 import { t } from '../i18n';
 import type { Buffer, Chat, Line } from '../state';
 import { isMessage } from '../state';
+import { externalMedia } from '../trust';
 import { UploadError, upload, type UploadTarget } from '../upload';
 import { VOICE_TAG, encodeVoice, voiceMime } from '../voice';
 import { Scope, h, icon } from './dom';
@@ -288,6 +289,9 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     }
     const showEvents = ctx.showEvents();
     const markdown = ctx.markdown();
+    // Rows are rebuilt when the external-media setting changes, so a switch
+    // turned off stops previews that have not been fetched yet.
+    const external = externalMedia.value;
     const marker = buffer.readMarker.peek();
     const stick = atBottom() || list.childElementCount === 0;
     const firstBefore = list.firstElementChild;
@@ -305,7 +309,7 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
         markerShown = true;
       }
       const cont = Boolean(prev && isMessage(prev.kind) && isMessage(line.kind) && prev.nick === line.nick && line.time - prev.time < GROUP_MS && !line.replyTo);
-      const sig = `${cont}|${markdown}`;
+      const sig = `${cont}|${markdown}|${external}`;
       let cached = cache.get(line);
       if (!cached || cached.sig !== sig) {
         cached?.scope.dispose();

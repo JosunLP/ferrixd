@@ -279,6 +279,8 @@ const en = {
     showEvents: 'Show joins and parts',
     markdown: 'Format messages with Markdown',
     markdownHelp: 'Shows **bold**, *italic*, `code`, quotes, lists and links. Off shows the text exactly as sent. IRC colours and formatting work either way.',
+    externalMedia: 'Load images and avatars from other sites automatically',
+    externalMediaHelp: 'Off: profile pictures and previews hosted elsewhere show only after a click (avatars show initials), so those sites cannot see your IP address. On: they load right away.',
     tabs: {
       profile: "Profile",
       appearance: "Appearance",
@@ -688,6 +690,8 @@ const de: typeof en = {
     showEvents: 'Betreten und Verlassen anzeigen',
     markdown: 'Nachrichten mit Markdown formatieren',
     markdownHelp: 'Zeigt **fett**, *kursiv*, `Code`, Zitate, Listen und Links. Ausgeschaltet erscheint der Text genau so, wie er gesendet wurde. IRC-Farben und -Formatierung funktionieren in beiden Fällen.',
+    externalMedia: 'Bilder und Profilbilder von anderen Seiten automatisch laden',
+    externalMediaHelp: 'Aus: Profilbilder und Vorschauen von anderen Seiten erscheinen erst nach einem Klick (Avatare zeigen Initialen), damit diese Seiten deine IP-Adresse nicht sehen. An: Sie werden sofort geladen.',
     tabs: {
       profile: "Profil",
       appearance: "Darstellung",

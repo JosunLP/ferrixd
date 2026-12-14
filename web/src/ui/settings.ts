@@ -11,6 +11,7 @@ import type { Chat } from '../state';
 import type { UploadTarget } from '../upload';
 import type { CallManager } from '../calls/manager';
 import { disablePush, enablePush, pushRevokePending, pushSupported, pushWanted, serverVapidKey } from '../webpush';
+import { externalMedia } from '../trust';
 import { privacyField } from './call';
 import { Scope, h, icon } from './dom';
 import { validNick } from './login';
@@ -280,6 +281,8 @@ function appearanceSection(options: SettingsOptions): HTMLElement {
   events.addEventListener('change', () => (options.showEvents.value = events.checked));
   const markdown = h('input', { id: 'set-markdown', type: 'checkbox', role: 'switch', checked: options.markdown.peek(), 'aria-describedby': 'set-markdown-help' });
   markdown.addEventListener('change', () => (options.markdown.value = markdown.checked));
+  const external = h('input', { id: 'set-external-media', type: 'checkbox', role: 'switch', checked: externalMedia.peek(), 'aria-describedby': 'set-external-media-help' });
+  external.addEventListener('change', () => (externalMedia.value = external.checked));
   return h(
     'section',
     { class: 'settings-section' },
@@ -306,6 +309,8 @@ function appearanceSection(options: SettingsOptions): HTMLElement {
     h('div', { class: 'field switch' }, events, h('label', { for: 'set-events' }, t('settings.showEvents'))),
     h('div', { class: 'field switch' }, markdown, h('label', { for: 'set-markdown' }, t('settings.markdown'))),
     h('p', { class: 'muted small', id: 'set-markdown-help' }, t('settings.markdownHelp')),
+    h('div', { class: 'field switch' }, external, h('label', { for: 'set-external-media' }, t('settings.externalMedia'))),
+    h('p', { class: 'muted small', id: 'set-external-media-help' }, t('settings.externalMediaHelp')),
   );
 }
 
