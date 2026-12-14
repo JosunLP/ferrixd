@@ -20,6 +20,7 @@ import { Scope, h } from './ui/dom';
 import { previewText } from './ui/format';
 import { type LoginResult, type SavedLogin, loginView, verifyView } from './ui/login';
 import { PushOpener, validTarget } from './pushopen';
+import { type RegisterOp, RegisterQueue } from './register';
 
 const root = document.getElementById('app') ?? document.body;
 let screen = new Scope();
@@ -248,6 +249,14 @@ async function main(): Promise<void> {
     // One registration at a time for the session: a second form (settings
     // reopened) must not replace the password of one still in flight.
     let registering: Promise<string | null> | null = null;
+    // Each REGISTER answer is paired with the request it answers, so a
+    // late answer to an abandoned attempt finishes that attempt with its
+    // own password, never a newer attempt's.
+    const registers = new RegisterQueue();
+    const sendRegister = (op: RegisterOp, email: string) => {
+      registers.sent(op);
+      client.send('REGISTER', [op.account, email || '*', op.password]);
+    };
     const registerAccount = (email: string, password: string, remember: boolean): Promise<string | null> => {
       if (registering) return Promise.resolve(t('upgrade.pending'));
       const account = client.nick.peek();
@@ -255,6 +264,7 @@ async function main(): Promise<void> {
       login.account = account;
       login.password = password;
       login.remember = remember;
+      const op: RegisterOp = { account, password, upgrade: true };
       registering = new Promise((resolve) => {
         let answered = false;
         const answer = (error: string | null) => {
@@ -267,17 +277,18 @@ async function main(): Promise<void> {
           clearTimeout(timer);
           clearTimeout(giveUp);
           registering = null;
-          if (error) {
-            // Still a guest: the next login must not try these credentials.
+          // Still a guest: the next login must not try these credentials
+          // (unless an earlier attempt's late answer has replaced them).
+          if (error && login.password === password) {
             delete login.account;
             delete login.password;
-          } else {
-            login.guest = false;
-            saveLogin({ url: login.url, nick: account, account });
           }
           answer(error);
         };
+        // Only the answer to this request (paired by the session handler,
+        // which hears each message first) settles it.
         const off = client.onMessage((msg) => {
+          if (registers.answered !== op) return;
           if (msg.command === 'REGISTER' && (msg.params[0] === 'SUCCESS' || msg.params[0] === 'VERIFICATION_REQUIRED')) settle(null);
           else if (msg.command === 'FAIL' && msg.params[0] === 'REGISTER') settle(msg.params.at(-1) ?? t('upgrade.failed'));
         });
@@ -287,7 +298,7 @@ async function main(): Promise<void> {
         const timer = setTimeout(() => answer(t('upgrade.noAnswer')), 20_000);
         // Without any answer for much longer, the attempt is over.
         const giveUp = setTimeout(() => settle(t('upgrade.noAnswer')), 180_000);
-        client.send('REGISTER', [account, email || '*', password]);
+        sendRegister(op, email);
       });
       return registering;
     };
@@ -376,8 +387,20 @@ async function main(): Promise<void> {
       if (msg.command === '001') {
         welcomed = true;
         tokenRequested = tokenReceived;
+        registers.reset();
         if (pendingRegister && login.account && login.password) {
-          client.send('REGISTER', [login.account, pendingRegister.email || '*', login.password]);
+          sendRegister({ account: login.account, password: login.password, upgrade: false }, pendingRegister.email);
+        }
+      }
+      const answered = registers.take(msg);
+      if (answered && msg.command === 'REGISTER') {
+        // Finish the login with the credentials of the request answered,
+        // even one the upgrade form has stopped waiting for.
+        login.account = answered.account;
+        login.password = answered.password;
+        if (answered.upgrade) {
+          login.guest = false;
+          saveLogin({ url: login.url, nick: answered.account, account: answered.account });
         }
       }
       if (msg.command === 'REGISTER' && msg.params[0] === 'SUCCESS' && login.account && login.password) {
