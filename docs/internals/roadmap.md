@@ -19,7 +19,7 @@ makes file uploads zero-knowledge: attachments, voice messages and
 avatars are end-to-end encrypted in the browser, and the server stores
 only ciphertext (see
 [below](#since-1-0) and the
-[changelog](https://github.com/josunlp/ferrixd/blob/main/CHANGELOG.md)).
+[changelog](https://github.com/ferrixd/ferrixd/blob/main/CHANGELOG.md)).
 This page records what the current release contains, what the stability promise
 covers, and what may come next.
 
@@ -110,7 +110,7 @@ holding the 1.x stability promise:
   no longer needs a manual re-link.
 - **1.4 — the platform release.** Everything on the previous Horizon, and
   most of the open feature requests, landed together
-  ([changelog](https://github.com/josunlp/ferrixd/blob/main/CHANGELOG.md)):
+  ([changelog](https://github.com/ferrixd/ferrixd/blob/main/CHANGELOG.md)):
   - a first-party **web client** and **admin dashboard**, served with IRC over
     WebSocket and uploads from one HTTPS port;
   - **file uploads** (`soju.im/FILEHOST`, local or S3), **message search**
@@ -191,4 +191,4 @@ Direction, not commitment:
   described in the [capabilities reference](/reference/capabilities#draft-specifications-and-ratification).
 
 If you want to influence any of this, open an issue —
-[GitHub](https://github.com/josunlp/ferrixd/issues).
+[GitHub](https://github.com/ferrixd/ferrixd/issues).

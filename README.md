@@ -11,19 +11,19 @@ A from-scratch, memory-safe, IRCv3-complete IRC server in Rust —<br>
 TLS-first, federated over mutual TLS, and load-tested to
 100,000 concurrent connections on a single node.
 
-[![CI](https://github.com/josunlp/ferrixd/actions/workflows/ci.yml/badge.svg)](https://github.com/josunlp/ferrixd/actions/workflows/ci.yml)
+[![CI](https://github.com/ferrixd/ferrixd/actions/workflows/ci.yml/badge.svg)](https://github.com/ferrixd/ferrixd/actions/workflows/ci.yml)
 ![Rust](https://img.shields.io/badge/rust-stable-d4581e?logo=rust&logoColor=white)
 ![unsafe_code](https://img.shields.io/badge/unsafe__code-forbid-1b1815)
 ![IRCv3](https://img.shields.io/badge/IRCv3-34_capabilities-d4581e)
 ![License](https://img.shields.io/badge/license-MIT_%2F_Apache--2.0-1b1815)
 
-**[📖 Documentation](https://josunlp.github.io/ferrixd/)** ·
-[Quick Start](https://josunlp.github.io/ferrixd/guide/quick-start) ·
-[Installation](https://josunlp.github.io/ferrixd/guide/installation) ·
-[Configuration](https://josunlp.github.io/ferrixd/guide/configuration) ·
-[Web Client](https://josunlp.github.io/ferrixd/guide/web-client) ·
-[Federation](https://josunlp.github.io/ferrixd/guide/federation) ·
-[CLI](https://josunlp.github.io/ferrixd/reference/cli)
+**[📖 Documentation](https://ferrixd.github.io/ferrixd/)** ·
+[Quick Start](https://ferrixd.github.io/ferrixd/guide/quick-start) ·
+[Installation](https://ferrixd.github.io/ferrixd/guide/installation) ·
+[Configuration](https://ferrixd.github.io/ferrixd/guide/configuration) ·
+[Web Client](https://ferrixd.github.io/ferrixd/guide/web-client) ·
+[Federation](https://ferrixd.github.io/ferrixd/guide/federation) ·
+[CLI](https://ferrixd.github.io/ferrixd/reference/cli)
 
 </div>
 
@@ -65,7 +65,7 @@ stored password, unregistered-channel history that does not outlive its channel)
 rebuilt **admin dashboard** for daily operations, **Markdown** and an
 **emoji picker** in the web client, and **IRCv3** brought up to the current
 specifications. The
-[documentation](https://josunlp.github.io/ferrixd/) (source in
+[documentation](https://ferrixd.github.io/ferrixd/) (source in
 [`docs/`](docs/), deployed via GitHub Pages) covers installation, the full
 configuration and command reference, operators, federation, and the plugin API
 in depth — this README is the short tour.
@@ -141,7 +141,7 @@ and realname) and **WHOX** field selectors; `WHO`/`WHOIS` resolve users
 anywhere on the network. **`MONITOR`** provides presence notifications for up
 to 100 targets. Channel modes `+o/+v/+i/+m/+n/+s/+t/+k/+l` plus `+b/+e/+I` lists.
 
-*Docs: [Channels](https://josunlp.github.io/ferrixd/guide/channels)*
+*Docs: [Channels](https://ferrixd.github.io/ferrixd/guide/channels)*
 
 ### Accounts & authentication
 
@@ -157,7 +157,7 @@ synced across the network, and survive restarts and `REHASH`. With
 **multiclient**, several devices share one user — optionally always-on, like
 a bouncer — and account names can be reserved as nicks.
 
-*Docs: [Accounts & SASL](https://josunlp.github.io/ferrixd/guide/accounts)*
+*Docs: [Accounts & SASL](https://ferrixd.github.io/ferrixd/guide/accounts)*
 
 ### Moderation & operators
 
@@ -169,7 +169,7 @@ bans (`KLINE`/`GLINE` at registration, `DLINE` by IP at connect). `REHASH`
 reloads accounts, operators, bans, and the MOTD from disk without dropping
 connections.
 
-*Docs: [Operators & Moderation](https://josunlp.github.io/ferrixd/guide/operators)*
+*Docs: [Operators & Moderation](https://ferrixd.github.io/ferrixd/guide/operators)*
 
 ### History & modern UX
 
@@ -187,7 +187,7 @@ connections.
 
 - **Message search** (`soju.im/search`) over an SQLite full-text index.
 
-*Docs: [Message History](https://josunlp.github.io/ferrixd/guide/history)*
+*Docs: [Message History](https://ferrixd.github.io/ferrixd/guide/history)*
 
 ### Web client, uploads & calls
 
@@ -207,9 +207,9 @@ encrypted media (post-quantum hybrid: ML-KEM-1024 + ECDH P-384) — work across 
 client. An experimental **E2EE key directory** brokers Signal-style prekey
 bundles.
 
-*Docs: [Web Client & Admin](https://josunlp.github.io/ferrixd/guide/web-client) ·
-[File Uploads](https://josunlp.github.io/ferrixd/guide/uploads) ·
-[Calls & E2EE](https://josunlp.github.io/ferrixd/guide/calls-e2ee)*
+*Docs: [Web Client & Admin](https://ferrixd.github.io/ferrixd/guide/web-client) ·
+[File Uploads](https://ferrixd.github.io/ferrixd/guide/uploads) ·
+[Calls & E2EE](https://ferrixd.github.io/ferrixd/guide/calls-e2ee)*
 
 ### Federation (S2S)
 
@@ -239,7 +239,7 @@ modes, and ban lists. After that, everything propagates live:
   locally, and a genuine simultaneous collision is resolved deterministically
   (the smaller network UID wins — no synchronized clocks required).
 
-*Docs: [Federation (S2S)](https://josunlp.github.io/ferrixd/guide/federation)*
+*Docs: [Federation (S2S)](https://ferrixd.github.io/ferrixd/guide/federation)*
 
 ### WASM plugin host
 
@@ -258,7 +258,7 @@ host functions the operator grants. Plugin ABI v4 adds package manifests
 checked at load and an audit trail for network actions — see the
 [LLM assistant example](examples/plugins/llm-assistant/).
 
-*Docs: [WASM Plugins](https://josunlp.github.io/ferrixd/guide/plugins)*
+*Docs: [WASM Plugins](https://ferrixd.github.io/ferrixd/guide/plugins)*
 
 ### Hardening
 
@@ -293,7 +293,7 @@ graceful drain with `--wait`, runtime switches), `ferrixd verify-backup` (an
 isolated restore test) and the loopback **admin dashboard** cover administration. Certificates
 reload when they change, or come from the built-in **ACME** client.
 
-*Docs: [Observability](https://josunlp.github.io/ferrixd/guide/observability)*
+*Docs: [Observability](https://ferrixd.github.io/ferrixd/guide/observability)*
 
 ## IRCv3 capabilities
 
@@ -335,24 +335,24 @@ Linux · macOS · FreeBSD · Android (Termux):
 
 ```sh
 # install — re-run any time; also serves as "switch to latest"
-curl -fsSL https://raw.githubusercontent.com/josunlp/ferrixd/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.sh | sh
 
 # update (updates in place, prints old -> new version)
-curl -fsSL https://raw.githubusercontent.com/josunlp/ferrixd/main/scripts/install.sh | sh -s -- update
+curl -fsSL https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.sh | sh -s -- update
 
 # uninstall (config + database stay)
-curl -fsSL https://raw.githubusercontent.com/josunlp/ferrixd/main/scripts/install.sh | sh -s -- uninstall
+curl -fsSL https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.sh | sh -s -- uninstall
 ```
 
 Windows (PowerShell):
 
 ```powershell
 # install
-irm https://raw.githubusercontent.com/josunlp/ferrixd/main/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.ps1 | iex
 
 # update / uninstall
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/josunlp/ferrixd/main/scripts/install.ps1))) update
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/josunlp/ferrixd/main/scripts/install.ps1))) uninstall
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.ps1))) update
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.ps1))) uninstall
 ```
 
 Defaults: binaries land in `/usr/local/bin` (as root) or `~/.local/bin`
@@ -365,7 +365,7 @@ Cutting a release: bump `version` in `Cargo.toml`, then publish a GitHub Release
 tagged `vX.Y.Z` (e.g. `gh release create vX.Y.Z`) — the workflow refuses a
 release whose tag disagrees with the crate version.
 
-*Docs: [Installation](https://josunlp.github.io/ferrixd/guide/installation)*
+*Docs: [Installation](https://ferrixd.github.io/ferrixd/guide/installation)*
 
 ## Running it (development)
 
@@ -391,9 +391,9 @@ ferrixd                       # runs with ./ferrixd.toml (or -c <path>)
 ```
 
 See [`ferrixd.example.toml`](ferrixd.example.toml) for every knob, or the
-guides on [configuration](https://josunlp.github.io/ferrixd/guide/configuration),
-[TLS certificates](https://josunlp.github.io/ferrixd/guide/tls), and
-[production deployment](https://josunlp.github.io/ferrixd/guide/deployment).
+guides on [configuration](https://ferrixd.github.io/ferrixd/guide/configuration),
+[TLS certificates](https://ferrixd.github.io/ferrixd/guide/tls), and
+[production deployment](https://ferrixd.github.io/ferrixd/guide/deployment).
 
 ## Running it (Docker)
 
@@ -421,7 +421,7 @@ docker compose up -d
 
 Prebuilt multi-arch images (amd64/arm64, with the web client bundled at
 `/usr/share/ferrixd/web`) are published for every release:
-`docker pull ghcr.io/josunlp/ferrixd:latest` (or a version tag such as
+`docker pull ghcr.io/ferrixd/ferrixd:latest` (or a version tag such as
 `1.8.0`). Map `8443` as well when you enable the `[web]` listener.
 
 Paths inside the container: the config is expected at `/etc/ferrixd/ferrixd.toml`
@@ -454,7 +454,7 @@ Global flags (valid before any subcommand): `-c/--config <PATH>`,
 `--log <FILTER>` (overrides `RUST_LOG`), `--log-format full|compact|pretty|json`, and
 `--color auto|always|never`.
 
-*Docs: [CLI Reference](https://josunlp.github.io/ferrixd/reference/cli)*
+*Docs: [CLI Reference](https://ferrixd.github.io/ferrixd/reference/cli)*
 
 ## Workspace layout
 
@@ -503,7 +503,7 @@ specifications and may change with them. The Rust library APIs are *not*
 covered: the daemon is the product.
 
 See the [CHANGELOG](CHANGELOG.md) for what shipped, and
-[the roadmap](https://josunlp.github.io/ferrixd/internals/roadmap) for what
+[the roadmap](https://ferrixd.github.io/ferrixd/internals/roadmap) for what
 may come next.
 
 ## License
@@ -524,6 +524,6 @@ issues go through [SECURITY.md](SECURITY.md), not the public issue tracker.
 
 <div align="center">
 <sub><b>ferrixd</b> — the Ferrous IRC Daemon ·
-<a href="https://josunlp.github.io/ferrixd/">documentation</a> ·
-<a href="https://github.com/josunlp/ferrixd/issues">issues</a></sub>
+<a href="https://ferrixd.github.io/ferrixd/">documentation</a> ·
+<a href="https://github.com/ferrixd/ferrixd/issues">issues</a></sub>
 </div>
