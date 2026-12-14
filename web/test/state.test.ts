@@ -239,3 +239,21 @@ describe('chat model', () => {
     expect(sent.filter((s) => s.includes('PRIVMSG #c'))).toHaveLength(2);
   });
 });
+
+describe('rejoin', () => {
+  it('joins saved channels in comma-separated batches', () => {
+    const names = Array.from({ length: 60 }, (_, i) => `#channel-number-${i}`);
+    localStorage.setItem('ferrix.channels', JSON.stringify(names));
+    try {
+      const { feed, sent } = fakeChat();
+      feed(':srv 001 me :Welcome');
+      const joins = sent.filter((l) => l.startsWith('JOIN '));
+      expect(joins.length).toBeGreaterThan(1);
+      expect(joins.length).toBeLessThan(10);
+      for (const line of joins) expect(line.length).toBeLessThan(420);
+      expect(joins.flatMap((l) => l.slice(5).split(','))).toEqual(names);
+    } finally {
+      localStorage.removeItem('ferrix.channels');
+    }
+  });
+});

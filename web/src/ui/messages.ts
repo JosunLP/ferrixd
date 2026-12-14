@@ -274,6 +274,19 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
   }
 
   const atBottom = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 40;
+  // Whether the view follows the newest message. Kept from the user's own
+  // scrolling, not measured at render time: a pane that is rendered before
+  // it is in the layout, or rows that grow after rendering (fonts,
+  // previews, voice players), would otherwise leave it stranded mid-way.
+  let pinned = true;
+  let lastTop = 0;
+  // Instant: a smooth scroll would pass through positions that read as
+  // the user scrolling up.
+  const setTop = (top: number) => {
+    if (typeof scroller.scrollTo === 'function') scroller.scrollTo({ top, behavior: 'instant' });
+    else scroller.scrollTop = top;
+  };
+  const toBottom = () => setTop(scroller.scrollHeight);
 
   scope.effect(() => {
     const lines = buffer.lines.value;
@@ -293,7 +306,10 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     // turned off stops previews that have not been fetched yet.
     const external = externalMedia.value;
     const marker = buffer.readMarker.peek();
-    const stick = atBottom() || list.childElementCount === 0;
+    const last = lines.at(-1);
+    // Sending a message brings the view back to the newest one.
+    const ownNew = !!last?.self && !cache.has(last);
+    const stick = pinned || ownNew || list.childElementCount === 0;
     const firstBefore = list.firstElementChild;
     const prevHeight = scroller.scrollHeight;
     const prevTop = scroller.scrollTop;
@@ -337,14 +353,33 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     // to the body); a focus still on the same node needs no restore.
     if (focusedKey && document.activeElement !== focused) focusReactToggle(focusedKey);
     if (stick) {
-      scroller.scrollTop = scroller.scrollHeight;
+      pinned = true;
+      toBottom();
     } else if (firstBefore && list.firstElementChild !== firstBefore) {
       // History was prepended: keep the visible messages in place.
-      scroller.scrollTop = prevTop + (scroller.scrollHeight - prevHeight);
+      setTop(prevTop + (scroller.scrollHeight - prevHeight));
     }
   });
 
+  // Rows that change size, and the pane entering the layout, keep a pinned
+  // view at the bottom.
+  if (typeof ResizeObserver !== 'undefined') {
+    const ro = new ResizeObserver(() => {
+      if (pinned) toBottom();
+    });
+    ro.observe(scroller);
+    ro.observe(list);
+    scope.onCleanup(() => ro.disconnect());
+  }
+
   scroller.addEventListener('scroll', () => {
+    // A hidden or detached pane reports no size: that is no scrolling.
+    if (scroller.clientHeight === 0) return;
+    // Only scrolling up lets go of the bottom; content added above (older
+    // history) moves the position down and keeps the choice.
+    if (atBottom()) pinned = true;
+    else if (scroller.scrollTop < lastTop - 1) pinned = false;
+    lastTop = scroller.scrollTop;
     if (atBottom() && buffer.unread.peek() > 0) chat.markRead(buffer);
   });
 

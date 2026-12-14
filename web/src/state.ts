@@ -943,7 +943,17 @@ export class Chat {
       saved = [];
     }
     const channels = new Set([...this.joinedChannels(), ...saved]);
-    for (const channel of channels) this.client.send('JOIN', [channel]);
+    // Comma-separated JOINs: one line per ~400 bytes instead of one per
+    // channel, so reconnecting with many channels is not slowed by pacing.
+    let batch: string[] = [];
+    for (const channel of channels) {
+      if (batch.length && [...batch, channel].join(',').length > 400) {
+        this.client.send('JOIN', [batch.join(',')]);
+        batch = [];
+      }
+      batch.push(channel);
+    }
+    if (batch.length) this.client.send('JOIN', [batch.join(',')]);
   }
 }
 
