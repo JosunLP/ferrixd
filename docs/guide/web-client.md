@@ -122,7 +122,8 @@ caveats:
   so people on every IRC client can play it; ferrix clients add the client tag
   `+ferrix.chat/voice=<milliseconds>.<waveform>` and show a player with a
   seekable waveform and 1×/1.5×/2× speed. HTTPS image and video links are
-  previewed inline (plain `http://` links get no preview); those on another
+  previewed inline (plain `http://` links only on this server's own
+  address); those on another
   site than this server or its file host load after a click, or at once
   with the setting above.
 - **Calls**: voice and video calls with users (phone and camera buttons in
