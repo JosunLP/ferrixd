@@ -24,6 +24,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Long multi-line messages and joining many channels no longer disconnect
   with "Excess Flood".** Lines inside an open `draft/multiline` batch cost a
   tenth of a token on the server, and the web client paces what it sends.
+- **The message list follows new messages again.** After joining a channel
+  with history, switching channels, or when messages arrived quickly, the
+  view could stay mid-way or at the top. Reconnecting rejoins channels in
+  batches, so many channels no longer slow it down.
 - **Guest login:** an invalid or taken nickname is reported (or a free
   variant is picked) instead of hanging at "Logging in…".
 - **Web client UI:** settings panels, the profile card and the call
