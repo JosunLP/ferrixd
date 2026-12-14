@@ -6,6 +6,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.8.2] — 2026-12-14
+
+Patch release for the web client. No configuration, protocol, CLI, S2S or
+plugin-ABI changes; a drop-in upgrade from 1.8.1.
+
+### Fixed
+
+- **Profile pictures set by URL on another site can be shown again.** Since
+  1.8.0 the web client loaded avatars only from its own server and file host,
+  with no way to load others, so they always fell back to initials. A new
+  setting under *Appearance*, "Load images and avatars from other sites
+  automatically", loads them (and message previews from other sites) at once.
+  It is off by default, since those sites then see the reader's IP address.
+
 ## [1.8.1] — 2026-12-14
 
 Maintenance release after the move to the `ferrixd` GitHub organization. No
@@ -1392,7 +1406,8 @@ daemon is the product, the crates are its implementation.
 - Bounded SendQ, token-bucket rate limits, per-IP connection throttling, ping
   timeouts, K/D/G-lines, and HMAC host cloaking.
 
-[Unreleased]: https://github.com/ferrixd/ferrixd/compare/v1.8.1...HEAD
+[Unreleased]: https://github.com/ferrixd/ferrixd/compare/v1.8.2...HEAD
+[1.8.2]: https://github.com/ferrixd/ferrixd/releases/tag/v1.8.2
 [1.8.1]: https://github.com/ferrixd/ferrixd/releases/tag/v1.8.1
 [1.8.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.8.0
 [1.7.1]: https://github.com/ferrixd/ferrixd/releases/tag/v1.7.1

@@ -15,7 +15,7 @@ import {
   sanitizeName,
 } from '../src/filecrypt';
 import { mediaKind, previews } from '../src/ui/format';
-import { setTrustedOrigins } from '../src/trust';
+import { externalMedia, mayAutoload, setTrustedOrigins } from '../src/trust';
 import { upload } from '../src/upload';
 
 const bytes = (n: number, seed = 7) => Uint8Array.from({ length: n }, (_, i) => (i * 31 + seed) & 0xff);
@@ -141,6 +141,27 @@ describe('encrypted links', () => {
     expect(container.querySelector('img')?.getAttribute('src')).toBe('https://tracker.example.net/pixel.png');
     const [own] = previews('https://chat.example.org/files/abc/cat.png');
     expect(own?.querySelector('img')?.getAttribute('src')).toBe('https://chat.example.org/files/abc/cat.png');
+  });
+
+  it('preview plain http links only on this page\'s own origin', () => {
+    const own = `${location.origin}/files/abc/cat.png`;
+    const lookalike = `${location.origin}@evil.test/cat.png`; // host evil.test
+    expect(previews(own).length).toBe(1);
+    expect(previews(lookalike)).toEqual([]);
+  });
+
+  it('load media and avatars from other sites at once when the reader allows it', () => {
+    setTrustedOrigins('https://chat.example.org/upload');
+    expect(mayAutoload('https://images.example.net/me.png')).toBe(false);
+    externalMedia.value = true;
+    try {
+      expect(mayAutoload('https://images.example.net/me.png')).toBe(true);
+      expect(mayAutoload('http://images.example.net/me.png')).toBe(false);
+      const [image] = previews('look https://images.example.net/cat.png');
+      expect(image?.querySelector('img')?.getAttribute('src')).toBe('https://images.example.net/cat.png');
+    } finally {
+      externalMedia.value = false;
+    }
   });
 });
 
