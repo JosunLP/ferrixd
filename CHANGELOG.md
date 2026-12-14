@@ -6,15 +6,37 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.8.1] — 2026-12-14
+
+Maintenance release after the move to the `ferrixd` GitHub organization. No
+configuration, protocol, CLI, S2S or plugin-ABI changes; a drop-in upgrade
+from 1.8.0.
+
 ### Changed
 
-- The project moved to the `ferrixd` GitHub organization: repository,
-  documentation (<https://ferrixd.github.io/ferrixd/>), install scripts and the
-  container image (`ghcr.io/ferrixd/ferrixd`) now use the new location.
-- rustls 0.23.49 or newer is required. It names the `SecP384r1MLKEM1024`
-  code point, which ferrixd now uses, so links keep negotiating that hybrid
-  group. Against a classical-only peer a server now picks `secp384r1` instead of
-  `X25519` (rustls' new server preference).
+- **The project moved to the `ferrixd` GitHub organization.** Repository,
+  documentation (<https://ferrixd.github.io/ferrixd/>), the install scripts and
+  the container image (`ghcr.io/ferrixd/ferrixd`) now use the new location.
+  Starting with this release, images are published to `ghcr.io/ferrixd/ferrixd`;
+  `ghcr.io/josunlp/ferrixd` gets no further updates.
+- **Against a classical-only peer, a server now negotiates `secp384r1`
+  instead of `X25519`.** This is rustls' new server preference (it ranks
+  curves that are not weakened higher). Peers with hybrid post-quantum
+  groups are unaffected.
+
+### Fixed
+
+- **S2S links negotiate `SecP384r1MLKEM1024` again.** rustls 0.23.49 names
+  that code point and parses it off the wire as its own variant; ferrixd's
+  older definition no longer matched it, so links fell back to
+  `SecP256r1MLKEM768`. ferrixd now uses the rustls name and requires
+  rustls 0.23.49 or newer.
+
+### Dependencies
+
+- rustls 0.23.49, rcgen 0.14.12, ml-kem 0.3.7, rusqlite 0.44, wasmi 2.0.6,
+  memchr 2.8.4, getrandom 0.4.4, wat 1.264.
+- CI: `actions/setup-python` v7, `crazy-max/ghaction-github-labeler` v7.
 
 ## [1.8.0] — 2026-12-12
 
@@ -1370,7 +1392,8 @@ daemon is the product, the crates are its implementation.
 - Bounded SendQ, token-bucket rate limits, per-IP connection throttling, ping
   timeouts, K/D/G-lines, and HMAC host cloaking.
 
-[Unreleased]: https://github.com/ferrixd/ferrixd/compare/v1.8.0...HEAD
+[Unreleased]: https://github.com/ferrixd/ferrixd/compare/v1.8.1...HEAD
+[1.8.1]: https://github.com/ferrixd/ferrixd/releases/tag/v1.8.1
 [1.8.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.8.0
 [1.7.1]: https://github.com/ferrixd/ferrixd/releases/tag/v1.7.1
 [1.7.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.7.0
