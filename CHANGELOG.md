@@ -11,6 +11,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The project moved to the `ferrixd` GitHub organization: repository,
   documentation (<https://ferrixd.github.io/ferrixd/>), install scripts and the
   container image (`ghcr.io/ferrixd/ferrixd`) now use the new location.
+- rustls 0.23.49 or newer is required. It names the `SecP384r1MLKEM1024`
+  code point, which ferrixd now uses, so links keep negotiating that hybrid
+  group. Against a classical-only peer a server now picks `secp384r1` instead of
+  `X25519` (rustls' new server preference).
 
 ## [1.8.0] — 2026-12-12
 
