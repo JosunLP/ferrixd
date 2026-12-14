@@ -96,7 +96,10 @@ caveats:
 - **Profiles**: avatar, display name, pronouns, status, bio, homepage,
   location, time zone and accent colour (`draft/metadata-2`, saved on the
   account). Avatars appear in messages and the member list; clicking a name
-  opens a profile card with the person's local time.
+  opens a profile card with the person's local time. An avatar hosted on
+  another site shows initials unless Settings → Appearance → "Load images
+  and avatars from other sites automatically" is on (off by default: that
+  site would see the reader's IP address).
 - **Conversations**: channels and direct messages, member list with prefixes
   and away state, topics, nick changes, `/join`, `/msg`, `/me`, `/topic`,
   `/away`, `/nick`, `/quote`.
@@ -117,7 +120,8 @@ caveats:
   so people on every IRC client can play it; ferrix clients add the client tag
   `+ferrix.chat/voice=<milliseconds>.<waveform>` and show a player with a
   seekable waveform and 1×/1.5×/2× speed. Image and video links are
-  previewed inline.
+  previewed inline; those on another site load after a click, or at once
+  with the setting above.
 - **Calls**: voice and video calls with users (phone and camera buttons in
   a direct conversation) and in channels (start or join from the channel
   header; everyone on the channel sees a running call). A preview lets you
