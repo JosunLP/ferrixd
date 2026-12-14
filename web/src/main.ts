@@ -15,8 +15,9 @@ import { IrcClient } from './irc/client';
 import { assertPasskey } from './passkey';
 import { logoutPush, syncPush } from './webpush';
 import { Chat } from './state';
-import { appView, applyTheme, theme } from './ui/app';
+import { appView, applyTheme, markdownEnabled, theme } from './ui/app';
 import { Scope, h } from './ui/dom';
+import { previewText } from './ui/format';
 import { type LoginResult, type SavedLogin, loginView, verifyView } from './ui/login';
 import { PushOpener, validTarget } from './pushopen';
 
@@ -107,7 +108,7 @@ async function main(): Promise<void> {
   // A remembered login whose connection failed before the server checked
   // its token: offered again as is (the token was not rejected).
   let retryLogin: LoginResult | null = null;
-  const showLogin = () => {
+  const showLogin = (mode?: 'account') => {
     const retry = retryLogin;
     retryLogin = null;
     show((scope) =>
@@ -115,7 +116,7 @@ async function main(): Promise<void> {
         // The token another tab saved meanwhile, if any, is the one to use.
         const token = savedTokenFor(retry.url, retry.account);
         start(token ? { ...retry, password: token, retried: false } : retry);
-      } : undefined),
+      } : undefined, mode),
     );
   };
 
@@ -144,7 +145,7 @@ async function main(): Promise<void> {
     if (remembered.token && stored.token && stored.token !== remembered.token && stored.url === login.url && stored.account === login.account) {
       remembered = { token: stored.token };
     }
-    saveLogin({ url: login.url, nick: login.nick, ...(login.account ? { account: login.account } : {}), ...remembered, ...passkey });
+    saveLogin({ url: login.url, nick: login.nick, ...(login.account ? { account: login.account } : {}), ...remembered, ...passkey, ...(login.guest && !login.account ? { guest: true } : {}) });
     // Another tab that logs in with the shared token renews it and revokes
     // the old one: follow it, so this tab's next reconnect uses the token
     // that still works (the storage event arrives before any reconnect).
@@ -221,6 +222,55 @@ async function main(): Promise<void> {
       location.reload();
     };
 
+    /** A guest's way to an account: back to the login screen, on the
+     * account tab with this nick (a reload, like a logout, so nothing of
+     * this session lingers). */
+    const loginWithAccount = () => {
+      calls.hangup();
+      abandon();
+      client.disconnect();
+      saveLogin({ url: login.url, nick: client.nick.peek() || login.nick });
+      try {
+        sessionStorage.setItem('ferrix.loginMode', 'account');
+      } catch {
+        // Without session storage the login screen opens on its usual tab.
+      }
+      location.reload();
+    };
+
+    /** Register the guest's current nick as an account, in this session
+     * (`draft/account-registration` after connecting). Resolves with the
+     * server's reason when it refused, or null once registered (or once a
+     * verification code was sent: the verification screen takes over). */
+    const registerAccount = (email: string, password: string, remember: boolean): Promise<string | null> => {
+      const account = client.nick.peek();
+      return new Promise((resolve) => {
+        const settle = (error: string | null) => {
+          off();
+          clearTimeout(timer);
+          if (error) {
+            // Still a guest: the next login must not try these credentials.
+            delete login.account;
+            delete login.password;
+          } else {
+            login.guest = false;
+            saveLogin({ url: login.url, nick: account, account });
+          }
+          resolve(error);
+        };
+        const off = client.onMessage((msg) => {
+          if (msg.command === 'REGISTER' && (msg.params[0] === 'SUCCESS' || msg.params[0] === 'VERIFICATION_REQUIRED')) settle(null);
+          else if (msg.command === 'FAIL' && msg.params[0] === 'REGISTER') settle(msg.params.at(-1) ?? t('upgrade.failed'));
+        });
+        const timer = setTimeout(() => settle(t('upgrade.noAnswer')), 20_000);
+        // The REGISTER handlers below finish the login with these.
+        login.account = account;
+        login.password = password;
+        login.remember = remember;
+        client.send('REGISTER', [account, email || '*', password]);
+      });
+    };
+
     const showApp = () =>
       show((scope) =>
         appView(scope, {
@@ -236,6 +286,10 @@ async function main(): Promise<void> {
             return token ? { endpoint: config.filehost, auth: { token } } : null;
           },
           logout,
+          guest: {
+            login: loginWithAccount,
+            ...(config.registration ? { register: registerAccount } : {}),
+          },
         }),
       );
 
@@ -375,7 +429,7 @@ async function main(): Promise<void> {
     chat.onNotify = (buffer, line) => {
       if (!('Notification' in window) || Notification.permission !== 'granted' || document.visibilityState === 'visible') return;
       const n = new Notification(buffer.kind === 'query' ? line.nick : `${line.nick} · ${buffer.name.peek()}`, {
-        body: line.text.slice(0, 200),
+        body: line.voice ? t('voice.message') : previewText(line.text, markdownEnabled(), 200),
         // The same tag the service worker uses for a push, so a page
         // notification and a push for one conversation replace each other.
         tag: buffer.name.peek().toLowerCase(),
@@ -402,8 +456,20 @@ async function main(): Promise<void> {
   // A password stored by an older version logs in once more and is then
   // replaced by a token (it is not written back).
   const secret = saved.token ?? saved.password;
-  if (saved.url && saved.nick && secret && saved.account) {
+  let loginMode: string | null = null;
+  try {
+    loginMode = sessionStorage.getItem('ferrix.loginMode');
+    sessionStorage.removeItem('ferrix.loginMode');
+  } catch {
+    // No session storage: the usual start.
+  }
+  if (loginMode === 'account') {
+    showLogin('account');
+  } else if (saved.url && saved.nick && secret && saved.account) {
     start({ url: saved.url, nick: saved.nick, account: saved.account, password: secret, remember: true, fromToken: Boolean(saved.token) });
+  } else if (saved.url && saved.nick && saved.guest && !saved.account) {
+    // A guest who asked to come back with the same nick.
+    start({ url: saved.url, nick: saved.nick, remember: true, guest: true });
   } else {
     showLogin();
   }

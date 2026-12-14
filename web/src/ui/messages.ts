@@ -13,7 +13,7 @@ import { UploadError, upload, type UploadTarget } from '../upload';
 import { VOICE_TAG, encodeVoice, voiceMime } from '../voice';
 import { Scope, h, icon } from './dom';
 import { closeEmojiPicker, insertAtCaret, openEmojiPicker } from './emoji';
-import { previews, previewsOf, renderText } from './format';
+import { previewText, previews, previewsOf, renderText } from './format';
 import { avatar, openProfileCard } from './profile';
 import { startRecording } from './voice';
 
@@ -131,7 +131,7 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
       const quoteName = h('strong', { class: parent ? `nick c${nickColour(parent.nick)}` : 'nick' });
       if (parent) rowScope.text(quoteName, () => chat.profiles.displayName(parent.nick));
       content.append(
-        h('button', { type: 'button', class: 'quote', onclick: jump }, icon('reply'), parent ? quoteName : null, ' ', h('span', { class: 'quote-text' }, parent ? (parent.redacted ? t('chat.deleted') : parent.voice ? t('voice.message') : parent.text.slice(0, 140)) : '…')),
+        h('button', { type: 'button', class: 'quote', onclick: jump }, icon('reply'), parent ? quoteName : null, ' ', h('span', { class: 'quote-text' }, parent ? (parent.redacted ? t('chat.deleted') : parent.voice ? t('voice.message') : previewText(parent.text, markdown)) : '…')),
       );
     }
     if (!continuation || line.replyTo) {
@@ -514,7 +514,7 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
     replyBanner.replaceChildren();
     if (line) {
       replyBanner.append(
-        h('span', {}, t('chat.replyingTo', { nick: line.nick }), ': ', h('span', { class: 'muted' }, line.text.slice(0, 80))),
+        h('span', {}, t('chat.replyingTo', { nick: line.nick }), ': ', h('span', { class: 'muted' }, line.voice ? t('voice.message') : previewText(line.text, ctx.markdown(), 80))),
         h('button', { type: 'button', class: 'icon-button', 'aria-label': t('chat.cancel'), onclick: () => (replyTo.value = null) }, icon('close')),
       );
       input.focus();

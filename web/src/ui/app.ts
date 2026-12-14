@@ -27,12 +27,26 @@ export interface AppOptions {
   canUpload: () => boolean;
   uploadTarget: () => UploadTarget | null;
   logout: () => void;
+  /** A guest's ways to an account (see `GuestActions`). */
+  guest?: GuestActions;
+}
+
+/** What a guest can do to get an account without losing the session. */
+export interface GuestActions {
+  /** Back to the login screen, on the account tab. */
+  login: () => void;
+  /** Register the current nick as an account (when the server allows it):
+   * the server's reason when it refused, or null. */
+  register?: (email: string, password: string, remember: boolean) => Promise<string | null>;
 }
 
 export const theme = persistedSignal<Theme>('ferrix.theme', 'system');
 export const density = persistedSignal<Density>('ferrix.density', 'comfortable');
 const showEvents = persistedSignal('ferrix.showEvents', true);
 const markdown = persistedSignal('ferrix.markdown', true);
+
+/** Whether messages are shown with Markdown (for previews outside the app). */
+export const markdownEnabled = (): boolean => markdown.peek();
 
 export function applyTheme(value: Theme): void {
   if (value === 'system') delete document.documentElement.dataset.theme;
@@ -90,6 +104,8 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
   };
 
   const channelsList = h('ul', { class: 'buffers', 'aria-label': t('nav.channels') });
+  // Nothing joined yet (a first visit, a guest): say how to start.
+  const noChannels = h('p', { class: 'sidebar-empty muted small' }, t('nav.noChannels'));
   const queriesList = h('ul', { class: 'buffers', 'aria-label': t('nav.direct') });
   const serverList = h('ul', { class: 'buffers' });
   let rendered: Buffer[] = [];
@@ -98,7 +114,9 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
     if (buffers.length === rendered.length && buffers.every((b, i) => b === rendered[i])) return;
     rendered = buffers;
     serverList.replaceChildren(...buffers.filter((b) => b.kind === 'server').map(bufferButton));
-    channelsList.replaceChildren(...buffers.filter((b) => b.kind === 'channel').map(bufferButton));
+    const channels = buffers.filter((b) => b.kind === 'channel');
+    channelsList.replaceChildren(...channels.map(bufferButton));
+    noChannels.hidden = channels.length > 0;
     queriesList.replaceChildren(...buffers.filter((b) => b.kind === 'query').map(bufferButton));
   });
 
@@ -135,10 +153,12 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
     serverList,
     h('h2', {}, t('nav.channels')),
     channelsList,
+    noChannels,
     quickForm(t('nav.join'), t('nav.joinPlaceholder'), (v) => chat.join(client.isChannel(v) ? v : `#${v}`)),
     h('h2', {}, t('nav.direct')),
     queriesList,
     quickForm(t('nav.message'), t('nav.messagePlaceholder'), (v) => chat.openQuery(v)),
+    guestCard(),
     h(
       'footer',
       { class: 'me-card' },
@@ -148,7 +168,7 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
         scope.text(name, () => chat.profiles.displayName(client.nick.value));
         scope.text(sub, () => {
           const p = chat.profiles.get(client.nick.value);
-          return p.status || (client.account.value ? `@${client.account.value}` : client.nick.value);
+          return p.status || (client.account.value ? `@${client.account.value}` : t('nav.guest'));
         });
         return h(
           'button',
@@ -160,6 +180,21 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
       h('button', { type: 'button', class: 'icon-button', title: t('nav.settings'), 'aria-label': t('nav.settings'), onclick: () => openSettings() }, icon('gear')),
     ),
   );
+
+  /** For a guest: that the nick is only borrowed, and the way to keep it. */
+  function guestCard(): HTMLElement | null {
+    if (!options.guest) return null;
+    const card = h(
+      'div',
+      { class: 'guest-card' },
+      h('p', {}, h('strong', {}, t('nav.guestTitle')), ' ', h('span', { class: 'muted' }, t('nav.guestText'))),
+      h('button', { type: 'button', class: 'primary small-button', onclick: () => openSettings('profile') }, icon('userPlus'), options.guest.register ? t('upgrade.cta') : t('upgrade.login')),
+    );
+    scope.effect(() => {
+      card.hidden = Boolean(client.account.value) || client.state.value !== 'connected';
+    });
+    return card;
+  }
 
   // ----- header -------------------------------------------------------------
 
@@ -273,7 +308,7 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
     settings.replaceChildren(
       settingsView(
         settingsScope,
-        { chat, calls: options.calls, uploadTarget: options.uploadTarget, theme, applyTheme, density, showEvents, markdown, logout: options.logout },
+        { chat, calls: options.calls, uploadTarget: options.uploadTarget, theme, applyTheme, density, showEvents, markdown, logout: options.logout, ...(options.guest ? { guest: options.guest } : {}) },
         () => settings.close(),
         tab,
       ),

@@ -8,6 +8,7 @@
 import { signal, type Signal } from '@bquery/bquery/reactive';
 
 import { type Message, type Tags, fold, parse, serialize } from './message';
+import { t } from '../i18n';
 import { ScramSha256, chunkAuthenticate, fromBase64, plainPayload, toBase64 } from './sasl';
 
 export type ConnectionState = 'disconnected' | 'connecting' | 'registering' | 'connected';
@@ -131,6 +132,8 @@ export class IrcClient {
   private scram: ScramSha256 | null = null;
   /** SCRAM failed once this connection: PLAIN was tried as a fallback. */
   private triedPlain = false;
+  /** Other nicks tried for this connection after a 433 at registration. */
+  private nickTries = 0;
   private saslBuffer = '';
   /** `renames`: nick changes seen while the batch was open (folded old
    * nick to new nick), applied to the snapshot rows that arrive later. */
@@ -184,6 +187,12 @@ export class IrcClient {
     this.wantReconnect = true;
     this.attempt = 0;
     this.open();
+  }
+
+  /** The longest nick the server takes (ISUPPORT NICKLEN, else 30). */
+  maxNickLength(): number {
+    const n = Number(this.isupport.get('NICKLEN'));
+    return Number.isInteger(n) && n > 0 ? n : 30;
   }
 
   /** Use these credentials (SASL) from the next connection on, e.g. after
@@ -257,6 +266,7 @@ export class IrcClient {
     this.isupport.clear();
     this.openBatches.clear();
     this.triedPlain = false;
+    this.nickTries = 0;
     this.submittedSecret = null;
     // A new connection starts without the previous attempt's rejection.
     // (`authRetry` stays: the server said the credential was not checked,
@@ -487,9 +497,19 @@ export class IrcClient {
         break;
       case '433':
         if (this.state.value === 'registering') {
-          const next = `${msg.params[1] ?? this.options?.nick ?? 'web'}_`.slice(0, 30);
-          this.send('NICK', [next]);
+          // Taken: try the nick with a `_`, then with a few random digits
+          // (a nick at the length limit cannot grow), and give up after a
+          // few tries instead of looping.
+          if (++this.nickTries > 4) throw new FatalError(t('login.nickInUse', { nick: this.options?.nick ?? '' }));
+          const base = this.options?.nick ?? msg.params[1] ?? 'web';
+          const suffix = this.nickTries === 1 ? '_' : String(Math.floor(Math.random() * 900) + 100);
+          this.send('NICK', [`${base.slice(0, Math.max(1, this.maxNickLength() - suffix.length))}${suffix}`]);
         }
+        break;
+      case '432':
+        // An invalid nick never gets a welcome: stop here with the reason
+        // instead of waiting for the server's registration timeout.
+        if (this.state.value === 'registering') throw new FatalError(t('login.badNick', { nick: msg.params[1] ?? this.options?.nick ?? '' }));
         break;
       case 'NICK':
         if (msg.source && this.fold(msg.source.name) === this.fold(this.nick.value)) {

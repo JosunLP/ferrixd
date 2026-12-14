@@ -12,6 +12,13 @@ import { type Message, formatTime, parseTime } from './irc/message';
 import { Profiles } from './profiles';
 import { VOICE_TAG, type VoiceMeta, decodeVoice } from './voice';
 
+/** Numerics kept out of the server buffer: machine-readable lines (004
+ * server modes, 005 ISUPPORT) and replies other views show (names, channel
+ * modes, creation and topic times). */
+const QUIET_NUMERICS = new Set([4, 5, 324, 329, 333, 353, 366]);
+/** Numerics shown by their text alone (their counts are in it). */
+const TEXT_ONLY = new Set([265, 266]);
+
 export type LineKind =
   | 'privmsg'
   | 'notice'
@@ -678,14 +685,18 @@ export class Chat {
     // it) answers the reaction toggles waiting on that target: none of
     // them will come back as an echo.
     if ((code === 401 || code === 403 || code === 404) && msg.params[1]) this.clearOldestPendingReactTo(msg.params[1]);
-    const text = msg.params.slice(1).join(' ');
+    // Replies whose leading parameters are counts already repeated in the
+    // text (265/266: "1 1 :Current local users 1, max 1") show the text.
+    const text = TEXT_ONLY.has(code) ? (msg.params.at(-1) ?? '') : msg.params.slice(1).join(' ');
     // Errors (4xx/5xx) surface as toasts; the rest goes to the server buffer.
-    // 422 (no MOTD) and 433 (nick in use, handled during registration) are
-    // routine, not errors worth interrupting the user for.
-    if (code >= 400 && code < 600 && code !== 433 && code !== 422) {
+    // 422 (no MOTD) is routine, and so is 433 (nick in use) while
+    // connecting, where the client picks another nick by itself.
+    if (code === 433 && this.client.state.peek() !== 'connected') return;
+    if (code >= 400 && code < 600 && code !== 422) {
       this.toast(msg.params.at(-1) ?? text, 'error');
       this.info(text, 'error');
-    } else if (![5, 353, 366, 324, 329, 333].includes(code)) {
+    } else if (!QUIET_NUMERICS.has(code) && !(code >= 760 && code <= 775)) {
+      // (760–775: metadata replies, which the profile store reads.)
       this.info(text);
     }
   }

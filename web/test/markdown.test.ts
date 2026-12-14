@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
-import { renderText } from '../src/ui/format';
-import { parseInline, parseMarkdown, safeHref } from '../src/ui/markdown';
+import { previewText, renderText } from '../src/ui/format';
+import { blocksText, parseInline, parseMarkdown, safeHref } from '../src/ui/markdown';
 
 /** Render with Markdown into a fresh element. */
 function md(text: string): HTMLElement {
@@ -195,5 +195,108 @@ describe('Markdown rendering', () => {
     expect(el.querySelector('strong')).toBeNull();
     expect(el.textContent).toBe('**not bold** https://example.org');
     expect(el.querySelector('a')?.getAttribute('href')).toBe('https://example.org');
+  });
+});
+
+describe('Markdown lists, rules and tables', () => {
+  it('keeps continuation lines and nested lists in their item', () => {
+    const el = md('- a\n  more\n- b\n  - nested\n    - deeper\n- c');
+    const top = el.querySelector(':scope > ul');
+    expect(top?.children).toHaveLength(3);
+    expect(top?.children[0]?.textContent).toBe('a\nmore');
+    expect(el.querySelector('ul ul li')?.firstChild?.textContent).toBe('nested');
+    expect(el.querySelector('ul ul ul li')?.textContent).toBe('deeper');
+    expect(el.querySelectorAll(':scope > p')).toHaveLength(0);
+  });
+
+  it('keeps one list across blank lines and code in items', () => {
+    const blocks = parseMarkdown('1. one\n2. two\n\n3. three\n   ```\n   x\n   ```');
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0]).toMatchObject({ t: 'list', ordered: true, start: 1 });
+    const list = blocks[0];
+    if (list?.t !== 'list') throw new Error('not a list');
+    expect(list.items).toHaveLength(3);
+    expect(list.items[2]?.c.map((b) => b.t)).toEqual(['para', 'code']);
+  });
+
+  it('starts a new list for another marker kind', () => {
+    expect(parseMarkdown('1) a\n2) b\n- c').map((b) => b.t)).toEqual(['list', 'list']);
+    expect(parseMarkdown('1. a\n2) b').map((b) => b.t)).toEqual(['list', 'list']);
+  });
+
+  it('does not let a year interrupt a paragraph', () => {
+    expect(parseMarkdown('I was born in\n1999. Then')).toEqual([{ t: 'para', c: [{ t: 'text', v: 'I was born in\n1999. Then' }] }]);
+    expect(parseMarkdown('Steps:\n1. one').map((b) => b.t)).toEqual(['para', 'list']);
+  });
+
+  it('renders task items as read-only checkboxes', () => {
+    const el = md('- [ ] todo\n- [x] done');
+    const boxes = [...el.querySelectorAll('li.md-task input[type=checkbox]')] as HTMLInputElement[];
+    expect(boxes.map((b) => [b.checked, b.disabled])).toEqual([[false, true], [true, true]]);
+    expect([...el.querySelectorAll('li')].map((li) => li.textContent)).toEqual(['todo', 'done']);
+  });
+
+  it('parses rules and headings up to six levels', () => {
+    expect(parseMarkdown('a\n---\nb\n* * *').map((b) => b.t)).toEqual(['para', 'hr', 'para', 'hr']);
+    expect(parseMarkdown('###### six')).toEqual([{ t: 'heading', level: 6, c: [{ t: 'text', v: 'six' }] }]);
+    expect(parseMarkdown('####### seven').map((b) => b.t)).toEqual(['para']);
+    expect(md('---').querySelector('hr.md-hr')).not.toBeNull();
+  });
+
+  it('renders tables with alignment, escaped pipes and code spans', () => {
+    const el = md('| `a|b` | n \\| m | x |\n| :-: | --: | --- |\n| 1 | 2 | 3 | 4 |\n| only |');
+    expect([...el.querySelectorAll('th')].map((th) => th.textContent)).toEqual(['a|b', 'n | m', 'x']);
+    expect(el.querySelector('th')?.className).toBe('md-center');
+    const rows = [...el.querySelectorAll('tbody tr')].map((tr) => [...tr.children].map((td) => td.textContent));
+    // Extra cells are dropped, missing ones are empty.
+    expect(rows).toEqual([['1', '2', '3'], ['only', '', '']]);
+    expect(el.querySelector('td:nth-child(2)')?.className).toBe('md-right');
+  });
+
+  it('leaves a lone pipe or a bare delimiter row as text', () => {
+    expect(parseMarkdown('a | b').map((b) => b.t)).toEqual(['para']);
+    expect(parseMarkdown('a | b\nnot a delimiter').map((b) => b.t)).toEqual(['para']);
+  });
+
+  it('stays fast on hostile lists and tables', () => {
+    const start = performance.now();
+    md('- a' + '\n'.repeat(8000) + '  x');
+    md('- x\n'.repeat(3000));
+    md(Array.from({ length: 6 }, (_, n) => '  '.repeat(n) + '- x').join('\n').repeat(200));
+    md('| a |\n| - |\n' + '| `'.repeat(3000));
+    md('|'.repeat(5000) + '\n' + '|-'.repeat(2000));
+    expect(performance.now() - start).toBeLessThan(2000);
+  });
+});
+
+describe('Message previews', () => {
+  it('strips Markdown and mIRC codes into one line', () => {
+    expect(previewText('**bold** and `code`\n- item', true)).toBe('bold and code item');
+    expect(previewText('\x02bold\x02 \x034red', false)).toBe('bold red');
+    expect(previewText('**raw**', false)).toBe('**raw**');
+    expect(previewText('x'.repeat(200), false, 10)).toBe('xxxxxxxxx…');
+    expect(blocksText(parseMarkdown('| a | b |\n|---|---|\n| 1 | 2 |'))).toBe('a · b\n1 · 2');
+  });
+});
+
+describe('Markdown link titles', () => {
+  it('accepts "title", \'title\' and (title) after the URL', () => {
+    for (const src of ['[x](https://example.org "A title")', "[x](https://example.org 'A title')", '[x](https://example.org (A title))', '[x]( <https://example.org>  "A title" )']) {
+      expect(parseInline(src)).toEqual([{ t: 'link', href: 'https://example.org', title: 'A title', c: [{ t: 'text', v: 'x' }] }]);
+    }
+    expect(parseInline('[x](https://example.org "say \\"hi\\"")')).toEqual([{ t: 'link', href: 'https://example.org', title: 'say "hi"', c: [{ t: 'text', v: 'x' }] }]);
+    expect(parseInline('![cat](https://example.org/c.png "Cat")')).toEqual([{ t: 'image', href: 'https://example.org/c.png', alt: 'cat', title: 'Cat' }]);
+  });
+
+  it('shows the title together with the real address', () => {
+    const a = md('[bank](https://evil.example/x "Your bank")').querySelector('a');
+    expect(a?.getAttribute('title')).toBe('Your bank\nhttps://evil.example/x');
+    expect(a?.getAttribute('href')).toBe('https://evil.example/x');
+  });
+
+  it('leaves malformed titles and spaces in URLs as text', () => {
+    for (const src of ['[x](https://example.org "open)', '[x](https://example.org a b)', '[x](https://ex ample.org)', '[x](https://example.org"t")', '[x](https://example.org "a\nb")']) {
+      expect(parseInline(src).some((n) => n.t === 'link')).toBe(false);
+    }
   });
 });

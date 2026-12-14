@@ -318,6 +318,24 @@ impl Session {
         });
     }
 
+    /// Whether `msg` is a line the open multiline batch will still take: a
+    /// PRIVMSG/NOTICE tagged for it while it is within its limits. (The
+    /// inbound rate limit charges such lines only a fraction of a command.)
+    pub fn is_multiline_line(&self, msg: &Message<'_>) -> bool {
+        let Some(batch) = msg.tag("batch").flatten() else {
+            return false;
+        };
+        let Command::Named(name) = msg.command else {
+            return false;
+        };
+        if !name.eq_ignore_ascii_case("PRIVMSG") && !name.eq_ignore_ascii_case("NOTICE") {
+            return false;
+        }
+        self.multiline.as_ref().is_some_and(|m| {
+            m.reference == batch.as_ref() && !m.failed && m.lines.len() < cap::MULTILINE_MAX_LINES
+        })
+    }
+
     /// If `msg` is a PRIVMSG/NOTICE tagged for the open multiline batch, absorb
     /// its text into the batch and return `true` (so dispatch skips it).
     ///

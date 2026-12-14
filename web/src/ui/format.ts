@@ -11,7 +11,7 @@ import { t } from '../i18n';
 import { hostOf, isTrustedUrl } from '../trust';
 import type { VoiceMeta } from '../voice';
 import { type Scope, h, icon } from './dom';
-import { type Block, type Inline, MAX_MARKDOWN, hasMarkdown, parseMarkdown, plainText } from './markdown';
+import { type Block, type Inline, MAX_MARKDOWN, blocksText, hasMarkdown, parseMarkdown, plainText } from './markdown';
 import { voicePlayer } from './voice';
 
 const URL_RE = /\bhttps?:\/\/[^\s<>"']+[^\s<>"'.,;:!?)\]}]/g;
@@ -133,6 +133,20 @@ export function renderText(text: string, markdown = false): Node[] {
   return out;
 }
 
+/** Message text as one plain line for a preview (a quoted reply, a
+ * notification): without mIRC codes and, with `markdown`, without its
+ * markers; newlines become spaces. At most `max` characters. */
+export function previewText(text: string, markdown = false, max = 140): string {
+  const head = text.slice(0, Math.max(max * 4, 400));
+  const md = markdown && hasMarkdown(head) ? blocksText(parseMarkdown(head)) : head;
+  const plainLine = styleRuns(md)
+    .map((run) => run.text)
+    .join('')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return plainLine.length > max ? `${plainLine.slice(0, max - 1)}…` : plainLine;
+}
+
 /** Markdown → nodes. Built with createElement and text nodes only: the
  * tree holds no HTML, and every link target was checked to be http(s). */
 export function renderMarkdown(text: string): Node[] {
@@ -162,7 +176,8 @@ export function renderMarkdown(text: string): Node[] {
         const label = inline(node.c);
         // A label can claim to be any site: name the real one beside it.
         const host = plainText(node.c) === node.href ? null : h('span', { class: 'md-host' }, ` (${hostOf(node.href)})`);
-        return [h('a', { ...linkAttrs(node.href), title: node.href }, ...label), ...(host ? [host] : [])];
+        // A title is shown on hover, above the real address.
+        return [h('a', { ...linkAttrs(node.href), title: node.title ? `${node.title}\n${node.href}` : node.href }, ...label), ...(host ? [host] : [])];
       }
       case 'image':
         // Never loaded here: the preview row below the message handles
@@ -172,7 +187,7 @@ export function renderMarkdown(text: string): Node[] {
         return [
           h(
             'a',
-            { ...linkAttrs(node.href), title: node.href, class: 'md-image' },
+            { ...linkAttrs(node.href), title: node.title ? `${node.title}\n${node.href}` : node.href, class: 'md-image' },
             icon('link'),
             ...(node.alt ? runs(node.alt) : [document.createTextNode(hostOf(node.href))]),
           ),
@@ -185,14 +200,45 @@ export function renderMarkdown(text: string): Node[] {
       case 'para':
         return h('p', { class: 'md-p' }, ...inline(node.c));
       case 'heading':
-        return h('p', { class: `md-h md-h${node.level}` }, ...inline(node.c));
+        // Not real <h1>–<h6>: a message must not add to the page's outline.
+        return h('p', { class: `md-h md-h${Math.min(node.level, 6)}`, role: 'heading', 'aria-level': String(Math.min(node.level + 2, 6)) }, ...inline(node.c));
       case 'code':
-        return h('pre', { class: 'md-pre' }, h('code', {}, ...runs(node.v)));
+        return h('pre', { class: 'md-pre', tabindex: '0' }, h('code', {}, ...runs(node.v)));
       case 'quote':
         return h('blockquote', { class: 'md-quote' }, ...node.c.map(block));
+      case 'hr':
+        return h('hr', { class: 'md-hr' });
       case 'list': {
-        const items = node.items.map((item) => h('li', {}, ...inline(item)));
+        const items = node.items.map((item) => {
+          const li = h('li', item.checked === null ? {} : { class: 'md-task' });
+          if (item.checked !== null) {
+            li.append(h('input', { type: 'checkbox', disabled: true, checked: item.checked, tabindex: '-1', 'aria-label': item.checked ? t('chat.taskDone') : t('chat.taskOpen') }));
+          }
+          // An item's first paragraph stays inline (a tight list); later
+          // blocks (more paragraphs, nested lists, code) follow it.
+          item.c.forEach((child, index) => {
+            if (index === 0 && child.t === 'para') li.append(...inline(child.c));
+            else li.append(block(child));
+          });
+          return li;
+        });
         return node.ordered ? h('ol', { class: 'md-list', start: node.start }, ...items) : h('ul', { class: 'md-list' }, ...items);
+      }
+      case 'table': {
+        const cell = (tag: 'th' | 'td', content: Inline[], column: number) => {
+          const align = node.align[column];
+          return h(tag, align ? { class: `md-${align}` } : {}, ...inline(content));
+        };
+        return h(
+          'div',
+          { class: 'md-table-wrap', tabindex: '0' },
+          h(
+            'table',
+            { class: 'md-table' },
+            h('thead', {}, h('tr', {}, ...node.head.map((c, n) => cell('th', c, n)))),
+            h('tbody', {}, ...node.rows.map((row) => h('tr', {}, ...row.map((c, n) => cell('td', c, n))))),
+          ),
+        );
       }
     }
   };
