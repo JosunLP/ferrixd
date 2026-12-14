@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { previewText, renderText } from '../src/ui/format';
-import { blocksText, parseInline, parseMarkdown, safeHref } from '../src/ui/markdown';
+import { blocksText, findLinks, parseInline, parseMarkdown, safeHref } from '../src/ui/markdown';
 
 /** Render with Markdown into a fresh element. */
 function md(text: string): HTMLElement {
@@ -339,5 +339,36 @@ describe('review regressions', () => {
     const start = performance.now();
     for (const text of rows) expect(parseMarkdown(text).some((b) => b.t === 'table')).toBe(false);
     expect(performance.now() - start).toBeLessThan(200);
+  });
+});
+
+describe('second review regressions', () => {
+  it('keeps path marks in www links but cuts wrapping emphasis', () => {
+    expect(findLinks('see www.example.org/path_ now')[0]?.href).toBe('https://www.example.org/path_');
+    expect(findLinks('www.example.org/a~')[0]?.href).toBe('https://www.example.org/a~');
+    const strong = parseInline('**www.example.org**');
+    expect(JSON.stringify(strong)).toContain('"href":"https://www.example.org"');
+  });
+
+  it('links www after an mIRC colour code as plain text does', () => {
+    const el = md('\x0304www.example.org **ok**');
+    expect(el.querySelector('a')?.getAttribute('href')).toBe('https://www.example.org');
+  });
+
+  it('does not open a code span at an escaped backtick in a table cell', () => {
+    const [table] = parseMarkdown('| a | b |\n|---|---|\n| x\\` | y\\` |');
+    expect(table?.t).toBe('table');
+    if (table?.t !== 'table') return;
+    expect(blocksText([{ t: 'para', c: table.rows[0]?.[1] ?? [] }])).toBe('y`');
+  });
+
+  it('ends a table at a heading or list item', () => {
+    const blocks = parseMarkdown('| a | b |\n|---|---|\n| 1 | 2 |\n# head | x\n- item | y');
+    expect(blocks.map((b) => b.t)).toEqual(['table', 'heading', 'list']);
+  });
+
+  it('parses the whole message before cutting a preview', () => {
+    const text = `[label](https://example.org "${'a'.repeat(390)}") tail`;
+    expect(previewText(text, true, 80)).toBe('label tail');
   });
 });

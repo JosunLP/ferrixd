@@ -320,12 +320,16 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
     settings.showModal();
     trap = trapFocus(settings);
   };
-  settings.addEventListener('close', () => {
+  const closeSettings = () => {
     if (trap) releaseFocus(trap);
     trap = null;
     settingsScope?.dispose();
     settingsScope = null;
-  });
+  };
+  settings.addEventListener('close', closeSettings);
+  // The app can be rebuilt with the dialog open (a language change): a
+  // removed dialog fires no `close`, so its focus trap is released here.
+  scope.onCleanup(closeSettings);
   settings.addEventListener('click', (e) => {
     if (e.target === settings) settings.close();
   });

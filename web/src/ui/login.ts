@@ -132,6 +132,9 @@ export function loginView(
     account.required = m !== 'guest';
     password.required = m !== 'guest';
     nick.required = m !== 'register';
+    // Registration takes the nick from the account name: the hidden field
+    // (and an error left on it) must not block the form.
+    nick.disabled = m === 'register';
     password.autocomplete = m === 'register' ? 'new-password' : 'current-password';
     guestHint.hidden = m !== 'guest';
     rememberLabel.textContent = m === 'guest' ? t('login.guestRemember') : t('login.remember');

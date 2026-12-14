@@ -133,10 +133,12 @@ function accountSection(scope: Scope, options: SettingsOptions): HTMLElement {
   // The server's answers: 305/306 for away, a NICK echo or an error for
   // the nick (errors also show as toasts).
   let pendingNick: string | null = null;
+  let pendingFrom = '';
   const off = client.onMessage((msg) => {
     if (msg.command === '306') awayStatus.textContent = t('settings.awayOn');
     else if (msg.command === '305') awayStatus.textContent = t('settings.awayOff');
-    else if (pendingNick && msg.command === 'NICK' && msg.source && client.fold(msg.params[0] ?? '') === client.fold(pendingNick)) {
+    // Our own rename: from the nick we had, not someone else taking it.
+    else if (pendingNick && msg.command === 'NICK' && msg.source && client.fold(msg.source.name) === client.fold(pendingFrom) && client.fold(msg.params[0] ?? '') === client.fold(pendingNick)) {
       nickStatus.textContent = t('settings.nickChanged', { nick: msg.params[0] ?? '' });
       pendingNick = null;
     } else if (pendingNick && /^4(3[1-7]|84)$/.test(msg.command)) {
@@ -152,12 +154,14 @@ function accountSection(scope: Scope, options: SettingsOptions): HTMLElement {
       onsubmit: (e: Event) => {
         e.preventDefault();
         const value = nick.value.trim();
-        if (!value || client.fold(value) === client.fold(client.nick.peek())) return;
+        // Exact: a change of case only is a rename too.
+        if (!value || value === client.nick.peek()) return;
         if (!validNick(value, client.maxNickLength())) {
           nickStatus.textContent = t('login.nickHint');
           return;
         }
         pendingNick = value;
+        pendingFrom = client.nick.peek();
         nickStatus.textContent = '';
         client.send('NICK', [value]);
       },

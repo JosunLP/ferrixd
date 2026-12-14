@@ -137,7 +137,9 @@ export function renderText(text: string, markdown = false): Node[] {
  * notification): without mIRC codes and, with `markdown`, without its
  * markers; newlines become spaces. At most `max` characters. */
 export function previewText(text: string, markdown = false, max = 140): string {
-  const head = text.slice(0, Math.max(max * 4, 400));
+  // The whole message is parsed (up to the Markdown limit) before cutting:
+  // a cut first could split a link and show its raw markers.
+  const head = markdown && text.length <= MAX_MARKDOWN ? text : text.slice(0, Math.max(max * 4, 400));
   const md = markdown && hasMarkdown(head) ? blocksText(parseMarkdown(head)) : head;
   const plainLine = styleRuns(md)
     .map((run) => run.text)

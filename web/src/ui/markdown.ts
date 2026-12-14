@@ -63,8 +63,11 @@ const LINK_GLUE = /[\p{L}\p{N}._\-/@:]/u;
  * links with this one function, so both agree on what is a link. */
 export function bareLinkAt(s: string, i: number): { len: number; text: string; href: string } | null {
   const c = s[i];
+  // An mIRC colour code right before the link is formatting, not text: its
+  // digits do not glue the link to a word (plain text strips them first).
+  const colour = /\x03(?:\d{1,2}(?:,\d{1,2})?)?$/.exec(s.slice(Math.max(0, i - 6), i));
   const before = s[i - 1];
-  if (before !== undefined && LINK_GLUE.test(before)) return null;
+  if (!colour && before !== undefined && LINK_GLUE.test(before)) return null;
   if (c === 'h' || c === 'H') {
     BARE_URL.lastIndex = i;
     const m = BARE_URL.exec(s);
@@ -76,7 +79,12 @@ export function bareLinkAt(s: string, i: number): { len: number; text: string; h
     const m = WWW_URL.exec(s);
     if (!m) return null;
     let text = m[0];
-    while (/[.,;:!?)\]}'*_~]$/.test(text) && text.length > 4) text = text.slice(0, -1);
+    // Trailing `*`, `_` or `~` are cut only when the same marks open right
+    // before the link (`**www.example.org**`); in a path they are kept.
+    let open = i;
+    while (open > 0 && i - open < 3 && '*_~'.includes(s[open - 1] ?? '')) open--;
+    const wrap = s.slice(open, i);
+    while (text.length > 4 && (/[.,;:!?)\]}']$/.test(text) || (wrap && wrap.includes(text.at(-1) ?? '')))) text = text.slice(0, -1);
     const href = safeHref(`https://${text}`);
     return href ? { len: text.length, text, href } : null;
   }
@@ -178,6 +186,11 @@ function splitRow(line: string): string[] {
     const c = s[i] ?? '';
     if (c === '\\' && s[i + 1] === '|') {
       cur += '|';
+      i++;
+    } else if (c === '\\' && s[i + 1] === '`') {
+      // An escaped backtick opens no code span (the cell's own parse
+      // unescapes it).
+      cur += '\\`';
       i++;
     } else if (c === '`') {
       let run = 0;
@@ -281,7 +294,8 @@ function readTable(lines: string[], i: number, depth: number): Read {
   let j = i + 2;
   for (; j < lines.length; j++) {
     const row = lines[j] ?? '';
-    if (!row.trim() || !row.includes('|') || FENCE.test(row) || QUOTE.test(row)) break;
+    // Another block's start ends the table, even with a `|` in it.
+    if (!row.trim() || !row.includes('|') || FENCE.test(row) || QUOTE.test(row) || HEADING.test(row) || ITEM.test(row) || RULE.test(row)) break;
     const cells = splitRow(row);
     rows.push(header.map((_, n) => parseInline(cells[n] ?? '', depth)));
   }
