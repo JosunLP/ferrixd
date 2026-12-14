@@ -333,7 +333,7 @@ export function previews(text: string, voice: VoiceMeta | null = null, scope?: S
 export function previewsOf(urls: Iterable<string>, voice: VoiceMeta | null = null, scope?: Scope, consent?: PreviewConsent): HTMLElement[] {
   const out: HTMLElement[] = [];
   for (const url of urls) {
-    if (!url.startsWith('https://') && !url.startsWith(location.origin)) continue;
+    if (!url.startsWith('https://') && !sameOrigin(url)) continue;
     const encrypted = parseEncryptedLink(url);
     const preview = previewFor(url, encrypted, voice, scope);
     if (!preview) continue;
@@ -343,6 +343,16 @@ export function previewsOf(urls: Iterable<string>, voice: VoiceMeta | null = nul
     if (out.length >= 3) break;
   }
   return out;
+}
+
+/** Whether `url` is on this page's origin (compared parsed, not as a
+ * prefix: `http://host.evil.test` is not `http://host`). */
+function sameOrigin(url: string): boolean {
+  try {
+    return new URL(url).origin === location.origin;
+  } catch {
+    return false;
+  }
 }
 
 /** A button that loads an external preview when clicked. */

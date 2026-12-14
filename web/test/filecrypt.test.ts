@@ -143,6 +143,13 @@ describe('encrypted links', () => {
     expect(own?.querySelector('img')?.getAttribute('src')).toBe('https://chat.example.org/files/abc/cat.png');
   });
 
+  it('preview plain http links only on this page\'s own origin', () => {
+    const own = `${location.origin}/files/abc/cat.png`;
+    const lookalike = `${location.origin}@evil.test/cat.png`; // host evil.test
+    expect(previews(own).length).toBe(1);
+    expect(previews(lookalike)).toEqual([]);
+  });
+
   it('load media and avatars from other sites at once when the reader allows it', () => {
     setTrustedOrigins('https://chat.example.org/upload');
     expect(mayAutoload('https://images.example.net/me.png')).toBe(false);
