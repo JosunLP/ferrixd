@@ -141,6 +141,7 @@ describe('push opt-in failure', () => {
       account: { peek: () => 'alice' },
       onMessage: () => () => undefined,
       send: (command: string, params: string[]) => sent.push([command, ...params]),
+      sendFirst: (command: string, params: string[]) => Promise.resolve(sent.push([command, ...params]) > 0),
     } as unknown as IrcClient;
     const result = enablePush(client);
     await vi.advanceTimersByTimeAsync(16_000);
@@ -182,6 +183,7 @@ describe('push opt-in failure', () => {
       account: { peek: () => 'alice' },
       onMessage: () => () => undefined,
       send: (command: string, params: string[]) => sent.push([command, ...params]),
+      sendFirst: (command: string, params: string[]) => Promise.resolve(sent.push([command, ...params]) > 0),
     } as unknown as IrcClient;
     const result = enablePush(client);
     // Meanwhile, another tab's opt-in succeeds.
@@ -218,6 +220,10 @@ describe('push subscription lifecycle', () => {
         return () => (handler = null);
       },
       send: (command: string, params: string[]) => onSend(command, params, (m) => handler?.(m)),
+      sendFirst: (command: string, params: string[]) => {
+        onSend(command, params, (m) => handler?.(m));
+        return Promise.resolve(true);
+      },
     } as unknown as IrcClient;
   }
 
@@ -321,6 +327,7 @@ describe('push subscription lifecycle', () => {
       account: { peek: () => 'alice' },
       onMessage,
       send,
+      sendFirst: (command: string, params: string[]) => Promise.resolve(send(command, params) ?? true),
     } as unknown as IrcClient;
 
     const renewal = syncPush(client);
@@ -549,6 +556,7 @@ describe('logout without a ready service worker', () => {
       account: { peek: () => 'alice' },
       onMessage: () => () => undefined,
       send: vi.fn(),
+      sendFirst: vi.fn(() => Promise.resolve(true)),
     } as unknown as IrcClient;
     vi.useFakeTimers();
     let finished = false;

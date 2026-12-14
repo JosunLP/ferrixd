@@ -134,12 +134,16 @@ function register(client: IrcClient, endpoint: string, keys: string): Promise<bo
       if (m.command === 'WEBPUSH' && m.params[0] === 'REGISTER' && m.params[1] === endpoint) finish(true);
       else if (m.command === 'FAIL' && m.params[0] === 'WEBPUSH' && m.params[2] === 'REGISTER' && m.params[3] === endpoint) finish(false);
     });
-    const timer = setTimeout(() => finish(false), 15_000);
-    try {
-      client.send('WEBPUSH', ['REGISTER', endpoint, keys]);
-    } catch {
-      finish(false);
-    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // Ahead of lines waiting for the send bucket, and the 15 s for the
+    // answer count from when the line went out.
+    client.sendFirst('WEBPUSH', ['REGISTER', endpoint, keys]).then(
+      (sent) => {
+        if (!sent) finish(false);
+        else if (!done) timer = setTimeout(() => finish(false), 15_000);
+      },
+      () => finish(false),
+    );
   });
 }
 
@@ -272,7 +276,8 @@ async function revoke(client: IrcClient): Promise<void> {
   const reg = await registration();
   const sub = await reg?.pushManager.getSubscription();
   if (!sub) return;
-  if (serverVapidKey(client)) client.send('WEBPUSH', ['UNREGISTER', sub.endpoint]);
+  // Out before a logout closes the connection.
+  if (serverVapidKey(client)) await client.sendFirst('WEBPUSH', ['UNREGISTER', sub.endpoint]);
   await sub.unsubscribe();
 }
 

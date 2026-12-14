@@ -76,7 +76,8 @@ const en = {
     login: 'Log in',
     cta: 'Create account',
     failed: 'Registration failed.',
-    noAnswer: 'The server did not answer. Try again.',
+    noAnswer: 'No answer from the server yet. If the account is created, you will be logged in automatically.',
+    pending: 'A registration is already in progress.',
   },
   chat: {
     placeholder: 'Message {target}',
@@ -487,7 +488,8 @@ const de: typeof en = {
     login: 'Anmelden',
     cta: 'Konto anlegen',
     failed: 'Registrierung fehlgeschlagen.',
-    noAnswer: 'Der Server hat nicht geantwortet. Versuch es noch einmal.',
+    noAnswer: 'Noch keine Antwort vom Server. Wird das Konto angelegt, wirst du automatisch angemeldet.',
+    pending: 'Eine Registrierung läuft bereits.',
   },
   chat: {
     placeholder: 'Nachricht an {target}',

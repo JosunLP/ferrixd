@@ -245,12 +245,28 @@ async function main(): Promise<void> {
      * (`draft/account-registration` after connecting). Resolves with the
      * server's reason when it refused, or null once registered (or once a
      * verification code was sent: the verification screen takes over). */
+    // One registration at a time for the session: a second form (settings
+    // reopened) must not replace the password of one still in flight.
+    let registering: Promise<string | null> | null = null;
     const registerAccount = (email: string, password: string, remember: boolean): Promise<string | null> => {
+      if (registering) return Promise.resolve(t('upgrade.pending'));
       const account = client.nick.peek();
-      return new Promise((resolve) => {
+      // The REGISTER handlers below finish the login with these.
+      login.account = account;
+      login.password = password;
+      login.remember = remember;
+      registering = new Promise((resolve) => {
+        let answered = false;
+        const answer = (error: string | null) => {
+          if (answered) return;
+          answered = true;
+          resolve(error);
+        };
         const settle = (error: string | null) => {
           off();
           clearTimeout(timer);
+          clearTimeout(giveUp);
+          registering = null;
           if (error) {
             // Still a guest: the next login must not try these credentials.
             delete login.account;
@@ -259,19 +275,21 @@ async function main(): Promise<void> {
             login.guest = false;
             saveLogin({ url: login.url, nick: account, account });
           }
-          resolve(error);
+          answer(error);
         };
         const off = client.onMessage((msg) => {
           if (msg.command === 'REGISTER' && (msg.params[0] === 'SUCCESS' || msg.params[0] === 'VERIFICATION_REQUIRED')) settle(null);
           else if (msg.command === 'FAIL' && msg.params[0] === 'REGISTER') settle(msg.params.at(-1) ?? t('upgrade.failed'));
         });
-        const timer = setTimeout(() => settle(t('upgrade.noAnswer')), 20_000);
-        // The REGISTER handlers below finish the login with these.
-        login.account = account;
-        login.password = password;
-        login.remember = remember;
+        // A slow answer is no refusal: the server may still create the
+        // account. The form hears "no answer yet"; the credentials stay so
+        // a late SUCCESS or VERIFICATION_REQUIRED still finishes the login.
+        const timer = setTimeout(() => answer(t('upgrade.noAnswer')), 20_000);
+        // Without any answer for much longer, the attempt is over.
+        const giveUp = setTimeout(() => settle(t('upgrade.noAnswer')), 180_000);
         client.send('REGISTER', [account, email || '*', password]);
       });
+      return registering;
     };
 
     const showApp = (settingsTab?: 'appearance') =>
