@@ -59,7 +59,7 @@ export class PeerLink {
   private readonly vp8 = new WeakSet<RTCRtpTransceiver>();
 
   constructor(private readonly options: PeerOptions) {
-    const config: RTCConfiguration = { iceServers: options.ice.iceServers ?? [], ...(options.crypto?.config ?? {}) };
+    const config: RTCConfiguration = { iceServers: options.ice.iceServers ?? [], ...options.crypto?.config };
     if (options.ice.iceTransportPolicy) config.iceTransportPolicy = options.ice.iceTransportPolicy;
     this.pc = new RTCPeerConnection(config);
     this.pc.onicecandidate = ({ candidate }) => {
