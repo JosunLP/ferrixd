@@ -6,7 +6,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-## [1.8.0] — 2026-12-10
+## [1.8.0] — 2026-12-12
 
 The security release: the fixes from a five-round audit of the whole
 project, "stay logged in" with login tokens instead of a stored password, a
