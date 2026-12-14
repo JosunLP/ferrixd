@@ -360,7 +360,8 @@ describe('push subscription lifecycle', () => {
     await Promise.all([renewal, turnOff]);
     expect(await turnOff).toBe(true);
     expect(sub.unsubscribe).toHaveBeenCalledTimes(1);
-    expect(unsubscribeFromIrc).toHaveBeenCalledTimes(2);
+    // The REGISTER listener is gone; unregistrations share one per endpoint.
+    expect(unsubscribeFromIrc).toHaveBeenCalledTimes(1);
   });
 });
 

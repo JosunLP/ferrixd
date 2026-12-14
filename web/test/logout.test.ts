@@ -87,6 +87,62 @@ describe('logout revocations', () => {
   }
 });
 
+describe('unlabelled answers after a timeout', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it('pairs a late answer with the request that timed out, not with the next token', async () => {
+    const { client, sent, answer } = busyClient(false);
+    const revoked = (line: string) => line.endsWith('LOGINTOKEN REVOKE one') || line.endsWith('LOGINTOKEN REVOKE two');
+    const reply = ':srv NOTE ACCOUNT LOGINTOKEN_REVOKED me :Login token revoked';
+    let first: boolean | undefined;
+    void revokeLoginToken(client, 'one', { pauseMs: 0, timeoutMs: 1_000 }).then((r) => (first = r));
+    await vi.advanceTimersByTimeAsync(200);
+    // No answer in time: tried again.
+    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(sent.filter(revoked)).toEqual(['ACCOUNT LOGINTOKEN REVOKE one', 'ACCOUNT LOGINTOKEN REVOKE one']);
+    // The first attempt's late answer is that attempt's, not the retry's.
+    answer('ACCOUNT LOGINTOKEN', reply);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(first).toBeUndefined();
+    answer('ACCOUNT LOGINTOKEN', reply);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(first).toBe(true);
+
+    // The next token counts only on its own answer.
+    let second: boolean | undefined;
+    void revokeLoginToken(client, 'two', { pauseMs: 0, timeoutMs: 1_000 }).then((r) => (second = r));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(second).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(sent.filter(revoked).at(-1)).toBe('ACCOUNT LOGINTOKEN REVOKE two');
+    expect(second).toBeUndefined();
+    answer('ACCOUNT LOGINTOKEN', reply);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(second).toBe(true);
+  });
+
+  it("does not take a timed-out request's late answer for the next token's, even while queued", async () => {
+    const { client, answer } = busyClient(false);
+    const reply = ':srv NOTE ACCOUNT LOGINTOKEN_REVOKED me :Login token revoked';
+    // Only one try: the timed-out request stays unanswered.
+    const first = revokeLoginToken(client, 'one', { attempts: 1, timeoutMs: 1_000 });
+    await vi.advanceTimersByTimeAsync(1_200);
+    expect(await first).toBe(false);
+    let second: boolean | undefined;
+    void revokeLoginToken(client, 'two', { attempts: 1, timeoutMs: 5_000 }).then((r) => (second = r));
+    // The late answer to 'one' arrives while 'two' still waits.
+    answer('ACCOUNT LOGINTOKEN', reply);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(second).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(200);
+    answer('ACCOUNT LOGINTOKEN', reply);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(second).toBe(true);
+  });
+});
+
 describe('revocations left over from a logout', () => {
   afterEach(() => localStorage.removeItem('ferrix.revoke'));
 
