@@ -6,8 +6,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        The docs live in [`docs/`](https://github.com/josunlp/ferrixd/tree/main/docs) (VitePress,
-        published to <https://josunlp.github.io/ferrixd/>). Small fixes are very welcome as a direct
+        The docs live in [`docs/`](https://github.com/ferrixd/ferrixd/tree/main/docs) (VitePress,
+        published to <https://ferrixd.github.io/ferrixd/>). Small fixes are very welcome as a direct
         pull request — no need to file this first.
 
   - type: input
@@ -15,7 +15,7 @@ body:
     attributes:
       label: Page or file
       description: The docs URL, or the path under `docs/` (or the README section).
-      placeholder: "https://josunlp.github.io/ferrixd/guide/federation  ·  docs/reference/cli.md"
+      placeholder: "https://ferrixd.github.io/ferrixd/guide/federation  ·  docs/reference/cli.md"
     validations:
       required: true
 

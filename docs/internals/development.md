@@ -10,7 +10,7 @@ minimum supported Rust version is **1.95** (`rust-version` in
 `Cargo.toml`), and CI builds on exactly that toolchain too:
 
 ```sh
-git clone https://github.com/josunlp/ferrixd
+git clone https://github.com/ferrixd/ferrixd
 cd ferrixd
 cargo build            # debug
 cargo build --release  # optimized (release profile strips symbols)

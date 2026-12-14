@@ -35,13 +35,13 @@ Each release also ships:
 **Linux · macOS · FreeBSD · Android (Termux):**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/josunlp/ferrixd/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.sh | sh
 ```
 
 **Windows (PowerShell):**
 
 ```powershell
-irm https://raw.githubusercontent.com/josunlp/ferrixd/main/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.ps1 | iex
 ```
 
 Where the binary lands:
@@ -65,11 +65,11 @@ existing binary and reports `old → new`.
 ## Update
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/josunlp/ferrixd/main/scripts/install.sh | sh -s -- update
+curl -fsSL https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.sh | sh -s -- update
 ```
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/josunlp/ferrixd/main/scripts/install.ps1))) update
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.ps1))) update
 ```
 
 `update` locates the installed binary (on `PATH` first, then the default
@@ -80,11 +80,11 @@ version.
 ## Uninstall
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/josunlp/ferrixd/main/scripts/install.sh | sh -s -- uninstall
+curl -fsSL https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.sh | sh -s -- uninstall
 ```
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/josunlp/ferrixd/main/scripts/install.ps1))) uninstall
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.ps1))) uninstall
 ```
 
 Uninstall removes only the binary. Your configuration and SQLite database
@@ -93,11 +93,11 @@ stay where they are.
 ## Pinning a version
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/josunlp/ferrixd/main/scripts/install.sh | sh -s -- install --version v1.8.0
+curl -fsSL https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.sh | sh -s -- install --version v1.8.0
 ```
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/josunlp/ferrixd/main/scripts/install.ps1))) install v1.8.0
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.ps1))) install v1.8.0
 ```
 
 Other installer flags: `--dry-run` prints what would happen without touching
@@ -111,7 +111,7 @@ browser client, unpack the release's web bundle where `[web] root` points
 
 ```sh
 mkdir -p /usr/share/ferrixd/web
-curl -fsSL https://github.com/josunlp/ferrixd/releases/latest/download/ferrixd-web.tar.gz \
+curl -fsSL https://github.com/ferrixd/ferrixd/releases/latest/download/ferrixd-web.tar.gz \
   | tar -xz -C /usr/share/ferrixd/web
 ```
 
@@ -119,7 +119,7 @@ If you pinned the server to a version, fetch the bundle of the same
 release instead:
 
 ```sh
-curl -fsSL https://github.com/josunlp/ferrixd/releases/download/v1.8.0/ferrixd-web.tar.gz \
+curl -fsSL https://github.com/ferrixd/ferrixd/releases/download/v1.8.0/ferrixd-web.tar.gz \
   | tar -xz -C /usr/share/ferrixd/web
 ```
 
@@ -131,15 +131,15 @@ enable `[web]` — see [Web Client & Admin](/guide/web-client).
 Prebuilt images are published for every release:
 
 ```sh
-docker pull ghcr.io/josunlp/ferrixd:latest   # or :1.8.0, :1.8, :1
-docker run --rm ghcr.io/josunlp/ferrixd --version
+docker pull ghcr.io/ferrixd/ferrixd:latest   # or :1.8.0, :1.8, :1
+docker run --rm ghcr.io/ferrixd/ferrixd --version
 ```
 
 They contain the static binary and the web client
 (`/usr/share/ferrixd/web`) on Alpine, run as a non-root user (uid 10001),
 and expose `6697` (TLS), `6667` (plaintext, if enabled), `6666` (S2S),
 `8443` (web) and `9090` (metrics). Everything below works the same with
-`ghcr.io/josunlp/ferrixd` in place of a locally built `ferrixd`.
+`ghcr.io/ferrixd/ferrixd` in place of a locally built `ferrixd`.
 
 To build the image yourself, the repository ships a multi-stage `Dockerfile` (static musl build in
 `rust:alpine`, dropped into a small Alpine runtime, running as a non-root
@@ -190,7 +190,7 @@ You need a Rust toolchain, **1.95 or newer** (`rust-toolchain.toml`
 selects current stable, and `rustup` installs it automatically):
 
 ```sh
-git clone https://github.com/josunlp/ferrixd
+git clone https://github.com/ferrixd/ferrixd
 cd ferrixd
 cargo build --release -p ferrixd
 # → target/release/ferrixd
@@ -219,7 +219,7 @@ Each release asset has a companion `.sha256` file plus a combined
 `SHA256SUMS`:
 
 ```sh
-curl -fsSLO https://github.com/josunlp/ferrixd/releases/latest/download/ferrixd-x86_64-unknown-linux-musl.tar.gz
-curl -fsSLO https://github.com/josunlp/ferrixd/releases/latest/download/ferrixd-x86_64-unknown-linux-musl.tar.gz.sha256
+curl -fsSLO https://github.com/ferrixd/ferrixd/releases/latest/download/ferrixd-x86_64-unknown-linux-musl.tar.gz
+curl -fsSLO https://github.com/ferrixd/ferrixd/releases/latest/download/ferrixd-x86_64-unknown-linux-musl.tar.gz.sha256
 sha256sum -c ferrixd-x86_64-unknown-linux-musl.tar.gz.sha256
 ```

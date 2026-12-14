@@ -79,7 +79,7 @@ body:
     attributes:
       label: Before submitting
       options:
-        - label: I searched [existing issues](https://github.com/josunlp/ferrixd/issues?q=is%3Aissue) and this is not a duplicate.
+        - label: I searched [existing issues](https://github.com/ferrixd/ferrixd/issues?q=is%3Aissue) and this is not a duplicate.
           required: true
         - label: I've linked the specific spec clause this measures against, not just the spec's homepage.
           required: true

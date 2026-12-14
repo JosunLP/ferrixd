@@ -38,7 +38,7 @@ useradd --system --home /var/lib/ferrixd --shell /usr/sbin/nologin ferrixd
 mkdir -p /etc/ferrixd /var/lib/ferrixd
 chown ferrixd:ferrixd /var/lib/ferrixd
 
-curl -fsSL https://raw.githubusercontent.com/josunlp/ferrixd/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.sh | sh
 # → /usr/local/bin/ferrixd (running as root)
 ```
 
@@ -178,15 +178,15 @@ Release images are published to the GitHub Container Registry for
 `linux/amd64` and `linux/arm64`, with the web client already inside:
 
 ```sh
-docker pull ghcr.io/josunlp/ferrixd:latest   # or a version: :1.8.0, :1.8, :1
+docker pull ghcr.io/ferrixd/ferrixd:latest   # or a version: :1.8.0, :1.8, :1
 ```
 
 To use it with the repository's compose file, replace `build: .` with
-`image: ghcr.io/josunlp/ferrixd:1.8.0`. To build locally instead, the
+`image: ghcr.io/ferrixd/ferrixd:1.8.0`. To build locally instead, the
 repository's `docker-compose.yml` is production-usable as-is:
 
 ```sh
-git clone https://github.com/josunlp/ferrixd && cd ferrixd
+git clone https://github.com/ferrixd/ferrixd && cd ferrixd
 docker build -t ferrixd .
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD":/etc/ferrixd ferrixd gen-config
 $EDITOR ferrixd.toml           # set [persistence] path = "/var/lib/ferrixd/ferrixd.db"
@@ -301,7 +301,7 @@ Restore = stop, put everything back, start.
 ## Upgrades
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/josunlp/ferrixd/main/scripts/install.sh | sh -s -- update
+curl -fsSL https://raw.githubusercontent.com/ferrixd/ferrixd/main/scripts/install.sh | sh -s -- update
 # restarts only if the new version accepts the config
 sudo -u ferrixd /usr/local/bin/ferrixd -c /etc/ferrixd/ferrixd.toml check \
   && systemctl restart ferrixd
