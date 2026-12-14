@@ -22,8 +22,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   plain-text preview. Bare links (including `www.`) are detected the same way
   with and without Markdown, for guests and account users alike.
 - **Long multi-line messages and joining many channels no longer disconnect
-  with "Excess Flood".** Lines inside an open `draft/multiline` batch cost a
-  tenth of a token on the server, and the web client paces what it sends.
+  with "Excess Flood".** Lines inside an open `draft/multiline` batch (within
+  its `max-lines` and `max-bytes`) cost a tenth of a token on the server,
+  advertised as `ISUPPORT ferrix.chat/MULTILINE-COST`, and the web client
+  paces what it sends by it.
+- **Logging out revokes for real.** The login token, upload tokens and the
+  push subscription count as revoked only once the server confirms it;
+  anything unconfirmed is reported, and login tokens are revoked again at
+  the next login to that account.
 - **The message list follows new messages again.** After joining a channel
   with history, switching channels, or when messages arrived quickly, the
   view could stay mid-way or at the top. Reconnecting rejoins channels in
