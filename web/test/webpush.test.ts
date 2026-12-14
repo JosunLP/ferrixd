@@ -468,6 +468,7 @@ describe('push ownership', () => {
       account: { peek: () => account },
       onMessage: () => () => undefined,
       send,
+      sendFirst: (command: string, params: string[]) => Promise.resolve(send(command, params) ?? true),
     } as unknown as IrcClient;
     return { client, send, unsubscribe, clear: () => (current = null) };
   }
@@ -516,9 +517,9 @@ describe('push ownership', () => {
     expect(send.mock.calls.some(([, params]) => params[0] === 'UNREGISTER')).toBe(false);
   });
 
-  it('drops the browser subscription on logout when unregistering cannot finish in time', async () => {
+  it('unregisters and drops the subscription on logout when a renewal holds the queue', async () => {
     localStorage.setItem('ferrix.push', 'alice');
-    const { client, unsubscribe } = setup('alice');
+    const { client, send, unsubscribe } = setup('alice');
     vi.useFakeTimers();
     // A renewal is waiting for an answer that never comes.
     const renewal = syncPush(client);
@@ -526,6 +527,9 @@ describe('push ownership', () => {
     const loggedOut = logoutPush(client, 1_000);
     await vi.advanceTimersByTimeAsync(1_000);
     await loggedOut;
+    // The server still hears of it, after the pending REGISTER.
+    const lines = send.mock.calls.map(([, params]) => params[0]);
+    expect(lines).toEqual(['REGISTER', 'UNREGISTER']);
     expect(unsubscribe).toHaveBeenCalled();
     expect(pushWanted('alice')).toBe(false);
     await vi.advanceTimersByTimeAsync(15_000);

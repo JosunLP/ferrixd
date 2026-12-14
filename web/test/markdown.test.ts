@@ -362,6 +362,21 @@ describe('second review regressions', () => {
     expect(blocksText([{ t: 'para', c: table.rows[0]?.[1] ?? [] }])).toBe('y`');
   });
 
+  it('opens a code span at a backtick after an escaped backslash in a table cell', () => {
+    const [table] = parseMarkdown('| a | b |\n|---|---|\n| \\\\`a | b` | c |');
+    expect(table?.t).toBe('table');
+    if (table?.t !== 'table') return;
+    expect(table.rows[0]?.length).toBe(2);
+    expect(blocksText([{ t: 'para', c: table.rows[0]?.[0] ?? [] }])).toBe('\\a | b');
+    expect(blocksText([{ t: 'para', c: table.rows[0]?.[1] ?? [] }])).toBe('c');
+  });
+
+  it('keeps an escaped backslash before the closing pipe of a table row', () => {
+    const [table] = parseMarkdown('| a | b |\n|---|---|\n| x | y\\\\|');
+    if (table?.t !== 'table') throw new Error('no table');
+    expect(blocksText([{ t: 'para', c: table.rows[0]?.[1] ?? [] }])).toBe('y\\');
+  });
+
   it('ends a table at a heading or list item', () => {
     const blocks = parseMarkdown('| a | b |\n|---|---|\n| 1 | 2 |\n# head | x\n- item | y');
     expect(blocks.map((b) => b.t)).toEqual(['table', 'heading', 'list']);

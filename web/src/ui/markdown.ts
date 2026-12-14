@@ -174,17 +174,28 @@ function heading(line: string): { level: number; text: string } | null {
 const leading = (line: string) => line.length - line.trimStart().length;
 const isOrdered = (marker: string) => marker[0] !== undefined && marker[0] >= '0' && marker[0] <= '9';
 
+/** Whether the character at `i` follows an odd number of backslashes. */
+function escapedAt(s: string, i: number): boolean {
+  let n = 0;
+  while (i - n - 1 >= 0 && s[i - n - 1] === '\\') n++;
+  return n % 2 === 1;
+}
+
 /** Split a table row into its cells: `|` separates them, except escaped
  * (`\|`) or inside a code span. */
 function splitRow(line: string): string[] {
   let s = line.trim();
   if (s.startsWith('|')) s = s.slice(1);
-  if (s.endsWith('|') && !s.endsWith('\\|')) s = s.slice(0, -1);
+  if (s.endsWith('|') && !escapedAt(s, s.length - 1)) s = s.slice(0, -1);
   const cells: string[] = [];
   let cur = '';
   for (let i = 0; i < s.length; i++) {
     const c = s[i] ?? '';
-    if (c === '\\' && s[i + 1] === '|') {
+    if (c === '\\' && s[i + 1] === '\\') {
+      // An escaped backslash escapes nothing after it.
+      cur += '\\\\';
+      i++;
+    } else if (c === '\\' && s[i + 1] === '|') {
       cur += '|';
       i++;
     } else if (c === '\\' && s[i + 1] === '`') {

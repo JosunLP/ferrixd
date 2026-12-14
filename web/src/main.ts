@@ -13,6 +13,7 @@ import { i18n, t } from './i18n';
 import { CallManager } from './calls/manager';
 import { IrcClient } from './irc/client';
 import { assertPasskey } from './passkey';
+import { revokeLoginToken } from './logout';
 import { logoutPush, syncPush } from './webpush';
 import { Chat } from './state';
 import { appView, applyTheme, markdownEnabled, theme } from './ui/app';
@@ -106,6 +107,14 @@ async function main(): Promise<void> {
   document.title = `${network} · ${t('app.title')}`;
 
   let loginError: string | null = null;
+  // A logout whose token revocation the server did not confirm says so on
+  // the login screen it reloads to.
+  try {
+    loginError = sessionStorage.getItem('ferrix.logoutError');
+    sessionStorage.removeItem('ferrix.logoutError');
+  } catch {
+    // Without session storage the warning is lost with the reload.
+  }
   // A remembered login whose connection failed before the server checked
   // its token: offered again as is (the token was not rejected).
   let retryLogin: LoginResult | null = null;
@@ -213,12 +222,19 @@ async function main(): Promise<void> {
       if (account) {
         // Ahead of whatever waits for the send bucket (a logout right after
         // joining many channels), and awaited: the connection closes next.
-        const revoked = [client.sendFirst('ACCOUNT', ['TOKEN', 'REVOKE'])];
+        const uploads = client.sendFirst('ACCOUNT', ['TOKEN', 'REVOKE']);
         // The login token this session holds, and the one saved for this
         // server and account (another tab may keep one for another server).
         const tokens = new Set([sessionToken, savedTokenFor(login.url, account)]);
-        for (const token of tokens) if (token) revoked.push(client.sendFirst('ACCOUNT', ['LOGINTOKEN', 'REVOKE', token]));
-        await Promise.all(revoked);
+        const revoked = [...tokens].filter((token) => token !== null && token !== undefined).map((token) => revokeLoginToken(client, token));
+        await uploads;
+        if (!(await Promise.all(revoked)).every(Boolean)) {
+          try {
+            sessionStorage.setItem('ferrix.logoutError', t('nav.logoutNotRevoked'));
+          } catch {
+            // The login screen then opens without the warning.
+          }
+        }
       }
       abandon();
       client.disconnect();

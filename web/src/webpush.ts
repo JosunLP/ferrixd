@@ -307,9 +307,25 @@ export async function logoutPush(client: IrcClient, timeoutMs = 5000): Promise<v
     () => true,
     () => false,
   );
-  // The fallback is bounded too (a service worker still installing never
-  // settles `ready`): logout goes on, and the next login cleans up.
-  if (!(await within(done, false))) await within(dropBrowserSubscription(), false);
+  // A renewal still waiting for its answer holds the queue: tell the
+  // server directly (after the REGISTER it already sent, so in order), then
+  // drop the browser subscription. Bounded too (a service worker still
+  // installing never settles `ready`): logout goes on, and the next login
+  // cleans up.
+  if (!(await within(done, false))) await within(unregisterNow(client), false);
+}
+
+/** Unregister and drop this browser's subscription without waiting for
+ * queued subscription changes; whether none is left. */
+async function unregisterNow(client: IrcClient): Promise<boolean> {
+  try {
+    const sub = await (await registration())?.pushManager.getSubscription();
+    if (sub && serverVapidKey(client)) await client.sendFirst('WEBPUSH', ['UNREGISTER', sub.endpoint]);
+  } catch {
+    // The browser drop below still makes the server forget the endpoint
+    // at its next push.
+  }
+  return dropBrowserSubscription();
 }
 
 /** Whether this browser currently holds a push subscription. */
