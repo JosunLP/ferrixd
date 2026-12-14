@@ -11,6 +11,7 @@
 
 import { fromBase64Url, toBase64Url } from './filecrypt';
 import type { IrcClient } from './irc/client';
+import { unregisterPush } from './logout';
 
 export const PUSH_CAPS = ['draft/webpush', 'soju.im/webpush'] as const;
 const STORAGE_KEY = 'ferrix.push';
@@ -271,22 +272,32 @@ function lastSuccess(account: string): number {
 }
 
 /** Unregister this browser's subscription at the server (when connected
- * and offered) and unsubscribe it in the browser. */
-async function revoke(client: IrcClient): Promise<void> {
+ * and offered) and unsubscribe it in the browser; whether the server
+ * confirmed it (true when there was nothing to tell it). The browser
+ * subscription goes either way: the server then forgets the endpoint at
+ * its next push. `onUnregister` runs as the request goes out. */
+async function revoke(client: IrcClient, onUnregister?: () => void): Promise<boolean> {
   const reg = await registration();
   const sub = await reg?.pushManager.getSubscription();
-  if (!sub) return;
-  // Out before a logout closes the connection.
-  if (serverVapidKey(client)) await client.sendFirst('WEBPUSH', ['UNREGISTER', sub.endpoint]);
+  if (!sub) return true;
+  let told: Promise<boolean> = Promise.resolve(true);
+  if (serverVapidKey(client)) {
+    onUnregister?.();
+    // Out before a logout closes the connection, and answered.
+    told = unregisterPush(client, sub.endpoint);
+  }
   await sub.unsubscribe();
+  return told;
 }
 
-/** Turn push off: unregister at the server, then unsubscribe the browser. */
-export function disablePush(client: IrcClient): Promise<void> {
+/** Turn push off: unregister at the server, then unsubscribe the browser.
+ * Resolves with whether the server confirmed the unregistration. */
+export function disablePush(client: IrcClient, onUnregister?: () => void): Promise<boolean> {
   setWanted(null);
-  return serial(() => revoke(client)).then(
-    () => {
+  return serial(() => revoke(client, onUnregister)).then(
+    (confirmed) => {
       revokeFailed = false;
+      return confirmed;
     },
     (err: unknown) => {
       revokeFailed = true;
@@ -296,36 +307,45 @@ export function disablePush(client: IrcClient): Promise<void> {
 }
 
 /** Turn push off when logging out: unregister at the server while still
- * logged in. If that does not finish within `timeoutMs` (a renewal still
- * waiting for its answer), the browser subscription is dropped directly,
- * so the server forgets the endpoint at its next push; should even that
- * fail, the next login's {@link syncPush} drops it. */
-export async function logoutPush(client: IrcClient, timeoutMs = 5000): Promise<void> {
-  const within = <T>(work: Promise<T>, fallback: T): Promise<T> =>
-    Promise.race([work, new Promise<T>((resolve) => setTimeout(() => resolve(fallback), timeoutMs))]);
-  const done = disablePush(client).then(
-    () => true,
-    () => false,
+ * logged in; whether the server confirmed it. If the turn-off does not
+ * start within `timeoutMs` (a renewal still waiting for its answer holds
+ * the queue), the server is told directly and the browser subscription
+ * dropped, so the server forgets the endpoint at its next push even
+ * unconfirmed; should even that fail, the next login's {@link syncPush}
+ * drops it. Every wait is bounded (a service worker still installing never
+ * settles `ready`): logout goes on. */
+export async function logoutPush(client: IrcClient, timeoutMs = 5000): Promise<boolean> {
+  const within = <T>(work: Promise<T>, fallback: T, ms: number): Promise<T> =>
+    Promise.race([work, new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms))]);
+  let unregistering = false;
+  const done = disablePush(client, () => (unregistering = true)).catch(() => false);
+  const first = await within(
+    done.then((confirmed) => ({ confirmed })),
+    null,
+    timeoutMs,
   );
-  // A renewal still waiting for its answer holds the queue: tell the
-  // server directly (after the REGISTER it already sent, so in order), then
-  // drop the browser subscription. Bounded too (a service worker still
-  // installing never settles `ready`): logout goes on, and the next login
-  // cleans up.
-  if (!(await within(done, false))) await within(unregisterNow(client), false);
+  if (first) return first.confirmed;
+  // The request is out and waits for its (retried) answer: let it finish.
+  if (unregistering) return within(done, false, timeoutMs * 4);
+  // A renewal still waiting for its answer holds the queue: go past it
+  // (after the REGISTER it already sent, so in order).
+  const sub = await within(
+    currentSubscription().catch(() => undefined),
+    undefined,
+    timeoutMs,
+  );
+  // Not even the browser could say whether one is left.
+  if (sub === undefined) return false;
+  if (sub === null) return true;
+  const told = serverVapidKey(client) ? unregisterPush(client, sub.endpoint) : Promise.resolve(true);
+  // Even unconfirmed, the server forgets the endpoint at its next push.
+  await within(dropBrowserSubscription(), false, timeoutMs);
+  return within(told, false, timeoutMs * 4);
 }
 
-/** Unregister and drop this browser's subscription without waiting for
- * queued subscription changes; whether none is left. */
-async function unregisterNow(client: IrcClient): Promise<boolean> {
-  try {
-    const sub = await (await registration())?.pushManager.getSubscription();
-    if (sub && serverVapidKey(client)) await client.sendFirst('WEBPUSH', ['UNREGISTER', sub.endpoint]);
-  } catch {
-    // The browser drop below still makes the server forget the endpoint
-    // at its next push.
-  }
-  return dropBrowserSubscription();
+/** This browser's push subscription, or null. */
+async function currentSubscription(): Promise<PushSubscription | null> {
+  return (await (await registration())?.pushManager.getSubscription()) ?? null;
 }
 
 /** Whether this browser currently holds a push subscription. */

@@ -13,7 +13,7 @@ import { i18n, t } from './i18n';
 import { CallManager } from './calls/manager';
 import { IrcClient } from './irc/client';
 import { assertPasskey } from './passkey';
-import { revokeLoginToken } from './logout';
+import { revokeLoginToken, revokeUploadTokens } from './logout';
 import { logoutPush, syncPush } from './webpush';
 import { Chat } from './state';
 import { appView, applyTheme, markdownEnabled, theme } from './ui/app';
@@ -216,24 +216,25 @@ async function main(): Promise<void> {
       calls.hangup();
       // Push belongs to the account: unregister it while still logged in,
       // so a shared browser stops showing this account's messages.
-      await logoutPush(client);
+      const results = [await logoutPush(client)];
       // End this account's upload tokens too: a logout is a logout everywhere.
       const account = client.account.peek();
       if (account) {
-        // Ahead of whatever waits for the send bucket (a logout right after
-        // joining many channels), and awaited: the connection closes next.
-        const uploads = client.sendFirst('ACCOUNT', ['TOKEN', 'REVOKE']);
+        // Each ahead of whatever waits for the send bucket (a logout right
+        // after joining many channels), and each confirmed by the server,
+        // one at a time (without labelled responses, the answers are told
+        // apart only by their order): the connection closes next.
+        results.push(await revokeUploadTokens(client));
         // The login token this session holds, and the one saved for this
         // server and account (another tab may keep one for another server).
         const tokens = new Set([sessionToken, savedTokenFor(login.url, account)]);
-        const revoked = [...tokens].filter((token) => token !== null && token !== undefined).map((token) => revokeLoginToken(client, token));
-        await uploads;
-        if (!(await Promise.all(revoked)).every(Boolean)) {
-          try {
-            sessionStorage.setItem('ferrix.logoutError', t('nav.logoutNotRevoked'));
-          } catch {
-            // The login screen then opens without the warning.
-          }
+        for (const token of tokens) if (token) results.push(await revokeLoginToken(client, token));
+      }
+      if (!results.every(Boolean)) {
+        try {
+          sessionStorage.setItem('ferrix.logoutError', t('nav.logoutNotRevoked'));
+        } catch {
+          // The login screen then opens without the warning.
         }
       }
       abandon();

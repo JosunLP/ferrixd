@@ -141,10 +141,12 @@ describe('push opt-in failure', () => {
       account: { peek: () => 'alice' },
       onMessage: () => () => undefined,
       send: (command: string, params: string[]) => sent.push([command, ...params]),
+      has: () => false,
       sendFirst: (command: string, params: string[]) => Promise.resolve(sent.push([command, ...params]) > 0),
     } as unknown as IrcClient;
     const result = enablePush(client);
-    await vi.advanceTimersByTimeAsync(16_000);
+    // 15 s for the lost answer, then the unregistration's (unanswered) tries.
+    await vi.advanceTimersByTimeAsync(40_000);
     expect(await result).toBe(false);
     expect(pushWanted('alice')).toBe(false);
     expect(sent).toContainEqual(['WEBPUSH', 'REGISTER', sub.endpoint, expect.any(String)]);
@@ -183,6 +185,7 @@ describe('push opt-in failure', () => {
       account: { peek: () => 'alice' },
       onMessage: () => () => undefined,
       send: (command: string, params: string[]) => sent.push([command, ...params]),
+      has: () => false,
       sendFirst: (command: string, params: string[]) => Promise.resolve(sent.push([command, ...params]) > 0),
     } as unknown as IrcClient;
     const result = enablePush(client);
@@ -220,6 +223,7 @@ describe('push subscription lifecycle', () => {
         return () => (handler = null);
       },
       send: (command: string, params: string[]) => onSend(command, params, (m) => handler?.(m)),
+      has: () => false,
       sendFirst: (command: string, params: string[]) => {
         onSend(command, params, (m) => handler?.(m));
         return Promise.resolve(true);
@@ -327,6 +331,7 @@ describe('push subscription lifecycle', () => {
       account: { peek: () => 'alice' },
       onMessage,
       send,
+      has: () => false,
       sendFirst: (command: string, params: string[]) => Promise.resolve(send(command, params) ?? true),
     } as unknown as IrcClient;
 
@@ -344,10 +349,18 @@ describe('push subscription lifecycle', () => {
     expect(pushWanted('alice')).toBe(false);
 
     receive({ command: 'WEBPUSH', params: ['REGISTER', endpoint] });
-    await Promise.all([renewal, turnOff]);
+    await vi.advanceTimersByTimeAsync(0);
     expect(send).toHaveBeenLastCalledWith('WEBPUSH', ['UNREGISTER', endpoint]);
+    // The turn-off waits for the server's answer before it counts.
+    let off: boolean | undefined;
+    void turnOff.then((r) => (off = r));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(off).toBeUndefined();
+    onMessage.mock.calls.at(-1)![0]({ command: 'WEBPUSH', params: ['UNREGISTER', endpoint] });
+    await Promise.all([renewal, turnOff]);
+    expect(await turnOff).toBe(true);
     expect(sub.unsubscribe).toHaveBeenCalledTimes(1);
-    expect(unsubscribeFromIrc).toHaveBeenCalledTimes(1);
+    expect(unsubscribeFromIrc).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -468,6 +481,7 @@ describe('push ownership', () => {
       account: { peek: () => account },
       onMessage: () => () => undefined,
       send,
+      has: () => false,
       sendFirst: (command: string, params: string[]) => Promise.resolve(send(command, params) ?? true),
     } as unknown as IrcClient;
     return { client, send, unsubscribe, clear: () => (current = null) };
@@ -526,11 +540,13 @@ describe('push ownership', () => {
     await vi.advanceTimersByTimeAsync(0);
     const loggedOut = logoutPush(client, 1_000);
     await vi.advanceTimersByTimeAsync(1_000);
-    await loggedOut;
     // The server still hears of it, after the pending REGISTER.
     const lines = send.mock.calls.map(([, params]) => params[0]);
     expect(lines).toEqual(['REGISTER', 'UNREGISTER']);
     expect(unsubscribe).toHaveBeenCalled();
+    // Never answered: the logout goes on, reporting it unconfirmed.
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(await loggedOut).toBe(false);
     expect(pushWanted('alice')).toBe(false);
     await vi.advanceTimersByTimeAsync(15_000);
     await renewal;
@@ -560,6 +576,7 @@ describe('logout without a ready service worker', () => {
       account: { peek: () => 'alice' },
       onMessage: () => () => undefined,
       send: vi.fn(),
+      has: () => false,
       sendFirst: vi.fn(() => Promise.resolve(true)),
     } as unknown as IrcClient;
     vi.useFakeTimers();
