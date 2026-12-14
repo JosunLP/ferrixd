@@ -2696,6 +2696,9 @@ mod danger {
     }
 
     pub(crate) fn client_config() -> ClientConfig {
+        // Deprecated for lacking post-quantum key exchange (see pqtls::provider);
+        // a plain test client does not need it.
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()

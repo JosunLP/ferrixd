@@ -573,7 +573,9 @@ pub(crate) mod tests {
             post_quantum: PostQuantum::Off,
             ..dev_config()
         };
-        assert_eq!(handshake(&prefer, &off).as_deref(), Some("X25519"));
+        // A classical-only peer gets classical ECDHE. Since 0.23.49 rustls
+        // servers rank secp384r1 above X25519 ("not a weakened curve").
+        assert_eq!(handshake(&prefer, &off).as_deref(), Some("secp384r1"));
         let require = TlsConfig {
             post_quantum: PostQuantum::Require,
             ..dev_config()
