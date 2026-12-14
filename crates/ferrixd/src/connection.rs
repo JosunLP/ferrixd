@@ -555,3 +555,32 @@ mod command_of_tests {
         assert!(super::unknown_command_stand_in(b"@label=x").is_none());
     }
 }
+
+#[cfg(test)]
+mod token_bucket_tests {
+    use super::{MULTILINE_LINE_COST, TokenBucket};
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    #[test]
+    fn plain_lines_drain_the_burst() {
+        let now = Instant::now();
+        let mut bucket = TokenBucket::new(20, 10, now);
+        for _ in 0..20 {
+            assert!(bucket.try_consume(now));
+        }
+        assert!(!bucket.try_consume(now));
+        assert!(bucket.try_consume(now + Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn multiline_batch_lines_are_cheap() {
+        let now = Instant::now();
+        let mut bucket = TokenBucket::new(20, 10, now);
+        // A full 100-line multiline batch fits in half the burst.
+        for _ in 0..100 {
+            assert!(bucket.try_consume_cost(now, MULTILINE_LINE_COST));
+        }
+        assert!(bucket.try_consume(now));
+    }
+}

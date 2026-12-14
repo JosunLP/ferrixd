@@ -6,6 +6,32 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Web client: guests can turn their session into an account.** Settings →
+  Profile offers a registration form (`draft/account-registration`); a guest
+  can also switch to logging in with an existing account. Remembered guests
+  reconnect automatically.
+- **Web client Markdown:** nested and task lists, tables, horizontal rules,
+  heading levels 4–6 and link titles (`[text](url "title")`).
+
+### Fixed
+
+- **Web client Markdown rendering:** lists, quotes and code blocks no longer
+  break on indentation or blank lines; replies and notifications show a clean
+  plain-text preview. Bare links (including `www.`) are detected the same way
+  with and without Markdown, for guests and account users alike.
+- **Long multi-line messages and joining many channels no longer disconnect
+  with "Excess Flood".** Lines inside an open `draft/multiline` batch cost a
+  tenth of a token on the server, and the web client paces what it sends.
+- **Guest login:** an invalid or taken nickname is reported (or a free
+  variant is picked) instead of hanging at "Logging in…".
+- **Web client UI:** settings panels, the profile card and the call
+  participant list scroll; the call preview and device dialogs fit on small
+  screens; call buttons are hidden where calls are not allowed; Enter sends a
+  recorded voice message; account settings give feedback for nick and away
+  changes; switching the language no longer reloads the page.
+
 ## [1.8.2] — 2026-12-14
 
 Patch release for the web client. No configuration, protocol, CLI, S2S or
