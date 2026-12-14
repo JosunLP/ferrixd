@@ -8,6 +8,9 @@ import { initials, localTime, validateProfile } from '../src/profiles';
 import { authorization } from '../src/upload';
 import { VOICE_TAG, decodeVoice, encodeVoice, formatDuration, placeholderPeaks, resample } from '../src/voice';
 import { fakeChat } from './helpers';
+import { externalMedia, setTrustedOrigins } from '../src/trust';
+import { avatar } from '../src/ui/profile';
+import { Scope } from '../src/ui/dom';
 
 /** A client with a fake socket, returning what it sends. */
 function wiredClient() {
@@ -130,6 +133,30 @@ describe('uploads', () => {
 });
 
 describe('profiles', () => {
+  it('shows an avatar on another site only while external media are allowed', () => {
+    setTrustedOrigins('https://chat.example.org/upload');
+    const { chat, feed } = fakeChat();
+    (chat.client as unknown as { caps: Set<string> }).caps.add('draft/metadata-2');
+    feed(':srv 001 me :Welcome');
+    feed(':srv METADATA bob avatar * :https://images.example.net/bob.png', ':srv METADATA carol avatar * :https://chat.example.org/files/c.png');
+    const scope = new Scope();
+    try {
+      const bob = avatar(scope, chat, 'bob');
+      const carol = avatar(scope, chat, 'carol');
+      expect(bob.querySelector('img')).toBeNull();
+      expect(bob.querySelector('.initials')?.textContent).toBeTruthy();
+      expect(carol.querySelector('img')?.getAttribute('src')).toBe('https://chat.example.org/files/c.png');
+      externalMedia.value = true;
+      expect(bob.querySelector('img')?.getAttribute('src')).toBe('https://images.example.net/bob.png');
+      externalMedia.value = false;
+      expect(bob.querySelector('img')).toBeNull();
+      expect(carol.querySelector('img')).not.toBeNull();
+    } finally {
+      externalMedia.value = false;
+      scope.dispose();
+    }
+  });
+
   it('subscribes after the welcome and tracks METADATA per nick', () => {
     const { chat, feed, sent } = fakeChat();
     (chat.client as unknown as { caps: Set<string> }).caps.add('draft/metadata-2');
