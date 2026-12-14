@@ -6,6 +6,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Profile pictures set by URL on another site can be shown again.** Since
+  1.8.0 the web client loaded avatars only from its own server and file host,
+  with no way to load others, so they always fell back to initials. A new
+  setting under *Appearance*, "Load images and avatars from other sites
+  automatically", loads them (and message previews from other sites) at once.
+  It is off by default, since those sites then see the reader's IP address.
+
 ## [1.8.1] — 2026-12-14
 
 Maintenance release after the move to the `ferrixd` GitHub organization. No

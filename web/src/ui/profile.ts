@@ -3,7 +3,7 @@
  * the profile editor in the settings.
  */
 
-import { isTrustedUrl } from '../trust';
+import { mayAutoload } from '../trust';
 import { openEncrypted, parseEncryptedLink } from '../filecrypt';
 import { t } from '../i18n';
 import { PROFILE_KEYS, PROFILE_LIMITS, type Profile, type ProfileKey, type SaveResult, initials, localTime, validateProfile } from '../profiles';
@@ -20,11 +20,11 @@ export function avatar(scope: Scope, chat: Chat, nick: string | (() => string), 
   scope.effect(() => {
     const name = nickOf();
     const profile = chat.profiles.get(name);
-    // Only avatars on this server load: one on another site would learn the
-    // IP address of everyone who sees it.
+    // Avatars on another site would learn the IP address of everyone who
+    // sees them: those load only when the reader allows external media.
     const candidate = profile.avatar && profile.avatar.startsWith('https://') ? profile.avatar : '';
     const encryptedCandidate = candidate ? parseEncryptedLink(candidate) : null;
-    const url = candidate && isTrustedUrl(encryptedCandidate ? encryptedCandidate.url : candidate) ? candidate : '';
+    const url = candidate && mayAutoload(encryptedCandidate ? encryptedCandidate.url : candidate) ? candidate : '';
     const key = `${name}|${url}|${profile.color ?? ''}|${profile['display-name'] ?? ''}`;
     if (key === shown) return;
     shown = key;

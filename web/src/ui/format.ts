@@ -8,7 +8,7 @@
 
 import { type EncryptedLink, openEncrypted, parseEncryptedLink, saveFile } from '../filecrypt';
 import { t } from '../i18n';
-import { hostOf, isTrustedUrl } from '../trust';
+import { hostOf, mayAutoload } from '../trust';
 import type { VoiceMeta } from '../voice';
 import { type Scope, h, icon } from './dom';
 import { type Block, type Inline, MAX_MARKDOWN, hasMarkdown, parseMarkdown, plainText } from './markdown';
@@ -338,8 +338,8 @@ export function previewsOf(urls: Iterable<string>, voice: VoiceMeta | null = nul
     const preview = previewFor(url, encrypted, voice, scope);
     if (!preview) continue;
     // Media on another site would learn every reader's IP address: those
-    // load only on request.
-    out.push(isTrustedUrl(encrypted ? encrypted.url : url) || consent?.has(url) ? preview() : external(url, preview, consent));
+    // load only on request, unless the reader allows external media.
+    out.push(mayAutoload(encrypted ? encrypted.url : url) || consent?.has(url) ? preview() : external(url, preview, consent));
     if (out.length >= 3) break;
   }
   return out;
