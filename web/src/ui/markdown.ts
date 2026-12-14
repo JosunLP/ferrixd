@@ -58,46 +58,64 @@ const WWW_URL = /www\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[
  * an address or a path). */
 const LINK_GLUE = /[\p{L}\p{N}._\-/@:]/u;
 
+type BareLink = { len: number; text: string; href: string };
+
+/** Whether a bare link may start at `i`: not glued to a word, address or
+ * path before it. An mIRC colour code right before the link is
+ * formatting, not text: its digits do not glue (plain text strips them
+ * first). */
+function linkMayStart(s: string, i: number): boolean {
+  if (/\x03(?:\d{1,2}(?:,\d{1,2})?)?$/.test(s.slice(Math.max(0, i - 6), i))) return true;
+  const before = s[i - 1];
+  return before === undefined || !LINK_GLUE.test(before);
+}
+
+/** An `http(s)://` link at `i`. */
+function urlLinkAt(s: string, i: number): BareLink | null {
+  BARE_URL.lastIndex = i;
+  const m = BARE_URL.exec(s);
+  const href = m ? safeHref(m[0]) : null;
+  return m && href ? { len: m[0].length, text: m[0], href } : null;
+}
+
+/** Cut trailing punctuation (keeping at least `www.`). */
+const trimPunct = (text: string) => {
+  while (text.length > 4 && /[.,;:!?)\]}']$/.test(text)) text = text.slice(0, -1);
+  return text;
+};
+
+/** The emphasis closing a link that `**`, `_`, `~~` … open right before
+ * `i` (`**www.example.org**`), or ''. A lone `~` is no delimiter
+ * (strikethrough takes two). */
+function closingMarks(s: string, i: number): string {
+  let open = i;
+  while (open > 0 && i - open < 3 && '*_~'.includes(s[open - 1] ?? '')) open--;
+  const wrap = s.slice(open, i);
+  return /^(?:[*_]{1,3}|~~)$/.test(wrap) ? [...wrap].reverse().join('') : '';
+}
+
+/** A `www.` link at `i`. Trailing `*`, `_` or `~` are cut only when they
+ * close the emphasis opening right before it; otherwise they belong to
+ * the path. */
+function wwwLinkAt(s: string, i: number): BareLink | null {
+  WWW_URL.lastIndex = i;
+  const m = WWW_URL.exec(s);
+  if (!m) return null;
+  let text = trimPunct(m[0]);
+  const close = closingMarks(s, i);
+  if (close && text.endsWith(close) && text.length - close.length > 4) text = trimPunct(text.slice(0, -close.length));
+  const href = safeHref(`https://${text}`);
+  return href ? { len: text.length, text, href } : null;
+}
+
 /** A bare link (`https://…`, `http://…` or `www.…`) starting at `i`: its
  * length, shown text and target, or null. Plain text and Markdown find
  * links with this one function, so both agree on what is a link. */
-export function bareLinkAt(s: string, i: number): { len: number; text: string; href: string } | null {
-  const c = s[i];
-  // An mIRC colour code right before the link is formatting, not text: its
-  // digits do not glue the link to a word (plain text strips them first).
-  const colour = /\x03(?:\d{1,2}(?:,\d{1,2})?)?$/.exec(s.slice(Math.max(0, i - 6), i));
-  const before = s[i - 1];
-  if (!colour && before !== undefined && LINK_GLUE.test(before)) return null;
-  if (c === 'h' || c === 'H') {
-    BARE_URL.lastIndex = i;
-    const m = BARE_URL.exec(s);
-    const href = m ? safeHref(m[0]) : null;
-    return m && href ? { len: m[0].length, text: m[0], href } : null;
-  }
-  if (c === 'w' || c === 'W') {
-    WWW_URL.lastIndex = i;
-    const m = WWW_URL.exec(s);
-    if (!m) return null;
-    let text = m[0];
-    // Trailing `*`, `_` or `~` are cut only when they close the emphasis
-    // that opens right before the link (`**www.example.org**`,
-    // `~~www.example.org~~`); otherwise they belong to the path. A lone
-    // `~` is no delimiter (strikethrough takes two).
-    let open = i;
-    while (open > 0 && i - open < 3 && '*_~'.includes(s[open - 1] ?? '')) open--;
-    const wrap = s.slice(open, i);
-    const close = /^(?:[*_]{1,3}|~~)$/.test(wrap) ? [...wrap].reverse().join('') : '';
-    const trimPunct = () => {
-      while (text.length > 4 && /[.,;:!?)\]}']$/.test(text)) text = text.slice(0, -1);
-    };
-    trimPunct();
-    if (close && text.endsWith(close) && text.length - close.length > 4) {
-      text = text.slice(0, -close.length);
-      trimPunct();
-    }
-    const href = safeHref(`https://${text}`);
-    return href ? { len: text.length, text, href } : null;
-  }
+export function bareLinkAt(s: string, i: number): BareLink | null {
+  if (!linkMayStart(s, i)) return null;
+  const c = s[i]?.toLowerCase();
+  if (c === 'h') return urlLinkAt(s, i);
+  if (c === 'w') return wwwLinkAt(s, i);
   return null;
 }
 
@@ -191,6 +209,17 @@ function escapedAt(s: string, i: number): boolean {
   return n % 2 === 1;
 }
 
+/** How an escape at `i` reads inside a cell: `\\` stays (it escapes
+ * nothing after it), `\|` is a literal pipe, `\`` stays escaped (it
+ * opens no code span; the cell's own parse unescapes it). Null when
+ * `s[i]` starts no such escape. */
+function cellEscape(s: string, i: number): string | null {
+  if (s[i] !== '\\') return null;
+  const next = s[i + 1];
+  if (next === '|') return '|';
+  return next === '\\' || next === '`' ? `\\${next}` : null;
+}
+
 /** Split a table row into its cells: `|` separates them, except escaped
  * (`\|`) or inside a code span. */
 function splitRow(line: string): string[] {
@@ -201,37 +230,22 @@ function splitRow(line: string): string[] {
   let cur = '';
   for (let i = 0; i < s.length; i++) {
     const c = s[i] ?? '';
-    if (c === '\\' && s[i + 1] === '\\') {
-      // An escaped backslash escapes nothing after it.
-      cur += '\\\\';
-      i++;
-    } else if (c === '\\' && s[i + 1] === '|') {
-      cur += '|';
-      i++;
-    } else if (c === '\\' && s[i + 1] === '`') {
-      // An escaped backtick opens no code span (the cell's own parse
-      // unescapes it).
-      cur += '\\`';
+    const escape = cellEscape(s, i);
+    if (escape !== null) {
+      cur += escape;
       i++;
     } else if (c === '`') {
-      let run = 0;
-      while (s[i + run] === '`') run++;
-      // The closing run of the same length (a longer run does not close it).
-      let close = s.indexOf('`'.repeat(run), i + run);
-      while (close !== -1 && s[close + run] === '`') {
-        let skip = close;
-        while (s[skip] === '`') skip++;
-        close = s.indexOf('`'.repeat(run), skip);
-      }
-      const end = close === -1 ? i + run : close + run;
+      // A code span keeps its pipes (unclosed: just the backtick run).
+      const span = codeSpanEnd(s, i);
+      const end = span.close === -1 ? i + span.len : span.close + span.len;
       cur += s.slice(i, end);
       i = end - 1;
-    } else if (c === '|') {
+    } else if (c !== '|') {
+      cur += c;
+    } else {
       cells.push(cur.trim());
       cur = '';
       if (cells.length >= MAX_COLUMNS) return cells;
-    } else {
-      cur += c;
     }
   }
   cells.push(cur.trim());
