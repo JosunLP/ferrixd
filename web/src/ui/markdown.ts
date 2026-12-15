@@ -443,7 +443,11 @@ function endsPara(lines: string[], i: number): boolean {
  * own. Returns the index after them. */
 function continuation(lines: string[], j: number, body: string[], stops: (line: string) => boolean = () => false): number {
   const start = j;
-  for (let line = lines[j] ?? ''; j < lines.length && leading(line) >= 2 && line.trim() && !stops(line); line = lines[++j] ?? '');
+  // Inside a fence a line is code: it stops nothing.
+  let fence: OpenFence | null = null;
+  for (let line = lines[j] ?? ''; j < lines.length && leading(line) >= 2 && line.trim() && (fence || !stops(line)); line = lines[++j] ?? '') {
+    fence = fenceAfter(line, fence);
+  }
   const taken = lines.slice(start, j);
   const indent = Math.min(...taken.map(leading));
   for (const line of taken) body.push(line.slice(indent).trimEnd());
@@ -510,15 +514,19 @@ interface Notes {
 }
 let notes: Notes | null = null;
 
-/** A fence open while footnotes are taken: its marker and the indent a
- * closing fence may have at most. */
+/** A fence open while footnotes are taken: its marker, the indent a
+ * closing fence may have at most, and the text column of the outermost
+ * item of the list it is in (0 outside a list): a line left of it leaves
+ * the list, and ends the fence with it. */
 interface OpenFence {
   marker: string;
   maxClose: number;
+  column: number;
 }
 
-/** List markers a fence may follow on its line (`- ```` `). */
-const ITEM_PREFIX = /^[ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*/;
+/** List markers a fence may follow on its line (`- ```` `), spaced as
+ * `ITEM` takes them. */
+const ITEM_PREFIX = /^[ \t]*(?:(?:[-*+]|\d{1,9}[.)]) +)*/;
 
 /** The fence open after `line`: a fence it opens, null when it closes
  * the `open` one, else `open` unchanged. */
@@ -537,13 +545,16 @@ function fenceAfter(line: string, open: OpenFence | null, itemColumn = 0): OpenF
   const indent = prefix.length;
   // A fence on an item's own line or indented to the text of the item it
   // continues (`itemColumn`) has that item as its container, as `readList`
-  // takes the item's indent off before `readFence` reads it. Outside a
-  // list, a fence indented four or more sits in some item's text.
-  let container = 0;
+  // takes the item's indent off before `readFence` reads it; like
+  // `FENCE`, it may sit up to three spaces past it. Indented further, or
+  // past three spaces outside a list, it is no fence (indentation alone
+  // makes no container).
+  let container: number;
   if (marked) container = indent;
-  else if (itemColumn > 0 && indent >= itemColumn) container = itemColumn;
-  else if (indent > 3) container = indent;
-  return { marker: fence[1] ?? '```', maxClose: container + 3 };
+  else if (itemColumn > 0 && indent >= itemColumn && indent - itemColumn <= 3) container = itemColumn;
+  else if (indent <= 3) container = 0;
+  else return null;
+  return { marker: fence[1] ?? '```', maxClose: container + 3, column: container };
 }
 
 /** The text column of the list item `line` is in, given the one before:
@@ -561,13 +572,24 @@ function takeFootnotes(lines: string[]): { lines: string[]; defs: Map<string, st
   const out: string[] = [];
   const defs = new Map<string, string>();
   let fence: OpenFence | null = null;
-  // The text column of the list item the lines are in, 0 outside a list.
+  // The text column of the list item the lines are in, 0 outside a list,
+  // and that of the list's outermost item.
   let itemColumn = 0;
+  let listColumn = 0;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] ?? '';
+    // A line left of the list a fence is in leaves the list, and ends the
+    // fence with it. (A line that is still in the list stays in the fence,
+    // as code.)
+    if (fence && fence.column > 0 && line.trim() && leading(line) < fence.column) fence = null;
     const def = fence ? null : FOOTNOTE_DEF.exec(line);
-    if (!fence) itemColumn = itemColumnAfter(line, itemColumn);
+    if (!fence) {
+      itemColumn = itemColumnAfter(line, itemColumn);
+      listColumn = itemColumn === 0 ? 0 : listColumn || itemColumn;
+    }
+    const opened = !fence;
     fence = fenceAfter(line, fence, itemColumn);
+    if (opened && fence && fence.column > 0) fence.column = Math.min(fence.column, listColumn || fence.column);
     if (!def || defs.size >= MAX_FOOTNOTES) {
       out.push(line);
       continue;

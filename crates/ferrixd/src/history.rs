@@ -18,7 +18,9 @@ use tokio::sync::{mpsc, oneshot};
 pub enum PersistOp {
     /// Store a message under a folded target.
     Store(String, Arc<StoredMessage>),
-    /// Delete one message by msgid (draft/message-redaction).
+    /// Delete one message by msgid (draft/message-redaction), and the lines
+    /// of the batch it names that were stored one by one (`<msgid>/<n>`,
+    /// see [`crate::s2s::batch_line_msgid`]), in memory or not.
     Delete {
         /// The folded target the message was stored under.
         folded: String,
@@ -457,13 +459,13 @@ impl History {
             });
             removed
         };
+        // On disk whatever is still there: a line that left memory may not
+        // have left the database.
         if let Some(sink) = self.persist.get() {
-            for message in &removed {
-                sink.send(PersistOp::Delete {
-                    folded: folded_target.to_owned(),
-                    msgid: message.msgid.clone(),
-                });
-            }
+            sink.send(PersistOp::Delete {
+                folded: folded_target.to_owned(),
+                msgid: msgid.to_owned(),
+            });
         }
         removed
     }

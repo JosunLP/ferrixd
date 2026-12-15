@@ -8700,6 +8700,23 @@ async fn a_history_page_of_multiline_messages_larger_than_the_sendq_is_streamed(
         assert_eq!(lines, 80, "{nick}: {reply}");
         assert!(!reply.contains("SendQ"), "{reply}");
     }
+    // Without `batch` there is no opener to carry the label: the streamed
+    // reply is still labeled, as a shorter one would be.
+    let mut dave = Conn::spawn(ctx.clone(), 12314);
+    dave.register_caps("dave", "message-tags draft/chathistory labeled-response")
+        .await;
+    dave.send("JOIN #big").await;
+    dave.expect("366").await;
+    dave.sync().await;
+    dave.send("@label=h2 CHATHISTORY LATEST #big * 10").await;
+    let mut reply = dave.expect("m1 line 39").await;
+    reply += &dave.sync().await;
+    assert!(
+        reply.lines().any(|l| l.starts_with("@label=h2")),
+        "no labeled reply: {reply}"
+    );
+    let lines = reply.lines().filter(|l| l.contains("PRIVMSG #big")).count();
+    assert_eq!(lines, 80, "{reply}");
 }
 
 #[tokio::test]

@@ -521,3 +521,31 @@ describe('footnote review regressions', () => {
     expect(performance.now() - start).toBeLessThan(500);
   });
 });
+
+describe('fence container review regressions', () => {
+  it('keeps a definition-like line in a fenced code block of a definition', () => {
+    const el = md('Term\n: code\n  ```\n  : literal\n  ```');
+    expect(el.querySelectorAll('dd')).toHaveLength(1);
+    expect(el.querySelector('dd pre code')?.textContent).toBe(': literal');
+  });
+
+  it('ends an unclosed fence of a list item with the item', () => {
+    const blocks = parseMarkdown('- ```\n  code\n\nref[^a]\n[^a]: note');
+    expect(blocks.at(-1)).toMatchObject({ t: 'footnotes', items: [{ n: 1 }] });
+  });
+
+  it('ends an unclosed fence of a list item at the next sibling item', () => {
+    const blocks = parseMarkdown('- ```\n  code\n- ref[^a]\n\n[^a]: note');
+    expect(blocks.at(-1)).toMatchObject({ t: 'footnotes', items: [{ n: 1 }] });
+  });
+
+  it('opens no fence four spaces in outside a list', () => {
+    const blocks = parseMarkdown('    ```\n[^a]: note\nref[^a]');
+    expect(blocks.at(-1)).toMatchObject({ t: 'footnotes', items: [{ n: 1 }] });
+  });
+
+  it('takes no tab-separated marker as a list item in front of a fence', () => {
+    const blocks = parseMarkdown('-\t```\n[^a]: note\nref[^a]');
+    expect(blocks.at(-1)).toMatchObject({ t: 'footnotes', items: [{ n: 1 }] });
+  });
+});

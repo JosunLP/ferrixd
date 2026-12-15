@@ -249,6 +249,8 @@ pub struct RemoteBatch {
     opened: std::time::Instant,
     /// More arrived than a valid sender relays: the message is dropped.
     overflowed: bool,
+    /// Redacted while still being collected: the message is dropped.
+    redacted: bool,
 }
 
 impl RemoteBatch {
@@ -4668,6 +4670,7 @@ impl Server {
                 bytes: 0,
                 opened: std::time::Instant::now(),
                 overflowed: false,
+                redacted: false,
             },
         );
     }
@@ -4809,6 +4812,9 @@ impl Server {
     fn deliver_remote_batch(&self, msgid: String, batch: RemoteBatch) {
         if batch.overflowed {
             tracing::warn!(peer = %batch.origin_sid, %msgid, "dropping a relayed multiline message over the limits");
+            return;
+        }
+        if batch.redacted {
             return;
         }
         if batch.lines.iter().all(|(text, _)| text.is_empty()) {
@@ -7244,6 +7250,22 @@ impl Server {
     /// Apply a message redaction arriving over a link: delete the message from
     /// local history and tell capable local clients (draft/message-redaction).
     pub fn remote_redact(&self, source: &str, target: &str, msgid: &str, reason: &str) {
+        // A multiline message still being collected is redacted before it is
+        // complete: its remaining lines are still taken in, and its end then
+        // delivers and stores nothing.
+        {
+            let (_, base) = match target.split_at_checked(1) {
+                Some((s @ ("@" | "+"), rest)) if self.is_channel(rest) => (s, rest),
+                _ => ("", target),
+            };
+            let folded = self.fold(base);
+            if let Some(batch) = self.remote_batches.lock().get_mut(msgid) {
+                let batch_base = batch.target.trim_start_matches(['@', '+']);
+                if self.fold(batch_base) == folded {
+                    batch.redacted = true;
+                }
+            }
+        }
         let mask = self.remote_source_mask(source);
         let build = |display: &str, msgid: &str| {
             let mut line = Line::server(&mask)
@@ -11291,6 +11313,38 @@ mod tests {
         assert_eq!(server.remote_batch_frames("B"), 4);
         server.remote_batch_close("2BB", "B", "2BBaaa", "#new");
         assert_eq!(server.remote_batch_frames("B"), 0);
+    }
+
+    #[test]
+    fn a_batch_redacted_while_collected_is_neither_delivered_nor_stored() {
+        let server = test_server();
+        let (_channel, _created, _guard) = server.begin_join("#a", "#a");
+        for (msgid, redact) in [("K", false), ("R", true)] {
+            server.remote_batch_open(
+                "2BB",
+                msgid.to_owned(),
+                "n!u@h".to_owned(),
+                "#a".to_owned(),
+                false,
+                1,
+                None,
+            );
+            assert!(server.remote_batch_line("2BB", "n!u@h", "#a", false, Some(msgid), "one"));
+            if redact {
+                server.remote_redact("2BBaaa", "#A", msgid, "");
+            }
+            // Its other lines are still taken in, not shown on their own.
+            let line = format!("{msgid}/1");
+            assert!(server.remote_batch_line("2BB", "n!u@h", "#a", false, Some(&line), "two"));
+            server.remote_batch_close("2BB", msgid, "n!u@h", "#a");
+        }
+        let stored: Vec<String> = server
+            .history
+            .latest("#a", &crate::history::Selector::Latest, 10, true)
+            .iter()
+            .map(|m| m.msgid.clone())
+            .collect();
+        assert_eq!(stored, ["K"]);
     }
 
     #[test]

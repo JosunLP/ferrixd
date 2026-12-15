@@ -700,8 +700,20 @@ fn write_batch(
                     last_row = u64::try_from(tx.last_insert_rowid()).ok();
                 }
                 PersistOp::Delete { folded, msgid } => {
-                    tx.prepare_cached("DELETE FROM history WHERE folded = ?1 AND msgid = ?2")?
-                        .execute(params![folded, msgid])?;
+                    // The message, and the lines of the batch it names that
+                    // were stored one by one (`<msgid>/<n>`; no other
+                    // msgid holds a `/`).
+                    let lines = format!("{msgid}/");
+                    tx.prepare_cached(
+                        "DELETE FROM history WHERE folded = ?1
+                         AND (msgid = ?2 OR substr(msgid, 1, ?3) = ?4)",
+                    )?
+                    .execute(params![
+                        folded,
+                        msgid,
+                        i64::try_from(lines.chars().count()).unwrap_or(i64::MAX),
+                        lines
+                    ])?;
                 }
                 PersistOp::Rename { old, new, .. } => {
                     // A deferred erasure of the destination (its earlier
@@ -951,6 +963,31 @@ mod tests {
                 .unwrap();
         }
         connection
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_delete_takes_the_lines_its_batch_stored_one_by_one() {
+        let connection = history_with(&[
+            ("#a", "B"),
+            ("#a", "B/1"),
+            ("#a", "B/2c"),
+            ("#a", "BX/1"),
+            ("#b", "B/1"),
+        ]);
+        let delete = PersistOp::Delete {
+            folded: "#a".to_owned(),
+            msgid: "B".to_owned(),
+        };
+        write_batch(&connection, &[delete], &HashMap::new(), &[]).unwrap();
+        let left: Vec<String> = connection
+            .prepare("SELECT folded || ' ' || msgid FROM history ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(left, ["#a BX/1", "#b B/1"]);
     }
 
     #[allow(clippy::unwrap_used)]

@@ -626,18 +626,28 @@ impl Session {
         let Some(buffer) = self.label_buffer.borrow_mut().take() else {
             return;
         };
+        for line in self.labeled(&label, buffer) {
+            self.conn.send_direct(line);
+        }
+    }
+
+    /// The reply lines `buffer` to the request labeled `label`, carrying the
+    /// label as `labeled-response` asks: an `ACK` for none, the tag on a
+    /// single line (or on the one batch that holds them all), else wrapped
+    /// in a `labeled-response` batch.
+    fn labeled(&self, label: &str, buffer: Vec<Bytes>) -> Vec<Bytes> {
         let label_tag = format!("label={label}");
         match buffer.len() {
             0 => {
                 let ack = Line::server(self.server_name()).command("ACK").build();
-                self.conn.send_direct(prepend_tag(&ack, &label_tag));
+                vec![prepend_tag(&ack, &label_tag)]
             }
-            1 => self.conn.send_direct(prepend_tag(&buffer[0], &label_tag)),
+            1 => vec![prepend_tag(&buffer[0], &label_tag)],
             _ if one_batch(&buffer) => {
-                self.conn.send_direct(prepend_tag(&buffer[0], &label_tag));
-                for line in &buffer[1..] {
-                    self.conn.send_direct(line.clone());
-                }
+                let mut out = Vec::with_capacity(buffer.len());
+                out.push(prepend_tag(&buffer[0], &label_tag));
+                out.extend(buffer.into_iter().skip(1));
+                out
             }
             _ => {
                 let reference = self.server.history.next_msgid();
@@ -646,24 +656,26 @@ impl Session {
                     .param(&format!("+{reference}"))
                     .param("labeled-response")
                     .build();
-                self.conn.send_direct(prepend_tag(&open, &label_tag));
+                let mut out = Vec::with_capacity(buffer.len() + 2);
+                out.push(prepend_tag(&open, &label_tag));
                 let batch_tag = format!("batch={reference}");
-                for line in &buffer {
+                for line in buffer {
                     // A line inside a nested batch (the `metadata` batch of
                     // a registration burst, say) keeps its inner reference;
                     // the nested batch's own markers join the outer one.
-                    if in_batch(line) {
-                        self.conn.send_direct(line.clone());
+                    if in_batch(&line) {
+                        out.push(line);
                     } else {
-                        self.conn.send_direct(prepend_tag(line, &batch_tag));
+                        out.push(prepend_tag(&line, &batch_tag));
                     }
                 }
-                self.conn.send_direct(
+                out.push(
                     Line::server(self.server_name())
                         .command("BATCH")
                         .param(&format!("-{reference}"))
                         .build(),
                 );
+                out
             }
         }
     }
@@ -806,19 +818,30 @@ impl Session {
             self.end_label();
         }
         let label = self.label.borrow_mut().take();
-        if let Some(buffer) = self.label_buffer.borrow_mut().take() {
-            for line in buffer {
-                self.conn.send_direct(line);
-            }
-        }
+        let buffered = self.label_buffer.borrow_mut().take();
         let mut stream = self.stream.borrow_mut();
         let out = stream.get_or_insert_with(Vec::new);
-        out.extend(open.map(|open| match &label {
-            Some(label) => prepend_tag(&open, &format!("label={label}")),
-            None => open,
-        }));
-        out.extend(lines);
-        out.extend(close);
+        match (label, open) {
+            // Without an opener to carry it (no `batch`), the label goes on
+            // the whole reply as for any other: queued in the stream too.
+            (Some(label), None) => {
+                let mut reply = buffered.unwrap_or_default();
+                reply.extend(lines);
+                reply.extend(close);
+                out.extend(self.labeled(&label, reply));
+            }
+            (label, open) => {
+                for line in buffered.into_iter().flatten() {
+                    self.conn.send_direct(line);
+                }
+                out.extend(open.map(|open| match &label {
+                    Some(label) => prepend_tag(&open, &format!("label={label}")),
+                    None => open,
+                }));
+                out.extend(lines);
+                out.extend(close);
+            }
+        }
     }
 
     /// The streamed reply [`Session::finish_snapshot`] left for the
