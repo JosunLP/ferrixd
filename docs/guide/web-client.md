@@ -107,7 +107,9 @@ caveats:
   `/away`, `/nick`, `/quote`.
 - **Modern IRC**: history with infinite scroll (`draft/chathistory`),
   unread counts and read markers synced across devices
-  (`draft/read-marker`), multi-line messages (`draft/multiline`), replies,
+  (`draft/read-marker`), multi-line messages (`draft/multiline`; a line
+  longer than one IRC line is sent in pieces joined with
+  `draft/multiline-concat`, or as several messages without multiline), replies,
   emoji reactions, typing indicators, deleting your own messages
   (`draft/message-redaction`), `server-time`, `echo-message`.
 - **Files and voice messages**: attach, paste or drop files. The microphone
