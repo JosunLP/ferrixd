@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { appView } from '../src/ui/app';
 import { Scope } from '../src/ui/dom';
@@ -40,5 +40,29 @@ describe('composer draft', () => {
     chat.select('#rust');
     expect(input().value).toBe('');
     scope.dispose();
+  });
+
+  it('sizes a restored draft of several lines without waiting for an edit', () => {
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => frames.push(cb));
+    const { chat, feed, calls } = fakeCalls();
+    feed(':me!u@h JOIN #rust', ':srv 353 me = #rust :@op me', ':srv 366 me #rust :End');
+    chat.select('#rust');
+    const options = { chat, calls, network: 'Test', canUpload: () => true, uploadTarget: () => null, logout: () => undefined };
+    const show = () => {
+      const scope = new Scope();
+      document.body.replaceChildren(appView(scope, options));
+      return { scope, input: document.querySelector<HTMLTextAreaElement>('.composer textarea')! };
+    };
+    const first = show();
+    first.input.value = 'one\ntwo\nthree';
+    first.scope.dispose();
+    frames.length = 0;
+    const second = show();
+    Object.defineProperty(second.input, 'scrollHeight', { configurable: true, value: 72 });
+    frames.forEach((cb) => cb(0));
+    expect(second.input.style.height).toBe('72px');
+    second.scope.dispose();
+    vi.unstubAllGlobals();
   });
 });

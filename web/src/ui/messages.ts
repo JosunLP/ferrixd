@@ -446,8 +446,6 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
   });
   input.addEventListener('input', () => {
     form.classList.toggle('has-text', input.value.trim().length > 0);
-  // A restored draft of several lines: sized once the composer is laid out.
-  if (input.value) requestAnimationFrame(resize);
     resize();
     if (input.value) chat.typing(buffer);
   });
@@ -586,6 +584,8 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
   const row = h('div', { class: 'composer-row' }, attach, input, emojiButton, mic, sendButton);
   const form = h('div', { class: 'composer' }, replyBanner, status, row, fileInput);
   form.classList.toggle('has-text', input.value.trim().length > 0);
+  // A restored draft of several lines: sized once the composer is laid out.
+  if (input.value) requestAnimationFrame(resize);
   form.addEventListener('dragover', (e) => {
     if (ctx.canUpload()) e.preventDefault();
   });
