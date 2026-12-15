@@ -65,4 +65,19 @@ describe('composer draft', () => {
     second.scope.dispose();
     vi.unstubAllGlobals();
   });
+
+  it('gives back a command that could not be sent, and says why', () => {
+    const { chat, feed, calls } = fakeCalls();
+    feed(':me!u@h JOIN #rust', ':srv 353 me = #rust :@op me', ':srv 366 me #rust :End');
+    chat.select('#rust');
+    const scope = new Scope();
+    document.body.replaceChildren(appView(scope, { chat, calls, network: 'Test', canUpload: () => true, uploadTarget: () => null, logout: () => undefined }));
+    const input = document.querySelector<HTMLTextAreaElement>('.composer textarea')!;
+    input.value = '/topic one\ntwo';
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+    expect(input.value).toBe('/topic one\ntwo');
+    expect(document.querySelector('.composer')?.classList.contains('has-text')).toBe(true);
+    expect(chat.toasts.peek().some((toast) => toast.kind === 'error')).toBe(true);
+    scope.dispose();
+  });
 });

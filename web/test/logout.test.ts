@@ -298,6 +298,17 @@ describe('tokens issued while logging out', () => {
     expect(await late.settle()).toEqual([]);
   });
 
+  it('keeps counting an earlier unanswered request after a later one is answered', async () => {
+    vi.useFakeTimers();
+    const { client, feed, late } = setup(true);
+    void late.request(client);
+    // Its answer never comes (lost with a connection, say).
+    await vi.advanceTimersByTimeAsync(15_000);
+    void late.request(client);
+    feed('@label=l2 :srv NOTE ACCOUNT LOGINTOKEN me fxlt1.second :Token issued');
+    expect(await late.settle()).toEqual([true, false]);
+  });
+
   it('includes a revocation added while an earlier one is awaited', async () => {
     const late = new LateRevocations();
     let first!: (ok: boolean) => void;

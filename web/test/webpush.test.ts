@@ -642,14 +642,16 @@ describe('turning push off without the server confirming', () => {
   });
 
   function setup(unsubscribe: () => Promise<boolean>) {
-    let current: { endpoint: string; unsubscribe: () => Promise<boolean> } | null = {
-      endpoint: 'https://push.example/laptop',
+    type Sub = { endpoint: string; unsubscribe: () => Promise<boolean> };
+    const subscription = (endpoint: string): Sub => ({
+      endpoint,
       unsubscribe: async () => {
         const dropped = await unsubscribe();
         if (dropped) current = null;
         return dropped;
       },
-    };
+    });
+    let current: Sub | null = subscription('https://push.example/laptop');
     const reg = { pushManager: { getSubscription: async () => current } };
     vi.stubGlobal('Notification', { permission: 'granted' });
     vi.stubGlobal('PushManager', function PushManager() {});
@@ -684,6 +686,7 @@ describe('turning push off without the server confirming', () => {
       sent,
       present: () => current !== null,
       clear: () => (current = null),
+      resubscribe: (endpoint: string) => (current = subscription(endpoint)),
       answerFromNowOn: () => (ok = true),
     };
   }
@@ -702,6 +705,22 @@ describe('turning push off without the server confirming', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(await again).toBe(true);
     expect(sent.at(-1)).toEqual(['WEBPUSH', 'UNREGISTER', 'https://push.example/laptop']);
+    expect(pushRevokePending()).toBe(false);
+  });
+
+  it('keeps an earlier unconfirmed endpoint when a newer one is turned off', async () => {
+    const { client, sent, answerFromNowOn, resubscribe } = setup(async () => true);
+    const vapid = (client.isupport as Map<string, string>).get('VAPID') ?? '';
+    (client.isupport as Map<string, string>).delete('VAPID');
+    // Not told (no push offer): the laptop endpoint stays pending.
+    expect(await disablePush(client)).toBe(false);
+    // Push on again, with a new endpoint, then off with the server answering.
+    resubscribe('https://push.example/laptop-2');
+    (client.isupport as Map<string, string>).set('VAPID', vapid);
+    answerFromNowOn();
+    expect(await disablePush(client)).toBe(true);
+    const unregistered = sent.filter((l) => l[1] === 'UNREGISTER').map((l) => l[2]);
+    expect(unregistered.sort()).toEqual(['https://push.example/laptop', 'https://push.example/laptop-2']);
     expect(pushRevokePending()).toBe(false);
   });
 

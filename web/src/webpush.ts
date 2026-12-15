@@ -59,21 +59,22 @@ if (typeof window !== 'undefined') {
  * (for the settings to keep offering a retry). Page-local. */
 let revokeFailed = false;
 
-/** An endpoint whose unregistration the server did not confirm: the next
- * turn-off tells the server again, even once the browser dropped it. */
-let unconfirmed: string | null = null;
+/** Endpoints whose unregistration the server did not confirm: the next
+ * turn-off tells the server again, even once the browser dropped them.
+ * Each stays until the server confirms that one. */
+const unconfirmed = new Set<string>();
 
 /** Forget an unconfirmed unregistration (a page starts without one; for
  * tests, which share this module). */
 export function forgetUnconfirmedPush(): void {
-  unconfirmed = null;
+  unconfirmed.clear();
   revokeFailed = false;
 }
 
 /** Whether the last turn-off could not remove the subscription, or the
  * server did not confirm it. */
 export function pushRevokePending(): boolean {
-  return revokeFailed || unconfirmed !== null;
+  return revokeFailed || unconfirmed.size > 0;
 }
 
 /** Whether `account` turned push on in this browser (opt-in, per account). */
@@ -291,24 +292,34 @@ function lastSuccess(account: string): number {
 async function revoke(client: IrcClient, onUnregister?: () => void): Promise<boolean> {
   const reg = await registration();
   const sub = await reg?.pushManager.getSubscription();
-  const endpoint = sub?.endpoint ?? unconfirmed;
-  if (!endpoint) return true;
+  // This browser's endpoint, and those of earlier turn-offs not confirmed.
+  // Each is pending until the server confirms it: browser cleanup below may
+  // remove the only other reference to the current one.
+  if (sub) unconfirmed.add(sub.endpoint);
+  const endpoints = [...unconfirmed];
+  if (endpoints.length === 0) return true;
   // Without the server's push offer (not connected, say) it cannot be
   // told: unconfirmed, so the next turn-off tries again.
-  // Pending until the server confirms it: browser cleanup below may remove
-  // the only other reference to the endpoint.
-  unconfirmed = endpoint;
   let told: Promise<boolean> = Promise.resolve(false);
   if (serverVapidKey(client)) {
     onUnregister?.();
     // Out before a logout closes the connection, and answered.
-    told = unregisterPush(client, endpoint);
+    told = unregisterEach(client, endpoints);
   }
   // A browser that keeps the subscription (`false`) has not turned it off.
   if (sub && !(await sub.unsubscribe())) throw new Error('The browser kept the push subscription');
-  const confirmed = await told;
-  unconfirmed = confirmed ? null : endpoint;
-  return confirmed;
+  return told;
+}
+
+/** Unregister each endpoint in turn, forgetting each one the server
+ * confirms; whether it confirmed them all. */
+async function unregisterEach(client: IrcClient, endpoints: readonly string[]): Promise<boolean> {
+  let all = true;
+  for (const endpoint of endpoints) {
+    if (await unregisterPush(client, endpoint)) unconfirmed.delete(endpoint);
+    else all = false;
+  }
+  return all;
 }
 
 /** Turn push off: unregister at the server, then unsubscribe the browser.
@@ -371,13 +382,13 @@ export async function logoutPush(client: IrcClient, timeoutMs = 5000): Promise<b
   // Not even the browser could say whether one is left.
   if (sub === undefined) return false;
   if (sub === null) return true;
-  unconfirmed = sub.endpoint;
+  unconfirmed.add(sub.endpoint);
   const told = serverVapidKey(client) ? unregisterPush(client, sub.endpoint) : Promise.resolve(false);
   // Even unconfirmed, the server forgets the endpoint at its next push.
   const dropped = await within(dropBrowserSubscription(), false, timeoutMs);
   if (!dropped) revokeFailed = true;
   const confirmed = await within(told, false, timeoutMs * 4);
-  if (confirmed) unconfirmed = null;
+  if (confirmed) unconfirmed.delete(sub.endpoint);
   // Done only when the server confirmed it and the browser let it go.
   return confirmed && dropped;
 }

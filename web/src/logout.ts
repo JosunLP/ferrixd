@@ -206,26 +206,33 @@ export function rememberRevocation(url: string, account: string, token: string):
  * waits for the token request that is out (whose answer may carry one more
  * token), then for every revocation, including any added while it waits. */
 export class LateRevocations {
-  private issue: Promise<unknown> = Promise.resolve();
-  // A request that went out and has no answer yet: the server may issue a
-  // token after the logout, one it cannot revoke.
-  private open = false;
+  private readonly issues: Promise<unknown>[] = [];
+  // Each request that went out and has no answer yet: the server may issue
+  // a token after the logout, one it cannot revoke. Labelled ones are
+  // answered by their own reply; others by the next token to arrive.
+  private readonly open = new Set<{ labelled: boolean }>();
   private readonly pending: Promise<boolean>[] = [];
 
   /** Ask for a login token; resolves with the (labelled) answer, empty
    * when there is none (no answer in time, or no `labeled-response`). */
-  request(client: Pick<IrcClient, 'request'>): Promise<Message[]> {
-    const issue = client.request('ACCOUNT', ['LOGINTOKEN'], {}, { sent: () => (this.open = true) }).then((reply) => {
-      if (reply.length > 0) this.open = false;
+  request(client: Pick<IrcClient, 'request' | 'has'>): Promise<Message[]> {
+    const entry = { labelled: client.has('labeled-response') };
+    const issue = client.request('ACCOUNT', ['LOGINTOKEN'], {}, { sent: () => this.open.add(entry) }).then((reply) => {
+      if (reply.length > 0) this.open.delete(entry);
       return reply;
     });
-    this.issue = issue;
+    this.issues.push(issue);
     return issue;
   }
 
-  /** A login token arrived: the request out has its answer. */
+  /** A login token arrived: the oldest unlabelled request out has its
+   * answer (a labelled one has it in its own reply). */
   answered(): void {
-    this.open = false;
+    for (const entry of this.open) {
+      if (entry.labelled) continue;
+      this.open.delete(entry);
+      return;
+    }
   }
 
   /** The revocation of a token issued while logging out. */
@@ -236,11 +243,11 @@ export class LateRevocations {
   /** Whether each revocation was confirmed; a request left unanswered
    * counts as one not confirmed. */
   async settle(): Promise<boolean[]> {
-    await this.issue.catch(() => undefined);
+    await Promise.all(this.issues.map((issue) => issue.catch(() => undefined)));
     const results: boolean[] = [];
     // One at a time: the list may grow while an earlier one is awaited.
     for (let next = this.pending.shift(); next; next = this.pending.shift()) results.push(await next);
-    if (this.open) results.push(false);
+    for (let i = 0; i < this.open.size; i++) results.push(false);
     return results;
   }
 }

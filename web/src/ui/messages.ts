@@ -284,6 +284,9 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
   // previews, voice players), would otherwise leave it stranded mid-way.
   let pinned = true;
   let lastTop = 0;
+  // Where the view last was at the bottom or moved down: upward movement
+  // counts from there, so many small steps (a slow drag) add up.
+  let anchorTop = 0;
   let lastKey: string | undefined;
   // Instant: a smooth scroll would pass through positions that read as
   // the user scrolling up.
@@ -384,9 +387,16 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     if (scroller.clientHeight === 0) return;
     // Only scrolling up lets go of the bottom; content added above (older
     // history) moves the position down and keeps the choice.
-    if (atBottom()) pinned = true;
-    else if (scroller.scrollTop < lastTop - 1) pinned = false;
-    lastTop = scroller.scrollTop;
+    const top = scroller.scrollTop;
+    if (atBottom()) {
+      pinned = true;
+      anchorTop = top;
+    } else if (top >= lastTop) {
+      anchorTop = top;
+    } else if (top < anchorTop - 1) {
+      pinned = false;
+    }
+    lastTop = top;
     if (atBottom() && buffer.unread.peek() > 0) chat.markRead(buffer);
   });
 
@@ -423,17 +433,27 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
   const send = () => {
     const text = input.value.replace(/\s+$/, '');
     if (!text.trim()) return;
-    const parent = replyTo.peek()?.msgid;
+    const reply = replyTo.peek();
+    const parent = reply?.msgid;
     // Cleared first: a command may switch buffers (`/query`, `/msg`), and
     // the composer saves what it still holds as this buffer's draft.
     input.value = '';
     replyTo.value = null;
     form.classList.remove('has-text');
     resize();
-    if (text.startsWith('/') && !text.startsWith('/me ') && !text.startsWith('//')) {
-      command(chat, buffer, text.slice(1));
-    } else {
-      chat.say(buffer, text.startsWith('//') ? text.slice(1) : text, parent);
+    try {
+      if (text.startsWith('/') && !text.startsWith('/me ') && !text.startsWith('//')) {
+        command(chat, buffer, text.slice(1));
+      } else {
+        chat.say(buffer, text.startsWith('//') ? text.slice(1) : text, parent);
+      }
+    } catch (err) {
+      // Not sent (a line break in a command, say): give the text back.
+      input.value = text;
+      replyTo.value = reply;
+      form.classList.add('has-text');
+      resize();
+      chat.toast(err instanceof Error ? err.message : String(err), 'error');
     }
   };
   input.addEventListener('keydown', (e) => {
