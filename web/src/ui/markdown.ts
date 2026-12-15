@@ -437,29 +437,53 @@ function endsPara(lines: string[], i: number): boolean {
   return interrupts(lines, i) || (!(lines[i - 1] ?? '').trim() && ITEM.test(lines[i] ?? '')) || DEFINITION.test(lines[i + 1] ?? '') || DEFINITION.test(lines[i] ?? '');
 }
 
+/** Collect the indented, non-blank lines from `lines[j]` on into `body`
+ * (trimmed): they continue a definition or a footnote. Returns the index
+ * after them. */
+function continuation(lines: string[], j: number, body: string[]): number {
+  for (let line = lines[j] ?? ''; j < lines.length && leading(line) >= 2 && line.trim(); line = lines[++j] ?? '') body.push(line.trim());
+  return j;
+}
+
+/** Blocks for a definition's or a footnote's text. */
+function nestedBlocks(content: string, depth: number): Block[] {
+  return depth < MAX_DEPTH ? parseMarkdown(content, depth + 1) : [{ t: 'para', c: parseInline(content, depth) }];
+}
+
+/** Whether `lines[j]` is a term: a line with a definition right after it. */
+const isTerm = (lines: string[], j: number) => !!(lines[j] ?? '').trim() && !DEFINITION.test(lines[j] ?? '') && DEFINITION.test(lines[j + 1] ?? '');
+
+/** The `: definition` lines from `lines[j]` on, with their continuations. */
+function readDefinitions(lines: string[], j: number, depth: number): { defs: Block[][]; next: number } {
+  const defs: Block[][] = [];
+  for (let m = DEFINITION.exec(lines[j] ?? ''); m; m = DEFINITION.exec(lines[j] ?? '')) {
+    const body = [m[1] ?? ''];
+    j = continuation(lines, j + 1, body);
+    defs.push(nestedBlocks(body.join('\n'), depth));
+  }
+  return { defs, next: j };
+}
+
+/** Where the next term of a definition list starts after a blank line, or
+ * `j` when the list ends there. */
+function nextTerm(lines: string[], j: number): number {
+  let k = j;
+  while (k < lines.length && !(lines[k] ?? '').trim()) k++;
+  return k > j && isTerm(lines, k) && !interrupts(lines, k) ? k : j;
+}
+
 /** A definition list: a term line, then one or more `: definition` lines
  * (indented lines continue a definition); further terms may follow, a
  * blank line apart. */
 function readDefList(lines: string[], i: number, depth: number): Read {
-  if (!DEFINITION.test(lines[i + 1] ?? '') || DEFINITION.test(lines[i] ?? '')) return null;
+  if (!isTerm(lines, i)) return null;
   const items: DefItem[] = [];
   let j = i;
-  while (j < lines.length && (lines[j] ?? '').trim() && !DEFINITION.test(lines[j] ?? '') && DEFINITION.test(lines[j + 1] ?? '')) {
+  while (isTerm(lines, j)) {
     const term = parseInline((lines[j] ?? '').trim(), depth);
-    const defs: Block[][] = [];
-    j++;
-    for (let m = DEFINITION.exec(lines[j] ?? ''); m; m = DEFINITION.exec(lines[j] ?? '')) {
-      const body = [m[1] ?? ''];
-      j++;
-      while (j < lines.length && leading(lines[j] ?? '') >= 2 && (lines[j] ?? '').trim()) body.push((lines[j++] ?? '').trim());
-      const content = body.join('\n');
-      defs.push(depth < MAX_DEPTH ? parseMarkdown(content, depth + 1) : [{ t: 'para', c: parseInline(content, depth) }]);
-    }
-    items.push({ term, defs });
-    // A blank line, then another term with its definition, continues the list.
-    let k = j;
-    while (k < lines.length && !(lines[k] ?? '').trim()) k++;
-    if (k > j && DEFINITION.test(lines[k + 1] ?? '') && !interrupts(lines, k)) j = k;
+    const read = readDefinitions(lines, j + 1, depth);
+    items.push({ term, defs: read.defs });
+    j = nextTerm(lines, read.next);
   }
   return { block: { t: 'deflist', items }, next: j };
 }
@@ -480,6 +504,17 @@ interface Notes {
 }
 let notes: Notes | null = null;
 
+/** The fence open after `line`: a fence it opens, null when it closes
+ * the `open` one, else `open` unchanged. */
+function fenceAfter(line: string, open: string | null): string | null {
+  if (open) {
+    const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+    return close && close[1]?.[0] === open[0] && (close[1]?.length ?? 0) >= open.length ? null : open;
+  }
+  const fence = FENCE.exec(line);
+  return fence && !(fence[1]?.startsWith('`') && fence[2]?.includes('`')) ? (fence[1] ?? '```') : null;
+}
+
 /** Take footnote definitions (`[^label]: text`, with indented lines that
  * continue it) out of a message's lines, outside code blocks. */
 function takeFootnotes(lines: string[]): { lines: string[]; defs: Map<string, string> } {
@@ -488,25 +523,14 @@ function takeFootnotes(lines: string[]): { lines: string[]; defs: Map<string, st
   let fence: string | null = null;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] ?? '';
-    if (fence) {
-      const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
-      if (close && close[1]?.[0] === fence[0] && (close[1]?.length ?? 0) >= fence.length) fence = null;
-      out.push(line);
-      continue;
-    }
-    const open = FENCE.exec(line);
-    if (open && !(open[1]?.startsWith('`') && open[2]?.includes('`'))) {
-      fence = open[1] ?? '```';
-      out.push(line);
-      continue;
-    }
-    const def = FOOTNOTE_DEF.exec(line);
+    const def = fence ? null : FOOTNOTE_DEF.exec(line);
+    fence = fenceAfter(line, fence);
     if (!def || defs.size >= MAX_FOOTNOTES) {
       out.push(line);
       continue;
     }
     const body = [def[2] ?? ''];
-    while (i + 1 < lines.length && leading(lines[i + 1] ?? '') >= 2 && (lines[i + 1] ?? '').trim()) body.push((lines[++i] ?? '').trim());
+    i = continuation(lines, i + 1, body) - 1;
     const label = (def[1] ?? '').toLowerCase();
     if (!defs.has(label)) defs.set(label, body.join('\n'));
   }
