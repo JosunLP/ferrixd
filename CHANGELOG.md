@@ -52,7 +52,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   them. With `draft/multiline` the pieces go in the batch with
   `draft/multiline-concat`, so they rejoin as one line, and batches respect
   the advertised `max-bytes` and `max-lines`; without it each piece is a
-  message of its own, as is each piece of a long `/me`.
+  message of its own, as is each piece of a long `/me`, and starts with the
+  formatting (bold, colours, …) in effect where the previous one ended.
 
 ## [1.8.2] — 2026-12-14
 
