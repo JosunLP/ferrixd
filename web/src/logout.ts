@@ -202,6 +202,33 @@ export function rememberRevocation(url: string, account: string, token: string):
   savePending([...list, { url, account, token, at: Date.now() }].slice(-20));
 }
 
+/** Login tokens issued while logging out, and their revocations: a logout
+ * waits for the token request that is out (whose answer may carry one more
+ * token), then for every revocation, including any added while it waits. */
+export class LateRevocations {
+  private issue: Promise<unknown> = Promise.resolve();
+  private readonly pending: Promise<boolean>[] = [];
+
+  /** A login token request on its way; settles once its answer was handled. */
+  issuing(request: Promise<unknown>): void {
+    this.issue = request;
+  }
+
+  /** The revocation of a token issued while logging out. */
+  add(revocation: Promise<boolean>): void {
+    this.pending.push(revocation);
+  }
+
+  /** Whether each revocation was confirmed. */
+  async settle(): Promise<boolean[]> {
+    await this.issue.catch(() => undefined);
+    const results: boolean[] = [];
+    // One at a time: the list may grow while an earlier one is awaited.
+    for (let next = this.pending.shift(); next; next = this.pending.shift()) results.push(await next);
+    return results;
+  }
+}
+
 /** Forget the revocations remembered for `account` on `url` (at logout:
  * no login token stays in this browser afterwards). */
 export function forgetRevocations(url: string, account: string): void {

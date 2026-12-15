@@ -13,7 +13,7 @@ import { i18n, t } from './i18n';
 import { CallManager } from './calls/manager';
 import { IrcClient } from './irc/client';
 import { assertPasskey } from './passkey';
-import { forgetRevocations, rememberRevocation, retryRevocations, revokeLoginToken, revokeUploadTokens } from './logout';
+import { forgetRevocations, LateRevocations, rememberRevocation, retryRevocations, revokeLoginToken, revokeUploadTokens } from './logout';
 import { logoutPush, syncPush } from './webpush';
 import { Chat } from './state';
 import { appView, applyTheme, markdownEnabled, theme } from './ui/app';
@@ -192,8 +192,9 @@ async function main(): Promise<void> {
     // Set once logout starts: no new login token is asked for, and one still
     // on its way is revoked with the others instead of being saved.
     let loggingOut = false;
-    // Revocations of tokens issued while logging out: logout waits for them.
-    const lateRevocations: Promise<boolean>[] = [];
+    // Tokens issued while logging out: logout waits for the request still
+    // out and for their revocations.
+    const lateRevocations = new LateRevocations();
     const requestLoginToken = () => {
       if (loggingOut || !login.remember || tokenRequested || !client.account.peek()) return;
       // Issuing a token may evict the oldest one, which can be the token
@@ -205,7 +206,7 @@ async function main(): Promise<void> {
       // refusal that will not change (configured account, not logged in)
       // is shown once and not asked again; a temporary one is asked again
       // after the next welcome. The token itself arrives as a NOTE below.
-      void client.request('ACCOUNT', ['LOGINTOKEN']).then((reply) => {
+      const issue = client.request('ACCOUNT', ['LOGINTOKEN']).then((reply) => {
         const fail = reply.find((m) => m.command === 'FAIL' && m.params[0] === 'ACCOUNT');
         if (!fail) return;
         if (fail.params[1] === 'TEMPORARILY_UNAVAILABLE') {
@@ -215,6 +216,8 @@ async function main(): Promise<void> {
         tokenReceived = true;
         chat.toast(t('login.tokenRefused', { reason: fail.params.at(-1) ?? fail.params[1] ?? '' }));
       });
+      // The answer (and a token in it) is handled before this settles.
+      lateRevocations.issuing(issue);
     };
 
     const logout = async () => {
@@ -240,9 +243,9 @@ async function main(): Promise<void> {
           // token stays in this browser (it ends on its own in 30 days).
           results.push(await revokeLoginToken(client, token));
         }
-        // Tokens that arrived meanwhile (their request may have gone out
-        // after these revocations, being queued behind them).
-        results.push(...(await Promise.all(lateRevocations)));
+        // Tokens issued meanwhile: a request still out (queued behind these
+        // priority revocations) is answered first, then each is revoked.
+        results.push(...(await lateRevocations.settle()));
         forgetRevocations(login.url, account);
       }
       if (!results.every(Boolean)) {
@@ -432,10 +435,9 @@ async function main(): Promise<void> {
     const receiveLoginToken = (token: string, account = login.account ?? '') => {
       if (loggingOut) {
         // Issued while logging out (asked for just before): never saved,
-        // and revoked with the others (the server answers in order, so
-        // before the logout's revocations are confirmed).
+        // and revoked before the logout disconnects.
         sessionToken = token;
-        lateRevocations.push(revokeLoginToken(client, token));
+        lateRevocations.add(revokeLoginToken(client, token));
       } else if (login.remember) {
         keepLoginToken(token, account);
       } else {

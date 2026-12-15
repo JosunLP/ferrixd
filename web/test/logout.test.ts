@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { forgetRevocations, rememberRevocation, retryRevocations, revokeLoginToken, revokeUploadTokens, unregisterPush } from '../src/logout';
+import { forgetRevocations, LateRevocations, rememberRevocation, retryRevocations, revokeLoginToken, revokeUploadTokens, unregisterPush } from '../src/logout';
 import { fakeChat } from './helpers';
 
 /** A real client on a fake socket, its send bucket used up by joins. */
@@ -238,3 +238,33 @@ describe('revocations left over from a logout', () => {
   });
 });
 
+
+describe('tokens issued while logging out', () => {
+  it('waits for the token request still out, and revokes a token its answer carries', async () => {
+    const late = new LateRevocations();
+    let answer!: () => void;
+    // The answer handler sees the token before the request settles.
+    late.issuing(new Promise<void>((resolve) => (answer = resolve)).then(() => late.add(Promise.resolve(false))));
+    let settled: boolean[] | undefined;
+    void late.settle().then((r) => (settled = r));
+    await Promise.resolve();
+    expect(settled).toBeUndefined();
+    answer();
+    await vi.waitFor(() => expect(settled).toEqual([false]));
+  });
+
+  it('includes a revocation added while an earlier one is awaited', async () => {
+    const late = new LateRevocations();
+    let first!: (ok: boolean) => void;
+    late.add(new Promise<boolean>((resolve) => (first = resolve)));
+    const settled = late.settle();
+    await Promise.resolve();
+    late.add(Promise.resolve(true));
+    first(true);
+    expect(await settled).toEqual([true, true]);
+  });
+
+  it('settles at once with nothing issued', async () => {
+    expect(await new LateRevocations().settle()).toEqual([]);
+  });
+});
