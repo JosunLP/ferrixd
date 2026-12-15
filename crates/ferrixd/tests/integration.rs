@@ -8018,13 +8018,11 @@ async fn multiline_checks_targets_commands_and_counts_line_feeds() {
         !seen.contains("wrong target") && !seen.contains(":two"),
         "{seen}"
     );
-    // All of it, in whatever pieces fit the wire.
-    let text: usize = seen
-        .lines()
-        .filter_map(|l| l.split_once(" PRIVMSG bob :"))
-        .map(|(_, text)| text.matches('y').count())
-        .sum();
-    assert_eq!(text, 9 * chunk.len(), "the fitting batch was not delivered");
+    assert_eq!(
+        seen.matches(&chunk).count(),
+        9,
+        "the fitting batch was not delivered"
+    );
 }
 
 #[tokio::test]

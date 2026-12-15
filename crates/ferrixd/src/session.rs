@@ -240,13 +240,32 @@ pub struct MultilineSend {
     /// Whether the line being delivered continues the previous one
     /// (`draft/multiline-concat`).
     pub concat: bool,
-    /// The index of the next line relayed to linked servers (see
-    /// [`crate::s2s::batch_line_msgid`]).
-    pub line_index: usize,
+    /// The lines for linked servers, sent when the batch ends (see
+    /// [`BatchRelay`]).
+    pub relay: Option<BatchRelay>,
     /// A channel batch's mention push, made once when the batch ends, from
     /// the reassembled text (a nick split over concatenated lines still
     /// counts).
     pub channel_push: Option<ChannelPush>,
+}
+
+/// The lines of a multiline batch for linked servers, collected as they are
+/// delivered here and relayed when the batch ends: in the pieces the stored
+/// message cuts into ([`crate::history::text_pieces`]), whatever pieces the
+/// client cut, so their msgids ([`crate::s2s::batch_line_msgid`]) follow
+/// from the history record alone.
+#[derive(Debug, Clone)]
+pub struct BatchRelay {
+    /// The source the lines carry (the anonymous mask on a `+a` channel).
+    pub source: String,
+    /// The channel (with any STATUSMSG prefix) or the remote user's nick.
+    pub target: String,
+    /// For a private message, the SID of the recipient's server.
+    pub dm_sid: Option<String>,
+    /// The text so far, lines joined as the history record joins them.
+    pub text: String,
+    /// Whether a line was added yet.
+    pub started: bool,
 }
 
 /// The Web Push a multiline channel batch makes once it is complete.

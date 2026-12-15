@@ -2169,25 +2169,6 @@ impl Session {
             }
             return;
         }
-        // The lines go out in the pieces the stored message cuts into
-        // (`history::message_pieces`), not in the ones the client cut: the
-        // msgids of the lines relayed to other servers then follow from the
-        // record alone, so a REDACT names every line a server older than
-        // 1.9.1 stored, also after a restart. The text is the same; a line
-        // too long for the wire is continued, not cut short.
-        let command = if batch.is_notice { "NOTICE" } else { "PRIVMSG" };
-        let mut text = String::new();
-        for (index, (line, concat)) in batch.lines.iter().enumerate() {
-            if index > 0 && !concat {
-                text.push('\n');
-            }
-            text.push_str(line);
-        }
-        let lines: Vec<(String, bool)> =
-            crate::history::text_pieces(&text, self.message_text_max(command, &batch.target))
-                .into_iter()
-                .map(|(piece, concat)| (piece.to_owned(), concat))
-                .collect();
         let reference = self.server.history.next_msgid();
         let send = crate::session::MultilineSend {
             reference: reference.clone(),
@@ -2197,14 +2178,14 @@ impl Session {
             client_tags: batch.client_tags.clone(),
             pushed: std::collections::HashSet::new(),
             concat: false,
-            line_index: 0,
+            relay: None,
             channel_push: None,
         };
         self.multiline_send = Some(send.clone());
         self.multiline_history = None;
         self.multiline_frame(&batch.target, &send, true);
         self.relay_multiline_frame(&batch.target, &send, batch.is_notice, true);
-        for (line, concat) in &lines {
+        for (line, concat) in &batch.lines {
             // The concat marker (a spec tag, not a client-only one) rides in
             // the line's tag string, so batch recipients and other servers
             // get it unchanged; fallback recipients never see it.
@@ -2227,6 +2208,7 @@ impl Session {
             self.store_history(&pending.folded, pending.destination, pending.message);
         }
         self.multiline_frame(&batch.target, &send, false);
+        self.relay_batch_lines(&send, batch.is_notice);
         self.relay_multiline_frame(&batch.target, &send, batch.is_notice, false);
         // Web Push for a channel batch: once, on the whole text.
         if let Some(push) = self.multiline_send.take().and_then(|ml| ml.channel_push)
@@ -2243,6 +2225,81 @@ impl Session {
         self.multiline_send = None;
         if batch.label.is_some() {
             self.end_label();
+        }
+    }
+
+    /// Keep a line of the multiline batch being sent for linked servers, to
+    /// relay when the batch ends. `false` when the line is no batch line.
+    fn collect_batch_relay(
+        &mut self,
+        batch_ref: Option<&str>,
+        source: &str,
+        target: &str,
+        dm_sid: Option<&str>,
+        text: &str,
+    ) -> bool {
+        let Some(ml) = self.multiline_send.as_mut().filter(|_| batch_ref.is_some()) else {
+            return false;
+        };
+        let relay = ml.relay.get_or_insert_with(|| crate::session::BatchRelay {
+            source: source.to_owned(),
+            target: target.to_owned(),
+            dm_sid: dm_sid.map(str::to_owned),
+            text: String::new(),
+            started: false,
+        });
+        if relay.started && !ml.concat {
+            relay.text.push('\n');
+        }
+        relay.started = true;
+        relay.text.push_str(text);
+        true
+    }
+
+    /// Relay the lines of a multiline batch to linked servers, in the pieces
+    /// the stored message cuts into (whatever pieces the client cut): their
+    /// msgids then follow from the history record alone, so a `REDACT`
+    /// names every line a server older than 1.9.1 stored, also after a
+    /// restart. The first line carries the batch msgid itself.
+    fn relay_batch_lines(&mut self, send: &crate::session::MultilineSend, notice: bool) {
+        let Some(relay) = self.multiline_send.as_mut().and_then(|ml| ml.relay.take()) else {
+            return;
+        };
+        let command = if notice { "NOTICE" } else { "PRIVMSG" };
+        let max = crate::history::line_text_max(relay.source.len(), command, relay.target.len());
+        for (index, (text, concat)) in crate::history::text_pieces(&relay.text, max)
+            .into_iter()
+            .enumerate()
+        {
+            let msgid = crate::s2s::batch_line_msgid(&send.msgid, index, concat);
+            // Remembered too: a plugin may have rewritten a line.
+            self.server.note_relayed_line(&send.msgid, &msgid);
+            // The batch's client tags; a continuation is marked by its msgid.
+            let tags = send.client_tags.clone();
+            match &relay.dm_sid {
+                None => self.server.relay_channel_message(
+                    &relay.source,
+                    &relay.target,
+                    notice,
+                    Some(msgid),
+                    Some(send.time_ms),
+                    tags,
+                    text,
+                    None,
+                ),
+                Some(sid) => {
+                    let line = crate::s2s::LinkMessage::UserMessage {
+                        source: relay.source.clone(),
+                        target: relay.target.clone(),
+                        notice,
+                        msgid: Some(msgid),
+                        time_ms: Some(send.time_ms),
+                        tags,
+                        text: text.to_owned(),
+                    };
+                    self.server.send_towards(sid, line.to_line());
+                }
+            }
         }
     }
 
@@ -3332,10 +3389,9 @@ impl Session {
         // A line of a multiline batch being delivered shares the batch's time;
         // its msgid is on the batch start (fallback recipients see it on the
         // first non-blank line), and blank lines reach only batch recipients.
-        // Linked servers get a batch line under a msgid naming the batch and
-        // the line's place (`SMULTI` collects them into one message), with
-        // the batch's client tags.
-        let (now_ms, shown_msgid, fallback_tags, blank_batch_line, relay) =
+        // Linked servers get the batch's lines when it ends (see
+        // `relay_batch_lines`).
+        let (now_ms, shown_msgid, fallback_tags, blank_batch_line) =
             match (batch_ref, self.multiline_send.as_mut()) {
                 (Some(_), Some(ml)) => {
                     let blank = text.is_empty();
@@ -3343,26 +3399,11 @@ impl Session {
                         ml.msgid_pending = false;
                         ml.msgid.clone()
                     });
-                    let relay_msgid =
-                        crate::s2s::batch_line_msgid(&ml.msgid, ml.line_index, ml.concat);
-                    ml.line_index += 1;
-                    // Remembered so a REDACT of the batch also reaches the
-                    // lines a server older than 1.9.1 stored one by one.
-                    self.server.note_relayed_line(&ml.msgid, &relay_msgid);
-                    (
-                        ml.time_ms,
-                        shown,
-                        ml.client_tags.clone(),
-                        blank,
-                        Some((relay_msgid, ml.client_tags.clone())),
-                    )
+                    (ml.time_ms, shown, ml.client_tags.clone(), blank)
                 }
-                _ => (state::now_millis(), Some(msgid.clone()), None, false, None),
+                _ => (state::now_millis(), Some(msgid.clone()), None, false),
             };
-        let (relay_msgid, relay_tags) = match relay {
-            Some((id, tags)) => (id, tags),
-            None => (msgid.clone(), client_tags.clone()),
-        };
+        let (relay_msgid, relay_tags) = (msgid.clone(), client_tags.clone());
         let account = self.account();
 
         // The relayed line (`:<mask> PRIVMSG <target> :<text>`) must fit the
@@ -3552,16 +3593,18 @@ impl Session {
             }
             // Fan out to peers that have members in this channel, carrying our
             // msgid/time/tags so every server shows the same message identity.
-            self.server.relay_channel_message(
-                &source_mask,
-                &wire_target,
-                is_notice,
-                Some(relay_msgid),
-                Some(now_ms),
-                relay_tags,
-                text,
-                None,
-            );
+            if !self.collect_batch_relay(batch_ref, &source_mask, &wire_target, None, text) {
+                self.server.relay_channel_message(
+                    &source_mask,
+                    &wire_target,
+                    is_notice,
+                    Some(relay_msgid),
+                    Some(now_ms),
+                    relay_tags,
+                    text,
+                    None,
+                );
+            }
         } else {
             // Private messages reach plugins only when the operator opted in
             // via `expose_private_messages` (a privacy decision the plugin
@@ -3606,17 +3649,25 @@ impl Session {
                         },
                         batch_ref.is_some(),
                     );
-                    let relayed = crate::s2s::LinkMessage::UserMessage {
-                        source: source_mask.clone(),
-                        target: remote.nick.clone(),
-                        notice: is_notice,
-                        msgid: Some(relay_msgid),
-                        time_ms: Some(now_ms),
-                        tags: relay_tags,
-                        text: text.to_owned(),
-                    };
-                    self.server
-                        .send_towards(&remote.server_sid, relayed.to_line());
+                    if !self.collect_batch_relay(
+                        batch_ref,
+                        &source_mask,
+                        &remote.nick,
+                        Some(&remote.server_sid),
+                        text,
+                    ) {
+                        let relayed = crate::s2s::LinkMessage::UserMessage {
+                            source: source_mask.clone(),
+                            target: remote.nick.clone(),
+                            notice: is_notice,
+                            msgid: Some(relay_msgid),
+                            time_ms: Some(now_ms),
+                            tags: relay_tags,
+                            text: text.to_owned(),
+                        };
+                        self.server
+                            .send_towards(&remote.server_sid, relayed.to_line());
+                    }
                     // The sender's copy carries the batch identity, as for a
                     // local recipient: the batch msgid is the one REDACT knows.
                     if echo && !(blank_batch_line && !self.caps().has(Cap::Multiline)) {
