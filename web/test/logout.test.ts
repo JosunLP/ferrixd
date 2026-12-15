@@ -251,7 +251,7 @@ describe('tokens issued while logging out', () => {
     const revoked: string[] = [];
     client.onMessage((m) => {
       if (m.command !== 'NOTE' || m.params[1] !== 'LOGINTOKEN') return;
-      late.answered();
+      late.answered(m.tags.label);
       revoked.push(m.params[3] ?? '');
       late.add(Promise.resolve(true));
     });
@@ -296,6 +296,29 @@ describe('tokens issued while logging out', () => {
     client.disconnect();
     void late.request(client);
     expect(await late.settle()).toEqual([]);
+  });
+
+  it('takes a labelled answer that comes after its request gave up as the answer to that request', async () => {
+    vi.useFakeTimers();
+    const { client, feed, late, revoked } = setup(true);
+    void late.request(client);
+    await vi.advanceTimersByTimeAsync(15_000);
+    feed('@label=l1 :srv NOTE ACCOUNT LOGINTOKEN me fxlt1.late :Token issued');
+    expect(revoked).toEqual(['fxlt1.late']);
+    // Revoked, and no request left unanswered.
+    expect(await late.settle()).toEqual([true]);
+  });
+
+  it('does not take a late labelled answer as the answer to another request', async () => {
+    vi.useFakeTimers();
+    const { client, feed, late } = setup(true);
+    void late.request(client);
+    await vi.advanceTimersByTimeAsync(15_000);
+    void late.request(client);
+    await vi.advanceTimersByTimeAsync(15_000);
+    // The answer to the second: the first stays unanswered.
+    feed('@label=l2 :srv NOTE ACCOUNT LOGINTOKEN me fxlt1.second :Token issued');
+    expect(await late.settle()).toEqual([true, false]);
   });
 
   it('keeps counting an earlier unanswered request after a later one is answered', async () => {

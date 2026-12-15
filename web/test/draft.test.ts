@@ -80,4 +80,25 @@ describe('composer draft', () => {
     expect(chat.toasts.peek().some((toast) => toast.kind === 'error')).toBe(true);
     scope.dispose();
   });
+
+  it('keeps a command that failed after switching buffers as the draft of the buffer it was typed in', () => {
+    const { chat, feed, calls } = fakeCalls();
+    feed(':me!u@h JOIN #rust', ':srv 353 me = #rust :@op me', ':srv 366 me #rust :End');
+    chat.select('#rust');
+    const scope = new Scope();
+    document.body.replaceChildren(appView(scope, { chat, calls, network: 'Test', canUpload: () => true, uploadTarget: () => null, logout: () => undefined }));
+    const input = () => document.querySelector<HTMLTextAreaElement>('.composer textarea')!;
+    // Without history: the query opens (and the composer goes) before the
+    // target is refused.
+    const caps = (chat.client as unknown as { caps: Set<string> }).caps;
+    caps.delete('draft/chathistory');
+    caps.delete('draft/read-marker');
+    input().value = '/msg alice\nbob hi';
+    input().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+    expect(chat.toasts.peek().some((toast) => toast.kind === 'error')).toBe(true);
+    expect(chat.active.peek()).not.toBe(chat.key('#rust'));
+    chat.select('#rust');
+    expect(input().value).toBe('/msg alice\nbob hi');
+    scope.dispose();
+  });
 });

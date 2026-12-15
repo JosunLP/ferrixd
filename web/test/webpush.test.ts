@@ -642,9 +642,13 @@ describe('turning push off without the server confirming', () => {
   });
 
   function setup(unsubscribe: () => Promise<boolean>) {
-    type Sub = { endpoint: string; unsubscribe: () => Promise<boolean> };
+    type Sub = { endpoint: string; unsubscribe: () => Promise<boolean>; options?: unknown; getKey?: () => ArrayBuffer };
+    const key = new Uint8Array(65).fill(4);
     const subscription = (endpoint: string): Sub => ({
       endpoint,
+      // (For a renewal: made for this server's key.)
+      options: { applicationServerKey: key.buffer },
+      getKey: () => key.buffer,
       unsubscribe: async () => {
         const dropped = await unsubscribe();
         if (dropped) current = null;
@@ -662,6 +666,8 @@ describe('turning push off without the server confirming', () => {
     const sent: string[][] = [];
     // The server answers every request: with a storage error until told otherwise.
     let ok = false;
+    // Whether renewals go unanswered (holding the queue).
+    let holdRegisters = false;
     const handlers = new Set<(m: { command: string; params: string[] }) => void>();
     const client = {
       available: new Map([['draft/webpush', '']]),
@@ -676,6 +682,7 @@ describe('turning push off without the server confirming', () => {
       onClose: () => () => undefined,
       sendFirst: (command: string, params: string[]) => {
         sent.push([command, ...params]);
+        if (holdRegisters && params[0] === 'REGISTER') return Promise.resolve(true);
         const reply = ok ? { command, params } : { command: 'FAIL', params: ['WEBPUSH', 'INTERNAL_ERROR', ...params] };
         queueMicrotask(() => handlers.forEach((h) => h(reply)));
         return Promise.resolve(true);
@@ -688,6 +695,7 @@ describe('turning push off without the server confirming', () => {
       clear: () => (current = null),
       resubscribe: (endpoint: string) => (current = subscription(endpoint)),
       answerFromNowOn: () => (ok = true),
+      holdRegisters: () => (holdRegisters = true),
     };
   }
 
@@ -722,6 +730,34 @@ describe('turning push off without the server confirming', () => {
     const unregistered = sent.filter((l) => l[1] === 'UNREGISTER').map((l) => l[2]);
     expect(unregistered.sort()).toEqual(['https://push.example/laptop', 'https://push.example/laptop-2']);
     expect(pushRevokePending()).toBe(false);
+  });
+
+  it('tells the server of every pending endpoint when logging out past a held queue', async () => {
+    const { client, sent, answerFromNowOn, resubscribe, holdRegisters } = setup(async () => true);
+    const isupport = client.isupport as Map<string, string>;
+    const vapid = isupport.get('VAPID') ?? '';
+    isupport.delete('VAPID');
+    // Not told (no push offer): the laptop endpoint stays pending.
+    expect(await disablePush(client)).toBe(false);
+    // Push on again with a new endpoint; its renewal is never answered.
+    resubscribe('https://push.example/laptop-2');
+    isupport.set('VAPID', vapid);
+    answerFromNowOn();
+    holdRegisters();
+    localStorage.setItem('ferrix.push', 'alice');
+    vi.useFakeTimers();
+    const renewal = syncPush(client);
+    await vi.advanceTimersByTimeAsync(0);
+    const loggedOut = logoutPush(client, 1_000);
+    await vi.advanceTimersByTimeAsync(5_000);
+    // Both endpoints, not only the browser's current one.
+    const unregistered = sent.filter((l) => l[1] === 'UNREGISTER').map((l) => l[2]);
+    expect(unregistered.sort()).toEqual(['https://push.example/laptop', 'https://push.example/laptop-2']);
+    expect(await loggedOut).toBe(true);
+    expect(pushRevokePending()).toBe(false);
+    await vi.advanceTimersByTimeAsync(15_000);
+    await renewal;
+    await vi.advanceTimersByTimeAsync(30_000);
   });
 
   it('counts a subscription the browser kept as not turned off', async () => {

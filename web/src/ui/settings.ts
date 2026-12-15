@@ -143,14 +143,15 @@ function accountSection(scope: Scope, options: SettingsOptions): HTMLElement {
     else if (pendingNick && msg.command === 'NICK' && msg.source && client.fold(msg.source.name) === client.fold(pendingFrom)) {
       const to = msg.params[0] ?? '';
       pendingFrom = to;
-      if (client.fold(to) !== client.fold(pendingNick)) return;
+      // Exact: `bob` then `Bob` are two renames, the second still pending.
+      if (to !== pendingNick) return;
       nickStatus.textContent = t('settings.nickChanged', { nick: to });
       pendingNick = null;
     } else if (pendingNick && /^4(3[1-7]|84)$/.test(msg.command)) {
       nickStatus.textContent = msg.params.at(-1) ?? '';
       // An error naming an earlier choice leaves the latest one pending.
       const named = msg.params.length > 2 ? msg.params[1] : undefined;
-      if (named === undefined || client.fold(named) === client.fold(pendingNick)) pendingNick = null;
+      if (named === undefined || named === pendingNick) pendingNick = null;
     }
   });
   scope.onCleanup(off);

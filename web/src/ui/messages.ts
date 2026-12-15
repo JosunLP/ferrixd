@@ -420,7 +420,9 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
   const input = h('textarea', { rows: 1, enterkeyhint: 'send', 'aria-label': t('chat.placeholder', { target: buffer.name.peek() }) });
   scope.attr(input, 'placeholder', () => t('chat.placeholder', { target: buffer.name.value }));
   input.value = drafts.get(buffer) ?? '';
+  let closed = false;
   scope.onCleanup(() => {
+    closed = true;
     if (input.value) drafts.set(buffer, input.value);
     else drafts.delete(buffer);
   });
@@ -448,7 +450,9 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
         chat.say(buffer, text.startsWith('//') ? text.slice(1) : text, parent);
       }
     } catch (err) {
-      // Not sent (a line break in a command, say): give the text back.
+      // Not sent (a line break in a command, say): give the text back, as
+      // this buffer's draft if the command switched away from it already.
+      if (closed) drafts.set(buffer, text);
       input.value = text;
       replyTo.value = reply;
       form.classList.add('has-text');

@@ -208,16 +208,21 @@ export function rememberRevocation(url: string, account: string, token: string):
 export class LateRevocations {
   private readonly issues: Promise<unknown>[] = [];
   // Each request that went out and has no answer yet: the server may issue
-  // a token after the logout, one it cannot revoke. Labelled ones are
-  // answered by their own reply; others by the next token to arrive.
-  private readonly open = new Set<{ labelled: boolean }>();
+  // a token after the logout, one it cannot revoke. Labelled ones (by their
+  // label) are answered by their own reply, even one too late for the
+  // request; others by the next unlabelled token to arrive.
+  private readonly open = new Set<{ label: string | undefined }>();
   private readonly pending: Promise<boolean>[] = [];
 
   /** Ask for a login token; resolves with the (labelled) answer, empty
    * when there is none (no answer in time, or no `labeled-response`). */
-  request(client: Pick<IrcClient, 'request' | 'has'>): Promise<Message[]> {
-    const entry = { labelled: client.has('labeled-response') };
-    const issue = client.request('ACCOUNT', ['LOGINTOKEN'], {}, { sent: () => this.open.add(entry) }).then((reply) => {
+  request(client: Pick<IrcClient, 'request'>): Promise<Message[]> {
+    const entry: { label: string | undefined } = { label: undefined };
+    const sent = (label?: string) => {
+      entry.label = label;
+      this.open.add(entry);
+    };
+    const issue = client.request('ACCOUNT', ['LOGINTOKEN'], {}, { sent }).then((reply) => {
       if (reply.length > 0) this.open.delete(entry);
       return reply;
     });
@@ -225,11 +230,12 @@ export class LateRevocations {
     return issue;
   }
 
-  /** A login token arrived: the oldest unlabelled request out has its
-   * answer (a labelled one has it in its own reply). */
-  answered(): void {
+  /** A login token arrived, with the label of the request it answers if
+   * any: that request has its answer, even one it no longer waited for;
+   * an unlabelled one answers the oldest unlabelled request out. */
+  answered(label?: string): void {
     for (const entry of this.open) {
-      if (entry.labelled) continue;
+      if (entry.label !== label) continue;
       this.open.delete(entry);
       return;
     }

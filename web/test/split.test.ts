@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import { MAX_FORMATTING_PREFIX, MIN_SPLIT_BYTES, multilinePieces, splitStandalone, splitText, textBudget, utf8Bytes } from '../src/irc/split';
 import { multilineChunks } from '../src/state';
+import { styleRuns } from '../src/ui/format';
 
 describe('splitText', () => {
   it('keeps a text that fits, even an empty one', () => {
@@ -88,3 +89,35 @@ describe('multiline helpers', () => {
     expect(multilineChunks(pieces, { maxBytes: 6, maxLines: 10 })).toEqual([pieces.slice(0, 2), [pieces[2]]]);
   });
 });
+
+/** The style each visible character is shown in, rendered as one text. */
+function styles(text: string): string[] {
+  return styleRuns(text).flatMap((run) => [...run.text].map(() => JSON.stringify(run.style)));
+}
+
+/** The same, with each piece rendered as a message of its own. */
+function stylesApart(pieces: readonly string[]): string[] {
+  return pieces.flatMap(styles);
+}
+
+describe('formatting across pieces', () => {
+  it('keeps the colours reverse swapped, whichever came first', () => {
+    for (const text of [`\x0304,09\x16${'x'.repeat(600)}`, `\x16\x0304,09${'x'.repeat(600)}`, `\x0304\x16${'x'.repeat(600)}`]) {
+      const pieces = splitStandalone(text, 300);
+      expect(pieces.length).toBeGreaterThan(1);
+      expect(stylesApart(pieces)).toEqual(styles(text));
+    }
+  });
+
+  it('restores formatting for the rest of a line that starts a new batch', () => {
+    const text = `\x02${'x'.repeat(5000)}`;
+    const chunks = multilineChunks(multilinePieces([text], 400), { maxBytes: 4096, maxLines: 100 });
+    expect(chunks.length).toBe(2);
+    // Each batch is a message of its own: shown as one text, it keeps the bold.
+    const shown = chunks.map((chunk) => chunk.map((p) => p.text).join(''));
+    expect(stylesApart(shown)).toEqual(styles(text));
+    for (const chunk of chunks) for (const piece of chunk) expect(utf8Bytes(piece.text)).toBeLessThanOrEqual(400);
+    expect(chunks.every((chunk) => utf8Bytes(chunk.map((p) => p.text).join('')) <= 4096)).toBe(true);
+  });
+});
+

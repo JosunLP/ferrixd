@@ -430,8 +430,8 @@ async function main(): Promise<void> {
     };
 
     /** A login token the server issued (`NOTE ACCOUNT LOGINTOKEN`). */
-    const receiveLoginToken = (token: string, account = login.account ?? '') => {
-      lateRevocations.answered();
+    const receiveLoginToken = (token: string, account = login.account ?? '', label?: string) => {
+      lateRevocations.answered(label);
       if (loggingOut) {
         // Issued while logging out (asked for just before): never saved,
         // and revoked before the logout disconnects.
@@ -463,7 +463,7 @@ async function main(): Promise<void> {
         requestLoginToken();
       }
       if (msg.command === 'NOTE' && msg.params[0] === 'ACCOUNT' && msg.params[1] === 'LOGINTOKEN' && msg.params[3]) {
-        receiveLoginToken(msg.params[3], msg.params[2]);
+        receiveLoginToken(msg.params[3], msg.params[2], msg.tags.label);
       }
       if (msg.command === '001') {
         welcomed = true;

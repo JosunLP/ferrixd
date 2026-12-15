@@ -45,6 +45,17 @@ describe('settings: nick', () => {
     dispose();
   });
 
+  it('confirms a change of case only once that one is echoed', () => {
+    const { feed, rename, status, dispose } = profile();
+    rename('bob');
+    rename('Bob');
+    feed(':me!u@h NICK bob');
+    expect(status()).not.toContain(t('settings.nickChanged', { nick: 'bob' }));
+    feed(':bob!u@h NICK Bob');
+    expect(status()).toContain(t('settings.nickChanged', { nick: 'Bob' }));
+    dispose();
+  });
+
   it("does not take someone else's rename to the chosen nick for ours", () => {
     const { feed, rename, status, dispose } = profile();
     rename('bob');

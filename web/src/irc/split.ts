@@ -95,14 +95,29 @@ export interface MultilinePiece {
   text: string;
   /** Sent with `draft/multiline-concat`: joined to the previous piece without a line break. */
   concat: boolean;
+  /** For a concatenated piece that ends up starting a message of its own
+   * (a new batch): the formatting codes in effect where the previous piece
+   * ended, to go in front of it. */
+  restore?: string;
 }
 
 /**
  * Lines of text as multiline pieces: each line cut to `maxBytes`, every
- * piece after a line's first marked as concatenated.
+ * piece after a line's first marked as concatenated. A line with
+ * formatting is cut shorter, leaving room for the codes that restore it
+ * should a piece start a message of its own.
  */
 export function multilinePieces(lines: readonly string[], maxBytes: number): MultilinePiece[] {
-  return lines.flatMap((line) => splitText(line || ' ', maxBytes).map((text, i) => ({ text, concat: i > 0 })));
+  return lines.flatMap((line) => {
+    const text = line || ' ';
+    const restoring = utf8Bytes(text) > maxBytes && FORMATTING.test(text);
+    let before = '';
+    return splitText(text, restoring ? maxBytes - MAX_FORMATTING_PREFIX : maxBytes).map((piece, i): MultilinePiece => {
+      const restore = restoring && i ? formattingPrefix(formattingAt(before), piece) : '';
+      before += piece;
+      return restore ? { text: piece, concat: i > 0, restore } : { text: piece, concat: i > 0 };
+    });
+  });
 }
 
 /** Any formatting code. */
@@ -131,6 +146,9 @@ function formattingAt(text: string): FormattingState {
       state.fg = state.bg = state.hexFg = state.hexBg = undefined;
     } else if ((TOGGLES as readonly string[]).includes(atom)) {
       if (!state.toggles.delete(atom)) state.toggles.add(atom);
+      // Reverse swaps the colours in effect there and then (as the
+      // renderer does): what follows a later colour code is not swapped.
+      if (atom === '\x16') [state.fg, state.bg] = [state.bg, state.fg];
     } else if (code === '\x03' || code === '\x04') {
       const [fg, bg] = atom.length > 1 ? atom.slice(1).split(',') : [];
       if (code === '\x03') {
@@ -146,13 +164,16 @@ function formattingAt(text: string): FormattingState {
   return state;
 }
 
-/** The codes that restore `state` in front of `next`. */
+/** The codes that restore `state` in front of `next`. The reverse code
+ * goes before the colours, so they are the ones in effect (already
+ * swapped where reverse came after them). */
 function formattingPrefix(state: FormattingState, next: string): string {
   let prefix = TOGGLES.filter((t) => state.toggles.has(t)).join('');
   let colour = false;
-  if (state.fg !== undefined) {
-    // Two digits, so a digit that follows is not read as part of the code.
-    prefix += `\x03${state.fg.padStart(2, '0')}${state.bg !== undefined ? `,${state.bg.padStart(2, '0')}` : ''}`;
+  if (state.fg !== undefined || state.bg !== undefined) {
+    // Two digits, so a digit that follows is not read as part of the code;
+    // 99 is the default foreground, for a background alone (swapped there).
+    prefix += `\x03${(state.fg ?? '99').padStart(2, '0')}${state.bg !== undefined ? `,${state.bg.padStart(2, '0')}` : ''}`;
     colour = state.bg === undefined;
   }
   if (state.hexFg !== undefined) {

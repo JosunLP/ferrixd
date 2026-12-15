@@ -375,7 +375,7 @@ export class IrcClient {
     command: string,
     params: readonly string[] = [],
     tags: Tags = {},
-    { first = false, timeoutMs = 15_000, sent }: { first?: boolean; timeoutMs?: number; sent?: () => void } = {},
+    { first = false, timeoutMs = 15_000, sent }: { first?: boolean; timeoutMs?: number; sent?: (label?: string) => void } = {},
   ): Promise<Message[]> {
     if (!this.has('labeled-response')) {
       this.enqueue(command, params, tags, sent ? { first, sent } : { first });
@@ -398,7 +398,7 @@ export class IrcClient {
         first,
         sent: () => {
           timer = setTimeout(give, timeoutMs);
-          sent?.();
+          sent?.(label);
         },
         dropped: give,
       });

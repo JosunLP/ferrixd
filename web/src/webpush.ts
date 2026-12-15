@@ -381,15 +381,17 @@ export async function logoutPush(client: IrcClient, timeoutMs = 5000): Promise<b
   );
   // Not even the browser could say whether one is left.
   if (sub === undefined) return false;
-  if (sub === null) return true;
-  unconfirmed.add(sub.endpoint);
-  const told = serverVapidKey(client) ? unregisterPush(client, sub.endpoint) : Promise.resolve(false);
+  // This browser's endpoint and those of earlier turn-offs not confirmed,
+  // as the turn-off would have told the server.
+  if (sub) unconfirmed.add(sub.endpoint);
+  const endpoints = [...unconfirmed];
+  if (endpoints.length === 0) return true;
+  const told = serverVapidKey(client) ? unregisterEach(client, endpoints) : Promise.resolve(false);
   // Even unconfirmed, the server forgets the endpoint at its next push.
-  const dropped = await within(dropBrowserSubscription(), false, timeoutMs);
+  const dropped = sub ? await within(dropBrowserSubscription(), false, timeoutMs) : true;
   if (!dropped) revokeFailed = true;
   const confirmed = await within(told, false, timeoutMs * 4);
-  if (confirmed) unconfirmed.delete(sub.endpoint);
-  // Done only when the server confirmed it and the browser let it go.
+  // Done only when the server confirmed every one and the browser let go.
   return confirmed && dropped;
 }
 

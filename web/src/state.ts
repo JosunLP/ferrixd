@@ -1074,9 +1074,16 @@ export function multilineChunks<T extends string | MultilinePiece>(lines: readon
     if (chunk.length) {
       bytes += joiner + size;
       chunk.push(line);
+    } else if (concat) {
+      // The rest of a line, starting a message of its own: with the
+      // formatting the line had there (room for it was left).
+      const piece = line as MultilinePiece;
+      const restored = (piece.restore ?? '') + piece.text;
+      bytes = lineBytes.encode(restored).length;
+      chunk.push({ text: restored, concat: false } as T);
     } else {
       bytes = size;
-      chunk.push(concat ? ({ ...(line as MultilinePiece), concat: false } as T) : line);
+      chunk.push(line);
     }
   }
   if (chunk.length) chunks.push(chunk);
