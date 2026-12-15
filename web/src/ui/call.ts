@@ -121,10 +121,18 @@ export function previewDialog(calls: CallManager, target: PreviewTarget): void {
       await fillDevices(selects, calls);
     } catch (err) {
       if (closed || mine !== generation) return;
-      error.textContent = t(`call.errors.${err instanceof MediaError ? err.kind : 'media'}`);
+      const message = t(`call.errors.${err instanceof MediaError ? err.kind : 'media'}`);
       if (withVideo.peek()) {
+        // Try the microphone alone; keep this message if that works.
         withVideo.value = false;
         await refresh();
+        if (closed || mine + 1 !== generation) return;
+        if (!error.textContent) error.textContent = message;
+      } else {
+        // Nothing to capture: the call goes ahead listening only, and is
+        // not asked for again (the browser would only refuse once more).
+        withAudio.value = false;
+        error.textContent = `${message} ${t('call.listenOnly')}`;
       }
     }
   };
@@ -147,6 +155,9 @@ export function previewDialog(calls: CallManager, target: PreviewTarget): void {
   micToggle.addEventListener('change', () => {
     withAudio.value = micToggle.checked;
     void refresh();
+  });
+  scope.effect(() => {
+    micToggle.checked = withAudio.value;
   });
   scope.effect(() => {
     const on = withVideo.value;

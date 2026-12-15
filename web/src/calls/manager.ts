@@ -672,12 +672,10 @@ export class CallManager {
     this.clearEnded();
     this.call.value = { kind: 'direct', id, peer: nick, mode: 'p2p', status: 'outgoing', video, since: 0, e2ee: false };
     const epoch = this.epoch;
-    const opened = await this.openMedia(true, video);
+    // Without media (access denied, no device) the call still goes ahead:
+    // we can listen and watch, and switch the microphone on once allowed.
+    await this.openMedia(true, video);
     if (epoch !== this.epoch) return; // cancelled meanwhile
-    if (!opened) {
-      this.finish('media', false);
-      return;
-    }
     const secure = await this.prepareE2ee(id, true);
     if (epoch !== this.epoch) return;
     if (secure === null) {
@@ -783,12 +781,9 @@ export class CallManager {
     this.clearEnded();
     this.call.value = { kind: 'group', id: '', peer: channel, mode: 'mesh', status: 'connecting', video, since: 0, e2ee: false };
     const epoch = this.epoch;
-    const opened = await this.openMedia(true, video);
+    // Without media the call still starts (listening, as when joining).
+    await this.openMedia(true, video);
     if (epoch !== this.epoch) return; // cancelled meanwhile
-    if (!opened) {
-      this.finish('media', false);
-      return;
-    }
     const secure = await this.prepareE2ee('', false);
     if (epoch !== this.epoch) return;
     if (secure === null) {
@@ -1500,7 +1495,8 @@ export class CallManager {
   }
 
   /** Open the microphone (and camera); `false` on failure (with a problem
-   * set). An already open stream is reused. */
+   * set). An already open stream is reused. A failure does not end the call:
+   * it goes on without our media. */
   private async openMedia(audio: boolean, video: boolean): Promise<boolean> {
     const current = this.local.peek();
     if (current.stream) return true;
