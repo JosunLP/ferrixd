@@ -437,11 +437,16 @@ function endsPara(lines: string[], i: number): boolean {
   return interrupts(lines, i) || (!(lines[i - 1] ?? '').trim() && ITEM.test(lines[i] ?? '')) || DEFINITION.test(lines[i + 1] ?? '') || DEFINITION.test(lines[i] ?? '');
 }
 
-/** Collect the indented, non-blank lines from `lines[j]` on into `body`
- * (trimmed): they continue a definition or a footnote. Returns the index
- * after them. */
-function continuation(lines: string[], j: number, body: string[]): number {
-  for (let line = lines[j] ?? ''; j < lines.length && leading(line) >= 2 && line.trim(); line = lines[++j] ?? '') body.push(line.trim());
+/** Collect the indented, non-blank lines from `lines[j]` on into `body`,
+ * up to a line `stops` names: they continue a definition or a footnote.
+ * The indent they share is taken off, so a code block in them keeps its
+ * own. Returns the index after them. */
+function continuation(lines: string[], j: number, body: string[], stops: (line: string) => boolean = () => false): number {
+  const start = j;
+  for (let line = lines[j] ?? ''; j < lines.length && leading(line) >= 2 && line.trim() && !stops(line); line = lines[++j] ?? '');
+  const taken = lines.slice(start, j);
+  const indent = Math.min(...taken.map(leading));
+  for (const line of taken) body.push(line.slice(indent).trimEnd());
   return j;
 }
 
@@ -458,7 +463,8 @@ function readDefinitions(lines: string[], j: number, depth: number): { defs: Blo
   const defs: Block[][] = [];
   for (let m = DEFINITION.exec(lines[j] ?? ''); m; m = DEFINITION.exec(lines[j] ?? '')) {
     const body = [m[1] ?? ''];
-    j = continuation(lines, j + 1, body);
+    // A further `: ` line is the next definition, not a continuation.
+    j = continuation(lines, j + 1, body, (line) => DEFINITION.test(line));
     defs.push(nestedBlocks(body.join('\n'), depth));
   }
   return { defs, next: j };
@@ -504,17 +510,35 @@ interface Notes {
 }
 let notes: Notes | null = null;
 
+/** A fence open while footnotes are taken: its marker and the indent a
+ * closing fence may have at most. */
+interface OpenFence {
+  marker: string;
+  maxClose: number;
+}
+
+/** List markers a fence may follow on its line (`- ```` `). */
+const ITEM_PREFIX = /^[ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*/;
+
 /** The fence open after `line`: a fence it opens, null when it closes
  * the `open` one, else `open` unchanged. */
-function fenceAfter(line: string, open: string | null): string | null {
-  // Any indent: a fence nested in a list item may be indented further
-  // than a top-level one, and its lines are still code.
+function fenceAfter(line: string, open: OpenFence | null): OpenFence | null {
   if (open) {
-    const close = /^[ \t]*(`{3,}|~{3,})[ \t]*$/.exec(line);
-    return close && close[1]?.[0] === open[0] && (close[1]?.length ?? 0) >= open.length ? null : open;
+    // As in `readFence`: up to three spaces past the fence's container.
+    const close = /^( *)(`{3,}|~{3,})[ \t]*$/.exec(line);
+    const closes = close && (close[1]?.length ?? 0) <= open.maxClose && close[2]?.[0] === open.marker[0] && (close[2]?.length ?? 0) >= open.marker.length;
+    return closes ? null : open;
   }
-  const fence = /^[ \t]*(`{3,}|~{3,})(.*)$/.exec(line);
-  return fence && !(fence[1]?.startsWith('`') && fence[2]?.includes('`')) ? (fence[1] ?? '```') : null;
+  // A fence in a list item follows its marker, or is indented to its text.
+  const prefix = ITEM_PREFIX.exec(line)?.[0] ?? '';
+  const fence = /^(`{3,}|~{3,})(.*)$/.exec(line.slice(prefix.length));
+  if (!fence || (fence[1]?.startsWith('`') && fence[2]?.includes('`'))) return null;
+  const marked = prefix.trim() !== '';
+  const indent = prefix.length;
+  // Not in a list item, a fence indented four or more is code, not a fence,
+  // unless it sits in an item's text (then that indent is its container).
+  const container = marked || indent > 3 ? indent : 0;
+  return { marker: fence[1] ?? '```', maxClose: container + 3 };
 }
 
 /** Take footnote definitions (`[^label]: text`, with indented lines that
@@ -522,7 +546,7 @@ function fenceAfter(line: string, open: string | null): string | null {
 function takeFootnotes(lines: string[]): { lines: string[]; defs: Map<string, string> } {
   const out: string[] = [];
   const defs = new Map<string, string>();
-  let fence: string | null = null;
+  let fence: OpenFence | null = null;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] ?? '';
     const def = fence ? null : FOOTNOTE_DEF.exec(line);

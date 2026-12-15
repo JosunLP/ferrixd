@@ -20,8 +20,9 @@ older servers ignore.
   joining a channel. The server now stores a batch as one message (its batch
   msgid, its lines joined by line feeds) and replays it as a nested
   `draft/multiline` batch; clients without that capability get one message
-  per non-blank line, as live. `SEARCH` results do the same. Messages stored
-  before this release keep their old form.
+  per non-blank line, as live. `SEARCH` results do the same; a page that
+  expands to more lines than the client's SendQ holds is streamed as the
+  client reads it. Messages stored before this release keep their old form.
 - **Multi-line messages can be deleted.** `REDACT` with the msgid clients see
   for a batch answered `UNKNOWN_MSGID`, because the history only knew the
   msgids of the single lines.
@@ -32,7 +33,9 @@ older servers ignore.
   new `SMULTI` frames: a 1.9.1 server delivers them as one
   `draft/multiline` batch with the origin's msgid, stores one message and
   passes the frames on, for channels and private messages alike. Servers
-  before 1.9.1 ignore the frames and still show the single lines.
+  before 1.9.1 ignore the frames and still show the single lines; a
+  `REDACT` of the batch msgid that reaches a 1.9.1 server behind one of them
+  removes those lines too.
 
 ### Added
 

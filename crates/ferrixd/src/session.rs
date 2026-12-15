@@ -778,6 +778,30 @@ impl Session {
         }
     }
 
+    /// Answer the current command with `lines` between `open` and `close`,
+    /// streamed as the client reads them (see [`Session::take_stream`]):
+    /// for a reply larger than the SendQ. The opener carries the command's
+    /// label; whatever the command queued before goes first.
+    pub fn stream_reply(&self, open: Option<Bytes>, lines: Vec<Bytes>, close: Option<Bytes>) {
+        if self.label_open.borrow().is_some() {
+            self.end_label();
+        }
+        let label = self.label.borrow_mut().take();
+        if let Some(buffer) = self.label_buffer.borrow_mut().take() {
+            for line in buffer {
+                self.conn.send_direct(line);
+            }
+        }
+        let mut stream = self.stream.borrow_mut();
+        let out = stream.get_or_insert_with(Vec::new);
+        out.extend(open.map(|open| match &label {
+            Some(label) => prepend_tag(&open, &format!("label={label}")),
+            None => open,
+        }));
+        out.extend(lines);
+        out.extend(close);
+    }
+
     /// The streamed reply [`Session::finish_snapshot`] left for the
     /// connection to send, waiting for room, before it reads on.
     pub fn take_stream(&self) -> Option<Vec<Bytes>> {

@@ -2078,8 +2078,11 @@ impl Session {
             return;
         };
         let concat = ml.concat;
+        // A batch has one target: its lines go to the record its first line
+        // opened, even if the key the target maps to changed meanwhile (a
+        // DM partner who logged in mid-batch).
         match self.multiline_history.as_mut() {
-            Some(pending) if pending.folded == folded => {
+            Some(pending) => {
                 if !concat {
                     pending.message.text.push('\n');
                 }
@@ -3597,7 +3600,9 @@ impl Session {
                     };
                     self.server
                         .send_towards(&remote.server_sid, relayed.to_line());
-                    if echo {
+                    // The sender's copy carries the batch identity, as for a
+                    // local recipient: the batch msgid is the one REDACT knows.
+                    if echo && !(blank_batch_line && !self.caps().has(Cap::Multiline)) {
                         let body = Line::user(&nick, &user, &host)
                             .command(command)
                             .param(&remote.nick)
@@ -3606,11 +3611,17 @@ impl Session {
                         let mut event = Event::new(body)
                             .with_time(state::format_server_time(now_ms))
                             .with_account(account)
-                            .with_msgid(msgid)
                             .with_bot(is_bot)
-                            .with_oper(is_oper);
+                            .with_oper(is_oper)
+                            .with_fallback_tags(fallback_tags);
+                        if let Some(shown) = shown_msgid {
+                            event = event.with_msgid(shown);
+                        }
                         if let Some(tags) = client_tags {
                             event = event.with_client_tags(tags);
+                        }
+                        if let Some(reference) = batch_ref {
+                            event = event.with_batch(Cap::Multiline, reference.to_owned());
                         }
                         self.deliver_self(&event);
                     }
@@ -5789,6 +5800,18 @@ impl Session {
     /// The opening line of a history batch, with `draft/chathistory-end`
     /// when no further page exists (for a client with `message-tags`).
     fn history_batch_open(&self, reference: &str, kind: &str, target: Option<&str>, end: bool) {
+        self.send_bytes(self.history_batch_line(reference, kind, target, end));
+    }
+
+    /// The opener of a history batch, tagged `draft/chathistory-end` when
+    /// `end` says the range is exhausted.
+    fn history_batch_line(
+        &self,
+        reference: &str,
+        kind: &str,
+        target: Option<&str>,
+        end: bool,
+    ) -> Bytes {
         let mut line = Line::server(self.server_name())
             .command("BATCH")
             .param(&format!("+{reference}"))
@@ -5798,24 +5821,26 @@ impl Session {
         }
         let line = line.build();
         if end && self.caps().has(Cap::MessageTags) {
-            self.send_bytes(crate::session::prepend_tag(&line, "draft/chathistory-end"));
+            crate::session::prepend_tag(&line, "draft/chathistory-end")
         } else {
-            self.send_bytes(line);
+            line
         }
     }
 
-    /// Send one stored message (inside the batch `batch_ref`). A multiline
-    /// message goes to a `draft/multiline` client as a nested multiline batch,
-    /// as it was delivered live; any other client gets its non-blank lines as
-    /// separate messages, the first with the msgid (the spec's fallback).
-    pub(crate) fn send_stored(
+    /// The frames of one stored message (inside the batch `batch_ref`). A
+    /// multiline message goes to a `draft/multiline` client as a nested
+    /// multiline batch, as it was delivered live; any other client gets its
+    /// non-blank lines as separate messages, the first with the msgid (the
+    /// spec's fallback).
+    fn stored_frames(
         &self,
         message: &StoredMessage,
         caps: CapSet,
         batch_ref: Option<&str>,
+        out: &mut Vec<Bytes>,
     ) {
         let Some(lines) = stored_lines(message) else {
-            self.send_bytes(render_stored(message, caps, batch_ref));
+            out.push(render_stored(message, caps, batch_ref));
             return;
         };
         if caps.has(Cap::Multiline) && caps.has(Cap::Batch) {
@@ -5852,9 +5877,9 @@ impl Session {
             start.push_str(" draft/multiline ");
             start.push_str(&message.target);
             start.push_str("\r\n");
-            self.send_bytes(Bytes::from(start));
+            out.push(Bytes::from(start));
             for (text, concat) in lines {
-                self.send_bytes(render_stored_line(
+                out.push(render_stored_line(
                     message,
                     caps,
                     Some(&reference),
@@ -5874,14 +5899,14 @@ impl Session {
             end.push_str(" BATCH -");
             end.push_str(&reference);
             end.push_str("\r\n");
-            self.send_bytes(Bytes::from(end));
+            out.push(Bytes::from(end));
         } else {
             let mut with_msgid = true;
             for (text, _) in lines {
                 if text.is_empty() {
                     continue;
                 }
-                self.send_bytes(render_stored_line(
+                out.push(render_stored_line(
                     message, caps, batch_ref, text, with_msgid, false,
                 ));
                 with_msgid = false;
@@ -5889,25 +5914,56 @@ impl Session {
         }
     }
 
-    /// Send history messages wrapped in a `chathistory` batch (if the client has
-    /// `batch`), each tagged per its capabilities.
-    fn send_history_batch(&self, target: &str, messages: &[Arc<StoredMessage>], end: bool) {
+    /// Send stored messages in a `kind` batch (`target` its parameter) if
+    /// the client has `batch`. A page of multiline messages can expand to
+    /// more lines than the SendQ holds: such a reply is streamed as the
+    /// client reads it instead of overflowing the queue.
+    pub(crate) fn send_stored_batch<'m>(
+        &self,
+        kind: &str,
+        target: Option<&str>,
+        end: bool,
+        messages: impl IntoIterator<Item = &'m StoredMessage>,
+    ) {
         let caps = self.caps();
         let use_batch = caps.has(Cap::Batch);
         let reference = self.server.history.next_msgid();
-        if use_batch {
-            self.history_batch_open(&reference, "chathistory", Some(target), end);
-        }
+        let parent = use_batch.then_some(reference.as_str());
+        let mut frames = Vec::new();
         for message in messages {
-            self.send_stored(message, caps, use_batch.then_some(reference.as_str()));
+            self.stored_frames(message, caps, parent, &mut frames);
+        }
+        let close = use_batch.then(|| {
+            Line::server(self.server_name())
+                .command("BATCH")
+                .param(&format!("-{reference}"))
+                .build()
+        });
+        if frames.len() + SYNC_HEADROOM > self.conn.send_room() {
+            let open = use_batch.then(|| self.history_batch_line(&reference, kind, target, end));
+            self.stream_reply(open, frames, close);
+            return;
         }
         if use_batch {
-            self.send(
-                Line::server(self.server_name())
-                    .command("BATCH")
-                    .param(&format!("-{reference}")),
-            );
+            self.send_bytes(self.history_batch_line(&reference, kind, target, end));
         }
+        for frame in frames {
+            self.send_bytes(frame);
+        }
+        if let Some(close) = close {
+            self.send_bytes(close);
+        }
+    }
+
+    /// Send history messages wrapped in a `chathistory` batch (if the client has
+    /// `batch`), each tagged per its capabilities.
+    fn send_history_batch(&self, target: &str, messages: &[Arc<StoredMessage>], end: bool) {
+        self.send_stored_batch(
+            "chathistory",
+            Some(target),
+            end,
+            messages.iter().map(AsRef::as_ref),
+        );
     }
 
     fn chathistory_targets(&self, args: &[&str]) {

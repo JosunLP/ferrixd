@@ -485,6 +485,29 @@ describe('footnote review regressions', () => {
     expect(JSON.stringify(blocks)).toContain('[^1]: y');
   });
 
+  it('keeps footnote-like lines in a fence that follows a list marker', () => {
+    const blocks = parseMarkdown('- ```\n  [^a]: literal\n  ```\nref[^a]');
+    expect(blocks.some((b) => b.t === 'footnotes')).toBe(false);
+    expect(JSON.stringify(blocks)).toContain('[^a]: literal');
+  });
+
+  it('does not close a fence at a fence indented four spaces', () => {
+    const blocks = parseMarkdown('```\n    ```\n[^a]: literal\n```\nref[^a]');
+    expect(blocks.some((b) => b.t === 'footnotes')).toBe(false);
+    expect(blocks[0]).toMatchObject({ t: 'code', v: '    ```\n[^a]: literal' });
+  });
+
+  it('keeps the relative indent of code in a definition', () => {
+    const blocks = parseMarkdown('Term\n: code\n    ```\n      a\n        b\n    ```');
+    expect(JSON.stringify(blocks)).toContain(JSON.stringify({ t: 'code', v: '  a\n    b' }));
+  });
+
+  it('reads indented sibling definitions as two', () => {
+    const [list] = parseMarkdown('Term\n  : first\n  : second');
+    expect(list).toMatchObject({ t: 'deflist', items: [{ defs: [[{ t: 'para' }], [{ t: 'para' }]] }] });
+    expect(blocksText([list!])).toContain('second');
+  });
+
   it('scans many footnote openers in linear time', () => {
     const text = 'a[^x]\n\n[^x]: n\n\n' + '[^'.repeat(50_000) + ']';
     const start = performance.now();

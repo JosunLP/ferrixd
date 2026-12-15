@@ -360,20 +360,46 @@ impl History {
 
     /// Remove a message by msgid from the ring and durable storage
     /// (draft/message-redaction). Returns the removed message, if found.
+    /// A multiline message that reached this server line by line (through a
+    /// linked server older than 1.9.1) is stored as lines whose msgids are
+    /// `<msgid>/<n>`: redacting the batch msgid removes all of them, and the
+    /// first is returned.
     pub fn redact(&self, folded_target: &str, msgid: &str) -> Option<Arc<StoredMessage>> {
-        let removed = {
-            let ring = self.log.get(folded_target)?;
+        self.redact_all(folded_target, msgid).into_iter().next()
+    }
+
+    /// [`History::redact`], returning every message removed: the one named
+    /// by `msgid`, or all the stored lines of the batch it names.
+    pub fn redact_all(&self, folded_target: &str, msgid: &str) -> Vec<Arc<StoredMessage>> {
+        let removed: Vec<Arc<StoredMessage>> = {
+            let Some(ring) = self.log.get(folded_target) else {
+                return Vec::new();
+            };
             let mut ring = ring.lock();
-            let index = ring.iter().position(|m| m.msgid == msgid)?;
-            ring.remove(index)
+            if let Some(index) = ring.iter().position(|m| m.msgid == msgid) {
+                ring.remove(index).into_iter().collect()
+            } else {
+                let lines = format!("{msgid}/");
+                let mut lines_removed = Vec::new();
+                ring.retain(|m| {
+                    let line = m.msgid.starts_with(&lines)
+                        && crate::s2s::parse_batch_line_msgid(&m.msgid)
+                            .is_some_and(|(batch, _)| batch == msgid);
+                    if line {
+                        lines_removed.push(m.clone());
+                    }
+                    !line
+                });
+                lines_removed
+            }
         };
-        if removed.is_some()
-            && let Some(sink) = self.persist.get()
-        {
-            sink.send(PersistOp::Delete {
-                folded: folded_target.to_owned(),
-                msgid: msgid.to_owned(),
-            });
+        if let Some(sink) = self.persist.get() {
+            for message in &removed {
+                sink.send(PersistOp::Delete {
+                    folded: folded_target.to_owned(),
+                    msgid: message.msgid.clone(),
+                });
+            }
         }
         removed
     }
@@ -848,6 +874,27 @@ mod tests {
 
     fn texts(v: &[Arc<StoredMessage>]) -> Vec<String> {
         v.iter().map(|m| m.text.clone()).collect()
+    }
+
+    #[test]
+    fn redacting_a_batch_msgid_removes_its_relayed_lines() {
+        let h = seeded();
+        for (i, id) in ["B/0", "B/1c", "B/2", "BX/0", "C/0"].iter().enumerate() {
+            let mut m = (*msg(10 + i as u64, 100 + i as u64)).clone();
+            m.msgid = (*id).to_owned();
+            h.record("#c", Arc::new(m));
+        }
+        let removed: Vec<String> = h
+            .redact_all("#c", "B")
+            .iter()
+            .map(|m| m.msgid.clone())
+            .collect();
+        assert_eq!(removed, ["B/0", "B/1c", "B/2"]);
+        let left = h.latest("#c", &Selector::Latest, 100, true);
+        assert_eq!(left.len(), 7);
+        // An exact msgid still names only its own message.
+        assert_eq!(h.redact_all("#c", "C/0").len(), 1);
+        assert!(h.redact_all("#c", "nothing").is_empty());
     }
 
     #[test]

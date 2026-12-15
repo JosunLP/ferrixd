@@ -8597,7 +8597,18 @@ async fn multiline_messages_span_linked_servers() {
     alice.send("@batch=dm PRIVMSG bob :|---|---|").await;
     alice.send("@batch=dm PRIVMSG bob :| 1 | 2 |").await;
     alice.send("BATCH -dm").await;
-    let dm_id = multiline_batch_msgid(&alice.expect("BATCH -").await);
+    let echo = alice.expect("BATCH -").await;
+    let dm_id = multiline_batch_msgid(&echo);
+    // The sender's echo is the batch too: its lines carry no msgid of
+    // their own, so the batch msgid is the one to redact.
+    let echoed: Vec<&str> = echo.lines().filter(|l| l.contains("PRIVMSG bob")).collect();
+    assert_eq!(echoed.len(), 3, "{echo}");
+    assert!(
+        echoed
+            .iter()
+            .all(|l| l.contains("batch=") && !l.contains("msgid=")),
+        "{echo}"
+    );
     let dm = bob.expect("BATCH -").await;
     assert_eq!(multiline_batch_msgid(&dm), dm_id, "{dm}");
     assert_eq!(
@@ -8619,4 +8630,60 @@ async fn multiline_messages_span_linked_servers() {
     alice.send(&format!("REDACT bob {dm_id}")).await;
     let redact = bob.expect("REDACT").await;
     assert!(redact.contains(&dm_id), "{redact}");
+}
+
+#[tokio::test]
+async fn a_history_page_of_multiline_messages_larger_than_the_sendq_is_streamed() {
+    // A small SendQ: two 40-line messages expand past it on replay.
+    let mut ctx = test_context();
+    ctx.sendq_lines = 60;
+    let mut alice = Conn::spawn(ctx.clone(), 12307);
+    alice
+        .register_caps("alice", "draft/multiline batch message-tags")
+        .await;
+    alice.send("JOIN #big").await;
+    alice.expect("366").await;
+    for n in 0..2 {
+        alice
+            .send(&format!("BATCH +m{n} draft/multiline #big"))
+            .await;
+        for i in 0..40 {
+            alice
+                .send(&format!("@batch=m{n} PRIVMSG #big :m{n} line {i}"))
+                .await;
+        }
+        alice.send(&format!("BATCH -m{n}")).await;
+        alice.sync().await;
+    }
+    for (nick, caps, port, inner) in [
+        (
+            "bob",
+            "draft/multiline batch message-tags draft/chathistory labeled-response",
+            12308,
+            "BATCH -",
+        ),
+        (
+            "carol",
+            "batch message-tags draft/chathistory labeled-response",
+            12309,
+            "m1 line 39",
+        ),
+    ] {
+        let mut c = Conn::spawn(ctx.clone(), port);
+        c.register_caps(nick, caps).await;
+        c.send("JOIN #big").await;
+        c.expect("366").await;
+        c.sync().await;
+        c.send("@label=h1 CHATHISTORY LATEST #big * 10").await;
+        let mut reply = c.expect(inner).await;
+        reply += &c.sync().await;
+        let open = reply
+            .lines()
+            .find(|l| l.contains(" chathistory #big"))
+            .unwrap_or_else(|| panic!("no history batch: {reply}"));
+        assert!(open.starts_with("@label=h1"), "{reply}");
+        let lines = reply.lines().filter(|l| l.contains("PRIVMSG #big")).count();
+        assert_eq!(lines, 80, "{nick}: {reply}");
+        assert!(!reply.contains("SendQ"), "{reply}");
+    }
 }

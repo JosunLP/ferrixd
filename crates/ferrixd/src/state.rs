@@ -2139,12 +2139,33 @@ impl Server {
             (Some(live), Some(expected)) => Arc::ptr_eq(live.value(), expected),
             (Some(_), None) => true,
             // Gone: only a registered channel keeps history between lives.
-            (None, _) => self.is_channel_registered(folded),
+            (None, None) => self.is_channel_registered(folded),
+            (None, Some(_)) => false,
         };
+        let was_live = live.is_some();
+        drop(live);
         if current {
             self.history.record(folded, message);
+            return;
         }
-        drop(live);
+        let Some(expected) = channel else {
+            return;
+        };
+        // Renamed since the message was accepted (a multiline batch is
+        // recorded when it closes): its history moved to the new name, and
+        // the record follows it there.
+        let renamed = self
+            .channels
+            .iter()
+            .find(|entry| Arc::ptr_eq(entry.value(), expected))
+            .map(|entry| entry.key().clone());
+        match renamed {
+            Some(key) => self.history.record(&key, message),
+            None if !was_live && self.is_channel_registered(folded) => {
+                self.history.record(folded, message);
+            }
+            None => {}
+        }
     }
 
     /// The most recent `WHOWAS` entries for a (folded) nick, newest first.
@@ -6998,7 +7019,7 @@ impl Server {
     /// local history and tell capable local clients (draft/message-redaction).
     pub fn remote_redact(&self, source: &str, target: &str, msgid: &str, reason: &str) {
         let mask = self.remote_source_mask(source);
-        let build = |display: &str| {
+        let build = |display: &str, msgid: &str| {
             let mut line = Line::server(&mask)
                 .command("REDACT")
                 .param(display)
@@ -7008,28 +7029,42 @@ impl Server {
             }
             crate::deliver::Event::new(line.body()).with_time(format_server_time(now_millis()))
         };
+        // A multiline message that came through a server older than 1.9.1
+        // is stored, and was shown, line by line: each line is redacted
+        // under the msgid its clients saw.
+        let shown = |removed: Vec<Arc<crate::history::StoredMessage>>| -> Vec<String> {
+            if removed.iter().any(|m| m.msgid == msgid) || removed.is_empty() {
+                vec![msgid.to_owned()]
+            } else {
+                removed.iter().map(|m| m.msgid.clone()).collect()
+            }
+        };
         if self.is_channel(target) {
             let folded = self.fold(target);
-            self.history.redact(&folded, msgid);
+            let ids = shown(self.history.redact_all(&folded, msgid));
             if let Some(channel) = self.find_channel(&folded) {
                 let display = channel.data.lock().name.clone();
-                crate::deliver::to_channel_capped(
-                    &channel,
-                    &build(&display),
-                    crate::cap::Cap::MessageRedaction,
-                    None,
-                );
+                for id in &ids {
+                    crate::deliver::to_channel_capped(
+                        &channel,
+                        &build(&display, id),
+                        crate::cap::Cap::MessageRedaction,
+                        None,
+                    );
+                }
             }
         } else {
             // A DM redaction: the pair key is symmetric between the author and
             // the local target.
             let source_nick = mask.split('!').next().unwrap_or(&mask);
             let pair = self.dm_key(source_nick, target);
-            self.history.redact(&pair, msgid);
+            let ids = shown(self.history.redact_all(&pair, msgid));
             if let Some(dest) = self.find_client(&self.fold(target))
                 && dest.caps().has(crate::cap::Cap::MessageRedaction)
             {
-                crate::deliver::to_client(&dest, &build(target));
+                for id in &ids {
+                    crate::deliver::to_client(&dest, &build(target, id));
+                }
             }
         }
     }
