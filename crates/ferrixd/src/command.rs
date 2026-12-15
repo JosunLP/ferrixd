@@ -29,7 +29,7 @@ use crate::history::{History, MessageKind, Selector, StoredMessage};
 use crate::numeric::*;
 use crate::sasl::{self, ChunkResult, Mechanism, ScramPhase};
 use crate::scram;
-use crate::session::{MultilineBatch, Session};
+use crate::session::{HistoryDestination, MultilineBatch, PendingHistory, Session};
 use crate::state::{self, ChannelEntry, ClientEntry, Member, MemberPrefix, Topic, now_unix};
 use crate::wire::Line;
 
@@ -858,7 +858,21 @@ fn parse_selector(token: &str) -> Option<Selector> {
 /// Render a stored history message for a recipient, with `@batch`/`@time`/
 /// `@msgid`/`@account` tags per capability.
 fn render_stored(message: &StoredMessage, caps: CapSet, batch_ref: Option<&str>) -> Bytes {
-    let mut out = String::with_capacity(message.text.len() + 96);
+    render_stored_line(message, caps, batch_ref, &message.text, true, false)
+}
+
+/// [`render_stored`] for one line of a stored message: `text` in place of
+/// its text (a PRIVMSG/NOTICE line of a multiline message), with or without
+/// its msgid, and with `draft/multiline-concat` when `concat`.
+fn render_stored_line(
+    message: &StoredMessage,
+    caps: CapSet,
+    batch_ref: Option<&str>,
+    text: &str,
+    with_msgid: bool,
+    concat: bool,
+) -> Bytes {
+    let mut out = String::with_capacity(text.len() + 96);
     let mut wrote = false;
     let sep = |out: &mut String, w: &mut bool| {
         out.push(if *w { ';' } else { '@' });
@@ -869,12 +883,16 @@ fn render_stored(message: &StoredMessage, caps: CapSet, batch_ref: Option<&str>)
         out.push_str("batch=");
         out.push_str(reference);
     }
+    if concat {
+        sep(&mut out, &mut wrote);
+        out.push_str("draft/multiline-concat");
+    }
     if caps.has(Cap::ServerTime) {
         sep(&mut out, &mut wrote);
         out.push_str("time=");
         out.push_str(&state::format_server_time(message.time_ms));
     }
-    if caps.has(Cap::MessageTags) {
+    if with_msgid && caps.has(Cap::MessageTags) {
         sep(&mut out, &mut wrote);
         out.push_str("msgid=");
         out.push_str(&message.msgid);
@@ -902,7 +920,13 @@ fn render_stored(message: &StoredMessage, caps: CapSet, batch_ref: Option<&str>)
     match message.kind {
         // `:source PRIVMSG/NOTICE/PART/TOPIC <target> :<text>` (PART keeps an
         // empty trailing reason — harmless and shape-stable).
-        MessageKind::PrivMsg | MessageKind::Notice | MessageKind::Part | MessageKind::Topic => {
+        MessageKind::PrivMsg | MessageKind::Notice => {
+            out.push(' ');
+            out.push_str(&message.target);
+            out.push_str(" :");
+            out.push_str(text);
+        }
+        MessageKind::Part | MessageKind::Topic => {
             out.push(' ');
             out.push_str(&message.target);
             out.push_str(" :");
@@ -941,6 +965,43 @@ fn render_stored(message: &StoredMessage, caps: CapSet, batch_ref: Option<&str>)
     }
     out.push_str("\r\n");
     Bytes::from(out)
+}
+
+/// The lines of a stored PRIVMSG/NOTICE that does not fit one IRC line: a
+/// multiline message (its text holds line feeds) or, defensively, one too
+/// long for a line. Each line is `(text, concat)`: a piece cut from a line
+/// too long for the wire continues it (`draft/multiline-concat`). `None`
+/// for a message that is one line.
+fn stored_lines(message: &StoredMessage) -> Option<Vec<(&str, bool)>> {
+    if !message.kind.is_message() {
+        return None;
+    }
+    // `:<source> <COMMAND> <target> :<text>` within 510 bytes.
+    let overhead =
+        1 + message.source.len() + 1 + message.kind.command().len() + 1 + message.target.len() + 2;
+    let max = 510usize.saturating_sub(overhead).max(4);
+    if !message.text.contains('\n') && message.text.len() <= max {
+        return None;
+    }
+    let mut lines = Vec::new();
+    for line in message.text.split('\n') {
+        let mut rest = line;
+        let mut concat = false;
+        loop {
+            let mut cut = rest.len().min(max);
+            while !rest.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            let (piece, tail) = rest.split_at(cut);
+            lines.push((piece, concat));
+            if tail.is_empty() {
+                break;
+            }
+            rest = tail;
+            concat = true;
+        }
+    }
+    Some(lines)
 }
 
 /// Re-serialize a message's client-only (`+`-prefixed) tags into the compact
@@ -2001,6 +2062,56 @@ impl Session {
         }
     }
 
+    /// Record a message for `CHATHISTORY`. A line of the multiline batch
+    /// being delivered is collected instead: the batch is recorded once, as
+    /// one message with the batch's msgid and its lines joined by `\n`, when
+    /// it ends (see [`Session::flush_multiline`]).
+    fn record_message(
+        &mut self,
+        folded: &str,
+        destination: HistoryDestination,
+        message: StoredMessage,
+        batch_line: bool,
+    ) {
+        let Some(ml) = self.multiline_send.as_ref().filter(|_| batch_line) else {
+            self.store_history(folded, destination, message);
+            return;
+        };
+        let concat = ml.concat;
+        match self.multiline_history.as_mut() {
+            Some(pending) if pending.folded == folded => {
+                if !concat {
+                    pending.message.text.push('\n');
+                }
+                pending.message.text.push_str(&message.text);
+            }
+            _ => {
+                let message = StoredMessage {
+                    msgid: ml.msgid.clone(),
+                    time_ms: ml.time_ms,
+                    ..message
+                };
+                self.multiline_history = Some(PendingHistory {
+                    folded: folded.to_owned(),
+                    destination,
+                    message,
+                });
+            }
+        }
+    }
+
+    /// Write a history record to its destination.
+    fn store_history(&self, folded: &str, destination: HistoryDestination, message: StoredMessage) {
+        let message = Arc::new(message);
+        match destination {
+            HistoryDestination::Channel(channel) => {
+                self.server
+                    .record_channel_history(folded, Some(&channel), message);
+            }
+            HistoryDestination::Private => self.server.history.record(folded, message),
+        }
+    }
+
     /// Deliver a completed multiline batch: `draft/multiline` recipients get the
     /// lines grouped in a real batch, everyone else gets them as individual
     /// messages (the spec's fallback). Both see the same text.
@@ -2054,6 +2165,7 @@ impl Session {
             channel_push: None,
         };
         self.multiline_send = Some(send.clone());
+        self.multiline_history = None;
         self.multiline_frame(&batch.target, &send, true);
         for (line, concat) in &batch.lines {
             // The concat marker (a spec tag, not a client-only one) rides in
@@ -2071,6 +2183,11 @@ impl Session {
             );
         }
         self.multiline_frame(&batch.target, &send, false);
+        // The history keeps the batch as the one message it is (its msgid,
+        // its whole text), so CHATHISTORY replays it as a batch again.
+        if let Some(pending) = self.multiline_history.take() {
+            self.store_history(&pending.folded, pending.destination, pending.message);
+        }
         // Web Push for a channel batch: once, on the whole text.
         if let Some(push) = self.multiline_send.take().and_then(|ml| ml.channel_push)
             && let Some(channel) = self.server.find_channel(&push.channel)
@@ -3217,10 +3334,10 @@ impl Session {
             // what recipients see live. STATUSMSG stays out of the shared
             // history: replaying it to the whole channel would leak it.
             if status.is_none() {
-                self.server.record_channel_history(
+                self.record_message(
                     &folded,
-                    Some(&channel),
-                    Arc::new(StoredMessage {
+                    HistoryDestination::Channel(channel.clone()),
+                    StoredMessage {
                         msgid: msgid.clone(),
                         time_ms: now_ms,
                         source: source_mask.clone(),
@@ -3228,7 +3345,8 @@ impl Session {
                         kind,
                         target: display.clone(),
                         text: text.to_owned(),
-                    }),
+                    },
+                    batch_ref.is_some(),
                 );
             }
 
@@ -3367,9 +3485,10 @@ impl Session {
                 if let Some(remote) = self.server.find_remote_user(&folded) {
                     // Record the outbound DM so CHATHISTORY covers cross-server
                     // conversations from this side too.
-                    self.server.history.record(
+                    self.record_message(
                         &self.server.dm_key(&nick, &folded),
-                        Arc::new(StoredMessage {
+                        HistoryDestination::Private,
+                        StoredMessage {
                             msgid: msgid.clone(),
                             time_ms: now_ms,
                             source: source_mask.clone(),
@@ -3377,7 +3496,8 @@ impl Session {
                             kind,
                             target: remote.nick.clone(),
                             text: text.to_owned(),
-                        }),
+                        },
+                        batch_ref.is_some(),
                     );
                     let relayed = crate::s2s::LinkMessage::UserMessage {
                         source: source_mask.clone(),
@@ -3418,9 +3538,10 @@ impl Session {
             let dest_nick = dest.nick();
             // Record the DM under the private conversation key (both parties can
             // replay it via CHATHISTORY of the other's nick).
-            self.server.history.record(
+            self.record_message(
                 &self.server.dm_key(&nick, &dest_nick),
-                Arc::new(StoredMessage {
+                HistoryDestination::Private,
+                StoredMessage {
                     msgid: msgid.clone(),
                     time_ms: now_ms,
                     source: source_mask.clone(),
@@ -3428,7 +3549,8 @@ impl Session {
                     kind,
                     target: dest_nick.clone(),
                     text: text.to_owned(),
-                }),
+                },
+                batch_ref.is_some(),
             );
             let body = Line::user(&nick, &user, &host)
                 .command(command)
@@ -5595,6 +5717,91 @@ impl Session {
         }
     }
 
+    /// Send one stored message (inside the batch `batch_ref`). A multiline
+    /// message goes to a `draft/multiline` client as a nested multiline batch,
+    /// as it was delivered live; any other client gets its non-blank lines as
+    /// separate messages, the first with the msgid (the spec's fallback).
+    pub(crate) fn send_stored(
+        &self,
+        message: &StoredMessage,
+        caps: CapSet,
+        batch_ref: Option<&str>,
+    ) {
+        let Some(lines) = stored_lines(message) else {
+            self.send_bytes(render_stored(message, caps, batch_ref));
+            return;
+        };
+        if caps.has(Cap::Multiline) && caps.has(Cap::Batch) {
+            let reference = self.server.history.next_msgid();
+            // The batch start carries the identity of the whole message.
+            let mut start = String::with_capacity(160);
+            let mut tags: Vec<String> = Vec::new();
+            if let Some(parent) = batch_ref {
+                tags.push(format!("batch={parent}"));
+            }
+            if caps.has(Cap::ServerTime) {
+                tags.push(format!(
+                    "time={}",
+                    state::format_server_time(message.time_ms)
+                ));
+            }
+            if caps.has(Cap::MessageTags) {
+                tags.push(format!("msgid={}", message.msgid));
+            }
+            if let Some(account) = &message.account
+                && caps.has(Cap::AccountTag)
+            {
+                tags.push(format!("account={account}"));
+            }
+            if !tags.is_empty() {
+                start.push('@');
+                start.push_str(&tags.join(";"));
+                start.push(' ');
+            }
+            start.push(':');
+            start.push_str(&message.source);
+            start.push_str(" BATCH +");
+            start.push_str(&reference);
+            start.push_str(" draft/multiline ");
+            start.push_str(&message.target);
+            start.push_str("\r\n");
+            self.send_bytes(Bytes::from(start));
+            for (text, concat) in lines {
+                self.send_bytes(render_stored_line(
+                    message,
+                    caps,
+                    Some(&reference),
+                    text,
+                    false,
+                    concat,
+                ));
+            }
+            let mut end = String::with_capacity(64);
+            if let Some(parent) = batch_ref {
+                end.push_str("@batch=");
+                end.push_str(parent);
+                end.push(' ');
+            }
+            end.push(':');
+            end.push_str(&message.source);
+            end.push_str(" BATCH -");
+            end.push_str(&reference);
+            end.push_str("\r\n");
+            self.send_bytes(Bytes::from(end));
+        } else {
+            let mut with_msgid = true;
+            for (text, _) in lines {
+                if text.is_empty() {
+                    continue;
+                }
+                self.send_bytes(render_stored_line(
+                    message, caps, batch_ref, text, with_msgid, false,
+                ));
+                with_msgid = false;
+            }
+        }
+    }
+
     /// Send history messages wrapped in a `chathistory` batch (if the client has
     /// `batch`), each tagged per its capabilities.
     fn send_history_batch(&self, target: &str, messages: &[Arc<StoredMessage>], end: bool) {
@@ -5605,8 +5812,7 @@ impl Session {
             self.history_batch_open(&reference, "chathistory", Some(target), end);
         }
         for message in messages {
-            let batch = use_batch.then_some(reference.as_str());
-            self.send_bytes(render_stored(message, caps, batch));
+            self.send_stored(message, caps, use_batch.then_some(reference.as_str()));
         }
         if use_batch {
             self.send(
@@ -7848,4 +8054,49 @@ fn truncate_to(text: &str, max: usize) -> &str {
         cut -= 1;
     }
     &text[..cut]
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod stored_lines_tests {
+    use super::*;
+
+    fn stored(text: &str) -> StoredMessage {
+        StoredMessage {
+            msgid: "m1".to_owned(),
+            time_ms: 0,
+            source: "a!b@c".to_owned(),
+            account: None,
+            kind: MessageKind::PrivMsg,
+            target: "#c".to_owned(),
+            text: text.to_owned(),
+        }
+    }
+
+    #[test]
+    fn one_line_is_not_split() {
+        assert!(stored_lines(&stored("hello")).is_none());
+    }
+
+    #[test]
+    fn line_feeds_split_and_blank_lines_stay() {
+        let message = stored("a\n\nb");
+        assert_eq!(
+            stored_lines(&message).unwrap(),
+            vec![("a", false), ("", false), ("b", false)]
+        );
+    }
+
+    #[test]
+    fn an_overlong_line_is_cut_on_char_boundaries_with_concat() {
+        let text = "ä".repeat(400);
+        let message = stored(&text);
+        let lines = stored_lines(&message).unwrap();
+        assert!(lines.len() > 1);
+        assert!(!lines[0].1 && lines[1..].iter().all(|(_, concat)| *concat));
+        let joined: String = lines.iter().map(|(t, _)| *t).collect();
+        assert_eq!(joined, text);
+        let max = 510 - (1 + 5 + 1 + 7 + 1 + 2 + 2);
+        assert!(lines.iter().all(|(t, _)| t.len() <= max));
+    }
 }

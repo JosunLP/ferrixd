@@ -415,3 +415,53 @@ describe('second review regressions', () => {
     expect(previewText(text, true, 80)).toBe('label tail');
   });
 });
+
+describe('extended syntax (markdownlang.com/extended)', () => {
+  it('renders highlight, subscript and superscript', () => {
+    const el = md('I need to highlight these ==very important words==. H~2~O and X^2^');
+    expect(el.querySelector('mark')?.textContent).toBe('very important words');
+    expect(el.querySelector('sub')?.textContent).toBe('2');
+    expect(el.querySelector('sup')?.textContent).toBe('2');
+  });
+
+  it('leaves lone tildes, carets and equals signs alone', () => {
+    expect(parseInline('about ~5 to ~10 min, 2^10 = 1024, a == b')).toEqual([{ t: 'text', v: 'about ~5 to ~10 min, 2^10 = 1024, a == b' }]);
+    expect(parseInline('~/a ~/b')).toEqual([{ t: 'text', v: '~/a ~/b' }]);
+    expect(parseInline('~~gone~~')).toEqual([{ t: 'del', c: [{ t: 'text', v: 'gone' }] }]);
+  });
+
+  it('drops a custom heading ID', () => {
+    expect(parseMarkdown('### My Great Heading {#custom-id}')).toEqual([{ t: 'heading', level: 3, c: [{ t: 'text', v: 'My Great Heading' }] }]);
+  });
+
+  it('renders definition lists', () => {
+    const el = md('First Term\n: This is the definition of the first term.\n\nSecond Term\n: This is one definition of the second term.\n: This is another definition of the second term.');
+    expect(Array.from(el.querySelectorAll('dl dt'), (d) => d.textContent)).toEqual(['First Term', 'Second Term']);
+    expect(el.querySelectorAll('dl dd')).toHaveLength(3);
+    expect(el.querySelectorAll('dl')).toHaveLength(1);
+  });
+
+  it('keeps a paragraph before a definition list apart', () => {
+    expect(parseMarkdown('Intro\nTerm\n: def').map((b) => b.t)).toEqual(['para', 'deflist']);
+  });
+
+  it('renders footnotes in the order they are referenced', () => {
+    const blocks = parseMarkdown("Here's a simple footnote,[^1] and here's a longer one.[^bignote]\n\n[^1]: This is the first footnote.\n\n[^bignote]: Here's one with multiple paragraphs.\n    Indent to include it.");
+    expect(blocks.at(-1)).toMatchObject({ t: 'footnotes', items: [{ n: 1 }, { n: 2 }] });
+    const el = md("Text[^a]\n\n[^a]: Note **one**.");
+    expect(el.querySelector('sup.md-fnref')?.textContent).toBe('[1]');
+    expect(el.querySelector('.md-footnotes li strong')?.textContent).toBe('one');
+  });
+
+  it('leaves unknown footnote references and definitions in code alone', () => {
+    expect(md('see [^x]').textContent).toBe('see [^x]');
+    const blocks = parseMarkdown('```\n[^1]: not a note\n```\nx[^1]');
+    expect(blocks.map((b) => b.t)).toEqual(['code', 'para']);
+  });
+
+  it('renders the extended table and fenced code examples', () => {
+    const el = md('| Syntax | Description |\n| ----------- | ----------- |\n| Header | Title |\n| Paragraph | Text |\n\n```json\n{\n  "firstName": "John",\n  "age": 25\n}\n```');
+    expect(el.querySelectorAll('table tbody tr')).toHaveLength(2);
+    expect(el.querySelector('pre code')?.textContent).toBe('{\n  "firstName": "John",\n  "age": 25\n}');
+  });
+});

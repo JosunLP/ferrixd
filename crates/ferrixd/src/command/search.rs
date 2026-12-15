@@ -126,11 +126,7 @@ impl Session {
             );
         }
         for message in &results {
-            self.send_bytes(render_stored(
-                message,
-                caps,
-                use_batch.then_some(reference.as_str()),
-            ));
+            self.send_stored(message, caps, use_batch.then_some(reference.as_str()));
         }
         if use_batch {
             self.send(

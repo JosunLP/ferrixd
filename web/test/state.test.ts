@@ -287,6 +287,29 @@ describe('chat model', () => {
     expect(q.historyDone.peek()).toBe(true);
   });
 
+  it('joins a multiline message nested in history and redacts it by its batch msgid', () => {
+    const { chat, feed } = fakeChat();
+    feed(
+      ':me!u@h JOIN #c',
+      ':srv BATCH +h1 chathistory #c',
+      '@batch=h1;time=2026-01-01T09:00:00.000Z;msgid=m1 :bob!u@h BATCH +ml draft/multiline #c',
+      '@batch=ml :bob!u@h PRIVMSG #c :| A | B |',
+      '@batch=ml :bob!u@h PRIVMSG #c :|---|---|',
+      '@batch=ml :bob!u@h PRIVMSG #c :| 1 | 2',
+      '@batch=ml;draft/multiline-concat :bob!u@h PRIVMSG #c : |',
+      '@batch=h1 :bob!u@h BATCH -ml',
+      '@batch=h1;msgid=m2 :bob!u@h PRIVMSG #c :after',
+      ':srv BATCH -h1',
+    );
+    const lines = chat.find('#c')!.lines.peek().filter((l) => l.kind === 'privmsg');
+    expect(lines.map((l) => [l.msgid, l.text])).toEqual([
+      ['m1', '| A | B |\n|---|---|\n| 1 | 2 |'],
+      ['m2', 'after'],
+    ]);
+    feed('@msgid=r1 :bob!u@h REDACT #c m1');
+    expect(chat.find('#c')!.lines.peek().find((l) => l.msgid === 'm1')?.redacted).toBe(true);
+  });
+
   it('sends multiline text as a batch', () => {
     const { chat, feed, sent } = fakeChat();
     feed(':me!u@h JOIN #c');

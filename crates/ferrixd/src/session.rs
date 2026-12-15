@@ -107,6 +107,10 @@ pub struct Session {
     pub ignored_batches: std::collections::VecDeque<String>,
     /// The multiline batch currently being delivered, if any.
     pub multiline_send: Option<MultilineSend>,
+    /// The history record of the multiline batch being delivered: its lines
+    /// are collected here and recorded as one message when the batch ends,
+    /// so `CHATHISTORY` replays it whole (see `Session::flush_multiline`).
+    pub multiline_history: Option<PendingHistory>,
     /// When a labeled command is in progress, its label and a buffer capturing
     /// the direct replies so they can be tagged/batched (labeled-response).
     label: RefCell<Option<String>>,
@@ -194,6 +198,28 @@ pub fn valid_batch_reference(reference: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
+/// Where a multiline batch's history record goes once the batch is complete.
+#[derive(Debug)]
+pub enum HistoryDestination {
+    /// A channel's history (recorded only while that channel still lives,
+    /// see `ServerState::record_channel_history`).
+    Channel(Arc<crate::state::ChannelEntry>),
+    /// A private conversation's history key.
+    Private,
+}
+
+/// A multiline batch's history record, collected line by line.
+#[derive(Debug)]
+pub struct PendingHistory {
+    /// The folded history key (channel name or private conversation key).
+    pub folded: String,
+    /// Which history the record goes to.
+    pub destination: HistoryDestination,
+    /// The record: the batch's msgid and time, its lines joined by `\n`
+    /// (a `draft/multiline-concat` line joins without one).
+    pub message: crate::history::StoredMessage,
+}
+
 /// A multiline batch being delivered (see `Session::flush_multiline`).
 #[derive(Debug, Clone)]
 pub struct MultilineSend {
@@ -269,6 +295,7 @@ impl Session {
             multiline: None,
             ignored_batches: std::collections::VecDeque::new(),
             multiline_send: None,
+            multiline_history: None,
             label: RefCell::new(None),
             label_buffer: RefCell::new(None),
             label_open: RefCell::new(None),

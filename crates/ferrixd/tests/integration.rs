@@ -8386,3 +8386,105 @@ async fn renaming_keeps_the_channel_type_and_anonymity() {
     }
     assert!(resync.contains("JOIN &masked"), "{resync}");
 }
+
+#[tokio::test]
+async fn multiline_history_replays_one_message_and_redacts_by_batch_msgid() {
+    let ctx = test_context();
+    let mut alice = Conn::spawn(ctx.clone(), 12301);
+    let mut bob = Conn::spawn(ctx.clone(), 12302);
+    let mut carol = Conn::spawn(ctx.clone(), 12303);
+    alice
+        .register_caps(
+            "alice",
+            "draft/multiline batch message-tags echo-message draft/message-redaction",
+        )
+        .await;
+    bob.register_caps(
+        "bob",
+        "draft/multiline batch message-tags server-time draft/chathistory draft/message-redaction",
+    )
+    .await;
+    carol
+        .register_caps("carol", "batch message-tags draft/chathistory")
+        .await;
+    for conn in [&mut alice, &mut bob, &mut carol] {
+        conn.send("JOIN #mlh").await;
+        conn.expect("End of /NAMES").await;
+    }
+    alice.sync().await;
+
+    // A code block with a blank line and a line continued by concat.
+    alice.send("BATCH +ml draft/multiline #mlh").await;
+    alice.send("@batch=ml PRIVMSG #mlh :```").await;
+    alice.send("@batch=ml PRIVMSG #mlh :fn main() {").await;
+    alice.send("@batch=ml PRIVMSG #mlh :").await;
+    alice.send("@batch=ml PRIVMSG #mlh :    let x =").await;
+    alice
+        .send("@batch=ml;draft/multiline-concat PRIVMSG #mlh : 1;")
+        .await;
+    alice.send("@batch=ml PRIVMSG #mlh :}").await;
+    alice.send("@batch=ml PRIVMSG #mlh :```").await;
+    alice.send("BATCH -ml").await;
+    let echo = alice.expect("BATCH -").await;
+    let msgid = echo
+        .lines()
+        .find(|l| l.contains("BATCH +"))
+        .and_then(|l| l.split("msgid=").nth(1))
+        .and_then(|s| s.split([';', ' ']).next())
+        .expect("batch msgid")
+        .to_owned();
+    alice.send("PRIVMSG #mlh :after").await;
+    alice.expect("after").await;
+
+    // A multiline client gets the message back as one nested batch, under
+    // the msgid it saw live, with its blank line; the concat line is joined
+    // to the line it continues (it fits one line).
+    bob.sync().await;
+    bob.send("CHATHISTORY LATEST #mlh * 10").await;
+    let replay = bob.expect("after").await;
+    let replay = replay + &bob.sync().await;
+    let start = replay
+        .lines()
+        .find(|l| l.contains("draft/multiline #mlh"))
+        .unwrap_or_else(|| panic!("no nested multiline batch: {replay}"));
+    assert!(start.contains(&format!("msgid={msgid}")), "{start}");
+    assert!(
+        start.contains("batch="),
+        "not nested in the history batch: {start}"
+    );
+    let inner: Vec<&str> = replay
+        .lines()
+        .filter(|l| l.contains("PRIVMSG #mlh") && !l.contains("after"))
+        .collect();
+    assert_eq!(inner.len(), 6, "{replay}");
+    assert!(inner.iter().all(|l| !l.contains("msgid=")), "{replay}");
+    assert!(inner[2].ends_with("PRIVMSG #mlh :"), "{replay}");
+    assert!(inner[3].ends_with(":    let x = 1;"), "{replay}");
+
+    // Without multiline: one message per non-blank line, the msgid on the first.
+    carol.sync().await;
+    carol.send("CHATHISTORY LATEST #mlh * 10").await;
+    let fallback = carol.expect("after").await;
+    let lines: Vec<&str> = fallback
+        .lines()
+        .filter(|l| l.contains("PRIVMSG #mlh") && !l.contains("after"))
+        .collect();
+    assert_eq!(lines.len(), 5, "{fallback}");
+    assert!(lines[0].contains(&format!("msgid={msgid}")), "{fallback}");
+    assert!(
+        lines[1..].iter().all(|l| !l.contains("msgid=")),
+        "{fallback}"
+    );
+    assert!(!fallback.contains("draft/multiline"), "{fallback}");
+
+    // The batch msgid names the message: its author can redact it.
+    alice.send(&format!("REDACT #mlh {msgid}")).await;
+    let redact = bob.expect("REDACT").await;
+    assert!(redact.contains(&msgid), "{redact}");
+    bob.send("CHATHISTORY LATEST #mlh * 10").await;
+    let after = bob.expect("after").await + &bob.sync().await;
+    assert!(
+        !after.contains("fn main"),
+        "redacted message replayed: {after}"
+    );
+}
