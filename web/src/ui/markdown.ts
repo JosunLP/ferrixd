@@ -518,9 +518,8 @@ interface Notes {
 let notes: Notes | null = null;
 
 /** A fence open while footnotes are taken: its marker, the indent a
- * closing fence may have at most, and the text column of the outermost
- * item of the list it is in (0 outside a list): a line left of it leaves
- * the list, and ends the fence with it. */
+ * closing fence may have at most, and the column of its container (the
+ * text of a list item; 0 outside a list). */
 interface OpenFence {
   marker: string;
   maxClose: number;
@@ -573,28 +572,31 @@ function itemColumnAfter(line: string, column: number): number {
  * taken out of it. */
 class CodeTracker {
   private fence: OpenFence | null = null;
-  // The text column of the list item the lines are in, 0 outside a list,
-  // and that of the list's outermost item.
+  // The text column of the list item the lines are in (0 outside a list),
+  // and the indent of the marker of the list's outermost item.
   private itemColumn = 0;
-  private listColumn = 0;
+  private listMarker = 0;
 
   /** Whether `line` is outside code; moves past it either way. */
   outside(line: string): boolean {
-    // A line left of the list a fence is in leaves the list, and ends the
-    // fence with it. (A line that is still in the list stays in the fence,
-    // as code.)
-    const fence = this.fence;
-    if (fence && fence.column > 0 && line.trim() && leading(line) < fence.column) this.fence = null;
+    // A fence in a list ends with the list: as in `itemBody`, at a line
+    // indented less than two spaces or a marker of the outermost list. A
+    // line still in the list stays in the fence, as code.
+    if (this.fence && this.fence.column > 0 && this.leavesList(line)) this.fence = null;
     if (this.fence) {
       this.fence = fenceAfter(line, this.fence, this.itemColumn);
       return false;
     }
+    const inList = this.itemColumn > 0;
     this.itemColumn = itemColumnAfter(line, this.itemColumn);
-    this.listColumn = this.itemColumn === 0 ? 0 : this.listColumn || this.itemColumn;
-    const opened = fenceAfter(line, null, this.itemColumn);
-    if (opened && opened.column > 0) opened.column = Math.min(opened.column, this.listColumn || opened.column);
-    this.fence = opened;
+    if (this.itemColumn > 0 && !inList) this.listMarker = leading(line);
+    this.fence = fenceAfter(line, null, this.itemColumn);
     return true;
+  }
+
+  private leavesList(line: string): boolean {
+    const lead = leading(line);
+    return !!line.trim() && (lead < 2 || (lead <= this.listMarker && ITEM.test(line)));
   }
 }
 
