@@ -566,30 +566,44 @@ function itemColumnAfter(line: string, column: number): number {
   return line.trim() && leading(line) < column ? 0 : column;
 }
 
+/** Follows the code blocks of a message line by line, as footnotes are
+ * taken out of it. */
+class CodeTracker {
+  private fence: OpenFence | null = null;
+  // The text column of the list item the lines are in, 0 outside a list,
+  // and that of the list's outermost item.
+  private itemColumn = 0;
+  private listColumn = 0;
+
+  /** Whether `line` is outside code; moves past it either way. */
+  outside(line: string): boolean {
+    // A line left of the list a fence is in leaves the list, and ends the
+    // fence with it. (A line that is still in the list stays in the fence,
+    // as code.)
+    const fence = this.fence;
+    if (fence && fence.column > 0 && line.trim() && leading(line) < fence.column) this.fence = null;
+    if (this.fence) {
+      this.fence = fenceAfter(line, this.fence, this.itemColumn);
+      return false;
+    }
+    this.itemColumn = itemColumnAfter(line, this.itemColumn);
+    this.listColumn = this.itemColumn === 0 ? 0 : this.listColumn || this.itemColumn;
+    const opened = fenceAfter(line, null, this.itemColumn);
+    if (opened && opened.column > 0) opened.column = Math.min(opened.column, this.listColumn || opened.column);
+    this.fence = opened;
+    return true;
+  }
+}
+
 /** Take footnote definitions (`[^label]: text`, with indented lines that
  * continue it) out of a message's lines, outside code blocks. */
 function takeFootnotes(lines: string[]): { lines: string[]; defs: Map<string, string> } {
   const out: string[] = [];
   const defs = new Map<string, string>();
-  let fence: OpenFence | null = null;
-  // The text column of the list item the lines are in, 0 outside a list,
-  // and that of the list's outermost item.
-  let itemColumn = 0;
-  let listColumn = 0;
+  const code = new CodeTracker();
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] ?? '';
-    // A line left of the list a fence is in leaves the list, and ends the
-    // fence with it. (A line that is still in the list stays in the fence,
-    // as code.)
-    if (fence && fence.column > 0 && line.trim() && leading(line) < fence.column) fence = null;
-    const def = fence ? null : FOOTNOTE_DEF.exec(line);
-    if (!fence) {
-      itemColumn = itemColumnAfter(line, itemColumn);
-      listColumn = itemColumn === 0 ? 0 : listColumn || itemColumn;
-    }
-    const opened = !fence;
-    fence = fenceAfter(line, fence, itemColumn);
-    if (opened && fence && fence.column > 0) fence.column = Math.min(fence.column, listColumn || fence.column);
+    const def = code.outside(line) ? FOOTNOTE_DEF.exec(line) : null;
     if (!def || defs.size >= MAX_FOOTNOTES) {
       out.push(line);
       continue;
