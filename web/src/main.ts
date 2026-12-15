@@ -294,6 +294,8 @@ async function main(): Promise<void> {
         results.push(...(await revokeKnownTokens(client, known, revoked)));
         // Tokens issued meanwhile: a request still out (queued behind these
         // priority revocations) is answered first, then each is revoked.
+        // A token a renewal replaced is revoked by then, or pending again
+        // (and revoked next).
         results.push(...(await lateRevocations.settle()));
         results.push(...(await revokeKnownTokens(client, known, revoked)));
         forgetRevocations(login.url, account);
@@ -450,9 +452,11 @@ async function main(): Promise<void> {
     /** Revoke a login token this browser no longer keeps; one the server
      * does not confirm is revoked again at the next login. */
     const endToken = (account: string, token: string) =>
-      void revokeLoginToken(client, token).then((revoked) => {
-        if (!revoked) rememberRevocation(login.url, account, token);
-      });
+      lateRevocations.replacing(
+        revokeLoginToken(client, token).then((revoked) => {
+          if (!revoked) rememberRevocation(login.url, account, token);
+        }),
+      );
 
     /** Save a login token the server issued for "Remember me" and end the
      * one it replaces. */

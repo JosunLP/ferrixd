@@ -665,23 +665,34 @@ export class CallManager {
     this.setLocal(stream);
   }
 
+  /** Start `call`, one we place: shown at once, then its media and its
+   * keys (`frames`: sent in call frames, as a direct call's are). Without
+   * media (access denied, no device) the call still goes ahead: we can
+   * listen and watch, and switch the microphone on once allowed. Whether
+   * it is encrypted; undefined once it was cancelled meanwhile, or ended
+   * because it could not be encrypted as required. */
+  private async beginOwnCall(call: ActiveCall, frames: boolean): Promise<boolean | undefined> {
+    this.clearEnded();
+    this.call.value = call;
+    const epoch = this.epoch;
+    await this.openMedia(true, call.video);
+    if (epoch !== this.epoch) return undefined; // cancelled meanwhile
+    const secure = await this.prepareE2ee(call.id, frames);
+    if (epoch !== this.epoch) return undefined;
+    if (secure === null) {
+      this.finish('e2ee', false);
+      return undefined;
+    }
+    return secure;
+  }
+
   /** Call `nick`. */
   async startDirect(nick: string, video: boolean): Promise<void> {
     if (!this.available() || this.call.peek()) return;
     const id = newCallId();
-    this.clearEnded();
-    this.call.value = { kind: 'direct', id, peer: nick, mode: 'p2p', status: 'outgoing', video, since: 0, e2ee: false };
+    const secure = await this.beginOwnCall({ kind: 'direct', id, peer: nick, mode: 'p2p', status: 'outgoing', video, since: 0, e2ee: false }, true);
+    if (secure === undefined) return;
     const epoch = this.epoch;
-    // Without media (access denied, no device) the call still goes ahead:
-    // we can listen and watch, and switch the microphone on once allowed.
-    await this.openMedia(true, video);
-    if (epoch !== this.epoch) return; // cancelled meanwhile
-    const secure = await this.prepareE2ee(id, true);
-    if (epoch !== this.epoch) return;
-    if (secure === null) {
-      this.finish('e2ee', false);
-      return;
-    }
     const ice = await this.fetchIce();
     if (epoch !== this.epoch) return;
     this.setSelfTile();
@@ -778,18 +789,8 @@ export class CallManager {
   /** Start a call in `channel` (joining it). */
   async startGroup(channel: string, video: boolean): Promise<void> {
     if (!this.groupAvailable() || this.call.peek()) return;
-    this.clearEnded();
-    this.call.value = { kind: 'group', id: '', peer: channel, mode: 'mesh', status: 'connecting', video, since: 0, e2ee: false };
-    const epoch = this.epoch;
-    // Without media the call still starts (listening, as when joining).
-    await this.openMedia(true, video);
-    if (epoch !== this.epoch) return; // cancelled meanwhile
-    const secure = await this.prepareE2ee('', false);
-    if (epoch !== this.epoch) return;
-    if (secure === null) {
-      this.finish('e2ee', false);
-      return;
-    }
+    const secure = await this.beginOwnCall({ kind: 'group', id: '', peer: channel, mode: 'mesh', status: 'connecting', video, since: 0, e2ee: false }, false);
+    if (secure === undefined) return;
     const encrypt = secure && (this.preferE2ee.peek() || this.e2eePolicy() === 'required');
     this.pendingTarget = channel;
     this.client.send('CALL', ['START', channel, video ? 'video' : 'audio', ...(encrypt ? ['e2ee'] : []), ...this.keyOption()]);

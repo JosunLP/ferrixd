@@ -393,3 +393,39 @@ describe('revoking the login tokens a logout knows of', () => {
     expect(await revokeKnownTokens(client, known, done)).toEqual([]);
   });
 });
+
+describe('a token a renewal replaced', () => {
+  it('is revoked before a logout settles, or pending again for it', async () => {
+    const late = new LateRevocations();
+    let finish!: () => void;
+    const order: string[] = [];
+    late.replacing(
+      new Promise<void>((resolve) => {
+        finish = () => {
+          order.push('replaced revoked');
+          resolve();
+        };
+      }),
+    );
+    let settled = false;
+    const settling = late.settle().then((results) => {
+      order.push('settled');
+      settled = true;
+      return results;
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    finish();
+    // Its own outcome is not counted: a failure leaves the token pending,
+    // which the logout then revokes (and counts).
+    expect(await settling).toEqual([]);
+    expect(order).toEqual(['replaced revoked', 'settled']);
+  });
+
+  it('does not hold a logout up when its revocation fails outright', async () => {
+    const late = new LateRevocations();
+    late.replacing(Promise.reject(new Error('gone')));
+    expect(await late.settle()).toEqual([]);
+  });
+});

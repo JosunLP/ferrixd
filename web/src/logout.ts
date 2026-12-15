@@ -213,6 +213,9 @@ export class LateRevocations {
   // request; others by the next unlabelled token to arrive.
   private readonly open = new Set<{ label: string | undefined }>();
   private readonly pending: Promise<boolean>[] = [];
+  // Revocations of tokens replaced by a renewal, still running: one that
+  // fails keeps its token pending, for the logout to revoke it again.
+  private readonly replaced: Promise<unknown>[] = [];
 
   /** Ask for a login token; resolves with the (labelled) answer, empty
    * when there is none (no answer in time, or no `labeled-response`). */
@@ -252,10 +255,16 @@ export class LateRevocations {
     this.pending.push(revocation);
   }
 
+  /** The revocation of a token a renewal replaced: a logout waits for it
+   * (in {@link settle}), so its token is either revoked or still pending. */
+  replacing(revocation: Promise<unknown>): void {
+    this.replaced.push(revocation);
+  }
+
   /** Whether each revocation was confirmed; a request left unanswered
    * counts as one not confirmed. */
   async settle(): Promise<boolean[]> {
-    await Promise.all(this.issues.map((issue) => issue.catch(() => undefined)));
+    await Promise.all([...this.issues, ...this.replaced].map((work) => work.catch(() => undefined)));
     const results: boolean[] = [];
     // One at a time: the list may grow while an earlier one is awaited.
     for (let next = this.pending.shift(); next; next = this.pending.shift()) results.push(await next);

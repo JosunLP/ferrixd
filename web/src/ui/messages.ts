@@ -25,6 +25,9 @@ const GROUP_MS = 5 * 60 * 1000;
 /** Unsent text per buffer: a composer rebuilt (another buffer shown and
  * back, or the whole view after a language change) starts from it. */
 const drafts = new WeakMap<Buffer, string>();
+/** The open composer of each buffer, to give it a message back that did
+ * not go out (the one it was typed in may have closed since). */
+const composers = new WeakMap<Buffer, (text: string) => void>();
 
 /** A stable colour slot (0–11) for a nick. */
 export function nickColour(nick: string): number {
@@ -421,8 +424,18 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
   scope.attr(input, 'placeholder', () => t('chat.placeholder', { target: buffer.name.value }));
   input.value = drafts.get(buffer) ?? '';
   let closed = false;
+  // A message that did not go out (the connection closed while it waited):
+  // its text back into this buffer's composer, unless something new is there.
+  const restore = (text: string) => {
+    if (input.value) return;
+    input.value = text;
+    form.classList.add('has-text');
+    resize();
+  };
+  composers.set(buffer, restore);
   scope.onCleanup(() => {
     closed = true;
+    if (composers.get(buffer) === restore) composers.delete(buffer);
     if (input.value) drafts.set(buffer, input.value);
     else drafts.delete(buffer);
   });
@@ -432,16 +445,12 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
     input.style.height = 'auto';
     input.style.height = `${Math.min(input.scrollHeight, 160)}px`;
   };
-  // A message that did not go out (the connection closed while it waited):
-  // its text back where it was typed, unless something new is there.
+  // To the composer open for the buffer now (this one, or one opened
+  // since), else as its draft.
   const unsent = (text: string) => () => {
-    if (closed) {
-      if (!drafts.get(buffer)) drafts.set(buffer, text);
-    } else if (!input.value) {
-      input.value = text;
-      form.classList.add('has-text');
-      resize();
-    }
+    const open = composers.get(buffer);
+    if (open) open(text);
+    else if (!drafts.get(buffer)) drafts.set(buffer, text);
     chat.toast(t('chat.notSent'), 'error');
   };
   const send = () => {

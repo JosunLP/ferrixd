@@ -45,6 +45,28 @@ describe('composer draft', () => {
     scope.dispose();
   });
 
+  it('gives an unsent message back to the composer opened since, or keeps it as the draft', () => {
+    const { chat, feed, calls } = fakeCalls();
+    feed(':me!u@h JOIN #rust', ':srv 353 me = #rust :@op me', ':srv 366 me #rust :End', ':me!u@h JOIN #go', ':srv 353 me = #go :@op me', ':srv 366 me #go :End');
+    chat.select('#rust');
+    const scope = new Scope();
+    document.body.replaceChildren(appView(scope, { chat, calls, network: 'Test', canUpload: () => true, uploadTarget: () => null, logout: () => undefined }));
+    const input = () => document.querySelector<HTMLTextAreaElement>('.composer textarea')!;
+    for (let i = 0; i < 20; i++) chat.client.send('PING', [`${i}`]);
+    input().value = 'still there?';
+    input().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+    // Away and back before the connection closes: a new composer.
+    chat.select('#go');
+    chat.select('#rust');
+    chat.client.disconnect();
+    expect(input().value).toBe('still there?');
+    // And it stays when the buffer is left again.
+    chat.select('#go');
+    chat.select('#rust');
+    expect(input().value).toBe('still there?');
+    scope.dispose();
+  });
+
   it('does not keep a command that switched buffers as the draft', () => {
     const { chat, feed, calls } = fakeCalls();
     feed(':me!u@h JOIN #rust', ':srv 353 me = #rust :@op me', ':srv 366 me #rust :End');
