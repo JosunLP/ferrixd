@@ -656,7 +656,13 @@ describe('turning push off without the server confirming', () => {
       },
     });
     let current: Sub | null = subscription('https://push.example/laptop');
-    const reg = { pushManager: { getSubscription: async () => current } };
+    // A new subscription: the push service answers when `finishSubscribe` says so.
+    let finish: (() => void) | undefined;
+    const subscribe = () =>
+      new Promise<Sub>((resolve) => {
+        finish = () => resolve((current = subscription('https://push.example/new')));
+      });
+    const reg = { pushManager: { getSubscription: async () => current, subscribe } };
     vi.stubGlobal('Notification', { permission: 'granted' });
     vi.stubGlobal('PushManager', function PushManager() {});
     Object.defineProperty(navigator, 'serviceWorker', {
@@ -696,7 +702,20 @@ describe('turning push off without the server confirming', () => {
       resubscribe: (endpoint: string) => (current = subscription(endpoint)),
       answerFromNowOn: () => (ok = true),
       holdRegisters: () => (holdRegisters = true),
+      finishSubscribe: () => finish?.(),
     };
+  }
+
+  /** Log out (waiting `wait` ms for the server) while a renewal of push is
+   * under way and holds the queue. */
+  async function logoutDuringRenewal(client: IrcClient, wait: number) {
+    localStorage.setItem('ferrix.push', 'alice');
+    vi.useFakeTimers();
+    const renewal = syncPush(client);
+    await vi.advanceTimersByTimeAsync(0);
+    const loggedOut = logoutPush(client, 1_000);
+    await vi.advanceTimersByTimeAsync(wait);
+    return { renewal, loggedOut };
   }
 
   it('reports it, and tells the server again at the next turn-off', async () => {
@@ -744,12 +763,7 @@ describe('turning push off without the server confirming', () => {
     isupport.set('VAPID', vapid);
     answerFromNowOn();
     holdRegisters();
-    localStorage.setItem('ferrix.push', 'alice');
-    vi.useFakeTimers();
-    const renewal = syncPush(client);
-    await vi.advanceTimersByTimeAsync(0);
-    const loggedOut = logoutPush(client, 1_000);
-    await vi.advanceTimersByTimeAsync(5_000);
+    const { renewal, loggedOut } = await logoutDuringRenewal(client, 5_000);
     // Both endpoints, not only the browser's current one.
     const unregistered = sent.filter((l) => l[1] === 'UNREGISTER').map((l) => l[2]);
     expect(unregistered.sort()).toEqual(['https://push.example/laptop', 'https://push.example/laptop-2']);
@@ -758,6 +772,19 @@ describe('turning push off without the server confirming', () => {
     await vi.advanceTimersByTimeAsync(15_000);
     await renewal;
     await vi.advanceTimersByTimeAsync(30_000);
+  });
+
+  it('does not count a subscription still being made at logout as cleaned up', async () => {
+    const { client, clear, finishSubscribe } = setup(async () => true);
+    // No subscription yet: the renewal makes one, and the push service takes its time.
+    clear();
+    const { renewal, loggedOut } = await logoutDuringRenewal(client, 1_000);
+    // None there when the logout looked, but one on its way.
+    expect(await loggedOut).toBe(false);
+    expect(pushRevokePending()).toBe(true);
+    finishSubscribe();
+    await vi.advanceTimersByTimeAsync(60_000);
+    await renewal;
   });
 
   it('counts a subscription the browser kept as not turned off', async () => {
@@ -806,65 +833,5 @@ describe('turning push off without the server confirming', () => {
     expect(await done).toBe(false);
     expect(tries).toBe(2);
     expect(present()).toBe(false);
-  });
-});
-
-describe('logout while a subscription is being made', () => {
-  afterEach(() => {
-    vi.useRealTimers();
-    vi.unstubAllGlobals();
-    Reflect.deleteProperty(navigator, 'serviceWorker');
-    localStorage.removeItem('ferrix.push');
-    forgetUnconfirmedPush();
-  });
-
-  it('does not count a subscription still being made as cleaned up', async () => {
-    const key = new Uint8Array(65).fill(4);
-    let finish!: (sub: unknown) => void;
-    const made = {
-      endpoint: 'https://push.example/new',
-      options: { applicationServerKey: key.buffer },
-      getKey: () => key.buffer,
-      unsubscribe: async () => true,
-    };
-    let current: unknown = null;
-    const reg = {
-      pushManager: {
-        getSubscription: async () => current,
-        // The push service takes its time.
-        subscribe: () =>
-          new Promise((resolve) => {
-            finish = (sub) => {
-              current = sub;
-              resolve(sub);
-            };
-          }),
-      },
-    };
-    Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: { getRegistration: async () => reg, ready: Promise.resolve(reg) } });
-    vi.stubGlobal('Notification', { permission: 'granted' });
-    vi.stubGlobal('PushManager', function PushManager() {});
-    const client = {
-      available: new Map([['draft/webpush', '']]),
-      isupport: new Map([['VAPID', toB64(key)]]),
-      account: { peek: () => 'alice' },
-      onMessage: () => () => undefined,
-      send: vi.fn(),
-      has: () => false,
-      onClose: () => () => undefined,
-      sendFirst: () => Promise.resolve(true),
-    } as unknown as IrcClient;
-    localStorage.setItem('ferrix.push', 'alice');
-    vi.useFakeTimers();
-    const renewal = syncPush(client);
-    await vi.advanceTimersByTimeAsync(0);
-    const loggedOut = logoutPush(client, 1_000);
-    await vi.advanceTimersByTimeAsync(1_000);
-    // No subscription yet when the logout looked, but one is on its way.
-    expect(await loggedOut).toBe(false);
-    expect(pushRevokePending()).toBe(true);
-    finish(made);
-    await vi.advanceTimersByTimeAsync(60_000);
-    await renewal;
   });
 });
