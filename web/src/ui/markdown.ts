@@ -443,10 +443,13 @@ function endsPara(lines: string[], i: number): boolean {
  * own. Returns the index after them. */
 function continuation(lines: string[], j: number, body: string[], stops: (line: string) => boolean = () => false): number {
   const start = j;
-  // Inside a fence a line is code: it stops nothing.
+  // Inside a fence a line is code: it stops nothing. Fences are read as
+  // the body will be, without the indent its lines share (so far).
   let fence: OpenFence | null = null;
+  let shared = Infinity;
   for (let line = lines[j] ?? ''; j < lines.length && leading(line) >= 2 && line.trim() && (fence || !stops(line)); line = lines[++j] ?? '') {
-    fence = fenceAfter(line, fence);
+    shared = Math.min(shared, leading(line));
+    fence = fenceAfter(line.slice(shared), fence);
   }
   const taken = lines.slice(start, j);
   const indent = Math.min(...taken.map(leading));

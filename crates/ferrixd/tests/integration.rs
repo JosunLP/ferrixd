@@ -8018,10 +8018,16 @@ async fn multiline_checks_targets_commands_and_counts_line_feeds() {
         !seen.contains("wrong target") && !seen.contains(":two"),
         "{seen}"
     );
+    // The batch's lines, joined, are exactly its nine chunks.
+    let text: String = seen
+        .lines()
+        .filter(|line| line.contains(" PRIVMSG bob :y"))
+        .filter_map(|line| line.split_once(" PRIVMSG bob :").map(|(_, t)| t.trim_end()))
+        .collect();
     assert_eq!(
-        seen.matches(&chunk).count(),
-        9,
-        "the fitting batch was not delivered"
+        text,
+        chunk.repeat(9),
+        "the fitting batch was not delivered whole"
     );
 }
 
