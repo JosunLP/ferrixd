@@ -165,5 +165,18 @@ describe('formatting across pieces', () => {
       expect(styleRuns(shown[1]!).at(-1)!.style.fg).toBeNull();
     }
   });
+
+  it('keeps the colours reverse swapped when numeric and hex colours are mixed', () => {
+    // A numeric background under a hex foreground, swapped: foreground 02 (or 05).
+    for (const text of [`\x0304,02a\x040000FFb\x16${'x'.repeat(600)}`, `\x16\x040000FF,00FF00a\x0305b\x16${'x'.repeat(600)}`, `\x040000FF,00FF00a\x16${'x'.repeat(600)}`]) {
+      const pieces = splitStandalone(text, 300);
+      expect(pieces.length).toBeGreaterThan(1);
+      expect(stylesApart(pieces)).toEqual(styles(text));
+    }
+    const lines = ['\x0304,05\x04abcdef\x16a', 'Z'];
+    const shown = multilinePieces(lines, 400).map((p) => (p.restore ?? '') + p.text);
+    expect(styleRuns(shown[1]!).at(-1)!.style.fg).toBe(5);
+    expect(styleRuns(lines.join('')).at(-1)!.style.fg).toBe(5);
+  });
 });
 

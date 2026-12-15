@@ -135,12 +135,12 @@ const TOGGLES = ['\x02', '\x1d', '\x1f', '\x1e', '\x11', '\x16'] as const;
  * and a no-op pair that keeps a following comma out of a colour code. */
 export const MAX_FORMATTING_PREFIX = TOGGLES.length + 6 + 14 + 2;
 
+/** The colours in effect: numeric and hex colours are one foreground and
+ * one background, as the renderer has them; a hex colour starts with `#`. */
 interface FormattingState {
   toggles: Set<string>;
   fg?: string | undefined;
   bg?: string | undefined;
-  hexFg?: string | undefined;
-  hexBg?: string | undefined;
 }
 
 /** The formatting in effect at the end of `text`. */
@@ -156,22 +156,19 @@ function advance(state: FormattingState, text: string): void {
     const code = atom[0];
     if (code === '\x0f') {
       state.toggles.clear();
-      state.fg = state.bg = state.hexFg = state.hexBg = undefined;
+      state.fg = state.bg = undefined;
     } else if ((TOGGLES as readonly string[]).includes(atom)) {
       if (!state.toggles.delete(atom)) state.toggles.add(atom);
       // Reverse swaps the colours in effect there and then (as the
       // renderer does): what follows a later colour code is not swapped.
       if (atom === '\x16') [state.fg, state.bg] = [state.bg, state.fg];
     } else if (code === '\x03' || code === '\x04') {
+      // A code replaces the colours it sets, of either kind. A bare code
+      // ends them both; a foreground alone keeps the background.
+      const mark = code === '\x04' ? '#' : '';
       const [fg, bg] = atom.length > 1 ? atom.slice(1).split(',') : [];
-      // Numeric and hex colours are one colour state: a code replaces the
-      // colours it sets, of either kind. A bare code ends them all; a
-      // foreground alone keeps the background.
-      const [ownFg, ownBg, otherFg, otherBg] = (code === '\x03' ? ['fg', 'bg', 'hexFg', 'hexBg'] : ['hexFg', 'hexBg', 'fg', 'bg']) as (keyof FormattingState & ('fg' | 'bg' | 'hexFg' | 'hexBg'))[];
-      state[ownFg!] = fg;
-      state[otherFg!] = undefined;
-      if (fg === undefined || bg !== undefined) state[otherBg!] = undefined;
-      state[ownBg!] = fg === undefined ? undefined : (bg ?? state[ownBg!]);
+      state.fg = fg === undefined ? undefined : mark + fg;
+      if (fg === undefined || bg !== undefined) state.bg = bg === undefined ? undefined : mark + bg;
     }
   }
 }
@@ -180,21 +177,25 @@ function advance(state: FormattingState, text: string): void {
  * goes before the colours, so they are the ones in effect (already
  * swapped where reverse came after them). */
 function formattingPrefix(state: FormattingState, next: string): string {
-  let prefix = TOGGLES.filter((t) => state.toggles.has(t)).join('');
-  let colour = false;
-  if (state.fg !== undefined || state.bg !== undefined) {
-    // Two digits, so a digit that follows is not read as part of the code;
-    // 99 is the default foreground, for a background alone (swapped there).
-    prefix += `\x03${(state.fg ?? '99').padStart(2, '0')}${state.bg !== undefined ? `,${state.bg.padStart(2, '0')}` : ''}`;
-    colour = state.bg === undefined;
-  }
-  if (state.hexFg !== undefined) {
-    prefix += `\x04${state.hexFg}${state.hexBg !== undefined ? `,${state.hexBg}` : ''}`;
-    colour = state.hexBg === undefined;
-  }
+  const prefix = TOGGLES.filter((t) => state.toggles.has(t)).join('') + colourCodes(state.fg, state.bg);
   // A comma right after a colour code would be read as its background.
-  if (colour && next.startsWith(',')) prefix += '\x02\x02';
-  return prefix;
+  const open = /[\x03\x04](?:\d\d|[0-9a-fA-F]{6})$/.test(prefix);
+  return open && next.startsWith(',') ? `${prefix}\x02\x02` : prefix;
+}
+
+/** The colour codes that set `fg` and `bg` (numeric, or hex with `#`).
+ * Numeric ones go first, two digits each, so a digit that follows is not
+ * read as part of the code; 99 is the default foreground, for a
+ * background alone. A hex foreground after them keeps their background.
+ * A hex background has no code without a hex foreground: it is drawn as
+ * the default, so it is left out then. */
+function colourCodes(fg: string | undefined, bg: string | undefined): string {
+  const hex = (c: string | undefined) => c?.startsWith('#');
+  const numFg = hex(fg) ? undefined : fg;
+  const numBg = hex(bg) ? undefined : bg;
+  let codes = numFg !== undefined || numBg !== undefined ? `\x03${(numFg ?? '99').padStart(2, '0')}${numBg !== undefined ? `,${numBg.padStart(2, '0')}` : ''}` : '';
+  if (hex(fg)) codes += `\x04${fg!.slice(1)}${hex(bg) ? `,${bg!.slice(1)}` : ''}`;
+  return codes;
 }
 
 /** The codes that carry the formatting at the end of `before` (text sent
