@@ -1876,13 +1876,20 @@ export class CallManager {
       };
       // On timeout, drop the waiter too: repeated attempts without a reply
       // must not pile up callbacks.
-      const timer = setTimeout(() => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const giveUp = () => {
         const at = this.iceWaiters.indexOf(waiter);
         if (at >= 0) this.iceWaiters.splice(at, 1);
         resolve({});
-      }, 5000);
+      };
       this.iceWaiters.push(waiter);
-      this.client.send('CALL', ['ICE']);
+      // Ahead of lines waiting for the send bucket (a call right after
+      // rejoining many channels); the 5 s for the answer count from when
+      // the request went out.
+      void this.client.sendFirst('CALL', ['ICE']).then((sent) => {
+        if (!sent) giveUp();
+        else if (this.iceWaiters.includes(waiter)) timer = setTimeout(giveUp, 5000);
+      }, giveUp);
     });
   }
 }

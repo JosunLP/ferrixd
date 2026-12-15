@@ -14,7 +14,9 @@ import { disablePush, enablePush, pushRevokePending, pushSupported, pushWanted, 
 import { externalMedia } from '../trust';
 import { privacyField } from './call';
 import { Scope, h, icon } from './dom';
+import { validNick } from './login';
 import { profileEditor } from './profile';
+import type { AccountOffer } from './app';
 
 export type Theme = 'system' | 'light' | 'dark';
 export type Density = 'comfortable' | 'compact';
@@ -29,10 +31,13 @@ export interface SettingsOptions {
   showEvents: { value: boolean; peek(): boolean };
   markdown: { value: boolean; peek(): boolean };
   logout: () => void;
+  accountOffer?: AccountOffer;
+  /** Show the app again in the current language (after a switch). */
+  relocalize?: () => void;
 }
 
-type Tab = 'profile' | 'appearance' | 'notifications' | 'calls' | 'security';
-const TABS: { id: Tab; icon: string }[] = [
+export type SettingsTab = 'profile' | 'appearance' | 'notifications' | 'calls' | 'security';
+const TABS: { id: SettingsTab; icon: string }[] = [
   { id: 'profile', icon: 'user' },
   { id: 'appearance', icon: 'palette' },
   { id: 'notifications', icon: 'bell' },
@@ -40,8 +45,8 @@ const TABS: { id: Tab; icon: string }[] = [
   { id: 'security', icon: 'shield' },
 ];
 
-export function settingsView(scope: Scope, options: SettingsOptions, close: () => void, initial: Tab = 'profile'): HTMLElement {
-  const tab = signal<Tab>(initial);
+export function settingsView(scope: Scope, options: SettingsOptions, close: () => void, initial: SettingsTab = 'profile'): HTMLElement {
+  const tab = signal<SettingsTab>(initial);
   const panel = h('div', { class: 'settings-panel', role: 'tabpanel', id: 'settings-panel', tabindex: '0' });
   let panelScope: Scope | null = null;
   scope.onCleanup(() => panelScope?.dispose());
@@ -82,14 +87,24 @@ export function settingsView(scope: Scope, options: SettingsOptions, close: () =
       h('h2', { id: 'settings-title' }, t('settings.heading')),
       h('button', { type: 'button', class: 'icon-button', 'aria-label': t('nav.close'), title: t('nav.close'), onclick: close }, icon('close')),
     ),
-    h('div', { class: 'settings-body' }, h('nav', { class: 'settings-nav' }, tabList, h('button', { type: 'button', class: 'danger ghost logout', onclick: () => { close(); options.logout(); } }, icon('logout'), t('nav.logout'))), panel),
+    h('div', { class: 'settings-body' }, h('nav', { class: 'settings-nav' }, tabList, logoutButton(scope, options, close)), panel),
   );
 }
 
-function section(scope: Scope, options: SettingsOptions, tab: Tab): HTMLElement {
+/** "Log out" with an account; without one there is nothing to log out of, so it
+ * disconnects (and says so). */
+function logoutButton(scope: Scope, options: SettingsOptions, close: () => void): HTMLElement {
+  const client = options.chat.client;
+  const label = h('span', {});
+  const button = h('button', { type: 'button', class: 'danger ghost logout', onclick: () => { close(); options.logout(); } }, icon('logout'), label);
+  scope.text(label, () => (client.account.value ? t('nav.logout') : t('nav.disconnect')));
+  return button;
+}
+
+function section(scope: Scope, options: SettingsOptions, tab: SettingsTab): HTMLElement {
   switch (tab) {
     case 'profile':
-      return h('div', {}, accountSection(scope, options), profileEditor(scope, options.chat, options.uploadTarget));
+      return h('div', {}, accountSection(scope, options), accountOfferSection(scope, options), profileEditor(scope, options.chat, options.uploadTarget));
     case 'appearance':
       return appearanceSection(options);
     case 'notifications':
@@ -103,34 +118,151 @@ function section(scope: Scope, options: SettingsOptions, tab: Tab): HTMLElement 
 
 function accountSection(scope: Scope, options: SettingsOptions): HTMLElement {
   const client = options.chat.client;
-  const nick = h('input', { id: 'set-nick', value: client.nick.peek(), autocapitalize: 'off', spellcheck: 'false', autocomplete: 'nickname' });
-  const away = h('input', { id: 'set-away', placeholder: t('settings.awayPlaceholder') });
+  const nick = h('input', { id: 'set-nick', value: client.nick.peek(), autocapitalize: 'off', spellcheck: 'false', autocomplete: 'nickname', required: true, maxlength: client.maxNickLength() });
+  const away = h('input', { id: 'set-away', placeholder: t('settings.awayPlaceholder'), maxlength: 200 });
   const who = h('p', { class: 'muted' });
-  scope.text(who, () => (client.account.value ? t('settings.loggedInAs', { account: client.account.value }) : t('settings.guest')));
+  scope.text(who, () => (client.account.value ? t('settings.loggedInAs', { account: client.account.value }) : t('settings.notLoggedIn')));
+  // The nick field follows renames (a forced one, a change elsewhere)
+  // unless it is being edited.
+  scope.effect(() => {
+    const current = client.nick.value;
+    if (document.activeElement !== nick) nick.value = current;
+  });
+  const nickStatus = h('p', { class: 'muted small', role: 'status' });
+  const awayStatus = h('p', { class: 'muted small', role: 'status' });
+  // The server's answers: 305/306 for away, a NICK echo or an error for
+  // the nick (errors also show as toasts).
+  let pendingNick: string | null = null;
+  let pendingFrom = '';
+  const off = client.onMessage((msg) => {
+    if (msg.command === '306') awayStatus.textContent = t('settings.awayOn');
+    else if (msg.command === '305') awayStatus.textContent = t('settings.awayOff');
+    // Our own rename: from the nick we had, not someone else taking it.
+    // One to an earlier choice (submitted before this one) is a step on
+    // the way: the next rename comes from there.
+    else if (pendingNick && msg.command === 'NICK' && msg.source && client.fold(msg.source.name) === client.fold(pendingFrom)) {
+      const to = msg.params[0] ?? '';
+      pendingFrom = to;
+      if (client.fold(to) !== client.fold(pendingNick)) return;
+      nickStatus.textContent = t('settings.nickChanged', { nick: to });
+      pendingNick = null;
+    } else if (pendingNick && /^4(3[1-7]|84)$/.test(msg.command)) {
+      nickStatus.textContent = msg.params.at(-1) ?? '';
+      // An error naming an earlier choice leaves the latest one pending.
+      const named = msg.params.length > 2 ? msg.params[1] : undefined;
+      if (named === undefined || client.fold(named) === client.fold(pendingNick)) pendingNick = null;
+    }
+  });
+  scope.onCleanup(off);
+  const nickForm = h(
+    'form',
+    {
+      class: 'row',
+      onsubmit: (e: Event) => {
+        e.preventDefault();
+        const value = nick.value.trim();
+        // Exact: a change of case only is a rename too.
+        if (!value || value === client.nick.peek()) return;
+        if (!validNick(value, client.maxNickLength())) {
+          nickStatus.textContent = t('login.nickHint');
+          return;
+        }
+        pendingNick = value;
+        pendingFrom = client.nick.peek();
+        nickStatus.textContent = '';
+        client.send('NICK', [value]);
+      },
+    },
+    nick,
+    h('button', { type: 'submit' }, t('settings.changeNick')),
+  );
+  const awayForm = h(
+    'form',
+    {
+      class: 'row',
+      onsubmit: (e: Event) => {
+        e.preventDefault();
+        if (away.value.trim()) client.send('AWAY', [away.value.trim()]);
+      },
+    },
+    away,
+    h('button', { type: 'submit' }, t('settings.setAway')),
+    h('button', { type: 'button', class: 'ghost', onclick: () => { away.value = ''; client.send('AWAY', []); } }, t('settings.back')),
+  );
   return h(
     'section',
     { class: 'settings-section' },
     h('h3', {}, t('settings.identity')),
     who,
-    h(
-      'div',
-      { class: 'field' },
-      h('label', { for: 'set-nick' }, t('settings.nick')),
-      h('div', { class: 'row' }, nick, h('button', { type: 'button', onclick: () => nick.value.trim() && client.send('NICK', [nick.value.trim()]) }, t('settings.changeNick'))),
-    ),
-    h(
-      'div',
-      { class: 'field' },
-      h('label', { for: 'set-away' }, t('settings.away')),
-      h(
-        'div',
-        { class: 'row' },
-        away,
-        h('button', { type: 'button', onclick: () => away.value.trim() && client.send('AWAY', [away.value.trim()]) }, t('settings.setAway')),
-        h('button', { type: 'button', class: 'ghost', onclick: () => client.send('AWAY', []) }, t('settings.back')),
-      ),
-    ),
+    h('div', { class: 'field' }, h('label', { for: 'set-nick' }, t('settings.nick')), nickForm, nickStatus),
+    h('div', { class: 'field' }, h('label', { for: 'set-away' }, t('settings.away')), awayForm, awayStatus),
   );
+}
+
+/** The way to an account without one: register the nick in place (when the
+ * server takes registrations) or log in with an existing account. */
+function accountOfferSection(scope: Scope, options: SettingsOptions): HTMLElement | null {
+  const offer = options.accountOffer;
+  const client = options.chat.client;
+  if (!offer) return null;
+  const section = h('section', { class: 'settings-section upgrade', 'aria-labelledby': 'upgrade-heading' });
+  scope.effect(() => {
+    section.hidden = Boolean(client.account.value);
+  });
+  section.append(h('h3', { id: 'upgrade-heading' }, icon('userPlus'), t('upgrade.heading')));
+  const intro = h('p', { class: 'muted' });
+  scope.text(intro, () => t(offer.register ? 'upgrade.intro' : 'upgrade.introLogin', { nick: client.nick.value }));
+  section.append(intro);
+  const capability = client.available.get('draft/account-registration');
+  if (offer.register && capability !== undefined) {
+    const needsEmail = capability.split(',').includes('email-required');
+    const email = h('input', { id: 'upgrade-email', type: 'email', autocomplete: 'email', required: needsEmail });
+    const password = h('input', { id: 'upgrade-password', type: 'password', autocomplete: 'new-password', required: true, minlength: 8 });
+    const confirmPassword = h('input', { id: 'upgrade-confirm', type: 'password', autocomplete: 'new-password', required: true });
+    const remember = h('input', { id: 'upgrade-remember', type: 'checkbox', checked: true });
+    const error = h('p', { class: 'field-error', role: 'alert', hidden: true });
+    const submit = h('button', { type: 'submit', class: 'primary' });
+    scope.text(submit, () => t('upgrade.register', { nick: client.nick.value }));
+    const checkMatch = () => confirmPassword.setCustomValidity(confirmPassword.value && confirmPassword.value !== password.value ? t('upgrade.mismatch') : '');
+    password.addEventListener('input', checkMatch);
+    confirmPassword.addEventListener('input', checkMatch);
+    let alive = true;
+    scope.onCleanup(() => (alive = false));
+    const form = h(
+      'form',
+      {
+        class: 'upgrade-form',
+        onsubmit: async (e: Event) => {
+          e.preventDefault();
+          checkMatch();
+          if (!form.reportValidity()) return;
+          submit.disabled = true;
+          error.hidden = true;
+          const reason = await offer.register?.(email.value.trim(), password.value, remember.checked);
+          if (!alive) return;
+          submit.disabled = false;
+          if (reason) {
+            error.textContent = reason;
+            error.hidden = false;
+          } else {
+            password.value = '';
+            confirmPassword.value = '';
+          }
+        },
+      },
+      h('div', { class: 'field' }, h('label', { for: 'upgrade-email' }, needsEmail ? t('upgrade.email') : t('login.email')), email),
+      h('div', { class: 'field' }, h('label', { for: 'upgrade-password' }, t('login.password')), password),
+      h('div', { class: 'field' }, h('label', { for: 'upgrade-confirm' }, t('upgrade.confirm')), confirmPassword),
+      h('div', { class: 'field inline' }, remember, h('label', { for: 'upgrade-remember' }, t('login.remember'))),
+      error,
+      submit,
+    );
+    section.append(form);
+  }
+  section.append(
+    h('p', { class: 'upgrade-login' }, h('span', { class: 'muted' }, t('upgrade.haveAccount')), ' ', h('button', { type: 'button', class: 'link', onclick: () => offer.login() }, t('upgrade.login'))),
+  );
+  return section;
 }
 
 function choice<T extends string>(name: string, value: T, items: readonly (readonly [T, string, string?])[], change: (v: T) => void): HTMLElement {
@@ -151,7 +283,10 @@ function appearanceSection(options: SettingsOptions): HTMLElement {
   }
   langSelect.addEventListener('change', () => {
     setLocale(langSelect.value as Locale);
-    location.reload();
+    document.documentElement.lang = langSelect.value;
+    // Rebuild the views in the new language; the connection stays (a
+    // reload would end a session without an account).
+    options.relocalize?.();
   });
   const events = h('input', { id: 'set-events', type: 'checkbox', role: 'switch', checked: options.showEvents.peek() });
   events.addEventListener('change', () => (options.showEvents.value = events.checked));
@@ -221,10 +356,8 @@ function notificationsSection(options: SettingsOptions): HTMLElement {
         toggle.checked = ok;
         status.textContent = ok ? t('settings.pushOn') : Notification.permission === 'denied' ? t('settings.notifyBlocked') : t('settings.pushFailed');
       } else {
-        const off = await disablePush(client).then(
-          () => true,
-          () => false,
-        );
+        // Off only once the server confirmed it, too.
+        const off = await disablePush(client).catch(() => false);
         // Unconfirmed: stays switched on, so switching off again retries.
         toggle.checked = !off;
         status.textContent = off ? t('settings.pushOff') : t('settings.pushOffFailed');
@@ -237,6 +370,8 @@ function notificationsSection(options: SettingsOptions): HTMLElement {
       h('p', { class: 'muted' }, t('settings.pushHelp')),
       status,
     );
+  } else if (pushSupported() && serverVapidKey(client) && !client.account.peek()) {
+    section.append(h('p', { class: 'hint' }, icon('alert'), t('settings.pushNeedsAccount')));
   }
   return section;
 }

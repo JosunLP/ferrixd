@@ -8,7 +8,15 @@
 import { signal, type Signal } from '@bquery/bquery/reactive';
 
 import { type Message, type Tags, fold, parse, serialize } from './message';
+import { t } from '../i18n';
 import { ScramSha256, chunkAuthenticate, fromBase64, plainPayload, toBase64 } from './sasl';
+
+/** Lines the client sends at once, then per second: below ferrixd's default
+ * inbound limit (a burst of 20, then 10 a second), with room for a margin. */
+const SEND_BURST = 14;
+const SEND_RATE = 6;
+/** The least a line of a multiline batch may cost (see `batchLineCost`). */
+const MIN_BATCH_LINE_COST = 0.1;
 
 export type ConnectionState = 'disconnected' | 'connecting' | 'registering' | 'connected';
 
@@ -87,6 +95,15 @@ type Listener<T> = (value: T) => void;
 /** Close codes/reasons that should not be retried automatically. */
 class FatalError extends Error {}
 
+interface OutLine {
+  line: string;
+  cost: number;
+  /** Goes ahead of ordinary lines (PONG, logout revocations). */
+  first?: boolean;
+  sent?: () => void;
+  dropped?: () => void;
+}
+
 export class IrcClient {
   readonly state: Signal<ConnectionState> = signal('disconnected');
   readonly nick: Signal<string> = signal('');
@@ -135,12 +152,22 @@ export class IrcClient {
   private scram: ScramSha256 | null = null;
   /** SCRAM failed once this connection: PLAIN was tried as a fallback. */
   private triedPlain = false;
+  /** The paced send queue (see `send`). */
+  /** Lines waiting for the send bucket. `sent` runs once a line went out,
+   * `dropped` when the connection closed before it could. */
+  private outQueue: OutLine[] = [];
+  private outTokens = SEND_BURST;
+  private outStamp = 0;
+  private outTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Other nicks tried for this connection after a 433 at registration. */
+  private nickTries = 0;
   private saslBuffer = '';
   /** `renames`: nick changes seen while the batch was open (folded old
    * nick to new nick), applied to the snapshot rows that arrive later. */
   private readonly openBatches = new Map<string, Batch & { parent?: string; live?: Set<string>; renames?: Map<string, string> }>();
   private readonly messageListeners = new Set<Listener<Message>>();
   private readonly batchListeners = new Set<Listener<Batch>>();
+  private readonly closeListeners = new Set<() => void>();
   private labelSeq = 0;
   private readonly pendingLabels = new Map<string, (messages: Message[]) => void>();
 
@@ -151,6 +178,17 @@ export class IrcClient {
         if (document.visibilityState === 'visible') this.kick();
       });
     }
+  }
+
+  /** Called whenever a connection ends: answers still awaited on it will
+   * not come. */
+  onClose(fn: () => void): () => void {
+    this.closeListeners.add(fn);
+    return () => this.closeListeners.delete(fn);
+  }
+
+  private closed(): void {
+    for (const fn of this.closeListeners) fn();
   }
 
   /** Subscribe to every message not inside a batch. */
@@ -190,6 +228,12 @@ export class IrcClient {
     this.open();
   }
 
+  /** The longest nick the server takes (ISUPPORT NICKLEN, else 30). */
+  maxNickLength(): number {
+    const n = Number(this.isupport.get('NICKLEN'));
+    return Number.isInteger(n) && n > 0 ? n : 30;
+  }
+
   /** Use these credentials (SASL) from the next connection on, e.g. after
    * an in-client `REGISTER`. */
   setCredentials(credentials: Credentials): void {
@@ -210,10 +254,15 @@ export class IrcClient {
   disconnect(reason = 'Leaving'): void {
     this.wantReconnect = false;
     clearTimeout(this.retryTimer);
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) this.send('QUIT', [reason]);
-    this.ws?.close();
+    // QUIT goes out at once, past the bucket: the connection ends with it.
+    // (Lines that must reach the server first are sent with `sendFirst`.)
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(serialize('QUIT', [reason]));
+    const ws = this.ws;
+    ws?.close();
+    this.dropQueue();
     this.ws = null;
     this.state.value = 'disconnected';
+    if (ws) this.closed();
   }
 
   /** Reconnect now if we should be connected but are not. */
@@ -225,31 +274,135 @@ export class IrcClient {
     }
   }
 
-  /** Send a line; false when there is no open connection to send it on. */
+  /** Send a line; false when there is no open connection to send it on.
+   * Lines go out through a token bucket below the server's inbound flood
+   * limit: joining (or rejoining after a reconnect) many channels at once
+   * queues the extra lines instead of getting the connection dropped as a
+   * flood. A PONG jumps the queue. */
   send(command: string, params: readonly string[] = [], tags: Tags = {}): boolean {
+    return this.enqueue(command, params, tags);
+  }
+
+  /** Send a line ahead of everything waiting for the send bucket, and
+   * resolve once it went out (true) or the connection closed first
+   * (false). For lines that must reach the server before a disconnect,
+   * such as a logout's token revocations. */
+  sendFirst(command: string, params: readonly string[] = []): Promise<boolean> {
+    return new Promise((resolve) => {
+      const queued = this.enqueue(command, params, {}, { first: true, sent: () => resolve(true), dropped: () => resolve(false) });
+      if (!queued) resolve(false);
+    });
+  }
+
+  /** The server's limits on one multiline batch (`draft/multiline`
+   * `max-bytes`, `max-lines`): bytes of the lines' text joined by line
+   * breaks, and lines. */
+  multilineLimits(): { maxBytes: number; maxLines: number } {
+    const limits = new Map((this.available.get('draft/multiline') ?? '').split(',').map((kv) => kv.split('=') as [string, string]));
+    const limit = (key: string, fallback: number) => {
+      const value = Number(limits.get(key));
+      return Number.isInteger(value) && value > 0 ? value : fallback;
+    };
+    return { maxBytes: limit('max-bytes', 4096), maxLines: limit('max-lines', Infinity) };
+  }
+
+  /** What a line of a multiline batch costs in the send bucket: what the
+   * server says it charges (`ISUPPORT ferrix.chat/MULTILINE-COST`), else a
+   * full command, as any server without that discount counts it. */
+  private batchLineCost(): number {
+    const advertised = Number(this.isupport.get('ferrix.chat/MULTILINE-COST'));
+    return Number.isFinite(advertised) && advertised > 0 ? Math.min(1, Math.max(MIN_BATCH_LINE_COST, advertised)) : 1;
+  }
+
+  private enqueue(command: string, params: readonly string[], tags: Tags, hooks: Pick<OutLine, 'first' | 'sent' | 'dropped'> = {}): boolean {
     if (this.ws?.readyState !== WebSocket.OPEN) return false;
-    this.ws.send(serialize(command, params, tags));
+    // A line of a client batch (a multiline message) is part of one message:
+    // the server charges it a fraction of a command, and so does the bucket.
+    const item: OutLine = { line: serialize(command, params, tags), cost: tags.batch ? this.batchLineCost() : 1, ...hooks };
+    if (command === 'PONG') item.first = true;
+    if (item.first) {
+      // After the lines already let ahead, so they keep their order.
+      const at = this.outQueue.findIndex((queued) => !queued.first);
+      this.outQueue.splice(at === -1 ? this.outQueue.length : at, 0, item);
+    } else {
+      this.outQueue.push(item);
+    }
+    this.flushOut();
     return true;
   }
 
+  /** Forget the queued lines (the connection is gone) and tell their
+   * senders. */
+  private dropQueue(): void {
+    clearTimeout(this.outTimer);
+    const dropped = this.outQueue;
+    this.outQueue = [];
+    for (const item of dropped) item.dropped?.();
+  }
+
+  /** Lines waiting for the send bucket (for tests and diagnostics). */
+  get queued(): number {
+    return this.outQueue.length;
+  }
+
+  private flushOut(): void {
+    const ws = this.ws;
+    clearTimeout(this.outTimer);
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      this.dropQueue();
+      return;
+    }
+    const now = Date.now();
+    this.outTokens = Math.min(SEND_BURST, this.outTokens + (Math.max(0, now - this.outStamp) / 1000) * SEND_RATE);
+    this.outStamp = now;
+    while (this.outQueue.length) {
+      const next = this.outQueue[0];
+      if (!next || this.outTokens < next.cost) break;
+      this.outQueue.shift();
+      this.outTokens -= next.cost;
+      ws.send(next.line);
+      next.sent?.();
+    }
+    const next = this.outQueue[0];
+    if (next) this.outTimer = setTimeout(() => this.flushOut(), Math.max(20, ((next.cost - this.outTokens) / SEND_RATE) * 1000));
+  }
+
   /** Send with a `label` and resolve with the labelled response (or after
-   * a timeout with what arrived). Falls back to an immediate resolve. */
-  request(command: string, params: readonly string[] = [], tags: Tags = {}): Promise<Message[]> {
+   * a timeout with what arrived). Falls back to an immediate resolve.
+   * `first` sends it ahead of the send bucket's queue, as `sendFirst`;
+   * `sent` runs once the line has gone out. */
+  request(
+    command: string,
+    params: readonly string[] = [],
+    tags: Tags = {},
+    { first = false, timeoutMs = 15_000, sent }: { first?: boolean; timeoutMs?: number; sent?: () => void } = {},
+  ): Promise<Message[]> {
     if (!this.has('labeled-response')) {
-      this.send(command, params, tags);
+      this.enqueue(command, params, tags, sent ? { first, sent } : { first });
       return Promise.resolve([]);
     }
     const label = `l${++this.labelSeq}`;
     return new Promise((resolve) => {
-      const timer = setTimeout(() => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const give = () => {
         this.pendingLabels.delete(label);
         resolve([]);
-      }, 15_000);
+      };
       this.pendingLabels.set(label, (messages) => {
         clearTimeout(timer);
         resolve(messages);
       });
-      this.send(command, params, { ...tags, label });
+      // The wait for an answer starts when the line goes out, not while it
+      // waits for the send bucket; a line never sent resolves empty.
+      const queued = this.enqueue(command, params, { ...tags, label }, {
+        first,
+        sent: () => {
+          timer = setTimeout(give, timeoutMs);
+          sent?.();
+        },
+        dropped: give,
+      });
+      if (!queued) give();
     });
   }
 
@@ -263,6 +416,12 @@ export class IrcClient {
     this.host = null;
     this.openBatches.clear();
     this.triedPlain = false;
+    this.nickTries = 0;
+    // A new connection starts with a full bucket and nothing left over.
+    this.dropQueue();
+    this.outTokens = SEND_BURST;
+    this.outStamp = Date.now();
+    clearTimeout(this.outTimer);
     this.submittedSecret = null;
     // A new connection starts without the previous attempt's rejection.
     // (`authRetry` stays: the server said the credential was not checked,
@@ -313,7 +472,9 @@ export class IrcClient {
       if (this.ws !== ws) return;
       clearInterval(this.pingTimer);
       this.ws = null;
+      this.dropQueue();
       this.state.value = 'disconnected';
+      this.closed();
       this.scheduleReconnect();
     };
     ws.onerror = () => {
@@ -494,9 +655,19 @@ export class IrcClient {
         break;
       case '433':
         if (this.state.value === 'registering') {
-          const next = `${msg.params[1] ?? this.options?.nick ?? 'web'}_`.slice(0, 30);
-          this.send('NICK', [next]);
+          // Taken: try the nick with a `_`, then with a few random digits
+          // (a nick at the length limit cannot grow), and give up after a
+          // few tries instead of looping.
+          if (++this.nickTries > 4) throw new FatalError(t('login.nickInUse', { nick: this.options?.nick ?? '' }));
+          const base = this.options?.nick ?? msg.params[1] ?? 'web';
+          const suffix = this.nickTries === 1 ? '_' : String(Math.floor(Math.random() * 900) + 100);
+          this.send('NICK', [`${base.slice(0, Math.max(1, this.maxNickLength() - suffix.length))}${suffix}`]);
         }
+        break;
+      case '432':
+        // An invalid nick never gets a welcome: stop here with the reason
+        // instead of waiting for the server's registration timeout.
+        if (this.state.value === 'registering') throw new FatalError(t('login.badNick', { nick: msg.params[1] ?? this.options?.nick ?? '' }));
         break;
       case 'NICK':
         if (msg.source && this.fold(msg.source.name) === this.fold(this.nick.value)) {

@@ -959,6 +959,10 @@ async fn isupport_advertises_expanded_tokens() {
             "ISUPPORT missing {token}: {isupport}"
         );
     }
+    // Pushed after NETWORK=, possibly on a later 005 line.
+    if !isupport.contains("ferrix.chat/MULTILINE-COST=0.1") {
+        a.expect("ferrix.chat/MULTILINE-COST=0.1").await;
+    }
 }
 
 #[tokio::test]

@@ -248,6 +248,15 @@ input[role='switch']:checked::after { transform: translateX(16px); }
 .passkey-button:hover { background: var(--text-2); }
 .divider { display: flex; align-items: center; gap: var(--sp-3); color: var(--muted); font-size: var(--fs-sm); margin: var(--sp-3) 0 var(--sp-1); }
 .divider::before, .divider::after { content: ''; flex: 1; border-top: 1px solid var(--border); }
+.login-hint { margin: 0 0 var(--sp-2); }
+.login-hint .icon { color: var(--accent); }
+.settings-section.upgrade { border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border)); background: color-mix(in srgb, var(--accent-soft) 45%, transparent); border-radius: var(--radius); padding: var(--sp-3, 14px) var(--sp-4, 16px); }
+.settings-section.upgrade h3 { display: flex; align-items: center; gap: 8px; }
+.settings-section.upgrade h3 .icon { width: 18px; height: 18px; color: var(--accent); }
+.upgrade-form { display: grid; gap: var(--sp-2, 10px); max-width: 420px; }
+.upgrade-form button[type='submit'] { justify-self: start; }
+.upgrade-login { margin: var(--sp-2, 10px) 0 0; display: flex; align-items: center; flex-wrap: wrap; gap: 2px; }
+.upgrade-login button.link { padding-left: 4px; }
 .login-foot { display: flex; gap: 6px; align-items: center; justify-content: center; margin: var(--sp-4) 0 0; }
 .login-foot .icon { width: 14px; height: 14px; color: var(--ok); }
 .tabs { display: flex; gap: 2px; padding: 3px; background: var(--surface-2); border-radius: var(--radius-sm); margin-bottom: var(--sp-2); border: 1px solid var(--border); }
@@ -288,6 +297,12 @@ input[role='switch']:checked::after { transform: translateX(16px); }
 .badge { background: var(--surface-3); color: var(--text); border-radius: var(--radius-pill); font-size: var(--fs-xs); padding: 1px 7px; font-weight: 700; min-width: 20px; text-align: center; }
 .buffer.mention .badge { background: var(--mention); color: #fff; }
 .quick { display: flex; gap: 4px; padding: 4px 2px 0; }
+.sidebar-empty { margin: 2px 10px 4px; }
+.account-card { margin: auto 2px 8px; padding: 10px 12px; border-radius: var(--radius-sm); background: var(--accent-soft); border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent); font-size: var(--fs-sm); display: grid; gap: 8px; }
+.account-card p { margin: 0; line-height: 1.4; }
+.account-card:not([hidden]) + .me-card { margin-top: 0; }
+.account-card button { justify-content: center; min-height: 34px; font-size: var(--fs-sm); }
+.account-card button .icon { width: 16px; height: 16px; }
 .quick input { min-height: 34px; padding: 5px 10px; font-size: var(--fs-sm); background: var(--surface-2); border-color: transparent; }
 .quick .icon-button { width: 34px; height: 34px; }
 
@@ -341,20 +356,40 @@ input[role='switch']:checked::after { transform: translateX(16px); }
 .line.error .text { color: var(--mention); }
 /* Markdown in messages: blocks keep the body's pre-wrap spacing tight. */
 .line .body .md-p, .line .body .md-h { margin: 0; }
-.line .body .md-h { font-weight: 700; line-height: 1.3; margin: 4px 0 2px; }
+.line .body > :is(.md-p, .md-h, .md-pre, .md-quote, .md-list, .md-hr, .md-table-wrap) + :is(.md-p, .md-h, .md-pre, .md-quote, .md-list, .md-hr, .md-table-wrap) { margin-top: 6px; }
+.line .body .md-h { font-weight: 700; line-height: 1.3; margin-bottom: 2px; }
 .line .body .md-h1 { font-size: 1.3em; }
 .line .body .md-h2 { font-size: 1.15em; }
 .line .body .md-h3 { font-size: 1.05em; }
-.line .body .md-code { font-family: var(--mono); font-size: 0.9em; background: var(--surface-2); padding: 1px 5px; border-radius: 4px; }
-.line .body .md-pre { font-family: var(--mono); font-size: 0.88em; background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 8px 10px; margin: 4px 0; overflow-x: auto; white-space: pre; max-width: 100%; }
+.line .body .md-h4, .line .body .md-h5, .line .body .md-h6 { font-size: 1em; }
+.line .body .md-h5, .line .body .md-h6 { color: var(--text-2); }
+.line .body .md-code { font-family: var(--mono); font-size: 0.9em; background: var(--surface-2); padding: 1px 5px; border-radius: 4px; overflow-wrap: anywhere; }
+.line .body .md-pre { font-family: var(--mono); font-size: 0.88em; line-height: 1.45; background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 8px 10px; margin: 4px 0; overflow-x: auto; white-space: pre; max-width: 100%; }
+.line .body .md-pre code { font: inherit; background: none; padding: 0; }
 .line .body .md-quote { margin: 4px 0; padding: 0 0 0 10px; border-left: 3px solid var(--border-strong); color: var(--text-2); }
-.line .body .md-list { margin: 2px 0; padding-left: 1.4em; white-space: normal; }
+.line .body .md-list { margin: 2px 0; padding-left: 1.5em; white-space: normal; }
 .line .body .md-list li { white-space: pre-wrap; }
+.line .body .md-list li + li { margin-top: 2px; }
+.line .body .md-list li > :is(.md-list, .md-pre, .md-quote, .md-p, .md-table-wrap) { margin-top: 2px; margin-bottom: 2px; }
+.line .body ul.md-list ul.md-list { list-style-type: circle; }
+.line .body ul.md-list ul.md-list ul.md-list { list-style-type: square; }
+.line .body .md-list li.md-task { list-style: none; margin-left: -1.3em; }
+.line .body .md-task > input { margin: 0 0.45em 0 0; vertical-align: -2px; width: 14px; height: 14px; accent-color: var(--accent); }
+.line .body .md-hr { border: none; border-top: 1px solid var(--border-strong); margin: 8px 0; max-width: 100%; }
+.line .body .md-table-wrap { overflow-x: auto; max-width: 100%; margin: 4px 0; }
+.line .body .md-table { border-collapse: collapse; white-space: normal; font-size: 0.95em; }
+.line .body .md-table :is(th, td) { border: 1px solid var(--border); padding: 4px 10px; text-align: left; vertical-align: top; }
+.line .body .md-table th { background: var(--surface-2); font-weight: 650; }
+.line .body .md-table tbody tr:nth-child(even) { background: color-mix(in srgb, var(--surface-2) 45%, transparent); }
+.line .body .md-table .md-center { text-align: center; }
+.line .body .md-table .md-right { text-align: right; font-variant-numeric: tabular-nums; }
 .line .body .md-host { color: var(--muted); font-size: var(--fs-sm); }
 .line .body .md-image { display: inline-flex; align-items: center; gap: 4px; }
 .line .body .md-image .icon { width: 14px; height: 14px; }
-:root[data-density='compact'] .line .body .md-h { display: inline; }
-:root[data-density='compact'] .line .body .md-h + .md-h::before { content: ' · '; color: var(--muted); }
+.line .body :is(.md-pre, .md-table-wrap):focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+/* Compact density shows the body inline after the nick; a message with
+   blocks starts on its own line instead of wrapping around them. */
+:root[data-density='compact'] .line .body:has(> :is(.md-p, .md-h, .md-pre, .md-quote, .md-list, .md-hr, .md-table-wrap)) { display: block; }
 .line .quote {
   display: flex; align-items: center; gap: 6px; width: fit-content; max-width: 100%; min-height: 0;
   border: none; border-left: 3px solid var(--border-strong); border-radius: 0 6px 6px 0; background: var(--surface-2);
@@ -492,7 +527,7 @@ dialog.settings {
 .settings-shell { display: flex; flex-direction: column; height: 100%; }
 .settings-header { display: flex; align-items: center; justify-content: space-between; padding: 14px 16px 14px 24px; border-bottom: 1px solid var(--border); }
 .settings-header h2 { margin: 0; font-size: var(--fs-lg); }
-.settings-body { display: grid; grid-template-columns: 220px 1fr; flex: 1; min-height: 0; }
+.settings-body { display: grid; grid-template-columns: 220px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); flex: 1; min-height: 0; }
 .settings-nav { display: flex; flex-direction: column; gap: 2px; padding: 12px; border-right: 1px solid var(--border); background: var(--bg); overflow-y: auto; }
 .settings-tabs { display: flex; flex-direction: column; gap: 2px; }
 .settings-tabs button { justify-content: flex-start; background: none; border: none; color: var(--text-2); font-weight: 550; padding: 8px 12px; }
@@ -500,13 +535,15 @@ dialog.settings {
 .settings-tabs button[aria-selected='true'] { background: var(--surface); color: var(--text); box-shadow: var(--shadow-1); }
 .settings-tabs button[aria-selected='true'] .icon { color: var(--accent); }
 .settings-nav .logout { margin-top: auto; justify-content: flex-start; }
-.settings-panel { overflow-y: auto; padding: 8px 28px 28px; }
+.settings-panel { overflow-y: auto; overscroll-behavior: contain; min-height: 0; padding: 8px 28px 28px; }
 .settings-panel:focus { outline: none; }
 .settings-section { padding: 16px 0; border-bottom: 1px solid var(--border); }
 .settings-section:last-child { border-bottom: none; }
 .settings-section h3 { margin: 4px 0 8px; font-size: var(--fs-md); display: flex; align-items: center; gap: 8px; }
 .settings-section h3 .icon { width: 18px; height: 18px; color: var(--accent); }
 .settings-section > p { margin: 4px 0 12px; }
+.settings-section p[role='status']:empty { display: none; }
+.field > .muted.small[role='status'] { margin: 4px 0 0; }
 .avatar-editor { display: flex; align-items: center; gap: 20px; margin: 12px 0 4px; flex-wrap: wrap; }
 .profile-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 16px; }
 .profile-grid .field.wide { grid-column: 1 / -1; }
@@ -529,7 +566,7 @@ dialog.settings {
 
 dialog.profile-card {
   border: none; padding: 0; width: min(380px, calc(100vw - 24px)); background: var(--surface); border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-3); overflow: hidden;
+  box-shadow: var(--shadow-3); overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; max-height: calc(var(--app-height) - 24px);
 }
 .profile-card .banner { height: 96px; background: linear-gradient(135deg, var(--banner, var(--accent)), color-mix(in srgb, var(--banner, var(--accent)) 50%, var(--c8))); }
 .profile-card .card-body { padding: 0 20px 18px; margin-top: -48px; }
@@ -608,7 +645,7 @@ dialog.profile-card {
 .call-controls .hangup:hover { background: #b91c1c; }
 .call-controls .hangup .icon { transform: rotate(135deg); }
 .call-controls .ctl:disabled { opacity: 0.45; cursor: not-allowed; }
-.call-people-panel { padding: 0 12px 8px; max-height: 40%; overflow-y: auto; }
+.call-people-panel { padding: 0 12px 8px; max-height: min(40vh, 320px); overflow-y: auto; overscroll-behavior: contain; flex: none; }
 .call-people { list-style: none; margin: 0 0 6px; padding: 0; font-size: var(--fs-sm); }
 .call-people li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 3px 0; }
 .call-people .mod-actions { margin-left: auto; display: flex; gap: 2px; flex-wrap: wrap; }
@@ -626,7 +663,27 @@ dialog.profile-card {
 .ringing .decline { background: #dc2626; color: #fff; border-color: transparent; }
 .ringing .decline .icon { transform: rotate(135deg); }
 @keyframes ring-in { from { transform: translateY(-12px); opacity: 0; } }
-.call-preview .preview-frame { position: relative; aspect-ratio: 16 / 9; background: #1c2029; border-radius: var(--radius); overflow: hidden; display: grid; place-items: center; color: #b8bfcc; }
+/* Small modal sheets (call preview, devices): sized to their content and
+   scrollable, so their buttons stay reachable on short screens. */
+dialog.sheet {
+  border: none; padding: 0; width: min(520px, calc(100vw - 24px)); max-height: calc(var(--app-height) - 24px);
+  background: transparent; overflow: visible; color: var(--text);
+}
+dialog.sheet > form.card {
+  max-height: calc(var(--app-height) - 24px); overflow-y: auto; overscroll-behavior: contain; margin: 0;
+  display: grid; gap: var(--sp-2); box-shadow: var(--shadow-3); padding: var(--sp-5);
+}
+dialog.sheet h2 { margin: 0 0 var(--sp-1, 4px); font-size: var(--fs-lg); }
+dialog.sheet .row.end { position: sticky; bottom: calc(-1 * var(--sp-5)); background: var(--surface); padding: var(--sp-3) 0 var(--sp-1, 4px); margin-top: var(--sp-2); }
+.call-preview .preview-frame {
+  position: relative; aspect-ratio: 16 / 9; max-height: min(42vh, 300px); width: 100%; background: #1c2029;
+  border-radius: var(--radius); overflow: hidden; display: grid; place-items: center; color: #b8bfcc;
+}
+.call-preview .preview-frame:has(> .preview-off:not([hidden])) { aspect-ratio: auto; min-height: 64px; }
+@media (max-width: 699px) {
+  dialog.sheet { width: 100vw; max-width: none; max-height: var(--app-height); margin: auto 0 0; }
+  dialog.sheet > form.card { border-radius: var(--radius-lg) var(--radius-lg) 0 0; max-height: var(--app-height); padding: var(--sp-4); padding-bottom: max(var(--sp-4), env(safe-area-inset-bottom)); }
+}
 .call-preview video { width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
 .narrow .call-panel { max-height: 55%; }
 .narrow .tiles { grid-auto-rows: minmax(96px, 1fr); }
@@ -656,12 +713,15 @@ dialog.profile-card {
 
 @media (max-width: 699px) {
   dialog.settings { width: 100vw; height: var(--app-height); max-width: none; border-radius: 0; }
-  .settings-body { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
-  .settings-nav { flex-direction: row; border-right: none; border-bottom: 1px solid var(--border); overflow-x: auto; padding: 8px; }
-  .settings-tabs { flex-direction: row; }
-  .settings-tabs button span { white-space: nowrap; }
-  .settings-nav .logout { margin: 0 0 0 auto; }
-  .settings-nav .logout { white-space: nowrap; }
+  .settings-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .settings-nav { flex-direction: row; border-right: none; border-bottom: 1px solid var(--border); overflow-x: auto; overflow-y: hidden; padding: 8px; scroll-snap-type: x proximity; scrollbar-width: thin; }
+  .settings-tabs { flex: 1; flex-direction: row; }
+  .settings-tabs button { flex: 1 1 0; flex-direction: column; gap: 2px; padding: 6px 4px; min-width: 52px; font-size: 0.68rem; justify-content: center; scroll-snap-align: start; }
+  .settings-tabs button span { overflow: hidden; text-overflow: ellipsis; max-width: 100%; white-space: nowrap; }
+  /* The disconnect button keeps its icon (its name stays for screen readers). */
+  .settings-nav .logout { flex: 0 0 auto; flex-direction: column; gap: 2px; padding: 6px 4px; min-width: 44px; font-size: 0.68rem; justify-content: center; margin: 0 0 0 auto; white-space: nowrap; }
+  .settings-nav .logout span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .settings-tabs button .icon, .settings-nav .logout .icon { width: 20px; height: 20px; }
   .settings-panel { padding: 4px 16px 24px; }
   .profile-grid { grid-template-columns: 1fr; }
   .login { padding: var(--sp-5) var(--sp-4); }

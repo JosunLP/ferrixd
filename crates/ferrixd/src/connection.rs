@@ -58,6 +58,12 @@ pub struct ConnContext {
     pub ping_interval: Duration,
 }
 
+/// What one line of an open multiline batch costs in the inbound token
+/// bucket: a full `max-lines` batch (100) costs as much as 10 commands.
+/// Advertised as `ISUPPORT ferrix.chat/MULTILINE-COST`, so clients pace
+/// batch lines by it only on a server that charges this.
+pub(crate) const MULTILINE_LINE_COST: f64 = 0.1;
+
 /// A simple token bucket for inbound-command rate limiting.
 struct TokenBucket {
     tokens: f64,
@@ -77,12 +83,18 @@ impl TokenBucket {
     }
 
     /// Refill for elapsed time and try to consume one token.
+    #[cfg(test)]
     fn try_consume(&mut self, now: Instant) -> bool {
+        self.try_consume_cost(now, 1.0)
+    }
+
+    /// Refill for elapsed time and try to consume `cost` tokens.
+    fn try_consume_cost(&mut self, now: Instant, cost: f64) -> bool {
         let elapsed = now.duration_since(self.last).as_secs_f64();
         self.last = now;
         self.tokens = (self.tokens + elapsed * self.rate).min(self.burst);
-        if self.tokens >= 1.0 {
-            self.tokens -= 1.0;
+        if self.tokens >= cost {
+            self.tokens -= cost;
             true
         } else {
             false
@@ -260,11 +272,20 @@ pub async fn serve<S>(
                     Err(err) => break format!("Input error: {err}"),
                 };
                 awaiting_pong = false; // any inbound traffic clears the ping wait
+                let parsed = Message::parse_with(&line, &ctx.limits);
                 // Inbound rate limit: sustained flooding drops the connection.
-                if !bucket.try_consume(Instant::now()) {
+                // A line of an open multiline batch costs a fraction of a
+                // command: the batch is one message, bounded by its own
+                // advertised `max-lines`/`max-bytes`, and a client that
+                // honours those must not be cut off as a flooder.
+                let cost = match &parsed {
+                    Ok(message) if session.is_multiline_line(message) => MULTILINE_LINE_COST,
+                    _ => 1.0,
+                };
+                if !bucket.try_consume_cost(Instant::now(), cost) {
                     break "Excess Flood".to_owned();
                 }
-                match Message::parse_with(&line, &ctx.limits) {
+                match parsed {
                     Ok(message) => {
                         Metrics::incr(&ctx.server.metrics.commands_total);
                         session.entry.data.lock().last_active = crate::state::now_unix();
@@ -534,5 +555,34 @@ mod command_of_tests {
         assert_eq!(verb, "NON_EXISTENT");
         assert_eq!(line, b"@label=x UNKNOWN a b");
         assert!(super::unknown_command_stand_in(b"@label=x").is_none());
+    }
+}
+
+#[cfg(test)]
+mod token_bucket_tests {
+    use super::{MULTILINE_LINE_COST, TokenBucket};
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    #[test]
+    fn plain_lines_drain_the_burst() {
+        let now = Instant::now();
+        let mut bucket = TokenBucket::new(20, 10, now);
+        for _ in 0..20 {
+            assert!(bucket.try_consume(now));
+        }
+        assert!(!bucket.try_consume(now));
+        assert!(bucket.try_consume(now + Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn multiline_batch_lines_are_cheap() {
+        let now = Instant::now();
+        let mut bucket = TokenBucket::new(20, 10, now);
+        // A full 100-line multiline batch fits in half the burst.
+        for _ in 0..100 {
+            assert!(bucket.try_consume_cost(now, MULTILINE_LINE_COST));
+        }
+        assert!(bucket.try_consume(now));
     }
 }

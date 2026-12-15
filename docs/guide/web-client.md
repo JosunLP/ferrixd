@@ -87,7 +87,7 @@ caveats:
 
 ### Features
 
-- **Login**: as a guest, with an account (SASL SCRAM-SHA-256 with a PLAIN
+- **Login**: with just a nickname (no account), with an account (SASL SCRAM-SHA-256 with a PLAIN
   fallback), with a **passkey** (SASL `WEBAUTHN`, when `[passkeys]` is on),
   or by creating an account in the client (`draft/account-registration`,
   including e-mail verification codes). Passkeys are added, renamed and
@@ -189,7 +189,7 @@ credential.
   multiclient without editing the config. A switch overrides the file across
   `REHASH`; with `overrides` set it also survives restarts. The same switches
   are available as `ferrixd ctl settings` / `ferrixd ctl set`.
-- **Users**: filters (operators, guests, away, without TLS, idle, new),
+- **Users**: filters (operators, logged in or not, away, without TLS, idle, new),
   details, server notices, kill and ban (the ban dialog suggests the mask and
   previews which local users it would hit); several users at once.
 - **Channels**: registered channels with their founder (also empty ones),
