@@ -27,16 +27,16 @@ export interface AppOptions {
   canUpload: () => boolean;
   uploadTarget: () => UploadTarget | null;
   logout: () => void;
-  /** A guest's ways to an account (see `GuestActions`). */
-  guest?: GuestActions;
+  /** Ways to an account for a session without one (see `AccountOffer`). */
+  accountOffer?: AccountOffer;
   /** Build the app again (in a newly chosen language). */
   relocalize?: () => void;
   /** Open the settings on this tab once shown. */
   settingsTab?: SettingsTab;
 }
 
-/** What a guest can do to get an account without losing the session. */
-export interface GuestActions {
+/** How a session without an account gets one without being lost. */
+export interface AccountOffer {
   /** Back to the login screen, on the account tab. */
   login: () => void;
   /** Register the current nick as an account (when the server allows it):
@@ -108,7 +108,7 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
   };
 
   const channelsList = h('ul', { class: 'buffers', 'aria-label': t('nav.channels') });
-  // Nothing joined yet (a first visit, a guest): say how to start.
+  // Nothing joined yet (a first visit, say): say how to start.
   const noChannels = h('p', { class: 'sidebar-empty muted small' }, t('nav.noChannels'));
   const queriesList = h('ul', { class: 'buffers', 'aria-label': t('nav.direct') });
   const serverList = h('ul', { class: 'buffers' });
@@ -162,7 +162,7 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
     h('h2', {}, t('nav.direct')),
     queriesList,
     quickForm(t('nav.message'), t('nav.messagePlaceholder'), (v) => chat.openQuery(v)),
-    guestCard(),
+    accountCard(),
     h(
       'footer',
       { class: 'me-card' },
@@ -172,7 +172,7 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
         scope.text(name, () => chat.profiles.displayName(client.nick.value));
         scope.text(sub, () => {
           const p = chat.profiles.get(client.nick.value);
-          return p.status || (client.account.value ? `@${client.account.value}` : t('nav.guest'));
+          return p.status || (client.account.value ? `@${client.account.value}` : '');
         });
         return h(
           'button',
@@ -185,14 +185,15 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
     ),
   );
 
-  /** For a guest: that the nick is only borrowed, and the way to keep it. */
-  function guestCard(): HTMLElement | null {
-    if (!options.guest) return null;
+  /** Without an account: that the nick is not registered, and the way to keep it. */
+  function accountCard(): HTMLElement | null {
+    const offer = options.accountOffer;
+    if (!offer) return null;
     const card = h(
       'div',
-      { class: 'guest-card' },
-      h('p', {}, h('strong', {}, t('nav.guestTitle')), ' ', h('span', { class: 'muted' }, t('nav.guestText'))),
-      h('button', { type: 'button', class: 'primary small-button', onclick: () => openSettings('profile') }, icon('userPlus'), options.guest.register ? t('upgrade.cta') : t('upgrade.login')),
+      { class: 'account-card' },
+      h('p', {}, h('strong', {}, t('nav.noAccountTitle')), ' ', h('span', { class: 'muted' }, t('nav.noAccountText'))),
+      h('button', { type: 'button', class: 'primary small-button', onclick: () => openSettings('profile') }, icon('userPlus'), offer.register ? t('upgrade.cta') : t('upgrade.login')),
     );
     scope.effect(() => {
       card.hidden = Boolean(client.account.value) || client.state.value !== 'connected';
@@ -312,7 +313,7 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
     settings.replaceChildren(
       settingsView(
         settingsScope,
-        { chat, calls: options.calls, uploadTarget: options.uploadTarget, theme, applyTheme, density, showEvents, markdown, logout: options.logout, ...(options.guest ? { guest: options.guest } : {}), ...(options.relocalize ? { relocalize: options.relocalize } : {}) },
+        { chat, calls: options.calls, uploadTarget: options.uploadTarget, theme, applyTheme, density, showEvents, markdown, logout: options.logout, ...(options.accountOffer ? { accountOffer: options.accountOffer } : {}), ...(options.relocalize ? { relocalize: options.relocalize } : {}) },
         () => settings.close(),
         tab,
       ),

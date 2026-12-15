@@ -504,7 +504,7 @@ describe('push ownership', () => {
     localStorage.removeItem('ferrix.push.ok');
   });
 
-  it("drops another account's subscription when a guest connects", async () => {
+  it("drops another account's subscription when someone without an account connects", async () => {
     localStorage.setItem('ferrix.push', 'alice');
     const { client, unsubscribe, send } = setup(null);
     await syncPush(client);

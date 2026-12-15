@@ -41,7 +41,7 @@ describe('call buttons', () => {
     view.dispose();
   });
 
-  it('offers none to a guest when the server wants an account for calls', () => {
+  it('offers none without an account when the server wants one for calls', () => {
     const { chat, info, el, scope } = setup();
     info({ requireAccount: true });
     expect(el.hidden).toBe(true);

@@ -1,6 +1,6 @@
 /**
  * Web client entry point: theme and locale, server discovery, the login
- * flow (guest / SASL / in-client registration with e-mail verification),
+ * flow (nick only / SASL / in-client registration with e-mail verification),
  * then the chat shell. Registers the service worker for the PWA shell.
  */
 
@@ -155,7 +155,7 @@ async function main(): Promise<void> {
     if (remembered.token && stored.token && stored.token !== remembered.token && stored.url === login.url && stored.account === login.account) {
       remembered = { token: stored.token };
     }
-    saveLogin({ url: login.url, nick: login.nick, ...(login.account ? { account: login.account } : {}), ...remembered, ...passkey, ...(login.guest && !login.account ? { guest: true } : {}) });
+    saveLogin({ url: login.url, nick: login.nick, ...(login.account ? { account: login.account } : {}), ...remembered, ...passkey, ...(login.autoConnect && !login.account ? { autoConnect: true } : {}) });
     // Another tab that logs in with the shared token renews it and revokes
     // the old one: follow it, so this tab's next reconnect uses the token
     // that still works (the storage event arrives before any reconnect).
@@ -259,7 +259,7 @@ async function main(): Promise<void> {
       location.reload();
     };
 
-    /** A guest's way to an account: back to the login screen, on the
+    /** The way to an account without one: back to the login screen, on the
      * account tab with this nick (a reload, like a logout, so nothing of
      * this session lingers). */
     const loginWithAccount = () => {
@@ -275,7 +275,7 @@ async function main(): Promise<void> {
       location.reload();
     };
 
-    /** Register the guest's current nick as an account, in this session
+    /** Register the current nick as an account, in this session
      * (`draft/account-registration` after connecting). Resolves with the
      * server's reason when it refused, or null once registered (or once a
      * verification code was sent: the verification screen takes over). */
@@ -313,7 +313,7 @@ async function main(): Promise<void> {
           clearTimeout(timer);
           clearTimeout(giveUp);
           registering = null;
-          // Still a guest: the next login must not try these credentials
+          // Still without an account: the next login must not try these credentials
           // (unless another attempt's answer has taken them over).
           if (error && registers.release(op)) {
             delete login.account;
@@ -372,7 +372,7 @@ async function main(): Promise<void> {
             return token ? { endpoint: config.filehost, auth: { token } } : null;
           },
           logout,
-          guest: {
+          accountOffer: {
             login: loginWithAccount,
             ...(config.registration ? { register: registerAccount } : {}),
           },
@@ -453,7 +453,7 @@ async function main(): Promise<void> {
       login.password = answered.password;
       login.remember = answered.remember ?? login.remember;
       if (!answered.upgrade) return;
-      login.guest = false;
+      login.autoConnect = false;
       saveLogin({ url: login.url, nick: answered.account, account: answered.account });
     };
     client.onMessage((msg) => {
@@ -591,9 +591,9 @@ async function main(): Promise<void> {
     showLogin('account');
   } else if (saved.url && saved.nick && secret && saved.account) {
     start({ url: saved.url, nick: saved.nick, account: saved.account, password: secret, remember: true, fromToken: Boolean(saved.token) });
-  } else if (saved.url && saved.nick && saved.guest && !saved.account) {
-    // A guest who asked to come back with the same nick.
-    start({ url: saved.url, nick: saved.nick, remember: true, guest: true });
+  } else if (saved.url && saved.nick && saved.autoConnect && !saved.account) {
+    // Without an account, asked to come back with the same nick.
+    start({ url: saved.url, nick: saved.nick, remember: true, autoConnect: true });
   } else {
     showLogin();
   }

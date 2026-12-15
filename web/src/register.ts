@@ -12,7 +12,7 @@ import type { Message } from './irc/message';
 export interface RegisterOp {
   readonly account: string;
   readonly password: string;
-  /** Sent by the in-app guest upgrade (not the login screen). */
+  /** Sent by the in-app account upgrade (not the login screen). */
   readonly upgrade: boolean;
   /** "Remember me" as chosen for this attempt (unset: leave it as it is). */
   readonly remember?: boolean;

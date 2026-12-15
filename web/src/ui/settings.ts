@@ -16,7 +16,7 @@ import { privacyField } from './call';
 import { Scope, h, icon } from './dom';
 import { validNick } from './login';
 import { profileEditor } from './profile';
-import type { GuestActions } from './app';
+import type { AccountOffer } from './app';
 
 export type Theme = 'system' | 'light' | 'dark';
 export type Density = 'comfortable' | 'compact';
@@ -31,7 +31,7 @@ export interface SettingsOptions {
   showEvents: { value: boolean; peek(): boolean };
   markdown: { value: boolean; peek(): boolean };
   logout: () => void;
-  guest?: GuestActions;
+  accountOffer?: AccountOffer;
   /** Show the app again in the current language (after a switch). */
   relocalize?: () => void;
 }
@@ -91,7 +91,7 @@ export function settingsView(scope: Scope, options: SettingsOptions, close: () =
   );
 }
 
-/** "Log out" with an account; a guest has nothing to log out of, so it
+/** "Log out" with an account; without one there is nothing to log out of, so it
  * disconnects (and says so). */
 function logoutButton(scope: Scope, options: SettingsOptions, close: () => void): HTMLElement {
   const client = options.chat.client;
@@ -104,7 +104,7 @@ function logoutButton(scope: Scope, options: SettingsOptions, close: () => void)
 function section(scope: Scope, options: SettingsOptions, tab: SettingsTab): HTMLElement {
   switch (tab) {
     case 'profile':
-      return h('div', {}, accountSection(scope, options), guestSection(scope, options), profileEditor(scope, options.chat, options.uploadTarget));
+      return h('div', {}, accountSection(scope, options), accountOfferSection(scope, options), profileEditor(scope, options.chat, options.uploadTarget));
     case 'appearance':
       return appearanceSection(options);
     case 'notifications':
@@ -121,7 +121,7 @@ function accountSection(scope: Scope, options: SettingsOptions): HTMLElement {
   const nick = h('input', { id: 'set-nick', value: client.nick.peek(), autocapitalize: 'off', spellcheck: 'false', autocomplete: 'nickname', required: true, maxlength: client.maxNickLength() });
   const away = h('input', { id: 'set-away', placeholder: t('settings.awayPlaceholder'), maxlength: 200 });
   const who = h('p', { class: 'muted' });
-  scope.text(who, () => (client.account.value ? t('settings.loggedInAs', { account: client.account.value }) : t('settings.guest')));
+  scope.text(who, () => (client.account.value ? t('settings.loggedInAs', { account: client.account.value }) : t('settings.notLoggedIn')));
   // The nick field follows renames (a forced one, a change elsewhere)
   // unless it is being edited.
   scope.effect(() => {
@@ -199,22 +199,22 @@ function accountSection(scope: Scope, options: SettingsOptions): HTMLElement {
   );
 }
 
-/** A guest's way to an account: register the nick in place (when the
+/** The way to an account without one: register the nick in place (when the
  * server takes registrations) or log in with an existing account. */
-function guestSection(scope: Scope, options: SettingsOptions): HTMLElement | null {
-  const guest = options.guest;
+function accountOfferSection(scope: Scope, options: SettingsOptions): HTMLElement | null {
+  const offer = options.accountOffer;
   const client = options.chat.client;
-  if (!guest) return null;
+  if (!offer) return null;
   const section = h('section', { class: 'settings-section upgrade', 'aria-labelledby': 'upgrade-heading' });
   scope.effect(() => {
     section.hidden = Boolean(client.account.value);
   });
   section.append(h('h3', { id: 'upgrade-heading' }, icon('userPlus'), t('upgrade.heading')));
   const intro = h('p', { class: 'muted' });
-  scope.text(intro, () => t(guest.register ? 'upgrade.intro' : 'upgrade.introLogin', { nick: client.nick.value }));
+  scope.text(intro, () => t(offer.register ? 'upgrade.intro' : 'upgrade.introLogin', { nick: client.nick.value }));
   section.append(intro);
   const capability = client.available.get('draft/account-registration');
-  if (guest.register && capability !== undefined) {
+  if (offer.register && capability !== undefined) {
     const needsEmail = capability.split(',').includes('email-required');
     const email = h('input', { id: 'upgrade-email', type: 'email', autocomplete: 'email', required: needsEmail });
     const password = h('input', { id: 'upgrade-password', type: 'password', autocomplete: 'new-password', required: true, minlength: 8 });
@@ -238,7 +238,7 @@ function guestSection(scope: Scope, options: SettingsOptions): HTMLElement | nul
           if (!form.reportValidity()) return;
           submit.disabled = true;
           error.hidden = true;
-          const reason = await guest.register?.(email.value.trim(), password.value, remember.checked);
+          const reason = await offer.register?.(email.value.trim(), password.value, remember.checked);
           if (!alive) return;
           submit.disabled = false;
           if (reason) {
@@ -260,7 +260,7 @@ function guestSection(scope: Scope, options: SettingsOptions): HTMLElement | nul
     section.append(form);
   }
   section.append(
-    h('p', { class: 'upgrade-login' }, h('span', { class: 'muted' }, t('upgrade.haveAccount')), ' ', h('button', { type: 'button', class: 'link', onclick: () => guest.login() }, t('upgrade.login'))),
+    h('p', { class: 'upgrade-login' }, h('span', { class: 'muted' }, t('upgrade.haveAccount')), ' ', h('button', { type: 'button', class: 'link', onclick: () => offer.login() }, t('upgrade.login'))),
   );
   return section;
 }
@@ -285,7 +285,7 @@ function appearanceSection(options: SettingsOptions): HTMLElement {
     setLocale(langSelect.value as Locale);
     document.documentElement.lang = langSelect.value;
     // Rebuild the views in the new language; the connection stays (a
-    // reload would log a guest out).
+    // reload would end a session without an account).
     options.relocalize?.();
   });
   const events = h('input', { id: 'set-events', type: 'checkbox', role: 'switch', checked: options.showEvents.peek() });

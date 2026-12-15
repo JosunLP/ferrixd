@@ -52,7 +52,7 @@ export function callButtons(scope: Scope, calls: CallManager, active: () => Buff
     const call = calls.call.value;
     const running = buf.kind === 'channel' ? calls.channelCalls.value.get(chat.key(buf.name.value)) : undefined;
     const client = calls.client;
-    // A server that wants an account for calls refuses a guest's: no
+    // A server that wants an account for calls refuses one without: no
     // buttons then (rather than ones that fail), nor for a query with
     // oneself.
     const allowed = !(calls.info.value?.requireAccount && !client.account.value);

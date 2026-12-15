@@ -8,10 +8,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- **Web client: guests can turn their session into an account.** Settings →
-  Profile offers a registration form (`draft/account-registration`); a guest
-  can also switch to logging in with an existing account. Remembered guests
-  reconnect automatically.
+- **Web client: a session without an account can become one.** Settings →
+  Profile offers a registration form (`draft/account-registration`), or a
+  switch to logging in with an existing account. A nick without an account
+  can be remembered to reconnect automatically.
 - **Web client Markdown:** nested and task lists, tables, horizontal rules,
   heading levels 4–6 and link titles (`[text](url "title")`).
 
@@ -20,7 +20,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Web client Markdown rendering:** lists, quotes and code blocks no longer
   break on indentation or blank lines; replies and notifications show a clean
   plain-text preview. Bare links (including `www.`) are detected the same way
-  with and without Markdown, for guests and account users alike.
+  with and without Markdown, whether logged in or not.
 - **Long multi-line messages and joining many channels no longer disconnect
   with "Excess Flood".** Lines inside an open `draft/multiline` batch (within
   its `max-lines` and `max-bytes`) cost a tenth of a token on the server,
@@ -37,7 +37,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   with history, switching channels, or when messages arrived quickly, the
   view could stay mid-way or at the top. Reconnecting rejoins channels in
   batches, so many channels no longer slow it down.
-- **Guest login:** an invalid or taken nickname is reported (or a free
+- **Connecting without an account:** an invalid or taken nickname is reported (or a free
   variant is picked) instead of hanging at "Logging in…".
 - **Web client UI:** settings panels, the profile card and the call
   participant list scroll; the call preview and device dialogs fit on small

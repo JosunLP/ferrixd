@@ -197,7 +197,7 @@ export function syncPush(client: IrcClient): Promise<void> {
   return serial(async () => {
     const account = client.account.peek() ?? null;
     if (!pushWanted(account)) {
-      // This account (or a guest) did not turn push on here: a subscription
+      // This account (or a session without one) did not turn push on here: a subscription
       // in this browser was left by another account, or by a logout that
       // could not finish. Drop it, so those messages stop showing up here
       // (their server forgets the endpoint at its next push). The other
