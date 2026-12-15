@@ -491,6 +491,12 @@ describe('footnote review regressions', () => {
     expect(JSON.stringify(blocks)).toContain('[^a]: literal');
   });
 
+  it('closes a fence on an item continuation line within its item', () => {
+    const blocks = parseMarkdown('- item\n  ```\n     ```\n[^a]: note\nref[^a]');
+    expect(blocks.at(-1)).toMatchObject({ t: 'footnotes', items: [{ n: 1 }] });
+    expect(JSON.stringify(blocks)).not.toContain('[^a]: note');
+  });
+
   it('does not close a fence at a fence indented four spaces', () => {
     const blocks = parseMarkdown('```\n    ```\n[^a]: literal\n```\nref[^a]');
     expect(blocks.some((b) => b.t === 'footnotes')).toBe(false);

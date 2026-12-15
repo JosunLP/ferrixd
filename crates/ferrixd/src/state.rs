@@ -399,6 +399,41 @@ impl RemoteMultiline<'_> {
     }
 }
 
+/// How many local multiline messages [`RelayedLines`] remembers.
+const MAX_RELAYED_BATCHES: usize = 4096;
+
+/// The line msgids of recently relayed local multiline messages, by batch
+/// msgid, oldest forgotten first.
+#[derive(Debug, Default)]
+struct RelayedLines {
+    lines: HashMap<String, Vec<String>>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl RelayedLines {
+    fn note(&mut self, batch: &str, line: &str) {
+        if let Some(lines) = self.lines.get_mut(batch) {
+            lines.push(line.to_owned());
+            return;
+        }
+        while self.order.len() >= MAX_RELAYED_BATCHES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.lines.remove(&oldest);
+            }
+        }
+        self.order.push_back(batch.to_owned());
+        self.lines.insert(batch.to_owned(), vec![line.to_owned()]);
+    }
+
+    fn take(&mut self, batch: &str) -> Vec<String> {
+        let lines = self.lines.remove(batch).unwrap_or_default();
+        if !lines.is_empty() {
+            self.order.retain(|b| b != batch);
+        }
+        lines
+    }
+}
+
 /// A user on a linked (remote) server, learned over S2S.
 #[derive(Debug, Clone)]
 pub struct RemoteUser {
@@ -1003,6 +1038,10 @@ pub struct Server {
     /// Multiline messages relayed from peers (`SMULTI`), by msgid, collected
     /// until they are complete.
     remote_batches: Mutex<HashMap<String, RemoteBatch>>,
+    /// The line msgids recent local multiline messages were relayed under,
+    /// by batch msgid: a REDACT of the batch also names them, for linked
+    /// servers older than 1.9.1 that stored the lines one by one.
+    relayed_lines: Mutex<RelayedLines>,
     /// Secondary index of remote users by UID → folded nick, so uid lookups are
     /// O(1). Kept consistent via [`Server::remote_insert`] /
     /// [`Server::remote_remove_by_uid`].
@@ -1176,6 +1215,7 @@ impl Server {
             remote_servers: DashMap::new(),
             remote_users: DashMap::new(),
             remote_batches: Mutex::new(HashMap::new()),
+            relayed_lines: Mutex::new(RelayedLines::default()),
             remote_by_uid: DashMap::new(),
             remote_epochs: DashMap::new(),
             remote_channels: DashMap::new(),
@@ -7013,16 +7053,31 @@ impl Server {
     /// WALLOPS: every server holding replayable history for the target must
     /// delete the message.
     pub fn propagate_redact(&self, client_id: u64, target: &str, msgid: &str, reason: &str) {
+        let lines = self.relayed_lines.lock().take(msgid);
         if self.links.is_empty() {
             return;
         }
-        let msg = crate::s2s::LinkMessage::Sredact {
-            source: self.local_uid(client_id),
-            target: target.to_owned(),
-            msgid: msgid.to_owned(),
-            reason: reason.to_owned(),
-        };
-        self.propagate_to_links(&msg.to_line());
+        let source = self.local_uid(client_id);
+        // The batch msgid for 1.9.1 servers, then each line msgid for older
+        // ones, which stored a relayed multiline message line by line (a
+        // 1.9.1 server finds no such line and tells no client).
+        for msgid in std::iter::once(msgid.to_owned()).chain(lines) {
+            let msg = crate::s2s::LinkMessage::Sredact {
+                source: source.clone(),
+                target: target.to_owned(),
+                msgid,
+                reason: reason.to_owned(),
+            };
+            self.propagate_to_links(&msg.to_line());
+        }
+    }
+
+    /// Remember that a line of the local multiline message `batch` was
+    /// relayed under `line` (see [`Server::propagate_redact`]).
+    pub fn note_relayed_line(&self, batch: &str, line: &str) {
+        if !self.links.is_empty() {
+            self.relayed_lines.lock().note(batch, line);
+        }
     }
 
     /// Apply a message redaction arriving over a link: delete the message from
@@ -7043,8 +7098,17 @@ impl Server {
         // is stored, and was shown, line by line: each line is redacted
         // under the msgid its clients saw.
         let shown = |removed: Vec<Arc<crate::history::StoredMessage>>| -> Vec<String> {
-            if removed.iter().any(|m| m.msgid == msgid) || removed.is_empty() {
+            if removed.iter().any(|m| m.msgid == msgid) {
                 vec![msgid.to_owned()]
+            } else if removed.is_empty() {
+                // A line msgid that names nothing here was sent for servers
+                // that stored the lines one by one: this one stored (and
+                // showed) the whole batch, which its own REDACT covers.
+                if crate::s2s::parse_batch_line_msgid(msgid).is_some() {
+                    Vec::new()
+                } else {
+                    vec![msgid.to_owned()]
+                }
             } else {
                 removed.iter().map(|m| m.msgid.clone()).collect()
             }
@@ -10927,6 +10991,42 @@ mod tests {
         assert!(parts.iter().all(|p| p.len() <= 101));
         assert_eq!(parts.concat(), text);
         assert_eq!(split_utf8("short", 10), ["short"]);
+    }
+
+    #[test]
+    fn redacting_a_relayed_multiline_message_names_its_lines_too() {
+        let server = test_server();
+        let (link, mut rx) = link_handle("2BB", "irc.b");
+        server.register_link(link);
+        for line in ["B/0", "B/1c", "B/2"] {
+            server.note_relayed_line("B", line);
+        }
+        server.note_relayed_line("C", "C/0");
+        server.propagate_redact(7, "#a", "B", "oops");
+        let mut sent = Vec::new();
+        while let Ok(line) = rx.try_recv() {
+            sent.push(String::from_utf8_lossy(&line).trim_end().to_owned());
+        }
+        let ids: Vec<&str> = sent.iter().filter_map(|l| l.split(' ').nth(3)).collect();
+        assert_eq!(ids, ["B", "B/0", "B/1c", "B/2"], "{sent:?}");
+        assert!(sent.iter().all(|l| l.contains("SREDACT")), "{sent:?}");
+        // Named once: a second REDACT of the batch sends only its msgid.
+        server.propagate_redact(7, "#a", "B", "oops");
+        assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).count(), 1);
+        // A plain message has no lines to name.
+        server.propagate_redact(7, "#a", "X", "");
+        assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).count(), 1);
+    }
+
+    #[test]
+    fn the_relayed_lines_of_old_batches_are_forgotten() {
+        let mut relayed = RelayedLines::default();
+        for i in 0..=MAX_RELAYED_BATCHES {
+            relayed.note(&format!("b{i}"), &format!("b{i}/0"));
+        }
+        assert!(relayed.take("b0").is_empty());
+        assert_eq!(relayed.take("b1"), ["b1/0"]);
+        assert_eq!(relayed.lines.len(), MAX_RELAYED_BATCHES - 1);
     }
 
     #[test]

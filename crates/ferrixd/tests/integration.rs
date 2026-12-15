@@ -8583,8 +8583,12 @@ async fn multiline_messages_span_linked_servers() {
     alice.send(&format!("REDACT #mls {msgid}")).await;
     let redact = bob.expect("REDACT").await;
     assert!(redact.contains(&msgid), "{redact}");
+    // The line msgids sent along for older servers reach no client here.
+    alice.send("PRIVMSG #mls :barrier").await;
+    let rest = bob.expect("barrier").await;
+    assert!(!rest.contains("REDACT"), "{rest}");
     bob.send("CHATHISTORY LATEST #mls * 10").await;
-    let after = bob.expect("after").await + &bob.sync().await;
+    let after = bob.expect("barrier").await + &bob.sync().await;
     assert!(
         !after.contains("fn main"),
         "redacted message replayed: {after}"

@@ -3314,6 +3314,9 @@ impl Session {
                     let relay_msgid =
                         crate::s2s::batch_line_msgid(&ml.msgid, ml.line_index, ml.concat);
                     ml.line_index += 1;
+                    // Remembered so a REDACT of the batch also reaches the
+                    // lines a server older than 1.9.1 stored one by one.
+                    self.server.note_relayed_line(&ml.msgid, &relay_msgid);
                     (
                         ml.time_ms,
                         shown,

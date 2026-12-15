@@ -522,7 +522,7 @@ const ITEM_PREFIX = /^[ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*/;
 
 /** The fence open after `line`: a fence it opens, null when it closes
  * the `open` one, else `open` unchanged. */
-function fenceAfter(line: string, open: OpenFence | null): OpenFence | null {
+function fenceAfter(line: string, open: OpenFence | null, itemColumn = 0): OpenFence | null {
   if (open) {
     // As in `readFence`: up to three spaces past the fence's container.
     const close = /^( *)(`{3,}|~{3,})[ \t]*$/.exec(line);
@@ -535,10 +535,24 @@ function fenceAfter(line: string, open: OpenFence | null): OpenFence | null {
   if (!fence || (fence[1]?.startsWith('`') && fence[2]?.includes('`'))) return null;
   const marked = prefix.trim() !== '';
   const indent = prefix.length;
-  // Not in a list item, a fence indented four or more is code, not a fence,
-  // unless it sits in an item's text (then that indent is its container).
-  const container = marked || indent > 3 ? indent : 0;
+  // A fence on an item's own line or indented to the text of the item it
+  // continues (`itemColumn`) has that item as its container, as `readList`
+  // takes the item's indent off before `readFence` reads it. Outside a
+  // list, a fence indented four or more sits in some item's text.
+  let container = 0;
+  if (marked) container = indent;
+  else if (itemColumn > 0 && indent >= itemColumn) container = itemColumn;
+  else if (indent > 3) container = indent;
   return { marker: fence[1] ?? '```', maxClose: container + 3 };
+}
+
+/** The text column of the list item `line` is in, given the one before:
+ * an item's marker sets it, a line indented less than it (but not blank)
+ * leaves the list. */
+function itemColumnAfter(line: string, column: number): number {
+  const prefix = ITEM_PREFIX.exec(line)?.[0] ?? '';
+  if (prefix.trim() && line.length > prefix.length) return prefix.length;
+  return line.trim() && leading(line) < column ? 0 : column;
 }
 
 /** Take footnote definitions (`[^label]: text`, with indented lines that
@@ -547,10 +561,13 @@ function takeFootnotes(lines: string[]): { lines: string[]; defs: Map<string, st
   const out: string[] = [];
   const defs = new Map<string, string>();
   let fence: OpenFence | null = null;
+  // The text column of the list item the lines are in, 0 outside a list.
+  let itemColumn = 0;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] ?? '';
     const def = fence ? null : FOOTNOTE_DEF.exec(line);
-    fence = fenceAfter(line, fence);
+    if (!fence) itemColumn = itemColumnAfter(line, itemColumn);
+    fence = fenceAfter(line, fence, itemColumn);
     if (!def || defs.size >= MAX_FOOTNOTES) {
       out.push(line);
       continue;
