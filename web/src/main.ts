@@ -14,7 +14,7 @@ import { CallManager } from './calls/manager';
 import { IrcClient } from './irc/client';
 import type { Message } from './irc/message';
 import { assertPasskey } from './passkey';
-import { forgetRevocations, LateRevocations, rememberRevocation, retryRevocations, revokeLoginToken, revokeUploadTokens } from './logout';
+import { forgetRevocations, LateRevocations, pendingRevocationTokens, rememberRevocation, retryRevocations, revokeKnownTokens, revokeLoginToken, revokeUploadTokens } from './logout';
 import { logoutPush, syncPush } from './webpush';
 import { Chat } from './state';
 import { appView, applyTheme, markdownEnabled, theme } from './ui/app';
@@ -233,18 +233,20 @@ async function main(): Promise<void> {
         // (by its labelled answer), one at a time: the connection closes
         // next.
         results.push(await revokeUploadTokens(client));
-        // The login token this session holds, and the one saved for this
-        // server and account (another tab may keep one for another server).
-        const tokens = new Set([sessionToken, savedTokenFor(login.url, account)]);
-        for (const token of tokens) {
-          if (!token) continue;
-          // Unconfirmed: reported, but not kept: after a logout no login
-          // token stays in this browser (it ends on its own in 30 days).
-          results.push(await revokeLoginToken(client, token));
-        }
+        // The login token this session holds, the one saved for this server
+        // and account (another tab may keep one for another server, or save
+        // a new one while this logout waits), and those an earlier logout
+        // or renewal could not revoke. Each once; looked up again after
+        // every revocation, so one saved meanwhile is not missed. One not
+        // confirmed is reported, but not kept: after a logout no login token
+        // stays in this browser (it ends on its own in 30 days).
+        const revoked = new Set<string>();
+        const known = () => [sessionToken, savedTokenFor(login.url, account), ...pendingRevocationTokens(login.url, account)];
+        results.push(...(await revokeKnownTokens(client, known, revoked)));
         // Tokens issued meanwhile: a request still out (queued behind these
         // priority revocations) is answered first, then each is revoked.
         results.push(...(await lateRevocations.settle()));
+        results.push(...(await revokeKnownTokens(client, known, revoked)));
         forgetRevocations(login.url, account);
       }
       if (!results.every(Boolean)) {

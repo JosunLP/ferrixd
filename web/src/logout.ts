@@ -266,6 +266,27 @@ export class LateRevocations {
 
 /** Forget the revocations remembered for `account` on `url` (at logout:
  * no login token stays in this browser afterwards). */
+/** Revoke, one at a time, each login token `known` lists that is not in
+ * `done` yet (and add it there), looking at `known` again after every
+ * revocation, so a token that turns up meanwhile (saved by another tab)
+ * is revoked too. Resolves with whether each was confirmed. */
+export async function revokeKnownTokens(client: Client, known: () => readonly (string | null | undefined)[], done: Set<string>, options?: Options): Promise<boolean[]> {
+  const results: boolean[] = [];
+  const next = () => known().find((token): token is string => !!token && !done.has(token));
+  for (let token = next(); token; token = next()) {
+    done.add(token);
+    results.push(await revokeLoginToken(client, token, options));
+  }
+  return results;
+}
+
+/** The tokens of `account` on `url` whose revocation is still pending. */
+export function pendingRevocationTokens(url: string, account: string): string[] {
+  return pendingRevocations()
+    .filter((p) => sameAccount(p, url, account))
+    .map((p) => p.token);
+}
+
 export function forgetRevocations(url: string, account: string): void {
   savePending(pendingRevocations().filter((p) => !sameAccount(p, url, account)));
 }

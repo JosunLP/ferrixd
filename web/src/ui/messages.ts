@@ -432,6 +432,18 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
     input.style.height = 'auto';
     input.style.height = `${Math.min(input.scrollHeight, 160)}px`;
   };
+  // A message that did not go out (the connection closed while it waited):
+  // its text back where it was typed, unless something new is there.
+  const unsent = (text: string) => () => {
+    if (closed) {
+      if (!drafts.get(buffer)) drafts.set(buffer, text);
+    } else if (!input.value) {
+      input.value = text;
+      form.classList.add('has-text');
+      resize();
+    }
+    chat.toast(t('chat.notSent'), 'error');
+  };
   const send = () => {
     const text = input.value.replace(/\s+$/, '');
     if (!text.trim()) return;
@@ -447,7 +459,7 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
       if (text.startsWith('/') && !text.startsWith('/me ') && !text.startsWith('//')) {
         command(chat, buffer, text.slice(1));
       } else {
-        chat.say(buffer, text.startsWith('//') ? text.slice(1) : text, parent);
+        chat.say(buffer, text.startsWith('//') ? text.slice(1) : text, parent, {}, unsent(text));
       }
     } catch (err) {
       // Not sent (a line break in a command, say): give the text back, as
@@ -480,7 +492,7 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
     busy.value = t('chat.uploading');
     try {
       const url = await upload(target.endpoint, target.auth, file, name);
-      chat.say(buffer, url, replyTo.peek()?.msgid, tags);
+      chat.say(buffer, url, replyTo.peek()?.msgid, tags, () => chat.toast(t('chat.notSent'), 'error'));
       replyTo.value = null;
     } catch (err) {
       chat.toast(err instanceof UploadError ? err.message : String(err), 'error');
@@ -639,7 +651,7 @@ export function command(chat: Chat, buffer: Buffer, line: string): void {
       if (rest[0]) {
         chat.openQuery(rest[0]);
         const text = rest.slice(1).join(' ');
-        if (text) chat.say(chat.buffer(rest[0], 'query'), text);
+        if (text) chat.say(chat.buffer(rest[0], 'query'), text, undefined, {}, () => chat.toast(t('chat.notSent'), 'error'));
       }
       break;
     case 'nick':
@@ -655,7 +667,7 @@ export function command(chat: Chat, buffer: Buffer, line: string): void {
       chat.client.send('TOPIC', arg ? [buffer.name.peek(), arg] : [buffer.name.peek()]);
       break;
     case 'me':
-      chat.say(buffer, `/me ${arg}`);
+      chat.say(buffer, `/me ${arg}`, undefined, {}, () => chat.toast(t('chat.notSent'), 'error'));
       break;
     case 'quote':
     case 'raw':

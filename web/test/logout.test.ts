@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { forgetRevocations, LateRevocations, rememberRevocation, retryRevocations, revokeLoginToken, revokeUploadTokens, unregisterPush } from '../src/logout';
+import { forgetRevocations, LateRevocations, pendingRevocationTokens, rememberRevocation, retryRevocations, revokeKnownTokens, revokeLoginToken, revokeUploadTokens, unregisterPush } from '../src/logout';
 import { fakeChat } from './helpers';
 
 /** A real client on a fake socket, its send bucket used up by joins. */
@@ -205,6 +205,13 @@ describe('revocations left over from a logout', () => {
     expect(left.map((p) => p.token).sort()).toEqual(['current', 'other-account', 'other-server']);
   });
 
+  it('lists the pending tokens of one account on one server', () => {
+    rememberRevocation('wss://a/irc', 'Alice', 'one');
+    rememberRevocation('wss://a/irc', 'bob', 'two');
+    rememberRevocation('wss://b/irc', 'alice', 'three');
+    expect(pendingRevocationTokens('wss://a/irc', 'ALICE')).toEqual(['one']);
+  });
+
   it('forgets those of an account that logs out, and only those', () => {
     rememberRevocation('wss://a/irc', 'Alice', 'one');
     rememberRevocation('wss://a/irc', 'bob', 'two');
@@ -358,5 +365,31 @@ describe('tokens issued while logging out', () => {
 
   it('settles at once with nothing issued', async () => {
     expect(await new LateRevocations().settle()).toEqual([]);
+  });
+});
+
+describe('revoking the login tokens a logout knows of', () => {
+  it('revokes each once, a token saved meanwhile included', async () => {
+    const { chat, feed, sent } = fakeChat();
+    const client = chat.client;
+    (client as unknown as { caps: Set<string> }).caps.add('labeled-response');
+    // Another tab saves a new token once the first saved one is being revoked.
+    const known = () => ['session', sent.some((l) => l.endsWith(' saved1')) ? 'saved2' : 'saved1', null, 'session'];
+    const done = new Set<string>();
+    let finished = false;
+    const results = revokeKnownTokens(client, known, done).finally(() => (finished = true));
+    // The server confirms each revocation as it comes.
+    const answered = new Set<string>();
+    for (let i = 0; i < 200 && !finished; i++) {
+      await Promise.resolve();
+      for (const line of sent.filter((l) => l.includes('LOGINTOKEN REVOKE') && !answered.has(l))) {
+        answered.add(line);
+        feed(`@label=${/^@label=(\S+) /.exec(line)![1]} :srv NOTE ACCOUNT LOGINTOKEN_REVOKED me :Login token revoked`);
+      }
+    }
+    expect(await results).toEqual([true, true, true]);
+    expect(sent.filter((l) => l.includes('LOGINTOKEN REVOKE')).map((l) => l.split(' ').at(-1))).toEqual(['session', 'saved1', 'saved2']);
+    // Asked again (after the tokens issued meanwhile): nothing twice.
+    expect(await revokeKnownTokens(client, known, done)).toEqual([]);
   });
 });

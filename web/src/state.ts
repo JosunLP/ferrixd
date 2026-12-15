@@ -821,8 +821,22 @@ export class Chat {
    * pieces are `draft/multiline-concat`, so they join back without a line
    * break; without multiline each piece is a message of its own.
    */
-  say(buffer: Buffer, text: string, replyTo?: string, extraTags: Record<string, string> = {}): void {
+  /**
+   * Send `text` to `buffer`. `unsent` runs (once) when it could not all go
+   * out: no connection, or the connection closed while its lines waited
+   * for the send bucket.
+   */
+  say(buffer: Buffer, text: string, replyTo?: string, extraTags: Record<string, string> = {}, unsent?: () => void): void {
     const target = buffer.name.peek();
+    let lost = false;
+    const dropped = () => {
+      if (lost) return;
+      lost = true;
+      unsent?.();
+    };
+    const send = (command: string, params: string[], lineTags: Record<string, string> = {}) => {
+      if (!this.client.send(command, params, lineTags, { dropped })) dropped();
+    };
     const tags: Record<string, string> = { ...(replyTo ? replyTags(replyTo) : {}), ...(this.client.has('message-tags') ? extraTags : {}) };
     const lines = text.replace(/\r/g, '').split('\n');
     const action = lines.length === 1 && text.startsWith('/me ');
@@ -830,7 +844,7 @@ export class Chat {
     if (action) {
       // Each piece a whole CTCP ACTION: a batch would split the CTCP.
       for (const piece of splitStandalone(lines[0]!.slice(4), budget - ACTION_OVERHEAD)) {
-        this.client.send('PRIVMSG', [target, `\x01ACTION ${piece}\x01`], tags);
+        send('PRIVMSG', [target, `\x01ACTION ${piece}\x01`], tags);
       }
     } else if (this.client.has('draft/multiline') && this.client.has('batch')) {
       const limits = this.client.multilineLimits();
@@ -840,20 +854,20 @@ export class Chat {
         // A run of one line (one too long for a batch) is a plain message:
         // the server counts it as a full command, and so does the bucket.
         if (chunk.length === 1) {
-          this.client.send('PRIVMSG', [target, chunk[0]!.text], tags);
+          send('PRIVMSG', [target, chunk[0]!.text], tags);
           continue;
         }
         const ref = `ml${Date.now().toString(36)}${(++this.nextBatchRef).toString(36)}`;
-        this.client.send('BATCH', [`+${ref}`, 'draft/multiline', target], tags);
+        send('BATCH', [`+${ref}`, 'draft/multiline', target], tags);
         for (const piece of chunk) {
-          this.client.send('PRIVMSG', [target, piece.text], piece.concat ? { batch: ref, 'draft/multiline-concat': '' } : { batch: ref });
+          send('PRIVMSG', [target, piece.text], piece.concat ? { batch: ref, 'draft/multiline-concat': '' } : { batch: ref });
         }
-        this.client.send('BATCH', [`-${ref}`]);
+        send('BATCH', [`-${ref}`]);
       }
     } else {
       // Each piece a message of its own, with the formatting the text
       // had where it starts.
-      for (const piece of multilinePieces(lines, budget)) this.client.send('PRIVMSG', [target, (piece.restore ?? '') + piece.text], tags);
+      for (const piece of multilinePieces(lines, budget)) send('PRIVMSG', [target, (piece.restore ?? '') + piece.text], tags);
     }
     if (this.client.has('message-tags')) this.client.send('TAGMSG', [target], { '+typing': 'done' });
     if (!this.client.has('echo-message')) {

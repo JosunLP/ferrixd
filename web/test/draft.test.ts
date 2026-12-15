@@ -27,6 +27,24 @@ describe('composer draft', () => {
     expect(show().input.value).toBe('');
   });
 
+  it('gets a message back that the connection closed on before it went out', () => {
+    const { chat, feed, calls } = fakeCalls();
+    feed(':me!u@h JOIN #rust', ':srv 353 me = #rust :@op me', ':srv 366 me #rust :End');
+    chat.select('#rust');
+    const scope = new Scope();
+    document.body.replaceChildren(appView(scope, { chat, calls, network: 'Test', canUpload: () => true, uploadTarget: () => null, logout: () => undefined }));
+    const input = () => document.querySelector<HTMLTextAreaElement>('.composer textarea')!;
+    // The send bucket is used up: the message waits.
+    for (let i = 0; i < 20; i++) chat.client.send('PING', [`${i}`]);
+    input().value = 'are you there?';
+    input().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+    expect(input().value).toBe('');
+    chat.client.disconnect();
+    expect(input().value).toBe('are you there?');
+    expect(chat.toasts.peek().at(-1)?.kind).toBe('error');
+    scope.dispose();
+  });
+
   it('does not keep a command that switched buffers as the draft', () => {
     const { chat, feed, calls } = fakeCalls();
     feed(':me!u@h JOIN #rust', ':srv 353 me = #rust :@op me', ':srv 366 me #rust :End');

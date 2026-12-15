@@ -84,6 +84,7 @@ const en = {
   chat: {
     placeholder: 'Message {target}',
     send: 'Send',
+    notSent: 'Not sent: the connection to the server is gone.',
     taskDone: 'Done',
     taskOpen: 'Not done',
     loadOlder: 'Load older messages',
@@ -499,6 +500,7 @@ const de: typeof en = {
   chat: {
     placeholder: 'Nachricht an {target}',
     send: 'Senden',
+    notSent: 'Nicht gesendet: Die Verbindung zum Server ist weg.',
     taskDone: 'Erledigt',
     taskOpen: 'Offen',
     loadOlder: 'Ältere Nachrichten laden',

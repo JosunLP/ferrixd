@@ -333,9 +333,10 @@ export class IrcClient {
    * Lines go out through a token bucket below the server's inbound flood
    * limit: joining (or rejoining after a reconnect) many channels at once
    * queues the extra lines instead of getting the connection dropped as a
-   * flood. A PONG jumps the queue. */
-  send(command: string, params: readonly string[] = [], tags: Tags = {}): boolean {
-    return this.enqueue(command, params, tags);
+   * flood. A PONG jumps the queue. `hooks.dropped` runs when the line is
+   * forgotten instead, the connection having closed before it went out. */
+  send(command: string, params: readonly string[] = [], tags: Tags = {}, hooks: Pick<OutLine, 'dropped'> = {}): boolean {
+    return this.enqueue(command, params, tags, hooks);
   }
 
   /** Send a line ahead of everything waiting for the send bucket, and
