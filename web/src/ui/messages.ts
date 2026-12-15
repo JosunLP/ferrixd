@@ -22,6 +22,10 @@ const QUICK_REACTIONS = ['👍', '❤️', '😂', '😮', '😢', '🎉'];
 /** Messages by the same nick within this window are grouped. */
 const GROUP_MS = 5 * 60 * 1000;
 
+/** Unsent text per buffer: a composer rebuilt (another buffer shown and
+ * back, or the whole view after a language change) starts from it. */
+const drafts = new WeakMap<Buffer, string>();
+
 /** A stable colour slot (0–11) for a nick. */
 export function nickColour(nick: string): number {
   let hash = 0;
@@ -405,6 +409,11 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
   const { chat } = ctx;
   const input = h('textarea', { rows: 1, enterkeyhint: 'send', 'aria-label': t('chat.placeholder', { target: buffer.name.peek() }) });
   scope.attr(input, 'placeholder', () => t('chat.placeholder', { target: buffer.name.value }));
+  input.value = drafts.get(buffer) ?? '';
+  scope.onCleanup(() => {
+    if (input.value) drafts.set(buffer, input.value);
+    else drafts.delete(buffer);
+  });
   const busy = signal('');
 
   const resize = () => {
@@ -571,6 +580,7 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
   // Drag and drop onto the composer.
   const row = h('div', { class: 'composer-row' }, attach, input, emojiButton, mic, sendButton);
   const form = h('div', { class: 'composer' }, replyBanner, status, row, fileInput);
+  form.classList.toggle('has-text', input.value.trim().length > 0);
   form.addEventListener('dragover', (e) => {
     if (ctx.canUpload()) e.preventDefault();
   });
