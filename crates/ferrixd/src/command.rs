@@ -7754,7 +7754,7 @@ impl Session {
                 self.deliver_self(&event);
             }
             self.server
-                .propagate_redact(self.entry.id, &display, msgid, reason);
+                .propagate_redact(self.entry.id, &display, msgid, reason, Some(&stored));
         } else {
             // A direct message: history lives under the symmetric pair key, and
             // only the author may redact.
@@ -7800,7 +7800,7 @@ impl Session {
                 self.deliver_self(&event);
             }
             self.server
-                .propagate_redact(self.entry.id, target, msgid, reason);
+                .propagate_redact(self.entry.id, target, msgid, reason, Some(&stored));
         }
     }
 

@@ -34,9 +34,12 @@ older servers ignore.
   `draft/multiline` batch with the origin's msgid, stores one message and
   passes the frames on, for channels and private messages alike. Servers
   before 1.9.1 ignore the frames and still show the single lines; a
-  `REDACT` of the batch also names each line msgid over the link (for the
-  last 4096 multiline messages relayed since the server started), so those
-  servers, and 1.9.1 servers behind them, remove the lines too.
+  `REDACT` of the batch, on whichever server it is made, also names each
+  line msgid over the link, so those servers, and 1.9.1 servers behind
+  them, remove the lines too. (The line msgids of the last 4096 batches a
+  server sent or received are remembered; for older ones, or after a
+  restart, they are derived from the stored message, which misses lines
+  after a `draft/multiline-concat` continuation.)
 
 ### Added
 

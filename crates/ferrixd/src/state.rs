@@ -4662,6 +4662,12 @@ impl Server {
         {
             collecting.bytes += text.len() + 1;
             collecting.lines.push((text.to_owned(), concat));
+            drop(open);
+            // A REDACT made here names the line too, for servers older than
+            // 1.9.1 that stored it on its own (see `propagate_redact`).
+            if let Some(line) = msgid {
+                self.relayed_lines.lock().note(batch, line);
+            }
         }
         true
     }
@@ -7068,10 +7074,28 @@ impl Server {
     /// Propagate a local message redaction to all peers (S2S). Flooded like
     /// WALLOPS: every server holding replayable history for the target must
     /// delete the message.
-    pub fn propagate_redact(&self, client_id: u64, target: &str, msgid: &str, reason: &str) {
-        let lines = self.relayed_lines.lock().take(msgid);
+    pub fn propagate_redact(
+        &self,
+        client_id: u64,
+        target: &str,
+        msgid: &str,
+        reason: &str,
+        removed: Option<&crate::history::StoredMessage>,
+    ) {
+        let mut lines = self.relayed_lines.lock().take(msgid);
         if self.links.is_empty() {
             return;
+        }
+        // Not remembered (relayed before a restart, or long ago): the line
+        // msgids follow from the stored message, one per line. Lines a client
+        // continued with `draft/multiline-concat` shift the numbering after
+        // them, so those are only found while remembered.
+        if lines.is_empty()
+            && let Some(message) = removed.filter(|m| m.text.contains('\n'))
+        {
+            lines = (0..message.text.split('\n').count())
+                .map(|index| crate::s2s::batch_line_msgid(msgid, index, false))
+                .collect();
         }
         let source = self.local_uid(client_id);
         // The batch msgid for 1.9.1 servers, then each line msgid for older
@@ -11018,7 +11042,7 @@ mod tests {
             server.note_relayed_line("B", line);
         }
         server.note_relayed_line("C", "C/0");
-        server.propagate_redact(7, "#a", "B", "oops");
+        server.propagate_redact(7, "#a", "B", "oops", None);
         let mut sent = Vec::new();
         while let Ok(line) = rx.try_recv() {
             sent.push(String::from_utf8_lossy(&line).trim_end().to_owned());
@@ -11027,11 +11051,71 @@ mod tests {
         assert_eq!(ids, ["B", "B/0", "B/1c", "B/2"], "{sent:?}");
         assert!(sent.iter().all(|l| l.contains("SREDACT")), "{sent:?}");
         // Named once: a second REDACT of the batch sends only its msgid.
-        server.propagate_redact(7, "#a", "B", "oops");
+        server.propagate_redact(7, "#a", "B", "oops", None);
         assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).count(), 1);
         // A plain message has no lines to name.
-        server.propagate_redact(7, "#a", "X", "");
+        server.propagate_redact(7, "#a", "X", "", None);
         assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).count(), 1);
+    }
+
+    fn sredact_ids(rx: &mut mpsc::Receiver<Bytes>) -> Vec<String> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|line| String::from_utf8_lossy(&line).trim_end().to_owned())
+            .filter(|line| line.contains("SREDACT"))
+            .filter_map(|line| line.split(' ').nth(3).map(str::to_owned))
+            .collect()
+    }
+
+    #[test]
+    fn an_unremembered_multiline_redaction_names_its_lines_from_the_record() {
+        // After a restart, or once the batch left the bounded memory: the
+        // line msgids follow from the stored message.
+        let server = test_server();
+        let (link, mut rx) = link_handle("2BB", "irc.b");
+        server.register_link(link);
+        let stored = crate::history::StoredMessage {
+            msgid: "B".to_owned(),
+            time_ms: 1,
+            source: "n!u@h".to_owned(),
+            account: None,
+            kind: crate::history::MessageKind::PrivMsg,
+            target: "#a".to_owned(),
+            text: "one\n\nthree".to_owned(),
+        };
+        server.propagate_redact(7, "#a", "B", "", Some(&stored));
+        assert_eq!(sredact_ids(&mut rx), ["B", "B/0", "B/1", "B/2"]);
+        // A single-line message names only itself.
+        let single = crate::history::StoredMessage {
+            text: "one".to_owned(),
+            ..stored
+        };
+        server.propagate_redact(7, "#a", "B", "", Some(&single));
+        assert_eq!(sredact_ids(&mut rx), ["B"]);
+    }
+
+    #[test]
+    fn a_server_that_received_a_batch_names_its_lines_when_redacting() {
+        // An operator on a 1.9.1 server that only received the batch: its
+        // REDACT names the line msgids too, as the origin's would.
+        let server = test_server();
+        let (link, mut rx) = link_handle("2BB", "irc.b");
+        server.register_link(link);
+        server.remote_batch_open(
+            "2BB",
+            "B".to_owned(),
+            "2BBaaa".to_owned(),
+            "#a".to_owned(),
+            false,
+            1,
+            None,
+        );
+        for (line, text) in [("B/0", "one"), ("B/1c", " more"), ("B/2", "two")] {
+            assert!(server.remote_batch_line("2BB", "2BBaaa", Some(line), text));
+        }
+        server.remote_batch_close("2BB", "B", "2BBaaa");
+        let _ = sredact_ids(&mut rx);
+        server.propagate_redact(7, "#a", "B", "", None);
+        assert_eq!(sredact_ids(&mut rx), ["B", "B/0", "B/1c", "B/2"]);
     }
 
     #[test]
