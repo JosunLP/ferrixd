@@ -563,6 +563,34 @@ describe('push ownership', () => {
     // the next test's turn-off does not wait behind it.
     await vi.advanceTimersByTimeAsync(30_000);
   });
+
+  it('does not count a logout as finished while the browser keeps the subscription, even confirmed', async () => {
+    localStorage.setItem('ferrix.push', 'alice');
+    const { client, unsubscribe } = setup('alice', async () => false);
+    // The server confirms the unregistration, never the renewal.
+    const handlers = new Set<(m: { command: string; params: string[] }) => void>();
+    Object.assign(client, {
+      onMessage: (h: (m: { command: string; params: string[] }) => void) => {
+        handlers.add(h);
+        return () => handlers.delete(h);
+      },
+      sendFirst: (command: string, params: string[]) => {
+        if (params[0] === 'UNREGISTER') queueMicrotask(() => handlers.forEach((h) => h({ command, params })));
+        return Promise.resolve(true);
+      },
+    });
+    vi.useFakeTimers();
+    const renewal = syncPush(client);
+    await vi.advanceTimersByTimeAsync(0);
+    const loggedOut = logoutPush(client, 1_000);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(unsubscribe).toHaveBeenCalled();
+    expect(await loggedOut).toBe(false);
+    expect(pushRevokePending()).toBe(true);
+    await vi.advanceTimersByTimeAsync(15_000);
+    await renewal;
+    await vi.advanceTimersByTimeAsync(30_000);
+  });
 });
 
 describe('logout without a ready service worker', () => {
@@ -651,7 +679,13 @@ describe('turning push off without the server confirming', () => {
         return Promise.resolve(true);
       },
     } as unknown as IrcClient;
-    return { client, sent, present: () => current !== null, answerFromNowOn: () => (ok = true) };
+    return {
+      client,
+      sent,
+      present: () => current !== null,
+      clear: () => (current = null),
+      answerFromNowOn: () => (ok = true),
+    };
   }
 
   it('reports it, and tells the server again at the next turn-off', async () => {
@@ -685,6 +719,22 @@ describe('turning push off without the server confirming', () => {
     expect(await disablePush(client)).toBe(false);
     expect(sent).toEqual([]);
     expect(pushRevokePending()).toBe(true);
+  });
+
+  it('tells the server again of an endpoint the browser dropped before failing', async () => {
+    let drop = () => undefined as unknown;
+    const { client, sent, present, answerFromNowOn, clear } = setup(async () => {
+      drop();
+      throw new Error('push service hiccup');
+    });
+    drop = clear;
+    await expect(disablePush(client)).rejects.toThrow();
+    expect(present()).toBe(false);
+    expect(pushRevokePending()).toBe(true);
+    answerFromNowOn();
+    expect(await disablePush(client)).toBe(true);
+    expect(sent.at(-1)).toEqual(['WEBPUSH', 'UNREGISTER', 'https://push.example/laptop']);
+    expect(pushRevokePending()).toBe(false);
   });
 
   it('still drops the browser subscription at logout when unsubscribing failed once', async () => {

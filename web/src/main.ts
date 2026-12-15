@@ -192,6 +192,8 @@ async function main(): Promise<void> {
     // Set once logout starts: no new login token is asked for, and one still
     // on its way is revoked with the others instead of being saved.
     let loggingOut = false;
+    // Revocations of tokens issued while logging out: logout waits for them.
+    const lateRevocations: Promise<boolean>[] = [];
     const requestLoginToken = () => {
       if (loggingOut || !login.remember || tokenRequested || !client.account.peek()) return;
       // Issuing a token may evict the oldest one, which can be the token
@@ -238,6 +240,9 @@ async function main(): Promise<void> {
           // token stays in this browser (it ends on its own in 30 days).
           results.push(await revokeLoginToken(client, token));
         }
+        // Tokens that arrived meanwhile (their request may have gone out
+        // after these revocations, being queued behind them).
+        results.push(...(await Promise.all(lateRevocations)));
         forgetRevocations(login.url, account);
       }
       if (!results.every(Boolean)) {
@@ -291,7 +296,7 @@ async function main(): Promise<void> {
     const registerAccount = (email: string, password: string, remember: boolean): Promise<string | null> => {
       if (registering) return Promise.resolve(t('upgrade.pending'));
       const account = client.nick.peek();
-      const op: RegisterOp = { account, password, upgrade: true };
+      const op: RegisterOp = { account, password, upgrade: true, remember };
       registering = new Promise((resolve) => {
         let answered = false;
         let timer: ReturnType<typeof setTimeout> | undefined;
@@ -303,6 +308,7 @@ async function main(): Promise<void> {
         };
         const settle = (error: string | null) => {
           off();
+          offClose();
           clearTimeout(timer);
           clearTimeout(giveUp);
           registering = null;
@@ -321,6 +327,10 @@ async function main(): Promise<void> {
           if (msg.command === 'REGISTER' && (msg.params[0] === 'SUCCESS' || msg.params[0] === 'VERIFICATION_REQUIRED')) settle(null);
           else if (msg.command === 'FAIL' && msg.params[0] === 'REGISTER') settle(msg.params.at(-1) ?? t('upgrade.failed'));
         });
+        // A closed connection answers nothing more (the next one starts a
+        // new pairing): the form is free again. The server may still have
+        // created the account, so this is "no answer", not a refusal.
+        const offClose = client.onClose(() => settle(t('upgrade.noAnswer')));
         void sendRegister(op, email).then((sent) => {
           // Never sent: nothing is pending, and a new try can go ahead.
           if (!sent) return settle(t('upgrade.offline'));
@@ -425,7 +435,7 @@ async function main(): Promise<void> {
         // and revoked with the others (the server answers in order, so
         // before the logout's revocations are confirmed).
         sessionToken = token;
-        void revokeLoginToken(client, token);
+        lateRevocations.push(revokeLoginToken(client, token));
       } else if (login.remember) {
         keepLoginToken(token, account);
       } else {
@@ -435,6 +445,16 @@ async function main(): Promise<void> {
       }
     };
 
+    // Finish the login with the credentials of the request answered, even
+    // one the upgrade form has stopped waiting for.
+    const finishRegistration = (answered: RegisterOp) => {
+      login.account = answered.account;
+      login.password = answered.password;
+      login.remember = answered.remember ?? login.remember;
+      if (!answered.upgrade) return;
+      login.guest = false;
+      saveLogin({ url: login.url, nick: answered.account, account: answered.account });
+    };
     client.onMessage((msg) => {
       // The burst (ISUPPORT, account) is complete: renew the push subscription.
       if (msg.command === '376' || msg.command === '422') {
@@ -456,16 +476,7 @@ async function main(): Promise<void> {
         }
       }
       const answered = registers.take(msg);
-      if (answered && msg.command === 'REGISTER') {
-        // Finish the login with the credentials of the request answered,
-        // even one the upgrade form has stopped waiting for.
-        login.account = answered.account;
-        login.password = answered.password;
-        if (answered.upgrade) {
-          login.guest = false;
-          saveLogin({ url: login.url, nick: answered.account, account: answered.account });
-        }
-      }
+      if (answered && msg.command === 'REGISTER') finishRegistration(answered);
       if (msg.command === 'REGISTER' && msg.params[0] === 'SUCCESS' && login.account && login.password) {
         pendingRegister = null;
         client.setCredentials({ account: login.account, password: login.password });

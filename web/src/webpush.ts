@@ -295,6 +295,9 @@ async function revoke(client: IrcClient, onUnregister?: () => void): Promise<boo
   if (!endpoint) return true;
   // Without the server's push offer (not connected, say) it cannot be
   // told: unconfirmed, so the next turn-off tries again.
+  // Pending until the server confirms it: browser cleanup below may remove
+  // the only other reference to the endpoint.
+  unconfirmed = endpoint;
   let told: Promise<boolean> = Promise.resolve(false);
   if (serverVapidKey(client)) {
     onUnregister?.();
@@ -368,10 +371,15 @@ export async function logoutPush(client: IrcClient, timeoutMs = 5000): Promise<b
   // Not even the browser could say whether one is left.
   if (sub === undefined) return false;
   if (sub === null) return true;
+  unconfirmed = sub.endpoint;
   const told = serverVapidKey(client) ? unregisterPush(client, sub.endpoint) : Promise.resolve(false);
   // Even unconfirmed, the server forgets the endpoint at its next push.
-  await within(dropBrowserSubscription(), false, timeoutMs);
-  return within(told, false, timeoutMs * 4);
+  const dropped = await within(dropBrowserSubscription(), false, timeoutMs);
+  if (!dropped) revokeFailed = true;
+  const confirmed = await within(told, false, timeoutMs * 4);
+  if (confirmed) unconfirmed = null;
+  // Done only when the server confirmed it and the browser let it go.
+  return confirmed && dropped;
 }
 
 /** This browser's push subscription, or null. */

@@ -34,6 +34,17 @@ describe('settings: nick', () => {
     dispose();
   });
 
+  it('keeps waiting for the latest choice when an earlier one is refused', () => {
+    const { feed, rename, status, dispose } = profile();
+    rename('bob');
+    rename('carol');
+    feed(':srv 433 me bob :Nickname is already in use');
+    expect(status()).toContain('Nickname is already in use');
+    feed(':me!u@h NICK carol');
+    expect(status()).toContain(t('settings.nickChanged', { nick: 'carol' }));
+    dispose();
+  });
+
   it("does not take someone else's rename to the chosen nick for ours", () => {
     const { feed, rename, status, dispose } = profile();
     rename('bob');

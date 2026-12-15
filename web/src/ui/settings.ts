@@ -148,7 +148,9 @@ function accountSection(scope: Scope, options: SettingsOptions): HTMLElement {
       pendingNick = null;
     } else if (pendingNick && /^4(3[1-7]|84)$/.test(msg.command)) {
       nickStatus.textContent = msg.params.at(-1) ?? '';
-      pendingNick = null;
+      // An error naming an earlier choice leaves the latest one pending.
+      const named = msg.params.length > 2 ? msg.params[1] : undefined;
+      if (named === undefined || client.fold(named) === client.fold(pendingNick)) pendingNick = null;
     }
   });
   scope.onCleanup(off);

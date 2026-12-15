@@ -423,15 +423,18 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
   const send = () => {
     const text = input.value.replace(/\s+$/, '');
     if (!text.trim()) return;
-    if (text.startsWith('/') && !text.startsWith('/me ') && !text.startsWith('//')) {
-      command(chat, buffer, text.slice(1));
-    } else {
-      chat.say(buffer, text.startsWith('//') ? text.slice(1) : text, replyTo.peek()?.msgid);
-    }
+    const parent = replyTo.peek()?.msgid;
+    // Cleared first: a command may switch buffers (`/query`, `/msg`), and
+    // the composer saves what it still holds as this buffer's draft.
     input.value = '';
     replyTo.value = null;
     form.classList.remove('has-text');
     resize();
+    if (text.startsWith('/') && !text.startsWith('/me ') && !text.startsWith('//')) {
+      command(chat, buffer, text.slice(1));
+    } else {
+      chat.say(buffer, text.startsWith('//') ? text.slice(1) : text, parent);
+    }
   };
   input.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
@@ -443,6 +446,8 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
   });
   input.addEventListener('input', () => {
     form.classList.toggle('has-text', input.value.trim().length > 0);
+  // A restored draft of several lines: sized once the composer is laid out.
+  if (input.value) requestAnimationFrame(resize);
     resize();
     if (input.value) chat.typing(buffer);
   });
