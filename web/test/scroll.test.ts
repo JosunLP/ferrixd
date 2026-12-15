@@ -21,11 +21,15 @@ describe('message list pinning', () => {
     Object.defineProperty(scroller, 'scrollTop', {
       configurable: true,
       get: () => top,
-      set: (v: number) => (top = Math.max(0, Math.min(800, v))),
+      set: (v: number) => {
+        top = Math.max(0, Math.min(800, v));
+      },
     });
     Object.defineProperty(scroller, 'scrollTo', {
       configurable: true,
-      value: ({ top: to }: { top: number }) => (scroller.scrollTop = to),
+      value: ({ top: to }: { top: number }) => {
+        scroller.scrollTop = to;
+      },
     });
     const scrollTo = (to: number) => {
       top = to;
