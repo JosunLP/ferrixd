@@ -390,21 +390,27 @@ impl RemoteMultiline<'_> {
     }
 
     /// The link frames that pass the message on: `SMULTI +`, its lines (as
-    /// channel or user messages), `SMULTI -`.
+    /// channel or user messages), `SMULTI -`. When a plugin here grew the
+    /// lines past what the next receiver collects ([`fits_remote_batch`]),
+    /// they go without `SMULTI`, one by one under their own msgids, as the
+    /// origin does in the same case.
     fn frames(&self, lines: &[(String, bool)], ids: &[String], channel: bool) -> Vec<Bytes> {
         use crate::s2s::LinkMessage;
+        let framed = fits_remote_batch(lines.iter().map(|(text, _)| text.as_str()));
         let mut frames = Vec::with_capacity(lines.len() + 2);
-        frames.push(
-            LinkMessage::MultilineStart {
-                msgid: self.msgid.to_owned(),
-                source: self.source.to_owned(),
-                target: self.target.to_owned(),
-                notice: self.notice,
-                time_ms: self.time_ms,
-                tags: self.tags.map(str::to_owned),
-            }
-            .to_line(),
-        );
+        if framed {
+            frames.push(
+                LinkMessage::MultilineStart {
+                    msgid: self.msgid.to_owned(),
+                    source: self.source.to_owned(),
+                    target: self.target.to_owned(),
+                    notice: self.notice,
+                    time_ms: self.time_ms,
+                    tags: self.tags.map(str::to_owned),
+                }
+                .to_line(),
+            );
+        }
         for (index, (text, concat)) in lines.iter().enumerate() {
             let msgid = Some(
                 ids.get(index)
@@ -434,14 +440,16 @@ impl RemoteMultiline<'_> {
             };
             frames.push(line.to_line());
         }
-        frames.push(
-            LinkMessage::MultilineEnd {
-                msgid: self.msgid.to_owned(),
-                source: self.source.to_owned(),
-                target: self.target.to_owned(),
-            }
-            .to_line(),
-        );
+        if framed {
+            frames.push(
+                LinkMessage::MultilineEnd {
+                    msgid: self.msgid.to_owned(),
+                    source: self.source.to_owned(),
+                    target: self.target.to_owned(),
+                }
+                .to_line(),
+            );
+        }
         frames
     }
 }
@@ -11329,6 +11337,40 @@ mod tests {
         let long = "y".repeat(400);
         assert!(!fits_remote_batch(std::iter::repeat_n(long.as_str(), 21)));
         assert!(fits_remote_batch(std::iter::repeat_n(long.as_str(), 20)));
+    }
+
+    #[test]
+    fn a_hop_passes_on_lines_its_plugin_grew_past_the_limits_without_smulti() {
+        let message = RemoteMultiline {
+            msgid: "B",
+            source: "alice!a@h",
+            target: "#c",
+            notice: false,
+            time_ms: 1,
+            tags: None,
+            account: None,
+            bot: false,
+            oper: false,
+        };
+        let ids: Vec<String> = (0..21)
+            .map(|i| crate::s2s::batch_line_msgid("B", i, false))
+            .collect();
+        let starts = |frames: &[Bytes]| {
+            frames
+                .iter()
+                .filter(|f| String::from_utf8_lossy(f).contains("SMULTI"))
+                .count()
+        };
+        let short = vec![("x".to_owned(), false); 21];
+        let frames = message.frames(&short, &ids, true);
+        assert_eq!((frames.len(), starts(&frames)), (23, 2));
+        let grown = vec![("y".repeat(400), false); 21];
+        let frames = message.frames(&grown, &ids, true);
+        assert_eq!((frames.len(), starts(&frames)), (21, 0));
+        // Each line keeps the msgid it came with.
+        for (frame, id) in frames.iter().zip(&ids) {
+            assert!(String::from_utf8_lossy(frame).contains(&format!(" {id} ")));
+        }
     }
 
     #[test]
