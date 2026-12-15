@@ -23,37 +23,60 @@ describe('logout revocations', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
 
+  it('waits past an exhausted send bucket and counts only the confirmation', async () => {
+    const { client, sent, answer } = busyClient(true);
+    let result: boolean | undefined;
+    void revokeLoginToken(client, 'tok', { pauseMs: 0 }).then((r) => (result = r));
+    // Not out yet: the bucket is empty, and nothing counts as revoked.
+    await vi.advanceTimersByTimeAsync(0);
+    expect(result).toBeUndefined();
+    // Ahead of the queued joins once a token is back.
+    await vi.advanceTimersByTimeAsync(200);
+    expect(sent.filter((l) => l.includes('LOGINTOKEN'))).toHaveLength(1);
+    expect(result).toBeUndefined();
+    answer('ACCOUNT LOGINTOKEN', ':srv NOTE ACCOUNT LOGINTOKEN_REVOKED me :Login token revoked');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(result).toBe(true);
+  });
+
+  it('retries a revocation the server could not save, and reports one never confirmed', async () => {
+    const { client, sent, answer } = busyClient(true);
+    let result: boolean | undefined;
+    void revokeLoginToken(client, 'tok', { pauseMs: 0 }).then((r) => (result = r));
+    for (let i = 0; i < 3; i++) {
+      await vi.advanceTimersByTimeAsync(200);
+      answer('ACCOUNT LOGINTOKEN', ':srv FAIL ACCOUNT TEMPORARILY_UNAVAILABLE me :The revocation could not be saved; try again later');
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    expect(sent.filter((l) => l.includes('LOGINTOKEN'))).toHaveLength(3);
+    expect(result).toBe(false);
+  });
+
+  it('confirms upload tokens from their answer', async () => {
+    const { client, answer } = busyClient(true);
+    const uploads = revokeUploadTokens(client, { pauseMs: 0 });
+    await vi.advanceTimersByTimeAsync(200);
+    answer('ACCOUNT TOKEN', ':srv NOTE ACCOUNT TOKEN_REVOKED me :All upload tokens of this account were revoked');
+    expect(await uploads).toBe(true);
+  });
+
+  it('sends account revocations without labelled responses, but never counts them as confirmed', async () => {
+    // Their answers name no token, and other ACCOUNT requests (a login
+    // token being issued) are answered alike: order proves nothing.
+    const { client, sent, answer } = busyClient(false);
+    let result: boolean | undefined;
+    void revokeLoginToken(client, 'tok', { pauseMs: 0 }).then((r) => (result = r));
+    await vi.advanceTimersByTimeAsync(200);
+    expect(sent.filter((l) => l.endsWith('LOGINTOKEN REVOKE tok'))).toHaveLength(1);
+    answer('ACCOUNT LOGINTOKEN', ':srv NOTE ACCOUNT LOGINTOKEN_REVOKED me :Login token revoked');
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(result).toBe(false);
+    // Sent once: trying again would not tell more.
+    expect(sent.filter((l) => l.includes('LOGINTOKEN'))).toHaveLength(1);
+  });
+
   for (const labeled of [true, false]) {
     describe(labeled ? 'with labelled responses' : 'without labelled responses', () => {
-      it('waits past an exhausted send bucket and counts only the confirmation', async () => {
-        const { client, sent, answer } = busyClient(labeled);
-        let result: boolean | undefined;
-        void revokeLoginToken(client, 'tok', { pauseMs: 0 }).then((r) => (result = r));
-        // Not out yet: the bucket is empty, and nothing counts as revoked.
-        await vi.advanceTimersByTimeAsync(0);
-        expect(result).toBeUndefined();
-        // Ahead of the queued joins once a token is back.
-        await vi.advanceTimersByTimeAsync(200);
-        expect(sent.filter((l) => l.includes('LOGINTOKEN'))).toHaveLength(1);
-        expect(result).toBeUndefined();
-        answer('ACCOUNT LOGINTOKEN', ':srv NOTE ACCOUNT LOGINTOKEN_REVOKED me :Login token revoked');
-        await vi.advanceTimersByTimeAsync(0);
-        expect(result).toBe(true);
-      });
-
-      it('retries a revocation the server could not save, and reports one never confirmed', async () => {
-        const { client, sent, answer } = busyClient(labeled);
-        let result: boolean | undefined;
-        void revokeLoginToken(client, 'tok', { pauseMs: 0 }).then((r) => (result = r));
-        for (let i = 0; i < 3; i++) {
-          await vi.advanceTimersByTimeAsync(200);
-          answer('ACCOUNT LOGINTOKEN', ':srv FAIL ACCOUNT TEMPORARILY_UNAVAILABLE me :The revocation could not be saved; try again later');
-          await vi.advanceTimersByTimeAsync(0);
-        }
-        expect(sent.filter((l) => l.includes('LOGINTOKEN'))).toHaveLength(3);
-        expect(result).toBe(false);
-      });
-
       it('reports a revocation whose line never went out', async () => {
         const { client } = busyClient(labeled);
         const result = revokeLoginToken(client, 'tok', { pauseMs: 0 });
@@ -63,13 +86,8 @@ describe('logout revocations', () => {
         expect(await result).toBe(false);
       });
 
-      it('confirms upload tokens and push unregistration from their answers', async () => {
+      it('confirms push unregistration from its answer, not from another endpoint\'s', async () => {
         const { client, answer } = busyClient(labeled);
-        const uploads = revokeUploadTokens(client, { pauseMs: 0 });
-        await vi.advanceTimersByTimeAsync(200);
-        answer('ACCOUNT TOKEN', ':srv NOTE ACCOUNT TOKEN_REVOKED me :All upload tokens of this account were revoked');
-        expect(await uploads).toBe(true);
-
         let push: boolean | undefined;
         void unregisterPush(client, 'https://push.example/a', { pauseMs: 0 }).then((r) => (push = r));
         await vi.advanceTimersByTimeAsync(200);
@@ -91,53 +109,73 @@ describe('unlabelled answers after a timeout', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
 
-  it('pairs a late answer with the request that timed out, not with the next token', async () => {
+  const endpoint = 'https://push.example/a';
+  const reply = `:srv WEBPUSH UNREGISTER ${endpoint}`;
+  const unregisters = (sent: string[]) => sent.filter((l) => l === `WEBPUSH UNREGISTER ${endpoint}`);
+
+  it('pairs a late answer with the request that timed out, not with the next one', async () => {
     const { client, sent, answer } = busyClient(false);
-    const revoked = (line: string) => line.endsWith('LOGINTOKEN REVOKE one') || line.endsWith('LOGINTOKEN REVOKE two');
-    const reply = ':srv NOTE ACCOUNT LOGINTOKEN_REVOKED me :Login token revoked';
     let first: boolean | undefined;
-    void revokeLoginToken(client, 'one', { pauseMs: 0, timeoutMs: 1_000 }).then((r) => (first = r));
+    void unregisterPush(client, endpoint, { pauseMs: 0, timeoutMs: 1_000 }).then((r) => (first = r));
     await vi.advanceTimersByTimeAsync(200);
     // No answer in time: tried again.
     await vi.advanceTimersByTimeAsync(1_000);
     await vi.advanceTimersByTimeAsync(200);
-    expect(sent.filter(revoked)).toEqual(['ACCOUNT LOGINTOKEN REVOKE one', 'ACCOUNT LOGINTOKEN REVOKE one']);
+    expect(unregisters(sent)).toHaveLength(2);
     // The first attempt's late answer is that attempt's, not the retry's.
-    answer('ACCOUNT LOGINTOKEN', reply);
+    answer('WEBPUSH UNREGISTER', reply);
     await vi.advanceTimersByTimeAsync(0);
     expect(first).toBeUndefined();
-    answer('ACCOUNT LOGINTOKEN', reply);
+    answer('WEBPUSH UNREGISTER', reply);
     await vi.advanceTimersByTimeAsync(0);
     expect(first).toBe(true);
 
-    // The next token counts only on its own answer.
+    // The next request counts only on its own answer.
     let second: boolean | undefined;
-    void revokeLoginToken(client, 'two', { pauseMs: 0, timeoutMs: 1_000 }).then((r) => (second = r));
-    await vi.advanceTimersByTimeAsync(0);
-    expect(second).toBeUndefined();
+    void unregisterPush(client, endpoint, { pauseMs: 0, timeoutMs: 1_000 }).then((r) => (second = r));
     await vi.advanceTimersByTimeAsync(200);
-    expect(sent.filter(revoked).at(-1)).toBe('ACCOUNT LOGINTOKEN REVOKE two');
+    expect(unregisters(sent)).toHaveLength(3);
     expect(second).toBeUndefined();
-    answer('ACCOUNT LOGINTOKEN', reply);
+    answer('WEBPUSH UNREGISTER', reply);
     await vi.advanceTimersByTimeAsync(0);
     expect(second).toBe(true);
   });
 
-  it("does not take a timed-out request's late answer for the next token's, even while queued", async () => {
+  it("does not take a timed-out request's late answer for the next one's, even while queued", async () => {
     const { client, answer } = busyClient(false);
-    const reply = ':srv NOTE ACCOUNT LOGINTOKEN_REVOKED me :Login token revoked';
     // Only one try: the timed-out request stays unanswered.
-    const first = revokeLoginToken(client, 'one', { attempts: 1, timeoutMs: 1_000 });
+    const first = unregisterPush(client, endpoint, { attempts: 1, timeoutMs: 1_000 });
     await vi.advanceTimersByTimeAsync(1_200);
     expect(await first).toBe(false);
     let second: boolean | undefined;
-    void revokeLoginToken(client, 'two', { attempts: 1, timeoutMs: 5_000 }).then((r) => (second = r));
-    // The late answer to 'one' arrives while 'two' still waits.
-    answer('ACCOUNT LOGINTOKEN', reply);
+    void unregisterPush(client, endpoint, { attempts: 1, timeoutMs: 5_000 }).then((r) => (second = r));
+    // The late answer to the first arrives while the second still waits.
+    answer('WEBPUSH UNREGISTER', reply);
     await vi.advanceTimersByTimeAsync(0);
     expect(second).toBeUndefined();
     await vi.advanceTimersByTimeAsync(200);
-    answer('ACCOUNT LOGINTOKEN', reply);
+    answer('WEBPUSH UNREGISTER', reply);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(second).toBe(true);
+  });
+
+  it('forgets what a closed connection still owed, so a new one pairs its own answers', async () => {
+    const { chat, feed, sent } = fakeChat();
+    const client = chat.client;
+    const raw = client as unknown as { ws: unknown };
+    const socket = raw.ws;
+    // Sent, unanswered, then the connection closes.
+    const first = unregisterPush(client, endpoint, { attempts: 1, timeoutMs: 1_000 });
+    await vi.advanceTimersByTimeAsync(1_200);
+    expect(await first).toBe(false);
+    client.disconnect();
+    // A new connection: its first answer is the new request's.
+    raw.ws = { ...(socket as object), readyState: 1 };
+    let second: boolean | undefined;
+    void unregisterPush(client, endpoint, { attempts: 1, timeoutMs: 5_000 }).then((r) => (second = r));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(unregisters(sent)).toHaveLength(2);
+    feed(reply);
     await vi.advanceTimersByTimeAsync(0);
     expect(second).toBe(true);
   });
@@ -165,6 +203,20 @@ describe('revocations left over from a logout', () => {
     expect(sent.filter((l) => l.includes('LOGINTOKEN'))).toHaveLength(1);
     const left = JSON.parse(localStorage.getItem('ferrix.revoke') ?? '[]') as { token: string }[];
     expect(left.map((p) => p.token).sort()).toEqual(['current', 'other-account', 'other-server']);
+  });
+
+  it('forgets one older than a login token lives', async () => {
+    vi.useFakeTimers();
+    try {
+      rememberRevocation('wss://a/irc', 'alice', 'old1');
+      vi.setSystemTime(Date.now() + 31 * 24 * 60 * 60 * 1000);
+      const { chat, sent } = fakeChat();
+      await retryRevocations(chat.client, 'wss://a/irc', 'alice');
+      expect(sent.some((l) => l.includes('LOGINTOKEN'))).toBe(false);
+      expect(localStorage.getItem('ferrix.revoke')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('keeps a revocation the server still does not confirm', async () => {

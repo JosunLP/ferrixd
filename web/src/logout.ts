@@ -6,7 +6,7 @@
 import type { IrcClient } from './irc/client';
 import type { Message } from './irc/message';
 
-type Client = Pick<IrcClient, 'request' | 'has' | 'sendFirst' | 'onMessage'>;
+type Client = Pick<IrcClient, 'request' | 'has' | 'sendFirst' | 'onMessage' | 'onClose'>;
 
 /** How a server line answers a request: done, worth another try, or
  * refused for good. */
@@ -14,9 +14,11 @@ export type Verdict = 'ok' | 'retry' | 'fail';
 
 /** What a request's answers look like. Without labelled responses, answers
  * are paired with requests by order, per `key`: every request of one key
- * must be answered by exactly one line `isAnswer` recognises. */
+ * must be answered by exactly one line `isAnswer` recognises. Without a
+ * `key`, the answers do not say which request they answer and other
+ * requests share them: only a labelled answer then confirms. */
 export interface Answers {
-  key: string;
+  key?: string;
   isAnswer: (m: Message) => boolean;
   judge: (m: Message) => Verdict;
 }
@@ -29,13 +31,26 @@ interface Waiter {
 }
 
 /** Requests sent without a label and not yet answered, oldest first, per
- * client and key. One that timed out stays in place, so its late answer is
- * not taken for a later request's. */
+ * client and key. One that timed out stays in place while its connection
+ * lasts, so its late answer is not taken for a later request's. */
 const unlabelled = new WeakMap<object, Map<string, Waiter[]>>();
 
-function waiters(client: Client, answers: Answers): Waiter[] {
+function waitersOf(client: Client): Map<string, Waiter[]> {
   let byKey = unlabelled.get(client);
-  if (!byKey) unlabelled.set(client, (byKey = new Map()));
+  if (!byKey) {
+    const all = new Map<string, Waiter[]>();
+    // A closed connection answers nothing more: what it still owed is
+    // unconfirmed, and a new connection starts with no one waiting.
+    client.onClose(() => {
+      for (const queue of all.values()) for (const waiter of queue.splice(0)) waiter.settle('fail');
+    });
+    unlabelled.set(client, (byKey = all));
+  }
+  return byKey;
+}
+
+function waiters(client: Client, answers: Answers & { key: string }): Waiter[] {
+  const byKey = waitersOf(client);
   let queue = byKey.get(answers.key);
   if (!queue) {
     const q: Waiter[] = [];
@@ -54,7 +69,8 @@ function waiters(client: Client, answers: Answers): Waiter[] {
 
 /** Send `command` ahead of queued lines and judge the answer. No answer
  * within `timeoutMs` after sending is worth another try; a line never sent
- * (the connection closed) is not. */
+ * (the connection closed) is not, and neither is one whose answer cannot
+ * be told apart (no label, no `key`): it is sent, but unconfirmed. */
 function askOnce(client: Client, command: string, params: readonly string[], answers: Answers, timeoutMs: number): Promise<Verdict> {
   if (client.has('labeled-response')) {
     return client.request(command, params, {}, { first: true, timeoutMs }).then((reply) => {
@@ -62,6 +78,8 @@ function askOnce(client: Client, command: string, params: readonly string[], ans
       return answer ? answers.judge(answer) : 'retry';
     });
   }
+  const { key } = answers;
+  if (key === undefined) return client.sendFirst(command, params).then(() => 'fail');
   return new Promise((resolve) => {
     let done = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -71,7 +89,7 @@ function askOnce(client: Client, command: string, params: readonly string[], ans
       clearTimeout(timer);
       resolve(verdict);
     };
-    const queue = waiters(client, answers);
+    const queue = waiters(client, { ...answers, key });
     queue.push({ judge: answers.judge, settle });
     void client.sendFirst(command, params).then((sent) => {
       // The connection is gone, and with it every answer still awaited.
@@ -94,15 +112,16 @@ export async function confirmed(client: Client, command: string, params: readonl
 
 type Options = Parameters<typeof confirmed>[4];
 
-/** The answers to the account revocations: they share `FAIL ACCOUNT`, so
- * they share one order. */
+/** The answers to the account revocations. They name neither the token nor
+ * the subcommand, and every other `ACCOUNT` request (a login or upload
+ * token, passkeys) is answered with `FAIL ACCOUNT` too: only a labelled
+ * answer tells which request it is for. */
 const isAccountAnswer = (m: Message) =>
   (m.command === 'NOTE' && m.params[0] === 'ACCOUNT' && (m.params[1] === 'LOGINTOKEN_REVOKED' || m.params[1] === 'TOKEN_REVOKED')) || (m.command === 'FAIL' && m.params[0] === 'ACCOUNT');
 
 /** Done on `NOTE ACCOUNT <code>`; `FAIL ACCOUNT` is worth another try only
  * when the server could not save the change yet. */
 const accountAnswers = (code: string): Answers => ({
-  key: 'ACCOUNT',
   isAnswer: isAccountAnswer,
   judge: (m) => (m.command === 'NOTE' ? (m.params[1] === code ? 'ok' : 'fail') : m.params[1] === 'TEMPORARILY_UNAVAILABLE' ? 'retry' : 'fail'),
 });
@@ -146,12 +165,20 @@ interface PendingRevocation {
   url: string;
   account: string;
   token: string;
+  /** When it was remembered (ms): a login token ends on its own after
+   * {@link TOKEN_LIFETIME_MS}, and so does the need to revoke it. */
+  at: number;
 }
+
+const TOKEN_LIFETIME_MS = 30 * 24 * 60 * 60 * 1000;
+
+const isPending = (p: Partial<PendingRevocation> | null): p is PendingRevocation =>
+  typeof p?.url === 'string' && typeof p.account === 'string' && typeof p.token === 'string' && typeof p.at === 'number' && Date.now() - p.at < TOKEN_LIFETIME_MS;
 
 function pendingRevocations(): PendingRevocation[] {
   try {
     const list: unknown = JSON.parse(localStorage.getItem(PENDING_KEY) ?? '[]');
-    return Array.isArray(list) ? list.filter((p): p is PendingRevocation => typeof p?.url === 'string' && typeof p?.account === 'string' && typeof p?.token === 'string') : [];
+    return Array.isArray(list) ? list.filter(isPending) : [];
   } catch {
     return [];
   }
@@ -172,13 +199,15 @@ const sameAccount = (p: PendingRevocation, url: string, account: string) => p.ur
 export function rememberRevocation(url: string, account: string, token: string): void {
   const list = pendingRevocations().filter((p) => p.token !== token);
   // Bounded: a token expires on its own after 30 days anyway.
-  savePending([...list, { url, account, token }].slice(-20));
+  savePending([...list, { url, account, token, at: Date.now() }].slice(-20));
 }
 
 /** Revoke, one at a time, the tokens a logout from `account` on `url` could
  * not; those the server confirms are forgotten. `inUse` (the token this
  * session logged in with) is never revoked here. */
 export async function retryRevocations(client: Client, url: string, account: string, inUse?: string | null): Promise<void> {
+  // Without those that expired meanwhile.
+  savePending(pendingRevocations());
   for (const pending of pendingRevocations().filter((p) => sameAccount(p, url, account))) {
     if (pending.token === inUse) continue;
     if (await revokeLoginToken(client, pending.token)) savePending(pendingRevocations().filter((p) => p.token !== pending.token));

@@ -1,0 +1,44 @@
+import { describe, expect, it } from 'vitest';
+
+import { t } from '../src/i18n';
+import { Scope } from '../src/ui/dom';
+import { settingsView } from '../src/ui/settings';
+import { fakeCalls } from './helpers';
+
+function profile() {
+  const { chat, feed, calls, sent } = fakeCalls();
+  feed(':srv 001 me :Welcome');
+  const scope = new Scope();
+  const sig = <T,>(v: T) => ({ value: v, peek: () => v });
+  const el = settingsView(scope, { chat, calls, uploadTarget: () => null, theme: sig('system' as const), applyTheme: () => undefined, density: sig('comfortable' as const), showEvents: sig(true), markdown: sig(true), logout: () => undefined }, () => undefined);
+  document.body.replaceChildren(el);
+  const nick = el.querySelector<HTMLInputElement>('#set-nick')!;
+  const rename = (to: string) => {
+    nick.value = to;
+    nick.form!.requestSubmit();
+  };
+  const status = () => [...el.querySelectorAll('[role=status]')].map((s) => s.textContent).join('|');
+  return { feed, sent, rename, status, dispose: () => scope.dispose() };
+}
+
+describe('settings: nick', () => {
+  it('confirms the last of several renames sent before any answer', () => {
+    const { feed, sent, rename, status, dispose } = profile();
+    rename('bob');
+    rename('carol');
+    expect(sent.filter((l) => l.startsWith('NICK '))).toEqual(['NICK bob', 'NICK carol']);
+    feed(':me!u@h NICK bob');
+    expect(status()).not.toContain('carol');
+    feed(':bob!u@h NICK carol');
+    expect(status()).toContain(t('settings.nickChanged', { nick: 'carol' }));
+    dispose();
+  });
+
+  it("does not take someone else's rename to the chosen nick for ours", () => {
+    const { feed, rename, status, dispose } = profile();
+    rename('bob');
+    feed(':dave!u@h NICK bob');
+    expect(status()).not.toContain(t('settings.nickChanged', { nick: 'bob' }));
+    dispose();
+  });
+});

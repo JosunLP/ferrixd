@@ -79,6 +79,7 @@ const en = {
     failed: 'Registration failed.',
     noAnswer: 'No answer from the server yet. If the account is created, you will be logged in automatically.',
     pending: 'A registration is already in progress.',
+    offline: 'Not connected to the server. Try again once the connection is back.',
   },
   chat: {
     placeholder: 'Message {target}',
@@ -492,6 +493,7 @@ const de: typeof en = {
     failed: 'Registrierung fehlgeschlagen.',
     noAnswer: 'Noch keine Antwort vom Server. Wird das Konto angelegt, wirst du automatisch angemeldet.',
     pending: 'Eine Registrierung läuft bereits.',
+    offline: 'Keine Verbindung zum Server. Versuche es erneut, sobald die Verbindung wieder steht.',
   },
   chat: {
     placeholder: 'Nachricht an {target}',

@@ -822,10 +822,14 @@ export class Chat {
     const send = (line: string, extra: Record<string, string> = {}) =>
       this.client.send('PRIVMSG', [target, action ? `\x01ACTION ${line.slice(4)}\x01` : line || ' '], { ...tags, ...extra });
     if (lines.length > 1 && this.client.has('draft/multiline') && this.client.has('batch')) {
-      const ref = `ml${Date.now().toString(36)}`;
-      this.client.send('BATCH', [`+${ref}`, 'draft/multiline', target], tags);
-      for (const line of lines) this.client.send('PRIVMSG', [target, line || ' '], { batch: ref });
-      this.client.send('BATCH', [`-${ref}`]);
+      // Within the server's limits: a longer text goes out as several
+      // batches rather than one the server refuses.
+      multilineChunks(lines.map((line) => line || ' '), this.client.multilineLimits()).forEach((chunk, i) => {
+        const ref = `ml${Date.now().toString(36)}${i}`;
+        this.client.send('BATCH', [`+${ref}`, 'draft/multiline', target], tags);
+        for (const line of chunk) this.client.send('PRIVMSG', [target, line], { batch: ref });
+        this.client.send('BATCH', [`-${ref}`]);
+      });
     } else {
       for (const line of lines) send(line);
     }
@@ -1008,4 +1012,28 @@ export function replyTag(tags: Record<string, string>): string | undefined {
  * that only know the draft. */
 export function replyTags(msgid: string): Record<string, string> {
   return { '+reply': msgid, '+draft/reply': msgid };
+}
+
+const lineBytes = new TextEncoder();
+
+/** Split the lines of one message into runs that each fit a multiline
+ * batch: at most `maxLines` lines and `maxBytes` bytes of text, counting
+ * the line break between two lines. (A single line longer than `maxBytes`
+ * goes alone; the server refuses it either way.) */
+export function multilineChunks(lines: readonly string[], { maxBytes, maxLines }: { maxBytes: number; maxLines: number }): string[][] {
+  const chunks: string[][] = [];
+  let chunk: string[] = [];
+  let bytes = 0;
+  for (const line of lines) {
+    const size = lineBytes.encode(line).length;
+    const joined = chunk.length ? bytes + 1 + size : size;
+    if (chunk.length && (chunk.length >= maxLines || joined > maxBytes)) {
+      chunks.push(chunk);
+      chunk = [];
+    }
+    bytes = chunk.length ? bytes + 1 + size : size;
+    chunk.push(line);
+  }
+  if (chunk.length) chunks.push(chunk);
+  return chunks;
 }

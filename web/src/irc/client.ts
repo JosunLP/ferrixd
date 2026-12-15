@@ -163,6 +163,7 @@ export class IrcClient {
   private readonly openBatches = new Map<string, Batch & { parent?: string; live?: Set<string>; renames?: Map<string, string> }>();
   private readonly messageListeners = new Set<Listener<Message>>();
   private readonly batchListeners = new Set<Listener<Batch>>();
+  private readonly closeListeners = new Set<() => void>();
   private labelSeq = 0;
   private readonly pendingLabels = new Map<string, (messages: Message[]) => void>();
 
@@ -173,6 +174,17 @@ export class IrcClient {
         if (document.visibilityState === 'visible') this.kick();
       });
     }
+  }
+
+  /** Called whenever a connection ends: answers still awaited on it will
+   * not come. */
+  onClose(fn: () => void): () => void {
+    this.closeListeners.add(fn);
+    return () => this.closeListeners.delete(fn);
+  }
+
+  private closed(): void {
+    for (const fn of this.closeListeners) fn();
   }
 
   /** Subscribe to every message not inside a batch. */
@@ -241,10 +253,12 @@ export class IrcClient {
     // QUIT goes out at once, past the bucket: the connection ends with it.
     // (Lines that must reach the server first are sent with `sendFirst`.)
     if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(serialize('QUIT', [reason]));
-    this.ws?.close();
+    const ws = this.ws;
+    ws?.close();
     this.dropQueue();
     this.ws = null;
     this.state.value = 'disconnected';
+    if (ws) this.closed();
   }
 
   /** Reconnect now if we should be connected but are not. */
@@ -274,6 +288,18 @@ export class IrcClient {
       const queued = this.enqueue(command, params, {}, { first: true, sent: () => resolve(true), dropped: () => resolve(false) });
       if (!queued) resolve(false);
     });
+  }
+
+  /** The server's limits on one multiline batch (`draft/multiline`
+   * `max-bytes`, `max-lines`): bytes of the lines' text joined by line
+   * breaks, and lines. */
+  multilineLimits(): { maxBytes: number; maxLines: number } {
+    const limits = new Map((this.available.get('draft/multiline') ?? '').split(',').map((kv) => kv.split('=') as [string, string]));
+    const limit = (key: string, fallback: number) => {
+      const value = Number(limits.get(key));
+      return Number.isInteger(value) && value > 0 ? value : fallback;
+    };
+    return { maxBytes: limit('max-bytes', 4096), maxLines: limit('max-lines', Infinity) };
   }
 
   /** What a line of a multiline batch costs in the send bucket: what the
@@ -433,6 +459,7 @@ export class IrcClient {
       this.ws = null;
       this.dropQueue();
       this.state.value = 'disconnected';
+      this.closed();
       this.scheduleReconnect();
     };
     ws.onerror = () => {

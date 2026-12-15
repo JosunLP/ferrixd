@@ -59,9 +59,21 @@ if (typeof window !== 'undefined') {
  * (for the settings to keep offering a retry). Page-local. */
 let revokeFailed = false;
 
-/** Whether the last turn-off could not remove the subscription. */
+/** An endpoint whose unregistration the server did not confirm: the next
+ * turn-off tells the server again, even once the browser dropped it. */
+let unconfirmed: string | null = null;
+
+/** Forget an unconfirmed unregistration (a page starts without one; for
+ * tests, which share this module). */
+export function forgetUnconfirmedPush(): void {
+  unconfirmed = null;
+  revokeFailed = false;
+}
+
+/** Whether the last turn-off could not remove the subscription, or the
+ * server did not confirm it. */
 export function pushRevokePending(): boolean {
-  return revokeFailed;
+  return revokeFailed || unconfirmed !== null;
 }
 
 /** Whether `account` turned push on in this browser (opt-in, per account). */
@@ -279,15 +291,18 @@ function lastSuccess(account: string): number {
 async function revoke(client: IrcClient, onUnregister?: () => void): Promise<boolean> {
   const reg = await registration();
   const sub = await reg?.pushManager.getSubscription();
-  if (!sub) return true;
+  const endpoint = sub?.endpoint ?? unconfirmed;
+  if (!endpoint) return true;
   let told: Promise<boolean> = Promise.resolve(true);
   if (serverVapidKey(client)) {
     onUnregister?.();
     // Out before a logout closes the connection, and answered.
-    told = unregisterPush(client, sub.endpoint);
+    told = unregisterPush(client, endpoint);
   }
-  await sub.unsubscribe();
-  return told;
+  await sub?.unsubscribe();
+  const confirmed = await told;
+  unconfirmed = confirmed ? null : endpoint;
+  return confirmed;
 }
 
 /** Turn push off: unregister at the server, then unsubscribe the browser.
@@ -318,15 +333,28 @@ export async function logoutPush(client: IrcClient, timeoutMs = 5000): Promise<b
   const within = <T>(work: Promise<T>, fallback: T, ms: number): Promise<T> =>
     Promise.race([work, new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms))]);
   let unregistering = false;
-  const done = disablePush(client, () => (unregistering = true)).catch(() => false);
+  // Whether the browser kept its subscription: the turn-off failed, or did
+  // not finish in time. Then it is dropped here once more.
+  let browserLeft = true;
+  const done = disablePush(client, () => (unregistering = true)).then(
+    (confirmed) => {
+      browserLeft = false;
+      return confirmed;
+    },
+    () => false,
+  );
+  const finish = async (confirmed: boolean) => {
+    if (browserLeft) await within(dropBrowserSubscription(), false, timeoutMs);
+    return confirmed;
+  };
   const first = await within(
     done.then((confirmed) => ({ confirmed })),
     null,
     timeoutMs,
   );
-  if (first) return first.confirmed;
+  if (first) return finish(first.confirmed);
   // The request is out and waits for its (retried) answer: let it finish.
-  if (unregistering) return within(done, false, timeoutMs * 4);
+  if (unregistering) return finish(await within(done, false, timeoutMs * 4));
   // A renewal still waiting for its answer holds the queue: go past it
   // (after the REGISTER it already sent, so in order).
   const sub = await within(

@@ -6,7 +6,7 @@ import { fromBase64Url } from '../src/filecrypt';
 import { WANTED_CAPS } from '../src/irc/client';
 import type { IrcClient } from '../src/irc/client';
 import { PushOpener, validTarget } from '../src/pushopen';
-import { PUSH_CAPS, disablePush, enablePush, logoutPush, pushRevokePending, pushWanted, sameServerKey, serverVapidKey, subscriptionKeys, syncPush } from '../src/webpush';
+import { PUSH_CAPS, disablePush, enablePush, forgetUnconfirmedPush, logoutPush, pushRevokePending, pushWanted, sameServerKey, serverVapidKey, subscriptionKeys, syncPush } from '../src/webpush';
 
 interface Note {
   title: string;
@@ -25,6 +25,9 @@ function loadWorker(): (line: string) => Note | null {
   expect(listeners).toEqual(expect.arrayContaining(['push', 'notificationclick', 'fetch']));
   return parse;
 }
+
+// Each test starts without an unregistration an earlier one left unconfirmed.
+afterEach(() => forgetUnconfirmedPush());
 
 describe('web push', () => {
   const client = (caps: string[], isupport: Record<string, string>) => ({
@@ -142,6 +145,7 @@ describe('push opt-in failure', () => {
       onMessage: () => () => undefined,
       send: (command: string, params: string[]) => sent.push([command, ...params]),
       has: () => false,
+      onClose: () => () => undefined,
       sendFirst: (command: string, params: string[]) => Promise.resolve(sent.push([command, ...params]) > 0),
     } as unknown as IrcClient;
     const result = enablePush(client);
@@ -186,6 +190,7 @@ describe('push opt-in failure', () => {
       onMessage: () => () => undefined,
       send: (command: string, params: string[]) => sent.push([command, ...params]),
       has: () => false,
+      onClose: () => () => undefined,
       sendFirst: (command: string, params: string[]) => Promise.resolve(sent.push([command, ...params]) > 0),
     } as unknown as IrcClient;
     const result = enablePush(client);
@@ -224,6 +229,7 @@ describe('push subscription lifecycle', () => {
       },
       send: (command: string, params: string[]) => onSend(command, params, (m) => handler?.(m)),
       has: () => false,
+      onClose: () => () => undefined,
       sendFirst: (command: string, params: string[]) => {
         onSend(command, params, (m) => handler?.(m));
         return Promise.resolve(true);
@@ -332,6 +338,7 @@ describe('push subscription lifecycle', () => {
       onMessage,
       send,
       has: () => false,
+      onClose: () => () => undefined,
       sendFirst: (command: string, params: string[]) => Promise.resolve(send(command, params) ?? true),
     } as unknown as IrcClient;
 
@@ -483,6 +490,7 @@ describe('push ownership', () => {
       onMessage: () => () => undefined,
       send,
       has: () => false,
+      onClose: () => () => undefined,
       sendFirst: (command: string, params: string[]) => Promise.resolve(send(command, params) ?? true),
     } as unknown as IrcClient;
     return { client, send, unsubscribe, clear: () => (current = null) };
@@ -551,6 +559,9 @@ describe('push ownership', () => {
     expect(pushWanted('alice')).toBe(false);
     await vi.advanceTimersByTimeAsync(15_000);
     await renewal;
+    // The turn-off queued behind the renewal runs (and gives up) too, so
+    // the next test's turn-off does not wait behind it.
+    await vi.advanceTimersByTimeAsync(30_000);
   });
 });
 
@@ -578,6 +589,7 @@ describe('logout without a ready service worker', () => {
       onMessage: () => () => undefined,
       send: vi.fn(),
       has: () => false,
+      onClose: () => () => undefined,
       sendFirst: vi.fn(() => Promise.resolve(true)),
     } as unknown as IrcClient;
     vi.useFakeTimers();
@@ -587,5 +599,91 @@ describe('logout without a ready service worker', () => {
     await done;
     expect(finished).toBe(true);
     expect(pushWanted('alice')).toBe(false);
+    // The turn-off itself gives up on `ready` later: let it, so the next
+    // test's turn-off does not queue behind it.
+    await vi.advanceTimersByTimeAsync(10_000);
+  });
+});
+
+describe('turning push off without the server confirming', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    Reflect.deleteProperty(navigator, 'serviceWorker');
+    localStorage.removeItem('ferrix.push');
+  });
+
+  function setup(unsubscribe: () => Promise<boolean>) {
+    let current: { endpoint: string; unsubscribe: () => Promise<boolean> } | null = {
+      endpoint: 'https://push.example/laptop',
+      unsubscribe: async () => {
+        const dropped = await unsubscribe();
+        if (dropped) current = null;
+        return dropped;
+      },
+    };
+    const reg = { pushManager: { getSubscription: async () => current } };
+    vi.stubGlobal('Notification', { permission: 'granted' });
+    vi.stubGlobal('PushManager', function PushManager() {});
+    Object.defineProperty(navigator, 'serviceWorker', {
+      configurable: true,
+      value: { getRegistration: async () => reg, ready: Promise.resolve(reg) },
+    });
+    const sent: string[][] = [];
+    // The server answers every request: with a storage error until told otherwise.
+    let ok = false;
+    const handlers = new Set<(m: { command: string; params: string[] }) => void>();
+    const client = {
+      available: new Map([['draft/webpush', '']]),
+      isupport: new Map([['VAPID', toB64(new Uint8Array(65).fill(4))]]),
+      account: { peek: () => 'alice' },
+      onMessage: (h: (m: { command: string; params: string[] }) => void) => {
+        handlers.add(h);
+        return () => handlers.delete(h);
+      },
+      send: vi.fn(),
+      has: () => false,
+      onClose: () => () => undefined,
+      sendFirst: (command: string, params: string[]) => {
+        sent.push([command, ...params]);
+        const reply = ok ? { command, params } : { command: 'FAIL', params: ['WEBPUSH', 'INTERNAL_ERROR', ...params] };
+        queueMicrotask(() => handlers.forEach((h) => h(reply)));
+        return Promise.resolve(true);
+      },
+    } as unknown as IrcClient;
+    return { client, sent, present: () => current !== null, answerFromNowOn: () => (ok = true) };
+  }
+
+  it('reports it, and tells the server again at the next turn-off', async () => {
+    const { client, sent, present, answerFromNowOn } = setup(async () => true);
+    vi.useFakeTimers();
+    const first = disablePush(client);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await first).toBe(false);
+    expect(present()).toBe(false);
+    expect(pushRevokePending()).toBe(true);
+    // The browser subscription is gone, but its endpoint is unregistered again.
+    answerFromNowOn();
+    const again = disablePush(client);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await again).toBe(true);
+    expect(sent.at(-1)).toEqual(['WEBPUSH', 'UNREGISTER', 'https://push.example/laptop']);
+    expect(pushRevokePending()).toBe(false);
+  });
+
+  it('still drops the browser subscription at logout when unsubscribing failed once', async () => {
+    let tries = 0;
+    const { client, present, answerFromNowOn } = setup(async () => {
+      tries++;
+      if (tries === 1) throw new Error('push service down');
+      return true;
+    });
+    answerFromNowOn();
+    vi.useFakeTimers();
+    const done = logoutPush(client, 1_000);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(await done).toBe(false);
+    expect(tries).toBe(2);
+    expect(present()).toBe(false);
   });
 });

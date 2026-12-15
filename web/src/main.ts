@@ -221,9 +221,9 @@ async function main(): Promise<void> {
       const account = client.account.peek();
       if (account) {
         // Each ahead of whatever waits for the send bucket (a logout right
-        // after joining many channels), and each confirmed by the server,
-        // one at a time (without labelled responses, the answers are told
-        // apart only by their order): the connection closes next.
+        // after joining many channels), and each confirmed by the server
+        // (by its labelled answer), one at a time: the connection closes
+        // next.
         results.push(await revokeUploadTokens(client));
         // The login token this session holds, and the one saved for this
         // server and account (another tab may keep one for another server).
@@ -276,18 +276,23 @@ async function main(): Promise<void> {
     // late answer to an abandoned attempt finishes that attempt with its
     // own password, never a newer attempt's.
     const registers = new RegisterQueue();
-    const sendRegister = (op: RegisterOp, email: string) => {
+    // Only a request that went out waits for an answer.
+    const sendRegister = (op: RegisterOp, email: string): boolean => {
+      if (!client.send('REGISTER', [op.account, email || '*', op.password])) return false;
       registers.sent(op);
-      client.send('REGISTER', [op.account, email || '*', op.password]);
+      return true;
     };
     const registerAccount = (email: string, password: string, remember: boolean): Promise<string | null> => {
       if (registering) return Promise.resolve(t('upgrade.pending'));
       const account = client.nick.peek();
-      // The REGISTER handlers below finish the login with these.
+      const op: RegisterOp = { account, password, upgrade: true };
+      // Not connected: nothing was sent, so nothing is pending.
+      if (!sendRegister(op, email)) return Promise.resolve(t('upgrade.offline'));
+      // The REGISTER handlers below finish the login with these (an answer
+      // comes in a later task, so they are in place by then).
       login.account = account;
       login.password = password;
       login.remember = remember;
-      const op: RegisterOp = { account, password, upgrade: true };
       registering = new Promise((resolve) => {
         let answered = false;
         const answer = (error: string | null) => {
@@ -321,7 +326,6 @@ async function main(): Promise<void> {
         const timer = setTimeout(() => answer(t('upgrade.noAnswer')), 20_000);
         // Without any answer for much longer, the attempt is over.
         const giveUp = setTimeout(() => settle(t('upgrade.noAnswer')), 180_000);
-        sendRegister(op, email);
       });
       return registering;
     };
@@ -368,6 +372,13 @@ async function main(): Promise<void> {
       }
     });
 
+    /** Revoke a login token this browser no longer keeps; one the server
+     * does not confirm is revoked again at the next login. */
+    const endToken = (account: string, token: string) =>
+      void revokeLoginToken(client, token).then((revoked) => {
+        if (!revoked) rememberRevocation(login.url, account, token);
+      });
+
     client.onMessage((msg) => {
       // The burst (ISUPPORT, account) is complete: renew the push subscription.
       if (msg.command === '376' || msg.command === '422') {
@@ -390,7 +401,7 @@ async function main(): Promise<void> {
             tokenReceived = true;
             // Reconnects use the new token from now on.
             if (usingToken) client.setCredentials({ account, password: token, token: true });
-            if (previous && previous !== token) client.send('ACCOUNT', ['LOGINTOKEN', 'REVOKE', previous]);
+            if (previous && previous !== token) endToken(account, previous);
           } else if (usingToken) {
             // Issuing it may have evicted the token this session logs in
             // with: keep the new one for reconnects (in memory only) rather
@@ -400,7 +411,7 @@ async function main(): Promise<void> {
             chat.toast(t('login.tokenNotSaved'));
           } else {
             sessionToken = null;
-            client.send('ACCOUNT', ['LOGINTOKEN', 'REVOKE', token]);
+            endToken(account, token);
             chat.toast(t('login.tokenNotSaved'));
           }
         } else {

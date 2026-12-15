@@ -25,11 +25,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   with "Excess Flood".** Lines inside an open `draft/multiline` batch (within
   its `max-lines` and `max-bytes`) cost a tenth of a token on the server,
   advertised as `ISUPPORT ferrix.chat/MULTILINE-COST`, and the web client
-  paces what it sends by it.
+  paces what it sends by it. A text longer than one batch may hold goes out
+  as several batches instead of being refused.
 - **Logging out revokes for real.** The login token, upload tokens and the
   push subscription count as revoked only once the server confirms it;
   anything unconfirmed is reported, and login tokens are revoked again at
-  the next login to that account.
+  the next login to that account (for up to 30 days, as long as a token
+  lives). Account revocations count as confirmed only from a labelled
+  answer, the one way to tell which request it answers.
 - **The message list follows new messages again.** After joining a channel
   with history, switching channels, or when messages arrived quickly, the
   view could stay mid-way or at the top. Reconnecting rejoins channels in

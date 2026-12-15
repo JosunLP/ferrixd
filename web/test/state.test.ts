@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
+import { multilineChunks } from '../src/state';
 import { fakeChat } from './helpers';
 
 describe('chat model', () => {
@@ -237,6 +238,36 @@ describe('chat model', () => {
     expect(sent.filter((s) => s.includes('BATCH'))).toHaveLength(2);
     expect(sent.find((s) => s.startsWith('@+reply=parent;+draft/reply=parent BATCH +'))).toBeTruthy();
     expect(sent.filter((s) => s.includes('PRIVMSG #c'))).toHaveLength(2);
+  });
+
+  it("splits a text longer than the server's multiline limits into several batches", () => {
+    const { chat, feed, sent } = fakeChat();
+    chat.client.available.set('draft/multiline', 'max-bytes=4096,max-lines=100');
+    chat.client.isupport.set('ferrix.chat/MULTILINE-COST', '0.1');
+    feed(':me!u@h JOIN #c');
+    // 36 lines of 210 bytes: 7595 bytes, more than one batch may hold.
+    const lines = Array.from({ length: 36 }, (_, i) => `${i}`.padEnd(210, 'x'));
+    chat.say(chat.find('#c')!, lines.join('\n'));
+    const opens = sent.filter((l) => / BATCH \+/.test(` ${l}`));
+    expect(opens).toHaveLength(2);
+    // Every line once, in order, and each batch within the limit.
+    const batches = new Map<string, string[]>();
+    for (const line of sent) {
+      const m = /^@batch=(\S+) PRIVMSG #c :?(.*)$/.exec(line);
+      if (m) batches.set(m[1]!, [...(batches.get(m[1]!) ?? []), m[2]!]);
+    }
+    expect([...batches.values()].flat()).toEqual(lines);
+    for (const batch of batches.values()) expect(batch.join('\n').length).toBeLessThanOrEqual(4096);
+  });
+});
+
+describe('multiline chunks', () => {
+  it('counts bytes (with the line breaks between lines) and lines', () => {
+    expect(multilineChunks(['ab', 'cd', 'ef'], { maxBytes: 5, maxLines: 10 })).toEqual([['ab', 'cd'], ['ef']]);
+    expect(multilineChunks(['ä', 'ö'], { maxBytes: 4, maxLines: 10 })).toEqual([['ä'], ['ö']]);
+    expect(multilineChunks(['a', 'b', 'c'], { maxBytes: 100, maxLines: 2 })).toEqual([['a', 'b'], ['c']]);
+    // A line over the limit goes alone.
+    expect(multilineChunks(['a', 'toolong', 'b'], { maxBytes: 3, maxLines: 10 })).toEqual([['a'], ['toolong'], ['b']]);
   });
 });
 

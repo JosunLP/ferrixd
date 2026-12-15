@@ -138,8 +138,13 @@ function accountSection(scope: Scope, options: SettingsOptions): HTMLElement {
     if (msg.command === '306') awayStatus.textContent = t('settings.awayOn');
     else if (msg.command === '305') awayStatus.textContent = t('settings.awayOff');
     // Our own rename: from the nick we had, not someone else taking it.
-    else if (pendingNick && msg.command === 'NICK' && msg.source && client.fold(msg.source.name) === client.fold(pendingFrom) && client.fold(msg.params[0] ?? '') === client.fold(pendingNick)) {
-      nickStatus.textContent = t('settings.nickChanged', { nick: msg.params[0] ?? '' });
+    // One to an earlier choice (submitted before this one) is a step on
+    // the way: the next rename comes from there.
+    else if (pendingNick && msg.command === 'NICK' && msg.source && client.fold(msg.source.name) === client.fold(pendingFrom)) {
+      const to = msg.params[0] ?? '';
+      pendingFrom = to;
+      if (client.fold(to) !== client.fold(pendingNick)) return;
+      nickStatus.textContent = t('settings.nickChanged', { nick: to });
       pendingNick = null;
     } else if (pendingNick && /^4(3[1-7]|84)$/.test(msg.command)) {
       nickStatus.textContent = msg.params.at(-1) ?? '';
@@ -349,10 +354,8 @@ function notificationsSection(options: SettingsOptions): HTMLElement {
         toggle.checked = ok;
         status.textContent = ok ? t('settings.pushOn') : Notification.permission === 'denied' ? t('settings.notifyBlocked') : t('settings.pushFailed');
       } else {
-        const off = await disablePush(client).then(
-          () => true,
-          () => false,
-        );
+        // Off only once the server confirmed it, too.
+        const off = await disablePush(client).catch(() => false);
         // Unconfirmed: stays switched on, so switching off again retries.
         toggle.checked = !off;
         status.textContent = off ? t('settings.pushOff') : t('settings.pushOffFailed');
