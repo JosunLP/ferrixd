@@ -6,6 +6,32 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.9.1] — 2026-12-15
+
+A fix release for multi-line messages. No configuration, CLI, S2S or
+plugin-ABI changes; a drop-in upgrade from 1.9.0.
+
+### Fixed
+
+- **Multi-line messages stay whole in the history.** A `draft/multiline`
+  batch was stored line by line, so `CHATHISTORY` replayed it as separate
+  messages: code blocks, tables and lists fell apart after a reload or when
+  joining a channel. The server now stores a batch as one message (its batch
+  msgid, its lines joined by line feeds) and replays it as a nested
+  `draft/multiline` batch; clients without that capability get one message
+  per non-blank line, as live. `SEARCH` results do the same. Messages stored
+  before this release keep their old form.
+- **Multi-line messages can be deleted.** `REDACT` with the msgid clients see
+  for a batch answered `UNKNOWN_MSGID`, because the history only knew the
+  msgids of the single lines.
+
+### Added
+
+- **Web client Markdown:** the rest of the extended syntax: `==highlight==`,
+  subscript (`H~2~O`), superscript (`X^2^`), footnotes (`[^1]` with a
+  `[^1]: …` line), definition lists (`: ` lines after a term). Custom heading
+  IDs (`{#id}`) are dropped instead of shown.
+
 ## [1.9.0] — 2026-12-15
 
 A web client release: a session without an account can register one, richer
@@ -1475,7 +1501,8 @@ daemon is the product, the crates are its implementation.
 - Bounded SendQ, token-bucket rate limits, per-IP connection throttling, ping
   timeouts, K/D/G-lines, and HMAC host cloaking.
 
-[Unreleased]: https://github.com/ferrixd/ferrixd/compare/v1.9.0...HEAD
+[Unreleased]: https://github.com/ferrixd/ferrixd/compare/v1.9.1...HEAD
+[1.9.1]: https://github.com/ferrixd/ferrixd/releases/tag/v1.9.1
 [1.9.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.9.0
 [1.8.2]: https://github.com/ferrixd/ferrixd/releases/tag/v1.8.2
 [1.8.1]: https://github.com/ferrixd/ferrixd/releases/tag/v1.8.1
