@@ -6,6 +6,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.9.0] — 2026-12-15
+
+A web client release: a session without an account can register one, richer
+Markdown, long messages that are split instead of refused, and a logout that
+revokes its tokens for real. On the server, lines inside a `draft/multiline`
+batch now cost a tenth of a command against the flood limit (advertised as
+`ISUPPORT ferrix.chat/MULTILINE-COST`), so long multi-line messages no longer
+disconnect with "Excess Flood". No configuration, CLI, S2S or plugin-ABI
+changes; a drop-in upgrade from 1.8.
+
 ### Added
 
 - **Web client: a session without an account can become one.** Settings →
@@ -52,7 +62,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   them. With `draft/multiline` the pieces go in the batch with
   `draft/multiline-concat`, so they rejoin as one line, and batches respect
   the advertised `max-bytes` and `max-lines`; without it each piece is a
-  message of its own, as is each piece of a long `/me`.
+  message of its own, as is each piece of a long `/me`, and starts with the
+  formatting (bold, colours, …) in effect where the previous one ended.
 
 ## [1.8.2] — 2026-12-14
 
@@ -1454,7 +1465,8 @@ daemon is the product, the crates are its implementation.
 - Bounded SendQ, token-bucket rate limits, per-IP connection throttling, ping
   timeouts, K/D/G-lines, and HMAC host cloaking.
 
-[Unreleased]: https://github.com/ferrixd/ferrixd/compare/v1.8.2...HEAD
+[Unreleased]: https://github.com/ferrixd/ferrixd/compare/v1.9.0...HEAD
+[1.9.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.9.0
 [1.8.2]: https://github.com/ferrixd/ferrixd/releases/tag/v1.8.2
 [1.8.1]: https://github.com/ferrixd/ferrixd/releases/tag/v1.8.1
 [1.8.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.8.0

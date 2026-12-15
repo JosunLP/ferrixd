@@ -391,7 +391,36 @@ describe('chat model', () => {
       say(chat, c, text);
       const msgs = privmsgs(sent).map((m) => m.params[1]!);
       expect(msgs.length).toBeGreaterThan(1);
-      for (const m of msgs) expect(m.replace(/\x0312,04x\x02/g, '')).toBe('');
+      // Each later message restores the formatting, then goes on where the
+      // previous one stopped: at a code or a letter, never mid-code.
+      const rests = msgs.map((m, i) => (i ? m.replace(/^\x02?\x0312,04/, '') : m));
+      expect(rests.join('')).toBe(text);
+      for (const rest of rests.slice(1)) expect(rest).toMatch(/^[\x03x\x02]/);
+      expectFits(sent);
+    });
+
+    it('restores the formatting at the start of each later message', () => {
+      const { chat, sent, c } = inChannel(false);
+      const text = `plain \x02bold \x1d\x0304red ${words(150)}`;
+      say(chat, c, text);
+      const msgs = privmsgs(sent).map((m) => m.params[1]!);
+      expect(msgs.length).toBeGreaterThan(1);
+      for (const m of msgs.slice(1)) expect(m.startsWith('\x02\x1d\x0304')).toBe(true);
+      expect(msgs.map((m, i) => (i ? m.slice(5) : m)).join('')).toBe(text);
+      expectFits(sent);
+      // Rejoined multiline pieces carry nothing extra.
+      const ml = inChannel(true);
+      say(ml.chat, ml.c, text);
+      expect(received(ml.sent)).toEqual([text]);
+    });
+
+    it('starts a /me piece after a reset without formatting', () => {
+      const { chat, sent, c } = inChannel(false);
+      const text = `\x02bold\x0f ${words(150)}`;
+      say(chat, c, `/me ${text}`);
+      const msgs = privmsgs(sent).map((m) => m.params[1]!.slice(8, -1));
+      expect(msgs.length).toBeGreaterThan(1);
+      expect(msgs.join('')).toBe(text);
       expectFits(sent);
     });
 
@@ -419,7 +448,13 @@ describe('chat model', () => {
       const unknown = fakeChat();
       (unknown.chat.client as unknown as { caps: Set<string> }).caps.delete('draft/multiline');
       say(unknown.chat, unknown.chat.buffer('#c', 'channel'), words(300));
-      expectFits(unknown.sent, `me!~${'u'.repeat(10)}@${'h'.repeat(63)}`);
+      expectFits(unknown.sent, `me!~${'u'.repeat(10)}@${'h'.repeat(253)}`);
+
+      const visible = fakeChat();
+      visible.feed(':srv 396 me ~web@cloaked.example :is now your displayed host');
+      expect([visible.chat.client.user, visible.chat.client.host]).toEqual(['~web', 'cloaked.example']);
+      visible.feed(':srv 396 me other.example :is now your displayed host');
+      expect([visible.chat.client.user, visible.chat.client.host]).toEqual(['~web', 'other.example']);
 
       const welcomed = fakeChat();
       welcomed.feed(':srv 001 me :Welcome to the Test Network, me!~web@203.0.113.9');

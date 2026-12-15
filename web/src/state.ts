@@ -9,7 +9,7 @@ import { batch, effect, signal, type Signal } from '@bquery/bquery/reactive';
 import { CALL_FAIL_CODES } from './calls/codes';
 import type { Batch, IrcClient } from './irc/client';
 import { type Message, formatTime, parseTime } from './irc/message';
-import { ACTION_OVERHEAD, type MultilinePiece, multilinePieces, splitText, textBudget } from './irc/split';
+import { ACTION_OVERHEAD, type MultilinePiece, multilinePieces, splitStandalone, textBudget } from './irc/split';
 import { Profiles } from './profiles';
 import { VOICE_TAG, type VoiceMeta, decodeVoice } from './voice';
 
@@ -829,7 +829,7 @@ export class Chat {
     const budget = this.textBudget(target);
     if (action) {
       // Each piece a whole CTCP ACTION: a batch would split the CTCP.
-      for (const piece of splitText(lines[0]!.slice(4), budget - ACTION_OVERHEAD)) {
+      for (const piece of splitStandalone(lines[0]!.slice(4), budget - ACTION_OVERHEAD)) {
         this.client.send('PRIVMSG', [target, `\x01ACTION ${piece}\x01`], tags);
       }
     } else if (this.client.has('draft/multiline') && this.client.has('batch')) {
@@ -852,7 +852,7 @@ export class Chat {
       }
     } else {
       for (const line of lines) {
-        for (const piece of splitText(line || ' ', budget)) this.client.send('PRIVMSG', [target, piece], tags);
+        for (const piece of splitStandalone(line || ' ', budget)) this.client.send('PRIVMSG', [target, piece], tags);
       }
     }
     if (this.client.has('message-tags')) this.client.send('TAGMSG', [target], { '+typing': 'done' });

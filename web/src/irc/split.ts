@@ -12,8 +12,10 @@
 export const IRC_LINE_BYTES = 512;
 /** USERLEN to assume when the server names none (a `~` ident included). */
 const DEFAULT_USERLEN = 11;
-/** HOSTLEN to assume when the server names none (a DNS name). */
-const DEFAULT_HOSTLEN = 63;
+/** HOSTLEN to assume when the server names none: the longest DNS name, so
+ * an unknown host is never underestimated. (The welcome usually names the
+ * real host before anything is sent.) */
+const DEFAULT_HOSTLEN = 253;
 /** `\x01ACTION ` and the closing `\x01` around a `/me` text. */
 export const ACTION_OVERHEAD = 9;
 
@@ -45,6 +47,10 @@ export function textBudget(prefix: Prefix, target: string, command = 'PRIVMSG'):
   return IRC_LINE_BYTES - fixed;
 }
 
+/** The longest atom: `\x04RRGGBB,RRGGBB`. A smaller piece size cannot
+ * keep every formatting code whole. */
+export const MIN_SPLIT_BYTES = 14;
+
 /** A formatting code with its parameters, or one code point. */
 const ATOM = /\x03(?:\d{1,2}(?:,\d{1,2})?)?|\x04(?:[0-9a-fA-F]{6}(?:,[0-9a-fA-F]{6})?)?|[\s\S]/gu;
 
@@ -53,11 +59,13 @@ const ATOM = /\x03(?:\d{1,2}(?:,\d{1,2})?)?|\x04(?:[0-9a-fA-F]{6}(?:,[0-9a-fA-F]
  * joined together give back `text` exactly. A cut goes after the last space
  * that fits (so the space ends the earlier piece), else after the last code
  * point that fits; never inside a formatting code. An empty text is one
- * empty piece.
+ * empty piece. A `maxBytes` below `MIN_SPLIT_BYTES` is refused for a text
+ * that needs cutting: no piece is ever longer than `maxBytes`.
  */
 export function splitText(text: string, maxBytes: number): string[] {
   if (utf8Bytes(text) <= maxBytes) return [text];
-  const limit = Math.max(maxBytes, 16); // room for the longest code
+  if (!(maxBytes >= MIN_SPLIT_BYTES)) throw new RangeError(`cannot split text into pieces of ${maxBytes} bytes`);
+  const limit = maxBytes;
   const pieces: string[] = [];
   let piece = '';
   let bytes = 0;
@@ -95,4 +103,79 @@ export interface MultilinePiece {
  */
 export function multilinePieces(lines: readonly string[], maxBytes: number): MultilinePiece[] {
   return lines.flatMap((line) => splitText(line || ' ', maxBytes).map((text, i) => ({ text, concat: i > 0 })));
+}
+
+/** Any formatting code. */
+const FORMATTING = /[\x02\x03\x04\x0f\x11\x16\x1d\x1e\x1f]/;
+/** Toggles, in the order they are restored. */
+const TOGGLES = ['\x02', '\x1d', '\x1f', '\x1e', '\x11', '\x16'] as const;
+/** The most `formattingPrefix` adds: every toggle, a colour, a hex colour,
+ * and a no-op pair that keeps a following comma out of a colour code. */
+export const MAX_FORMATTING_PREFIX = TOGGLES.length + 6 + 14 + 2;
+
+interface FormattingState {
+  toggles: Set<string>;
+  fg?: string | undefined;
+  bg?: string | undefined;
+  hexFg?: string | undefined;
+  hexBg?: string | undefined;
+}
+
+/** The formatting in effect at the end of `text`. */
+function formattingAt(text: string): FormattingState {
+  const state: FormattingState = { toggles: new Set() };
+  for (const [atom] of text.matchAll(ATOM)) {
+    const code = atom[0];
+    if (code === '\x0f') {
+      state.toggles.clear();
+      state.fg = state.bg = state.hexFg = state.hexBg = undefined;
+    } else if ((TOGGLES as readonly string[]).includes(atom)) {
+      if (!state.toggles.delete(atom)) state.toggles.add(atom);
+    } else if (code === '\x03' || code === '\x04') {
+      const [fg, bg] = atom.length > 1 ? atom.slice(1).split(',') : [];
+      if (code === '\x03') {
+        // A bare code ends the colour; a foreground alone keeps the background.
+        state.fg = fg;
+        state.bg = fg === undefined ? undefined : (bg ?? state.bg);
+      } else {
+        state.hexFg = fg;
+        state.hexBg = fg === undefined ? undefined : (bg ?? state.hexBg);
+      }
+    }
+  }
+  return state;
+}
+
+/** The codes that restore `state` in front of `next`. */
+function formattingPrefix(state: FormattingState, next: string): string {
+  let prefix = TOGGLES.filter((t) => state.toggles.has(t)).join('');
+  let colour = false;
+  if (state.fg !== undefined) {
+    // Two digits, so a digit that follows is not read as part of the code.
+    prefix += `\x03${state.fg.padStart(2, '0')}${state.bg !== undefined ? `,${state.bg.padStart(2, '0')}` : ''}`;
+    colour = state.bg === undefined;
+  }
+  if (state.hexFg !== undefined) {
+    prefix += `\x04${state.hexFg}${state.hexBg !== undefined ? `,${state.hexBg}` : ''}`;
+    colour = state.hexBg === undefined;
+  }
+  // A comma right after a colour code would be read as its background.
+  if (colour && next.startsWith(',')) prefix += '\x02\x02';
+  return prefix;
+}
+
+/**
+ * Cut `text` for pieces sent as messages of their own (not rejoined): like
+ * `splitText`, but each piece after the first starts with the formatting
+ * (bold, colours, …) in effect where the previous one ended, so it looks
+ * the same. Room for those codes is kept within `maxBytes`.
+ */
+export function splitStandalone(text: string, maxBytes: number): string[] {
+  if (utf8Bytes(text) <= maxBytes || !FORMATTING.test(text)) return splitText(text, maxBytes);
+  let before = '';
+  return splitText(text, maxBytes - MAX_FORMATTING_PREFIX).map((piece, i) => {
+    const prefix = i ? formattingPrefix(formattingAt(before), piece) : '';
+    before += piece;
+    return prefix + piece;
+  });
 }
