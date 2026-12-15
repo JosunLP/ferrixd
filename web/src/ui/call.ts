@@ -103,38 +103,48 @@ export function previewDialog(calls: CallManager, target: PreviewTarget): void {
   // newer refresh started, or after the dialog closed, is stopped at once.
   let generation = 0;
 
+  const mediaMessage = (err: unknown) => t(`call.errors.${err instanceof MediaError ? err.kind : 'media'}`);
   const refresh = async () => {
     const mine = ++generation;
     stopStream(stream);
     stream = null;
     preview.srcObject = null;
     error.textContent = '';
-    if (closed || (!withVideo.peek() && !withAudio.peek())) return;
-    try {
-      const captured = await capture(withAudio.peek(), withVideo.peek(), calls.devices.peek());
+    const audio = withAudio.peek();
+    const video = withVideo.peek();
+    if (closed || (!video && !audio)) return;
+    // As asked, then each device alone: a refused microphone need not cost
+    // the camera, nor a refused camera the microphone.
+    const attempts: [boolean, boolean][] = audio && video ? [[true, true], [true, false], [false, true]] : [[audio, video]];
+    let failure: unknown;
+    for (const [a, v] of attempts) {
+      let captured: MediaStream;
+      try {
+        captured = await capture(a, v, calls.devices.peek());
+      } catch (err) {
+        if (closed || mine !== generation) return;
+        failure ??= err;
+        continue;
+      }
       if (closed || mine !== generation) {
         stopStream(captured);
         return;
       }
       stream = captured;
       preview.srcObject = stream;
-      await fillDevices(selects, calls);
-    } catch (err) {
-      if (closed || mine !== generation) return;
-      const message = t(`call.errors.${err instanceof MediaError ? err.kind : 'media'}`);
-      if (withVideo.peek()) {
-        // Try the microphone alone; keep this message if that works.
-        withVideo.value = false;
-        await refresh();
-        if (closed || mine + 1 !== generation) return;
-        if (!error.textContent) error.textContent = message;
-      } else {
-        // Nothing to capture: the call goes ahead listening only, and is
-        // not asked for again (the browser would only refuse once more).
-        withAudio.value = false;
-        error.textContent = `${message} ${t('call.listenOnly')}`;
+      if (failure !== undefined) {
+        withAudio.value = a;
+        withVideo.value = v;
+        error.textContent = mediaMessage(failure);
       }
+      await fillDevices(selects, calls);
+      return;
     }
+    // Nothing to capture: the call goes ahead listening only, and is not
+    // asked for again (the browser would only refuse once more).
+    withAudio.value = false;
+    withVideo.value = false;
+    error.textContent = `${mediaMessage(failure)} ${t('call.listenOnly')}`;
   };
 
   const selects = deviceSelects(calls, async () => refresh());

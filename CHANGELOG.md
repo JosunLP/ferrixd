@@ -72,7 +72,8 @@ changes; a drop-in upgrade from 1.8.
   ended it at once; now it goes ahead listening only, as joining one
   already did, and the microphone can be switched on once allowed. The
   preview switches the refused devices off, says so, and does not ask the
-  browser again.
+  browser again. When only one of them is refused, the other stays on: a
+  refused microphone no longer costs the camera.
 
 ## [1.8.2] — 2026-12-14
 
