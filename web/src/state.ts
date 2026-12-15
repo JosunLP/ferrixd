@@ -9,7 +9,7 @@ import { batch, effect, signal, type Signal } from '@bquery/bquery/reactive';
 import { CALL_FAIL_CODES } from './calls/codes';
 import type { Batch, IrcClient } from './irc/client';
 import { type Message, formatTime, parseTime } from './irc/message';
-import { ACTION_OVERHEAD, type MultilinePiece, multilinePieces, splitStandalone, textBudget } from './irc/split';
+import { ACTION_OVERHEAD, type MultilinePiece, multilinePieces, splitStandalone } from './irc/split';
 import { Profiles } from './profiles';
 import { VOICE_TAG, type VoiceMeta, decodeVoice } from './voice';
 
@@ -826,7 +826,7 @@ export class Chat {
     const tags: Record<string, string> = { ...(replyTo ? replyTags(replyTo) : {}), ...(this.client.has('message-tags') ? extraTags : {}) };
     const lines = text.replace(/\r/g, '').split('\n');
     const action = lines.length === 1 && text.startsWith('/me ');
-    const budget = this.textBudget(target);
+    const budget = this.client.textBudget(target);
     if (action) {
       // Each piece a whole CTCP ACTION: a batch would split the CTCP.
       for (const piece of splitStandalone(lines[0]!.slice(4), budget - ACTION_OVERHEAD)) {
@@ -871,18 +871,6 @@ export class Chat {
         ...(extraTags[VOICE_TAG] && decodeVoice(extraTags[VOICE_TAG]) ? { voice: decodeVoice(extraTags[VOICE_TAG]) as VoiceMeta } : {}),
       });
     }
-  }
-
-  /** The bytes a PRIVMSG to `target` leaves for its text, as relayed. */
-  private textBudget(target: string): number {
-    const len = (key: string) => {
-      const n = Number(this.client.isupport.get(key));
-      return Number.isInteger(n) && n > 0 ? n : undefined;
-    };
-    return textBudget(
-      { nick: this.client.nick.peek(), user: this.client.user ?? undefined, host: this.client.host ?? undefined, userLen: len('USERLEN'), hostLen: len('HOSTLEN') },
-      target,
-    );
   }
 
   /** React with `emoji`, or take my reaction back when I already gave it. */

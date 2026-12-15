@@ -42,6 +42,16 @@ describe('calls without media permission', () => {
     expect(sent.some((l) => l.startsWith('CALL START #c audio'))).toBe(true);
   });
 
+  it('keeps the camera when only the microphone is refused', async () => {
+    const capture = vi.fn((audio: boolean, video: boolean) => (audio ? denied() : Promise.resolve(fakeStream(false, video))));
+    const { calls, feed } = fakeCalls('me', { capture });
+    feed(':srv CALL ICE :{"iceServers":[],"ttl":600}');
+    await calls.startDirect('bob', true);
+    expect(capture.mock.calls.map(([a, v]) => [a, v])).toEqual([[true, true], [true, false], [false, true]]);
+    expect(calls.local.peek()).toMatchObject({ audio: false, video: true });
+    expect(calls.problem.peek()).toBe('permission');
+  });
+
   it('does not ask again when the preview was refused', async () => {
     const capture = vi.fn(denied);
     const { calls, feed } = fakeCalls('me', { capture });
@@ -77,8 +87,8 @@ describe('call preview without media permission', () => {
     previewDialog(calls, { kind: 'direct', target: 'bob', video: true });
     for (let i = 0; i < 10; i++) await flush();
 
-    // Camera and microphone asked once each, then left off.
-    expect(getUserMedia).toHaveBeenCalledTimes(2);
+    // Both, then each alone, then left off.
+    expect(getUserMedia).toHaveBeenCalledTimes(3);
     const mic = document.getElementById('pv-mic') as HTMLInputElement;
     const cam = document.getElementById('pv-cam') as HTMLInputElement;
     expect([mic.checked, cam.checked]).toEqual([false, false]);
@@ -87,7 +97,39 @@ describe('call preview without media permission', () => {
     (document.querySelector('.call-preview form') as HTMLFormElement).requestSubmit();
     await flush();
     expect(start).toHaveBeenCalledWith('bob', false);
-    expect(getUserMedia).toHaveBeenCalledTimes(2);
+    expect(getUserMedia).toHaveBeenCalledTimes(3);
     expect(calls.call.peek()?.status).toBe('outgoing');
+  });
+
+  it('keeps the camera on when only the microphone is refused', async () => {
+    vi.stubGlobal('isSecureContext', true);
+    vi.stubGlobal('RTCPeerConnection', class {});
+    // A MediaStream (the preview's video takes no other) with a camera track.
+    const camera = () => Object.assign(new MediaStream(), fakeStream(false, true));
+    const getUserMedia = vi.fn((c: MediaStreamConstraints) => (c.audio ? Promise.reject(new DOMException('denied', 'NotAllowedError')) : Promise.resolve(camera())));
+    Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getUserMedia, enumerateDevices: async () => [] } });
+    HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) {
+      this.open = true;
+    };
+
+    const { calls, feed } = fakeCalls();
+    feed(':srv CALL ICE :{"iceServers":[],"ttl":600}');
+    const start = vi.spyOn(calls, 'startDirect');
+    previewDialog(calls, { kind: 'direct', target: 'bob', video: true });
+    for (let i = 0; i < 10; i++) await flush();
+
+    expect(getUserMedia).toHaveBeenCalledTimes(3);
+    const mic = document.getElementById('pv-mic') as HTMLInputElement;
+    const cam = document.getElementById('pv-cam') as HTMLInputElement;
+    expect([mic.checked, cam.checked]).toEqual([false, true]);
+    const alert = document.querySelector('.call-preview [role="alert"]')?.textContent ?? '';
+    expect(alert).toMatch(/denied/);
+    expect(alert).not.toMatch(/listen/);
+
+    (document.querySelector('.call-preview form') as HTMLFormElement).requestSubmit();
+    await flush();
+    expect(start).toHaveBeenCalledWith('bob', true);
+    expect(getUserMedia).toHaveBeenCalledTimes(3);
+    expect(calls.local.peek()).toMatchObject({ audio: false, video: true });
   });
 });

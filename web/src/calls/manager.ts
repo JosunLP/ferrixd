@@ -1522,12 +1522,15 @@ export class CallManager {
     } catch (err) {
       if (epoch !== this.epoch) return false;
       this.problem.value = err instanceof MediaError ? err.kind : 'media';
-      // A camera problem should not cost the call: try audio alone.
-      if (video) {
-        try {
-          return install(await this.deps.capture(audio, false, this.devices.peek()));
-        } catch {
-          /* fall through */
+      // A problem with one device should not cost the other: try the
+      // microphone alone, then the camera alone.
+      if (audio && video) {
+        for (const [a, v] of [[true, false], [false, true]] as const) {
+          try {
+            return install(await this.deps.capture(a, v, this.devices.peek()));
+          } catch {
+            if (epoch !== this.epoch) return false;
+          }
         }
       }
       return false;
