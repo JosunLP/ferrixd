@@ -9,6 +9,7 @@ import { batch, effect, signal, type Signal } from '@bquery/bquery/reactive';
 import { CALL_FAIL_CODES } from './calls/codes';
 import type { Batch, IrcClient } from './irc/client';
 import { type Message, formatTime, parseTime } from './irc/message';
+import { ACTION_OVERHEAD, multilineChunks, multilinePieces, parseMultilineCap, splitText, textBudget } from './irc/split';
 import { Profiles } from './profiles';
 import { VOICE_TAG, type VoiceMeta, decodeVoice } from './voice';
 
@@ -170,6 +171,7 @@ export class Chat {
    * echo answers the oldest (echoes come in the order the sends went). */
   private readonly sentReacts = new Map<string, { want: boolean; id: number }[]>();
   private nextReactId = 0;
+  private nextBatchRef = 0;
   /** Reactions this client knows to be its own (acknowledged by the
    * server), by buffer, message and emoji: an anonymous channel's echo does
    * not name me, so my nick in the list cannot tell. */
@@ -802,21 +804,42 @@ export class Chat {
     this.select(this.key(nick));
   }
 
-  /** Send text to a buffer: one message per line, or a multiline batch. */
+  /**
+   * Send text to a buffer: one message per line, or multiline batches.
+   * Lines longer than an IRC line allows are cut: inside a batch the later
+   * pieces are `draft/multiline-concat`, so they join back without a line
+   * break; without multiline each piece is a message of its own.
+   */
   say(buffer: Buffer, text: string, replyTo?: string, extraTags: Record<string, string> = {}): void {
     const target = buffer.name.peek();
     const tags: Record<string, string> = { ...(replyTo ? replyTags(replyTo) : {}), ...(this.client.has('message-tags') ? extraTags : {}) };
     const lines = text.replace(/\r/g, '').split('\n');
     const action = lines.length === 1 && text.startsWith('/me ');
-    const send = (line: string, extra: Record<string, string> = {}) =>
-      this.client.send('PRIVMSG', [target, action ? `\x01ACTION ${line.slice(4)}\x01` : line || ' '], { ...tags, ...extra });
-    if (lines.length > 1 && this.client.has('draft/multiline') && this.client.has('batch')) {
-      const ref = `ml${Date.now().toString(36)}`;
-      this.client.send('BATCH', [`+${ref}`, 'draft/multiline', target], tags);
-      for (const line of lines) this.client.send('PRIVMSG', [target, line || ' '], { batch: ref });
-      this.client.send('BATCH', [`-${ref}`]);
+    const budget = this.textBudget(target);
+    const multiline = this.client.has('draft/multiline') && this.client.has('batch') ? parseMultilineCap(this.client.available.get('draft/multiline') ?? '') : null;
+    if (action) {
+      // Each piece a whole CTCP ACTION: a batch would split the CTCP.
+      for (const piece of splitText(text.slice(4), budget - ACTION_OVERHEAD)) {
+        this.client.send('PRIVMSG', [target, `\x01ACTION ${piece}\x01`], tags);
+      }
+    } else if (multiline) {
+      const pieces = multilinePieces(lines, Math.min(budget, multiline.maxBytes));
+      for (const chunk of multilineChunks(pieces, multiline)) {
+        if (chunk.length === 1) {
+          this.client.send('PRIVMSG', [target, chunk[0]!.text], tags);
+          continue;
+        }
+        const ref = `ml${Date.now().toString(36)}${(++this.nextBatchRef).toString(36)}`;
+        this.client.send('BATCH', [`+${ref}`, 'draft/multiline', target], tags);
+        for (const piece of chunk) {
+          this.client.send('PRIVMSG', [target, piece.text], piece.concat ? { batch: ref, 'draft/multiline-concat': '' } : { batch: ref });
+        }
+        this.client.send('BATCH', [`-${ref}`]);
+      }
     } else {
-      for (const line of lines) send(line);
+      for (const line of lines) {
+        for (const piece of splitText(line || ' ', budget)) this.client.send('PRIVMSG', [target, piece], tags);
+      }
     }
     if (this.client.has('message-tags')) this.client.send('TAGMSG', [target], { '+typing': 'done' });
     if (!this.client.has('echo-message')) {
@@ -834,6 +857,18 @@ export class Chat {
         ...(extraTags[VOICE_TAG] && decodeVoice(extraTags[VOICE_TAG]) ? { voice: decodeVoice(extraTags[VOICE_TAG]) as VoiceMeta } : {}),
       });
     }
+  }
+
+  /** The bytes a PRIVMSG to `target` leaves for its text, as relayed. */
+  private textBudget(target: string): number {
+    const len = (key: string) => {
+      const n = Number(this.client.isupport.get(key));
+      return Number.isInteger(n) && n > 0 ? n : undefined;
+    };
+    return textBudget(
+      { nick: this.client.nick.peek(), user: this.client.user ?? undefined, host: this.client.host ?? undefined, userLen: len('USERLEN'), hostLen: len('HOSTLEN') },
+      target,
+    );
   }
 
   /** React with `emoji`, or take my reaction back when I already gave it. */
