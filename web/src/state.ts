@@ -851,9 +851,9 @@ export class Chat {
         this.client.send('BATCH', [`-${ref}`]);
       }
     } else {
-      for (const line of lines) {
-        for (const piece of splitStandalone(line || ' ', budget)) this.client.send('PRIVMSG', [target, piece], tags);
-      }
+      // Each piece a message of its own, with the formatting the text
+      // had where it starts.
+      for (const piece of multilinePieces(lines, budget)) this.client.send('PRIVMSG', [target, (piece.restore ?? '') + piece.text], tags);
     }
     if (this.client.has('message-tags')) this.client.send('TAGMSG', [target], { '+typing': 'done' });
     if (!this.client.has('echo-message')) {
@@ -1074,9 +1074,9 @@ export function multilineChunks<T extends string | MultilinePiece>(lines: readon
     if (chunk.length) {
       bytes += joiner + size;
       chunk.push(line);
-    } else if (concat) {
-      // The rest of a line, starting a message of its own: with the
-      // formatting the line had there (room for it was left).
+    } else if (typeof line !== 'string' && (concat || (line as MultilinePiece).restore)) {
+      // Starting a message of its own: with the formatting the text had
+      // there (room for it was left).
       const piece = line as MultilinePiece;
       const restored = (piece.restore ?? '') + piece.text;
       bytes = lineBytes.encode(restored).length;

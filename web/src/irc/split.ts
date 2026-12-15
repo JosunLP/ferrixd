@@ -95,29 +95,33 @@ export interface MultilinePiece {
   text: string;
   /** Sent with `draft/multiline-concat`: joined to the previous piece without a line break. */
   concat: boolean;
-  /** For a concatenated piece that ends up starting a message of its own
-   * (a new batch): the formatting codes in effect where the previous piece
-   * ended, to go in front of it. */
+  /** For a piece that ends up starting a message of its own (a new batch,
+   * or a message per piece): the formatting codes in effect where the
+   * text before it ended, to go in front of it. */
   restore?: string;
 }
 
 /**
  * Lines of text as multiline pieces: each line cut to `maxBytes`, every
- * piece after a line's first marked as concatenated. A line with
- * formatting is cut shorter, leaving room for the codes that restore it
- * should a piece start a message of its own.
+ * piece after a line's first marked as concatenated. Formatting runs on
+ * across pieces and lines (as the renderer reads a message), so each piece
+ * carries the codes that restore it, and a line that may need them is cut
+ * shorter, leaving room for them.
  */
 export function multilinePieces(lines: readonly string[], maxBytes: number): MultilinePiece[] {
-  return lines.flatMap((line) => {
+  const state: FormattingState = { toggles: new Set() };
+  const pieces: MultilinePiece[] = [];
+  for (const line of lines) {
     const text = line || ' ';
-    const restoring = utf8Bytes(text) > maxBytes && FORMATTING.test(text);
-    let before = '';
-    return splitText(text, restoring ? maxBytes - MAX_FORMATTING_PREFIX : maxBytes).map((piece, i): MultilinePiece => {
-      const restore = restoring && i ? formattingPrefix(formattingAt(before), piece) : '';
-      before += piece;
-      return restore ? { text: piece, concat: i > 0, restore } : { text: piece, concat: i > 0 };
+    // Formatting carried in, or cut inside this line.
+    const restoring = formattingPrefix(state, '') !== '' || (utf8Bytes(text) > maxBytes && FORMATTING.test(text));
+    splitText(text, restoring ? maxBytes - MAX_FORMATTING_PREFIX : maxBytes).forEach((piece, i) => {
+      const restore = formattingPrefix(state, piece);
+      advance(state, piece);
+      pieces.push(restore ? { text: piece, concat: i > 0, restore } : { text: piece, concat: i > 0 });
     });
-  });
+  }
+  return pieces;
 }
 
 /** Any formatting code. */
@@ -139,6 +143,12 @@ interface FormattingState {
 /** The formatting in effect at the end of `text`. */
 function formattingAt(text: string): FormattingState {
   const state: FormattingState = { toggles: new Set() };
+  advance(state, text);
+  return state;
+}
+
+/** Apply the formatting codes in `text` to `state`. */
+function advance(state: FormattingState, text: string): void {
   for (const [atom] of text.matchAll(ATOM)) {
     const code = atom[0];
     if (code === '\x0f') {
@@ -161,7 +171,6 @@ function formattingAt(text: string): FormattingState {
       }
     }
   }
-  return state;
 }
 
 /** The codes that restore `state` in front of `next`. The reverse code

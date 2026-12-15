@@ -119,5 +119,23 @@ describe('formatting across pieces', () => {
     for (const chunk of chunks) for (const piece of chunk) expect(utf8Bytes(piece.text)).toBeLessThanOrEqual(400);
     expect(chunks.every((chunk) => utf8Bytes(chunk.map((p) => p.text).join('')) <= 4096)).toBe(true);
   });
+
+  it('carries formatting over a line break where a new batch begins', () => {
+    const lines = [`\x02\x0304${'a'.repeat(300)}`, 'b'.repeat(300), 'c'.repeat(300)];
+    const chunks = multilineChunks(multilinePieces(lines, 400), { maxBytes: 400, maxLines: 100 });
+    expect(chunks.length).toBe(3);
+    // Each batch a message of its own (its lines joined by line breaks).
+    const shown = chunks.map((chunk) => chunk.map((p) => p.text).join('\n'));
+    // The style of each character other than a line break.
+    const visible = (text: string) => styleRuns(text).flatMap((run) => [...run.text].filter((ch) => ch !== '\n').map(() => JSON.stringify(run.style)));
+    expect(shown.flatMap(visible)).toEqual(visible(lines.join('\n')));
+    for (const chunk of chunks) expect(utf8Bytes(chunk.map((p) => p.text).join('\n'))).toBeLessThanOrEqual(400);
+  });
+
+  it('leaves unformatted text as it is', () => {
+    const pieces = multilinePieces(['plain', 'x'.repeat(500)], 400);
+    expect(pieces.every((p) => p.restore === undefined)).toBe(true);
+    expect(pieces.map((p) => p.text).join('')).toBe(`plain${'x'.repeat(500)}`);
+  });
 });
 

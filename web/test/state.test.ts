@@ -322,6 +322,12 @@ describe('chat model', () => {
       expectFits(sent);
     });
 
+    it('carries formatting into the next line, a message of its own without multiline', () => {
+      const { chat, sent, c } = inChannel(false);
+      say(chat, c, '\x02bold\nstill bold\x02 plain\nplain');
+      expect(privmsgs(sent).map((m) => m.params[1])).toEqual(['\x02bold', '\x02still bold\x02 plain', 'plain']);
+    });
+
     it('sends a long line as concat pieces of one multiline batch', () => {
       const { chat, sent, c } = inChannel(true);
       const text = words(300);
