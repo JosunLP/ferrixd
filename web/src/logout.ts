@@ -207,11 +207,25 @@ export function rememberRevocation(url: string, account: string, token: string):
  * token), then for every revocation, including any added while it waits. */
 export class LateRevocations {
   private issue: Promise<unknown> = Promise.resolve();
+  // A request that went out and has no answer yet: the server may issue a
+  // token after the logout, one it cannot revoke.
+  private open = false;
   private readonly pending: Promise<boolean>[] = [];
 
-  /** A login token request on its way; settles once its answer was handled. */
-  issuing(request: Promise<unknown>): void {
-    this.issue = request;
+  /** Ask for a login token; resolves with the (labelled) answer, empty
+   * when there is none (no answer in time, or no `labeled-response`). */
+  request(client: Pick<IrcClient, 'request'>): Promise<Message[]> {
+    const issue = client.request('ACCOUNT', ['LOGINTOKEN'], {}, { sent: () => (this.open = true) }).then((reply) => {
+      if (reply.length > 0) this.open = false;
+      return reply;
+    });
+    this.issue = issue;
+    return issue;
+  }
+
+  /** A login token arrived: the request out has its answer. */
+  answered(): void {
+    this.open = false;
   }
 
   /** The revocation of a token issued while logging out. */
@@ -219,12 +233,14 @@ export class LateRevocations {
     this.pending.push(revocation);
   }
 
-  /** Whether each revocation was confirmed. */
+  /** Whether each revocation was confirmed; a request left unanswered
+   * counts as one not confirmed. */
   async settle(): Promise<boolean[]> {
     await this.issue.catch(() => undefined);
     const results: boolean[] = [];
     // One at a time: the list may grow while an earlier one is awaited.
     for (let next = this.pending.shift(); next; next = this.pending.shift()) results.push(await next);
+    if (this.open) results.push(false);
     return results;
   }
 }

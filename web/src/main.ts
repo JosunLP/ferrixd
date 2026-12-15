@@ -206,7 +206,7 @@ async function main(): Promise<void> {
       // refusal that will not change (configured account, not logged in)
       // is shown once and not asked again; a temporary one is asked again
       // after the next welcome. The token itself arrives as a NOTE below.
-      const issue = client.request('ACCOUNT', ['LOGINTOKEN']).then((reply) => {
+      void lateRevocations.request(client).then((reply) => {
         const fail = reply.find((m) => m.command === 'FAIL' && m.params[0] === 'ACCOUNT');
         if (!fail) return;
         if (fail.params[1] === 'TEMPORARILY_UNAVAILABLE') {
@@ -216,8 +216,6 @@ async function main(): Promise<void> {
         tokenReceived = true;
         chat.toast(t('login.tokenRefused', { reason: fail.params.at(-1) ?? fail.params[1] ?? '' }));
       });
-      // The answer (and a token in it) is handled before this settles.
-      lateRevocations.issuing(issue);
     };
 
     const logout = async () => {
@@ -433,6 +431,7 @@ async function main(): Promise<void> {
 
     /** A login token the server issued (`NOTE ACCOUNT LOGINTOKEN`). */
     const receiveLoginToken = (token: string, account = login.account ?? '') => {
+      lateRevocations.answered();
       if (loggingOut) {
         // Issued while logging out (asked for just before): never saved,
         // and revoked before the logout disconnects.

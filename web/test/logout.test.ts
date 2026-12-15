@@ -240,17 +240,62 @@ describe('revocations left over from a logout', () => {
 
 
 describe('tokens issued while logging out', () => {
-  it('waits for the token request still out, and revokes a token its answer carries', async () => {
+  afterEach(() => vi.useRealTimers());
+
+  // A real client; a NOTE carrying a token is revoked as main.ts does.
+  function setup(labelled: boolean) {
+    const { chat, feed, sent } = fakeChat();
+    const client = chat.client;
+    if (labelled) (client as unknown as { caps: Set<string> }).caps.add('labeled-response');
     const late = new LateRevocations();
-    let answer!: () => void;
-    // The answer handler sees the token before the request settles.
-    late.issuing(new Promise<void>((resolve) => (answer = resolve)).then(() => late.add(Promise.resolve(false))));
+    const revoked: string[] = [];
+    client.onMessage((m) => {
+      if (m.command !== 'NOTE' || m.params[1] !== 'LOGINTOKEN') return;
+      late.answered();
+      revoked.push(m.params[3] ?? '');
+      late.add(Promise.resolve(true));
+    });
+    return { client, feed, sent, late, revoked };
+  }
+
+  it('waits for the labelled answer to a request still out, and revokes its token', async () => {
+    const { client, feed, sent, late, revoked } = setup(true);
+    void late.request(client);
+    expect(sent.at(-1)).toBe('@label=l1 ACCOUNT LOGINTOKEN');
     let settled: boolean[] | undefined;
     void late.settle().then((r) => (settled = r));
     await Promise.resolve();
     expect(settled).toBeUndefined();
-    answer();
-    await vi.waitFor(() => expect(settled).toEqual([false]));
+    feed('@label=l1 :srv NOTE ACCOUNT LOGINTOKEN me fxlt1.late :Token issued');
+    await vi.waitFor(() => expect(settled).toEqual([true]));
+    expect(revoked).toEqual(['fxlt1.late']);
+  });
+
+  it('counts a labelled request never answered as not confirmed', async () => {
+    vi.useFakeTimers();
+    const { client, late } = setup(true);
+    void late.request(client);
+    const settled = late.settle();
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(await settled).toEqual([false]);
+  });
+
+  it('counts a request sent without labelled answers as not confirmed until its token arrives', async () => {
+    const { client, late } = setup(false);
+    void late.request(client);
+    expect(await late.settle()).toEqual([false]);
+
+    const again = setup(false);
+    void again.late.request(again.client);
+    again.feed(':srv NOTE ACCOUNT LOGINTOKEN me fxlt1.late :Token issued');
+    expect(await again.late.settle()).toEqual([true]);
+  });
+
+  it('does not count a request that never went out', async () => {
+    const { client, late } = setup(true);
+    client.disconnect();
+    void late.request(client);
+    expect(await late.settle()).toEqual([]);
   });
 
   it('includes a revocation added while an earlier one is awaited', async () => {

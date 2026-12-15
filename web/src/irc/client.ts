@@ -365,10 +365,16 @@ export class IrcClient {
 
   /** Send with a `label` and resolve with the labelled response (or after
    * a timeout with what arrived). Falls back to an immediate resolve.
-   * `first` sends it ahead of the send bucket's queue, as `sendFirst`. */
-  request(command: string, params: readonly string[] = [], tags: Tags = {}, { first = false, timeoutMs = 15_000 } = {}): Promise<Message[]> {
+   * `first` sends it ahead of the send bucket's queue, as `sendFirst`;
+   * `sent` runs once the line has gone out. */
+  request(
+    command: string,
+    params: readonly string[] = [],
+    tags: Tags = {},
+    { first = false, timeoutMs = 15_000, sent }: { first?: boolean; timeoutMs?: number; sent?: () => void } = {},
+  ): Promise<Message[]> {
     if (!this.has('labeled-response')) {
-      this.enqueue(command, params, tags, { first });
+      this.enqueue(command, params, tags, sent ? { first, sent } : { first });
       return Promise.resolve([]);
     }
     const label = `l${++this.labelSeq}`;
@@ -386,7 +392,10 @@ export class IrcClient {
       // waits for the send bucket; a line never sent resolves empty.
       const queued = this.enqueue(command, params, { ...tags, label }, {
         first,
-        sent: () => (timer = setTimeout(give, timeoutMs)),
+        sent: () => {
+          timer = setTimeout(give, timeoutMs);
+          sent?.();
+        },
         dropped: give,
       });
       if (!queued) give();
