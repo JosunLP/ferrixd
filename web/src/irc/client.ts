@@ -166,7 +166,8 @@ export class IrcClient {
   private outTimer: ReturnType<typeof setTimeout> | undefined;
   /** Lines queued so far for each multiline batch we opened and have not
    * yet closed on the wire, against the server's `max-lines`. */
-  private outBatchLines = new Map<string, number>();
+  private outBatchLines = new Map<string, { lines: number; open: OutLine }>();
+  private outBatchSplits = 0;
   /** Other nicks tried for this connection after a 433 at registration. */
   private nickTries = 0;
   private saslBuffer = '';
@@ -339,9 +340,10 @@ export class IrcClient {
    * nick and host known then; a NICK or a new host (CHGHOST, 396) while
    * they wait for the send bucket makes the relayed prefix longer, and the
    * server would cut off their end. A line of a multiline batch becomes
-   * several, the later ones `draft/multiline-concat`, as long as the batch
-   * stays within `max-lines`; any other message becomes several messages
-   * (a `/me` several whole ACTIONs). Other lines are left alone.
+   * several, the later ones `draft/multiline-concat` (a batch they take
+   * past `max-lines` is split in two, see `splitBatch`); any other message
+   * becomes several messages (a `/me` several whole ACTIONs). Other lines
+   * are left alone.
    */
   private refit(): void {
     const item = this.outQueue[0];
@@ -361,12 +363,8 @@ export class IrcClient {
       return; // no room to cut into: the server cuts it instead
     }
     if (pieces.length < 2) return;
-    if (ref) {
-      const lines = this.outBatchLines.get(ref);
-      // A batch over `max-lines` would be refused whole.
-      if (lines === undefined || lines + pieces.length - 1 > this.multilineLimits().maxLines) return;
-      this.outBatchLines.set(ref, lines + pieces.length - 1);
-    }
+    const batch = ref ? this.outBatchLines.get(ref) : undefined;
+    if (ref && !batch) return; // not a batch of ours
     const { sent, dropped, first } = item;
     const later: Tags = ref ? { batch: ref, 'draft/multiline-concat': '' } : Object.fromEntries(Object.entries(item.tags).filter(([key]) => key !== 'label'));
     const items = pieces.map((piece, i): OutLine => {
@@ -379,6 +377,53 @@ export class IrcClient {
     if (sent) last.sent = sent;
     if (dropped) last.dropped = dropped;
     this.outQueue.splice(0, 1, ...items);
+    if (ref && batch) {
+      batch.lines += pieces.length - 1;
+      this.splitBatch(ref);
+    }
+  }
+
+  /**
+   * Keep the batch `ref` within the server's `max-lines` (a batch over it
+   * is refused whole): close it after as many lines as it may hold and
+   * carry its queued rest in a new batch, opened like it, and so on. The
+   * first line of the new batch starts a new message (a batch may not
+   * start with a concat line), so nothing of the text is lost.
+   */
+  private splitBatch(ref: string): void {
+    const batch = this.outBatchLines.get(ref);
+    const max = this.multilineLimits().maxLines;
+    if (!batch || batch.lines <= max) return;
+    const queued = this.outQueue.flatMap((item, i) => (item.tags.batch === ref ? [i] : []));
+    const keep = max - (batch.lines - queued.length);
+    const cut = queued[Math.max(1, keep)];
+    if (cut === undefined) return;
+    const fresh = `${ref}s${(++this.outBatchSplits).toString(36)}`;
+    const [, type = 'draft/multiline', ...rest] = batch.open.params;
+    const line = (command: string, params: readonly string[], tags: Tags, from?: OutLine): OutLine => ({
+      ...from,
+      line: serialize(command, params, tags),
+      cost: from?.cost ?? 1,
+      command,
+      params,
+      tags,
+    });
+    const open = line('BATCH', [`+${fresh}`, type, ...rest], batch.open.tags);
+    let moved = 0;
+    for (let i = cut; i < this.outQueue.length; i++) {
+      const item = this.outQueue[i]!;
+      if (item.tags.batch === ref) {
+        const tags: Tags = { ...item.tags, batch: fresh };
+        if (!moved++) delete tags['draft/multiline-concat'];
+        this.outQueue[i] = line(item.command, item.params, tags, item);
+      } else if (item.command === 'BATCH' && item.params[0] === `-${ref}`) {
+        this.outQueue[i] = line('BATCH', [`-${fresh}`], item.tags, item);
+      }
+    }
+    this.outQueue.splice(cut, 0, line('BATCH', [`-${ref}`], {}), open);
+    batch.lines -= moved;
+    this.outBatchLines.set(fresh, { lines: moved, open });
+    this.splitBatch(fresh);
   }
 
   private enqueue(command: string, params: readonly string[], tags: Tags, hooks: Pick<OutLine, 'first' | 'sent' | 'dropped'> = {}): boolean {
@@ -386,8 +431,9 @@ export class IrcClient {
     // A line of a client batch (a multiline message) is part of one message:
     // the server charges it a fraction of a command, and so does the bucket.
     const item: OutLine = { line: serialize(command, params, tags), cost: tags.batch ? this.batchLineCost() : 1, command, params, tags, ...hooks };
-    if (command === 'BATCH' && params[0]?.startsWith('+')) this.outBatchLines.set(params[0].slice(1), 0);
-    if (tags.batch && this.outBatchLines.has(tags.batch)) this.outBatchLines.set(tags.batch, this.outBatchLines.get(tags.batch)! + 1);
+    if (command === 'BATCH' && params[0]?.startsWith('+')) this.outBatchLines.set(params[0].slice(1), { lines: 0, open: item });
+    const batch = tags.batch ? this.outBatchLines.get(tags.batch) : undefined;
+    if (batch) batch.lines++;
     if (command === 'PONG') item.first = true;
     if (item.first) {
       // After the lines already let ahead, so they keep their order.

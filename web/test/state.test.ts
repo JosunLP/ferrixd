@@ -510,18 +510,29 @@ describe('chat model', () => {
         expectFits(sent.slice(before), mask);
       });
 
-      it('keeps a batch within max-lines', () => {
+      it('closes a full batch and carries the rest in a new one', () => {
         const fake = inChannel(true);
         // As many lines as the batch may hold: none to spare for cutting.
         fake.chat.client.available.set('draft/multiline', 'max-bytes=40000,max-lines=30');
-        fake.chat.say(fake.c, words(2600));
-        const opened = privmsgs(fake.sent).filter((m) => m.tags.batch).length;
+        const text = words(2600);
+        fake.chat.say(fake.c, text, 'parent');
+        const before = fake.sent.length;
         fake.feed(`:me!u@h CHGHOST ident ${host}`);
         vi.advanceTimersByTime(60_000);
+        const { sent } = fake;
+        // Every line is in a batch that was opened (with the reply tag) and
+        // closed, and none holds more than max-lines.
+        const opens = sent.map((l) => parse(l)!).filter((m) => m.command === 'BATCH' && m.params[0]!.startsWith('+'));
+        expect(opens.length).toBeGreaterThan(1);
+        for (const open of opens) expect(open.tags['+reply']).toBe('parent');
         const batches = new Map<string, number>();
-        for (const m of privmsgs(fake.sent)) if (m.tags.batch) batches.set(m.tags.batch, (batches.get(m.tags.batch) ?? 0) + 1);
-        expect(opened).toBeGreaterThan(0);
+        for (const m of privmsgs(sent)) batches.set(m.tags.batch!, (batches.get(m.tags.batch!) ?? 0) + 1);
+        expect([...batches.keys()].sort()).toEqual(opens.map((m) => m.params[0]!.slice(1)).sort());
         for (const n of batches.values()) expect(n).toBeLessThanOrEqual(30);
+        // Nothing of the text is lost, and the batches start with no concat line.
+        expect(received(sent).join('')).toBe(text);
+        expectFits(sent.slice(before), mask);
+        for (const ref of batches.keys()) expect('draft/multiline-concat' in privmsgs(sent).find((m) => m.tags.batch === ref)!.tags).toBe(false);
       });
     });
   });
