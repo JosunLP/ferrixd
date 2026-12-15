@@ -64,6 +64,9 @@ changes; a drop-in upgrade from 1.8.
   the advertised `max-bytes` and `max-lines`; without it each piece is a
   message of its own, as is each piece of a long `/me`, and starts with the
   formatting (bold, colours, …) in effect where the previous one ended.
+  A piece still waiting for the send bucket when the nick or host changes
+  (`NICK`, `CHGHOST`, `396`) is cut again before it goes out, so the server
+  does not cut off its end.
 - **Calls no longer break when the browser is refused the microphone or
   camera.** Starting a call (1:1 or in a channel) after refusing access
   ended it at once; now it goes ahead listening only, as joining one

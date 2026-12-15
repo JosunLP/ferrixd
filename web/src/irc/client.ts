@@ -10,6 +10,7 @@ import { signal, type Signal } from '@bquery/bquery/reactive';
 import { type Message, type Tags, fold, parse, serialize } from './message';
 import { t } from '../i18n';
 import { ScramSha256, chunkAuthenticate, fromBase64, plainPayload, toBase64 } from './sasl';
+import { ACTION_OVERHEAD, splitStandalone, splitText, textBudget, utf8Bytes } from './split';
 
 /** Lines the client sends at once, then per second: below ferrixd's default
  * inbound limit (a burst of 20, then 10 a second), with room for a margin. */
@@ -98,6 +99,10 @@ class FatalError extends Error {}
 interface OutLine {
   line: string;
   cost: number;
+  /** What `line` was serialized from, to cut a message again (see `refit`). */
+  command: string;
+  params: readonly string[];
+  tags: Tags;
   /** Goes ahead of ordinary lines (PONG, logout revocations). */
   first?: boolean;
   sent?: () => void;
@@ -159,6 +164,9 @@ export class IrcClient {
   private outTokens = SEND_BURST;
   private outStamp = 0;
   private outTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Lines queued so far for each multiline batch we opened and have not
+   * yet closed on the wire, against the server's `max-lines`. */
+  private outBatchLines = new Map<string, number>();
   /** Other nicks tried for this connection after a 433 at registration. */
   private nickTries = 0;
   private saslBuffer = '';
@@ -314,11 +322,72 @@ export class IrcClient {
     return Number.isFinite(advertised) && advertised > 0 ? Math.min(1, Math.max(MIN_BATCH_LINE_COST, advertised)) : 1;
   }
 
+  /** The bytes a `command target :text` from us leaves for its text, as
+   * the server relays it: from our nick, user and host as it shows them,
+   * else an upper bound from ISUPPORT USERLEN / HOSTLEN. */
+  textBudget(target: string, command = 'PRIVMSG'): number {
+    const len = (key: string) => {
+      const n = Number(this.isupport.get(key));
+      return Number.isInteger(n) && n > 0 ? n : undefined;
+    };
+    return textBudget({ nick: this.nick.value, user: this.user ?? undefined, host: this.host ?? undefined, userLen: len('USERLEN'), hostLen: len('HOSTLEN') }, target, command);
+  }
+
+  /**
+   * Cut the message at the head of the queue again if it no longer fits
+   * the 512-byte line as relayed. Messages are cut when queued, for the
+   * nick and host known then; a NICK or a new host (CHGHOST, 396) while
+   * they wait for the send bucket makes the relayed prefix longer, and the
+   * server would cut off their end. A line of a multiline batch becomes
+   * several, the later ones `draft/multiline-concat`, as long as the batch
+   * stays within `max-lines`; any other message becomes several messages
+   * (a `/me` several whole ACTIONs). Other lines are left alone.
+   */
+  private refit(): void {
+    const item = this.outQueue[0];
+    if (!item || (item.command !== 'PRIVMSG' && item.command !== 'NOTICE') || item.params.length !== 2) return;
+    const [target, text] = item.params as [string, string];
+    const budget = this.textBudget(target, item.command);
+    if (utf8Bytes(text) <= budget) return;
+    const ref = item.tags.batch;
+    const action = /^\x01ACTION ([\s\S]*)\x01$/.exec(text);
+    let pieces: string[];
+    try {
+      if (ref) pieces = splitText(text, budget);
+      else if (action) pieces = splitStandalone(action[1]!, budget - ACTION_OVERHEAD).map((piece) => `\x01ACTION ${piece}\x01`);
+      else if (text.startsWith('\x01')) return; // another CTCP: not cut
+      else pieces = splitStandalone(text, budget);
+    } catch {
+      return; // no room to cut into: the server cuts it instead
+    }
+    if (pieces.length < 2) return;
+    if (ref) {
+      const lines = this.outBatchLines.get(ref);
+      // A batch over `max-lines` would be refused whole.
+      if (lines === undefined || lines + pieces.length - 1 > this.multilineLimits().maxLines) return;
+      this.outBatchLines.set(ref, lines + pieces.length - 1);
+    }
+    const { sent, dropped, first } = item;
+    const later: Tags = ref ? { batch: ref, 'draft/multiline-concat': '' } : Object.fromEntries(Object.entries(item.tags).filter(([key]) => key !== 'label'));
+    const items = pieces.map((piece, i): OutLine => {
+      const tags = i ? later : item.tags;
+      const params = [target, piece];
+      return { line: serialize(item.command, params, tags), cost: item.cost, command: item.command, params, tags, ...(first ? { first } : {}) };
+    });
+    // The message counts as sent once all of it is.
+    const last = items.at(-1)!;
+    if (sent) last.sent = sent;
+    if (dropped) last.dropped = dropped;
+    this.outQueue.splice(0, 1, ...items);
+  }
+
   private enqueue(command: string, params: readonly string[], tags: Tags, hooks: Pick<OutLine, 'first' | 'sent' | 'dropped'> = {}): boolean {
     if (this.ws?.readyState !== WebSocket.OPEN) return false;
     // A line of a client batch (a multiline message) is part of one message:
     // the server charges it a fraction of a command, and so does the bucket.
-    const item: OutLine = { line: serialize(command, params, tags), cost: tags.batch ? this.batchLineCost() : 1, ...hooks };
+    const item: OutLine = { line: serialize(command, params, tags), cost: tags.batch ? this.batchLineCost() : 1, command, params, tags, ...hooks };
+    if (command === 'BATCH' && params[0]?.startsWith('+')) this.outBatchLines.set(params[0].slice(1), 0);
+    if (tags.batch && this.outBatchLines.has(tags.batch)) this.outBatchLines.set(tags.batch, this.outBatchLines.get(tags.batch)! + 1);
     if (command === 'PONG') item.first = true;
     if (item.first) {
       // After the lines already let ahead, so they keep their order.
@@ -337,6 +406,7 @@ export class IrcClient {
     clearTimeout(this.outTimer);
     const dropped = this.outQueue;
     this.outQueue = [];
+    this.outBatchLines.clear();
     for (const item of dropped) item.dropped?.();
   }
 
@@ -356,11 +426,13 @@ export class IrcClient {
     this.outTokens = Math.min(SEND_BURST, this.outTokens + (Math.max(0, now - this.outStamp) / 1000) * SEND_RATE);
     this.outStamp = now;
     while (this.outQueue.length) {
+      this.refit();
       const next = this.outQueue[0];
       if (!next || this.outTokens < next.cost) break;
       this.outQueue.shift();
       this.outTokens -= next.cost;
       ws.send(next.line);
+      if (next.command === 'BATCH' && next.params[0]?.startsWith('-')) this.outBatchLines.delete(next.params[0].slice(1));
       next.sent?.();
     }
     const next = this.outQueue[0];

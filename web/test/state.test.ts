@@ -468,6 +468,62 @@ describe('chat model', () => {
       expectFits(sent, `me!ident@${host}`);
       expect(privmsgs(sent).some((m) => bytes(`:me!ident@${host} PRIVMSG #c :${m.params[1]}\r\n`) > 500)).toBe(true);
     });
+
+    describe('a longer prefix while lines wait for the send bucket', () => {
+      const host = `cloak-${'h'.repeat(120)}.example`;
+      const mask = `me!ident@${host}`;
+      /** Say `text` with only the burst going out, then change our host. */
+      const sayThenChghost = (multiline: boolean, text: string) => {
+        const fake = inChannel(multiline);
+        fake.chat.say(fake.c, text);
+        const before = fake.sent.length;
+        fake.feed(`:me!u@h CHGHOST ident ${host}`);
+        vi.advanceTimersByTime(60_000);
+        return { ...fake, before };
+      };
+
+      it('cuts the waiting messages again', () => {
+        const text = words(2000);
+        const { sent, before } = sayThenChghost(false, text);
+        expect(before).toBeLessThan(sent.length - 1);
+        expect(privmsgs(sent).map((m) => m.params[1]).join('')).toBe(text);
+        expectFits(sent.slice(before), mask);
+      });
+
+      it('cuts a waiting batch line into concat lines', () => {
+        const text = words(2000);
+        const { sent, before } = sayThenChghost(true, text);
+        expect(received(sent).join('')).toBe(text);
+        expectFits(sent.slice(before), mask);
+        // Without the new host the same text takes fewer lines.
+        const plain = inChannel(true);
+        say(plain.chat, plain.c, text);
+        expect(privmsgs(sent).length).toBeGreaterThan(privmsgs(plain.sent).length);
+      });
+
+      it('cuts a waiting /me into whole ACTIONs', () => {
+        const text = words(2000);
+        const { sent, before } = sayThenChghost(false, `/me ${text}`);
+        const msgs = privmsgs(sent).map((m) => m.params[1]!);
+        expect(msgs.every((m) => /^\x01ACTION [^\x01]*\x01$/.test(m))).toBe(true);
+        expect(msgs.map((m) => m.slice(8, -1)).join('')).toBe(text);
+        expectFits(sent.slice(before), mask);
+      });
+
+      it('keeps a batch within max-lines', () => {
+        const fake = inChannel(true);
+        // As many lines as the batch may hold: none to spare for cutting.
+        fake.chat.client.available.set('draft/multiline', 'max-bytes=40000,max-lines=30');
+        fake.chat.say(fake.c, words(2600));
+        const opened = privmsgs(fake.sent).filter((m) => m.tags.batch).length;
+        fake.feed(`:me!u@h CHGHOST ident ${host}`);
+        vi.advanceTimersByTime(60_000);
+        const batches = new Map<string, number>();
+        for (const m of privmsgs(fake.sent)) if (m.tags.batch) batches.set(m.tags.batch, (batches.get(m.tags.batch) ?? 0) + 1);
+        expect(opened).toBeGreaterThan(0);
+        for (const n of batches.values()) expect(n).toBeLessThanOrEqual(30);
+      });
+    });
   });
 
   it("splits a text longer than the server's multiline limits into several batches", () => {
