@@ -4,7 +4,7 @@
  * then the chat shell. Registers the service worker for the PWA shell.
  */
 
-import { effect } from '@bquery/bquery/reactive';
+import { effect, signal } from '@bquery/bquery/reactive';
 
 import './styles.css';
 import { loadConfig } from './config';
@@ -79,6 +79,55 @@ function trackViewport(): void {
   vv?.addEventListener('resize', update);
   window.addEventListener('resize', update);
   update();
+}
+
+/** The verification step of an in-client registration. Its screen stays
+ * open until the server confirms the code, so a wrong one can be entered
+ * again (or left for later); the account whose code is still to be
+ * entered is offered again (in the sidebar) until then. */
+function verificationFlow(client: IrcClient, showApp: () => void) {
+  let open: { fail: (message: string) => void } | null = null;
+  const pending = signal<string | null>(null);
+  const leave = () => {
+    if (!open) return;
+    open = null;
+    showApp();
+  };
+  const ask = (account: string) =>
+    show(() => {
+      pending.value = account;
+      const view = verifyView(
+        account,
+        (code) => {
+          try {
+            // Not sent (no connection): the code can be sent again once it is back.
+            if (!client.send('VERIFY', [account, code])) view.fail(t('upgrade.offline'));
+          } catch (err) {
+            view.fail(err instanceof Error ? err.message : String(err));
+          }
+        },
+        leave,
+      );
+      open = view;
+      return view.view;
+    });
+  return {
+    account: () => pending.value,
+    /** Back to the screen left for later. */
+    resume: () => {
+      const account = pending.peek();
+      if (account) ask(account);
+    },
+    /** The server's answers to the verification step (`account`: the one registered). */
+    answer: (msg: Message, account: string | null | undefined) => {
+      if (msg.command === 'REGISTER' && msg.params[0] === 'VERIFICATION_REQUIRED' && account) ask(account);
+      if (msg.command === 'FAIL' && msg.params[0] === 'VERIFY') open?.fail(msg.params.at(-1) ?? '');
+      if (msg.command === 'VERIFY' && msg.params[0] === 'SUCCESS') {
+        pending.value = null;
+        leave();
+      }
+    },
+  };
 }
 
 /** Clicked notifications' conversations, opened once a client is
@@ -378,6 +427,7 @@ async function main(): Promise<void> {
           accountOffer: {
             login: loginWithAccount,
             ...(config.registration ? { register: registerAccount } : {}),
+            verification: verifying,
           },
         }),
       );
@@ -459,37 +509,7 @@ async function main(): Promise<void> {
       login.autoConnect = false;
       saveLogin({ url: login.url, nick: answered.account, account: answered.account });
     };
-    // The verification screen: open until the server confirms the code,
-    // so a wrong one can be entered again (or left for later).
-    let verification: { fail: (message: string) => void } | null = null;
-    const leaveVerification = () => {
-      if (!verification) return;
-      verification = null;
-      showApp();
-    };
-    const askVerification = (account: string) =>
-      show(() => {
-        const view = verifyView(
-          account,
-          (code) => {
-            try {
-              // Not sent (no connection): the code can be sent again once it is back.
-              if (!client.send('VERIFY', [account, code])) view.fail(t('upgrade.offline'));
-            } catch (err) {
-              view.fail(err instanceof Error ? err.message : String(err));
-            }
-          },
-          leaveVerification,
-        );
-        verification = view;
-        return view.view;
-      });
-    /** The server's answers to the verification step. */
-    const verificationAnswer = (msg: Message) => {
-      if (msg.command === 'REGISTER' && msg.params[0] === 'VERIFICATION_REQUIRED' && login.account) askVerification(login.account);
-      if (msg.command === 'FAIL' && msg.params[0] === 'VERIFY') verification?.fail(msg.params.at(-1) ?? '');
-      if (msg.command === 'VERIFY' && msg.params[0] === 'SUCCESS') leaveVerification();
-    };
+    const verifying = verificationFlow(client, showApp);
     client.onMessage((msg) => {
       // The burst (ISUPPORT, account) is complete: renew the push subscription.
       if (msg.command === '376' || msg.command === '422') {
@@ -520,7 +540,7 @@ async function main(): Promise<void> {
         requestLoginToken();
         chat.toast(msg.params.at(-1) ?? 'Registered');
       }
-      verificationAnswer(msg);
+      verifying.answer(msg, login.account);
       if (msg.command === 'VERIFY' && msg.params[0] === 'SUCCESS' && login.account && login.password) {
         client.setCredentials({ account: login.account, password: login.password });
         // The server logs the session in without a 900: take the account

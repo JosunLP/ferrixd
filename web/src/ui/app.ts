@@ -42,6 +42,9 @@ export interface AccountOffer {
   /** Register the current nick as an account (when the server allows it):
    * the server's reason when it refused, or null. */
   register?: (email: string, password: string, remember: boolean) => Promise<string | null>;
+  /** An account registered here that still waits for its e-mail code
+   * (the verification screen was left for later), and the way back to it. */
+  verification?: { account: () => string | null; resume: () => void };
 }
 
 export const theme = persistedSignal<Theme>('ferrix.theme', 'system');
@@ -195,8 +198,16 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
       h('p', {}, h('strong', {}, t('nav.noAccountTitle')), ' ', h('span', { class: 'muted' }, t('nav.noAccountText'))),
       h('button', { type: 'button', class: 'primary small-button', onclick: () => openSettings('profile') }, icon('userPlus'), offer.register ? t('upgrade.cta') : t('upgrade.login')),
     );
+    // A registration waiting for its code: the way back to entering it.
+    const pending = offer.verification;
+    const resume = pending ? h('button', { type: 'button', class: 'small-button verify-resume', onclick: pending.resume }) : null;
+    if (resume) card.append(resume);
     scope.effect(() => {
       card.hidden = Boolean(client.account.value) || client.state.value !== 'connected';
+      const account = pending?.account() ?? null;
+      if (!resume) return;
+      resume.hidden = !account;
+      resume.textContent = account ? t('upgrade.verifyPending', { account }) : '';
     });
     return card;
   }
@@ -224,11 +235,17 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
     leaveButton.setAttribute('aria-label', leaveButton.title);
   });
   const reconnect = h('button', { type: 'button', class: 'link', onclick: () => client.kick() }, t('state.reconnect'));
+  // Why the connection ended, when the client waits for "Reconnect".
+  const reason = h('span', { class: 'muted state-error', role: 'status' });
   scope.effect(() => {
-    reconnect.hidden = client.state.value !== 'disconnected';
+    const down = client.state.value === 'disconnected';
+    reconnect.hidden = !down;
+    reason.textContent = down ? (client.lastError.value ?? '') : '';
+    reason.hidden = !reason.textContent;
+    reason.title = reason.textContent;
   });
   const calling = callButtons(scope, options.calls, () => active.value, chat);
-  const header = h('header', { class: 'topbar' }, menuButton, h('div', { class: 'titles' }, title, topic), reconnect, calling, membersButton, leaveButton);
+  const header = h('header', { class: 'topbar' }, menuButton, h('div', { class: 'titles' }, title, topic), reason, reconnect, calling, membersButton, leaveButton);
 
   // ----- members ------------------------------------------------------------
 

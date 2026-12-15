@@ -641,7 +641,12 @@ export class IrcClient {
           } catch (err) {
             if (err instanceof FatalError) {
               this.lastError.value = err.message;
-              this.wantReconnect = false;
+              // Before the first welcome this ends the attempt (the login
+              // screen shows why). A session that was in (its nick taken
+              // on a reconnect, say) waits for "Reconnect" instead: no
+              // loop, and no dead end.
+              if (this.welcomedOnce) this.needsGesture = true;
+              else this.wantReconnect = false;
               ws.close();
               return;
             }
