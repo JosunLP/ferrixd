@@ -262,6 +262,19 @@ describe('chat model', () => {
 });
 
 describe('multiline chunks', () => {
+  it('sends a line too long for a batch on its own, outside any batch', () => {
+    const { chat, feed, sent } = fakeChat();
+    chat.client.available.set('draft/multiline', 'max-bytes=100,max-lines=100');
+    chat.client.isupport.set('ferrix.chat/MULTILINE-COST', '0.1');
+    feed(':me!u@h JOIN #c');
+    const long = 'y'.repeat(150);
+    chat.say(chat.find('#c')!, `a\nb\n${long}\nc\nd`);
+    const out = sent.filter((l) => l.includes('BATCH') || l.includes('PRIVMSG'));
+    // The long line goes untagged, between two batches.
+    expect(out.find((l) => l.endsWith(long))).toBe(`PRIVMSG #c ${long}`);
+    expect(out.filter((l) => / BATCH \+/.test(` ${l}`))).toHaveLength(2);
+  });
+
   it('counts bytes (with the line breaks between lines) and lines', () => {
     expect(multilineChunks(['ab', 'cd', 'ef'], { maxBytes: 5, maxLines: 10 })).toEqual([['ab', 'cd'], ['ef']]);
     expect(multilineChunks(['ä', 'ö'], { maxBytes: 4, maxLines: 10 })).toEqual([['ä'], ['ö']]);

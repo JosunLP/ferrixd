@@ -825,6 +825,9 @@ export class Chat {
       // Within the server's limits: a longer text goes out as several
       // batches rather than one the server refuses.
       multilineChunks(lines.map((line) => line || ' '), this.client.multilineLimits()).forEach((chunk, i) => {
+        // A run of one line (one too long for a batch) is a plain message:
+        // the server counts it as a full command, and so does the bucket.
+        if (chunk.length === 1) return send(chunk[0] ?? ' ');
         const ref = `ml${Date.now().toString(36)}${i}`;
         this.client.send('BATCH', [`+${ref}`, 'draft/multiline', target], tags);
         for (const line of chunk) this.client.send('PRIVMSG', [target, line], { batch: ref });
