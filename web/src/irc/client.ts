@@ -127,6 +127,10 @@ export class IrcClient {
   readonly available = new Map<string, string>();
   /** RPL_ISUPPORT tokens. */
   readonly isupport = new Map<string, string>();
+  /** My username and host as the server shows them (welcome, CHGHOST,
+   * my own echoes), once known: they size the prefix of what I send. */
+  user: string | null = null;
+  host: string | null = null;
   /** A bearer token for uploads (`ACCOUNT TOKEN`), while logged in. */
   readonly uploadToken: Signal<string | null> = signal(null);
   /** Runs the WebAuthn prompt for a passkey login (set by the UI). */
@@ -408,6 +412,8 @@ export class IrcClient {
     this.caps.clear();
     this.available.clear();
     this.isupport.clear();
+    this.user = null;
+    this.host = null;
     this.openBatches.clear();
     this.triedPlain = false;
     this.nickTries = 0;
@@ -571,6 +577,7 @@ export class IrcClient {
       this.pendingLabels.get(label)?.([msg]);
       this.pendingLabels.delete(label);
     }
+    this.learnUserHost(msg);
 
     switch (msg.command) {
       case 'PING':
@@ -677,6 +684,30 @@ export class IrcClient {
         break;
     }
     this.emit(msg);
+  }
+
+  /** Keep my username and host as the server shows them. */
+  private learnUserHost(msg: Message): void {
+    const mine = (name: string | undefined) => !!name && !!this.nick.value && this.fold(name) === this.fold(this.nick.value);
+    if (msg.command === '001') {
+      // "Welcome to the … Network, nick!user@host"
+      const mask = /(\S+)!(\S+)@(\S+)\s*$/.exec(msg.params.at(-1) ?? '');
+      if (mask && mask[1] === msg.params[0]) {
+        this.user = mask[2] ?? null;
+        this.host = mask[3] ?? null;
+      }
+    } else if (msg.command === 'CHGHOST' && mine(msg.source?.name) && msg.params.length >= 2) {
+      this.user = msg.params[0] ?? null;
+      this.host = msg.params[1] ?? null;
+    } else if (msg.command === '396' && msg.params[1]) {
+      // RPL_VISIBLEHOST: `[user@]host`
+      const at = msg.params[1].lastIndexOf('@');
+      if (at > 0) this.user = msg.params[1].slice(0, at);
+      this.host = msg.params[1].slice(at + 1);
+    } else if (msg.source?.user && msg.source.host && mine(msg.source.name)) {
+      this.user = msg.source.user;
+      this.host = msg.source.host;
+    }
   }
 
   private handleBatch(msg: Message): void {

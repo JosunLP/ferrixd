@@ -44,6 +44,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   screens; call buttons are hidden where calls are not allowed; Enter sends a
   recorded voice message; account settings give feedback for nick and away
   changes; switching the language no longer reloads the page.
+- **Long messages from the web client are no longer refused.** A line longer
+  than an IRC line allows (512 bytes with the sender's prefix) was sent whole
+  and refused with `417 ERR_INPUTTOOLONG`. The client now cuts it on UTF-8
+  code point boundaries, at a space where it can and never inside a
+  formatting code, sized from its nick, user and host as the server shows
+  them. With `draft/multiline` the pieces go in the batch with
+  `draft/multiline-concat`, so they rejoin as one line, and batches respect
+  the advertised `max-bytes` and `max-lines`; without it each piece is a
+  message of its own, as is each piece of a long `/me`.
 
 ## [1.8.2] — 2026-12-14
 

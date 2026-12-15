@@ -1,7 +1,57 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { type Batch, joinMultiline } from '../src/irc/client';
+import { parse } from '../src/irc/message';
 import { multilineChunks } from '../src/state';
 import { fakeChat } from './helpers';
+
+const bytes = (s: string) => new TextEncoder().encode(s).length;
+
+/** The messages a receiver sees for what was sent (multiline batches joined). */
+function received(sent: string[]): string[] {
+  const out: string[] = [];
+  const open = new Map<string, Batch>();
+  for (const line of sent) {
+    const m = parse(line)!;
+    if (m.command === 'BATCH') {
+      const ref = m.params[0]!;
+      if (ref.startsWith('+')) open.set(ref.slice(1), { type: m.params[1]!, params: m.params.slice(2), tags: m.tags, messages: [] });
+      else {
+        out.push(joinMultiline(open.get(ref.slice(1))!).params[1]!);
+        open.delete(ref.slice(1));
+      }
+    } else if (m.command === 'PRIVMSG') {
+      if (m.tags.batch) open.get(m.tags.batch)!.messages.push(m);
+      else out.push(m.params[1]!);
+    }
+  }
+  return out;
+}
+
+/** Every PRIVMSG as the server relays it (`:nick!user@host …` CRLF) fits 512 bytes. */
+function expectFits(sent: string[], mask = 'me!u@h'): void {
+  for (const line of sent) {
+    const m = parse(line)!;
+    if (m.command !== 'PRIVMSG') continue;
+    expect(bytes(`:${mask} PRIVMSG ${m.params[0]} :${m.params[1]}\r\n`)).toBeLessThanOrEqual(512);
+  }
+}
+
+const privmsgs = (sent: string[]) => sent.map((l) => parse(l)!).filter((m) => m.command === 'PRIVMSG');
+const loneSurrogate = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+/** A chat in #c, with or without multiline. */
+function inChannel(multiline: boolean) {
+  const fake = fakeChat();
+  const raw = fake.chat.client as unknown as { caps: Set<string> };
+  if (!multiline) raw.caps.delete('draft/multiline');
+  else fake.chat.client.available.set('draft/multiline', 'max-bytes=4096,max-lines=100');
+  fake.feed(':me!u@h JOIN #c');
+  fake.sent.length = 0;
+  return { ...fake, c: fake.chat.find('#c')! };
+}
+
+const words = (n: number) => Array.from({ length: n }, (_, i) => `word${i}`).join(' ');
 
 describe('chat model', () => {
   it('tracks channels, members and messages', () => {
@@ -239,6 +289,151 @@ describe('chat model', () => {
     expect(sent.find((s) => s.startsWith('@+reply=parent;+draft/reply=parent BATCH +'))).toBeTruthy();
     expect(sent.filter((s) => s.includes('PRIVMSG #c'))).toHaveLength(2);
   });
+  describe('long lines', () => {
+    // Long texts are many lines: let the send bucket pass them all.
+    beforeEach(() => vi.useFakeTimers());
+    afterEach(() => vi.useRealTimers());
+    const say = (chat: ReturnType<typeof fakeChat>['chat'], ...args: Parameters<ReturnType<typeof fakeChat>['chat']['say']>) => {
+      chat.say(...args);
+      vi.advanceTimersByTime(60_000);
+    };
+
+    it('cuts a long line into messages at spaces without multiline', () => {
+      const { chat, sent, c } = inChannel(false);
+      const text = words(300);
+      say(chat, c, text);
+      expect(sent.some((l) => l.includes('BATCH'))).toBe(false);
+      const msgs = privmsgs(sent).map((m) => m.params[1]!);
+      expect(msgs.length).toBeGreaterThan(1);
+      expect(msgs.join('')).toBe(text);
+      for (const m of msgs.slice(0, -1)) expect(m.endsWith(' ')).toBe(true);
+      expectFits(sent);
+    });
+
+    it('cuts a long line inside a multi-line message without multiline', () => {
+      const { chat, sent, c } = inChannel(false);
+      const long = words(200);
+      say(chat, c, `first\n${long}\nlast`);
+      const msgs = privmsgs(sent).map((m) => m.params[1]!);
+      expect(msgs[0]).toBe('first');
+      expect(msgs.at(-1)).toBe('last');
+      expect(msgs.slice(1, -1).join('')).toBe(long);
+      expect(msgs.length).toBeGreaterThan(3);
+      expectFits(sent);
+    });
+
+    it('sends a long line as concat pieces of one multiline batch', () => {
+      const { chat, sent, c } = inChannel(true);
+      const text = words(300);
+      say(chat, c, text, 'parent');
+      expect(sent.filter((l) => l.includes('BATCH'))).toHaveLength(2);
+      expect(parse(sent[0]!)!.tags['+reply']).toBe('parent');
+      const msgs = privmsgs(sent);
+      expect(msgs.length).toBeGreaterThan(1);
+      expect('draft/multiline-concat' in msgs[0]!.tags).toBe(false);
+      for (const m of msgs.slice(1)) expect('draft/multiline-concat' in m.tags).toBe(true);
+      expect(received(sent)).toEqual([text]);
+      expectFits(sent);
+    });
+
+    it('concatenates only within a long line of a multi-line message', () => {
+      const { chat, sent, c } = inChannel(true);
+      const long = words(200);
+      const text = `first\n${long}\n\nlast`;
+      say(chat, c, text);
+      const concat = privmsgs(sent).map((m) => 'draft/multiline-concat' in m.tags);
+      expect(concat[0]).toBe(false);
+      expect(concat[1]).toBe(false);
+      expect(concat.slice(-2)).toEqual([false, false]);
+      expect(concat.slice(2, -2).every(Boolean)).toBe(true);
+      expect(received(sent)).toEqual([text.replace('\n\n', '\n \n')]);
+      expectFits(sent);
+    });
+
+    it('keeps the batch within max-bytes and max-lines', () => {
+      const { chat, sent, c } = inChannel(true);
+      chat.client.available.set('draft/multiline', 'max-bytes=1000,max-lines=3');
+      const lines = [words(300), 'a', 'b', 'c', 'd'];
+      say(chat, c, lines.join('\n'));
+      let open: string[] = [];
+      for (const line of sent) {
+        const m = parse(line)!;
+        if (m.command === 'BATCH' && m.params[0]!.startsWith('+')) open = [];
+        else if (m.command === 'PRIVMSG' && m.tags.batch) {
+          open.push(('draft/multiline-concat' in m.tags || !open.length ? '' : '\n') + m.params[1]);
+          expect(open.length).toBeLessThanOrEqual(3);
+          expect(bytes(open.join(''))).toBeLessThanOrEqual(1000);
+        }
+      }
+      expect(sent.filter((l) => l.startsWith('BATCH +')).length).toBeGreaterThan(1);
+      // A batch boundary inside the long line starts a new message there.
+      expect(received(sent).join('').replace(/\n/g, '')).toBe(lines.join(''));
+      expectFits(sent);
+    });
+
+    it('cuts multibyte text on code point boundaries', () => {
+      for (const multiline of [false, true]) {
+        const { chat, sent, c } = inChannel(multiline);
+        const text = 'é😀漢'.repeat(200);
+        say(chat, c, text);
+        const msgs = privmsgs(sent).map((m) => m.params[1]!);
+        expect(msgs.length).toBeGreaterThan(1);
+        for (const m of msgs) expect(loneSurrogate.test(m)).toBe(false);
+        expect(msgs.join('')).toBe(text);
+        expect(received(sent)).toEqual(multiline ? [text] : msgs);
+        expectFits(sent);
+      }
+    });
+
+    it('never cuts inside a formatting code', () => {
+      const { chat, sent, c } = inChannel(false);
+      const text = '\x0312,04x\x02'.repeat(150);
+      say(chat, c, text);
+      const msgs = privmsgs(sent).map((m) => m.params[1]!);
+      expect(msgs.length).toBeGreaterThan(1);
+      for (const m of msgs) expect(m.replace(/\x0312,04x\x02/g, '')).toBe('');
+      expectFits(sent);
+    });
+
+    it('sends a long /me as whole CTCP ACTIONs', () => {
+      for (const multiline of [false, true]) {
+        const { chat, sent, c } = inChannel(multiline);
+        const text = words(300);
+        say(chat, c, `/me ${text}`);
+        expect(sent.some((l) => l.includes('BATCH'))).toBe(false);
+        const msgs = privmsgs(sent).map((m) => m.params[1]!);
+        expect(msgs.length).toBeGreaterThan(1);
+        for (const m of msgs) expect(m).toMatch(/^\x01ACTION [^\x01]+\x01$/);
+        expect(msgs.map((m) => m.slice(8, -1)).join('')).toBe(text);
+        expectFits(sent);
+      }
+    });
+
+    it('drops a carriage return from a /me', () => {
+      const { chat, sent, c } = inChannel(false);
+      say(chat, c, '/me waves\r');
+      expect(privmsgs(sent).map((m) => m.params[1])).toEqual(['\x01ACTION waves\x01']);
+    });
+
+    it('sizes the prefix from CHGHOST, or assumes a long one', () => {
+      const unknown = fakeChat();
+      (unknown.chat.client as unknown as { caps: Set<string> }).caps.delete('draft/multiline');
+      say(unknown.chat, unknown.chat.buffer('#c', 'channel'), words(300));
+      expectFits(unknown.sent, `me!~${'u'.repeat(10)}@${'h'.repeat(63)}`);
+
+      const welcomed = fakeChat();
+      welcomed.feed(':srv 001 me :Welcome to the Test Network, me!~web@203.0.113.9');
+      expect([welcomed.chat.client.user, welcomed.chat.client.host]).toEqual(['~web', '203.0.113.9']);
+
+      const { chat, sent, c, feed } = inChannel(false);
+      const host = 'a-rather-long-virtual-host.example.users.network.test';
+      feed(`:me!u@h CHGHOST ident ${host}`);
+      sent.length = 0;
+      say(chat, c, words(300));
+      expectFits(sent, `me!ident@${host}`);
+      expect(privmsgs(sent).some((m) => bytes(`:me!ident@${host} PRIVMSG #c :${m.params[1]}\r\n`) > 500)).toBe(true);
+    });
+  });
 
   it("splits a text longer than the server's multiline limits into several batches", () => {
     const { chat, feed, sent } = fakeChat();
@@ -262,17 +457,37 @@ describe('chat model', () => {
 });
 
 describe('multiline chunks', () => {
-  it('sends a line too long for a batch on its own, outside any batch', () => {
+  it('cuts a line too long for a batch into concat pieces that fit', () => {
     const { chat, feed, sent } = fakeChat();
     chat.client.available.set('draft/multiline', 'max-bytes=100,max-lines=100');
     chat.client.isupport.set('ferrix.chat/MULTILINE-COST', '0.1');
     feed(':me!u@h JOIN #c');
     const long = 'y'.repeat(150);
     chat.say(chat.find('#c')!, `a\nb\n${long}\nc\nd`);
-    const out = sent.filter((l) => l.includes('BATCH') || l.includes('PRIVMSG'));
-    // The long line goes untagged, between two batches.
-    expect(out.find((l) => l.endsWith(long))).toBe(`PRIVMSG #c ${long}`);
-    expect(out.filter((l) => / BATCH \+/.test(` ${l}`))).toHaveLength(2);
+    const open = new Map<string, string>();
+    for (const line of sent) {
+      const m = parse(line)!;
+      if (m.command === 'BATCH' && m.params[0]!.startsWith('+')) open.set(m.params[0]!.slice(1), '');
+      else if (m.command === 'PRIVMSG' && m.tags.batch) {
+        const text = open.get(m.tags.batch)!;
+        open.set(m.tags.batch, text + (text && !('draft/multiline-concat' in m.tags) ? '\n' : '') + m.params[1]);
+      }
+    }
+    for (const text of open.values()) expect(bytes(text)).toBeLessThanOrEqual(100);
+    // The text is all there; only the batch limit breaks the long line.
+    expect(received(sent).join('\n').replace(/y\ny/, 'yy')).toBe(`a\nb\n${long}\nc\nd`);
+  });
+
+  it('marks no batch as starting with a concat piece', () => {
+    const pieces = [
+      { text: 'aaa', concat: false },
+      { text: 'bbb', concat: true },
+      { text: 'ccc', concat: true },
+    ];
+    expect(multilineChunks(pieces, { maxBytes: 6, maxLines: 10 })).toEqual([
+      [pieces[0], pieces[1]],
+      [{ text: 'ccc', concat: false }],
+    ]);
   });
 
   it('counts bytes (with the line breaks between lines) and lines', () => {
