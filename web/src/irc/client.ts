@@ -468,6 +468,9 @@ export class IrcClient {
           params = [target!, restoreFormatting(item.before ?? '', text) + text];
         }
         this.outQueue[i] = line(item.command, params, tags, item);
+        // It starts a message now: its restore codes are its context, not
+        // to be applied again on top of the text before it when it is cut.
+        if (moved === 1) this.outQueue[i]!.before = '';
         freshBytes += batchBytes(this.outQueue[i]!, moved === 1);
       } else if (item.command === 'BATCH' && item.params[0] === `-${ref}`) {
         this.outQueue[i] = line('BATCH', [`-${fresh}`], item.tags, item);

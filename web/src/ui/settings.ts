@@ -158,6 +158,8 @@ function accountSection(scope: Scope, options: SettingsOptions): HTMLElement {
     }
   });
   scope.onCleanup(off);
+  // A connection that ends answers none of its renames: the next one starts afresh.
+  scope.onCleanup(client.onClose(() => (pendingNicks.length = 0)));
   const nickForm = h(
     'form',
     {
@@ -171,10 +173,14 @@ function accountSection(scope: Scope, options: SettingsOptions): HTMLElement {
           nickStatus.textContent = t('login.nickHint');
           return;
         }
-        if (!pendingNicks.length) pendingFrom = client.nick.peek();
+        const from = client.nick.peek();
+        if (!client.send('NICK', [value])) {
+          nickStatus.textContent = t('upgrade.offline');
+          return;
+        }
+        if (!pendingNicks.length) pendingFrom = from;
         pendingNicks.push(value);
         nickStatus.textContent = '';
-        client.send('NICK', [value]);
       },
     },
     nick,

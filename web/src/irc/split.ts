@@ -164,14 +164,14 @@ function advance(state: FormattingState, text: string): void {
       if (atom === '\x16') [state.fg, state.bg] = [state.bg, state.fg];
     } else if (code === '\x03' || code === '\x04') {
       const [fg, bg] = atom.length > 1 ? atom.slice(1).split(',') : [];
-      if (code === '\x03') {
-        // A bare code ends the colour; a foreground alone keeps the background.
-        state.fg = fg;
-        state.bg = fg === undefined ? undefined : (bg ?? state.bg);
-      } else {
-        state.hexFg = fg;
-        state.hexBg = fg === undefined ? undefined : (bg ?? state.hexBg);
-      }
+      // Numeric and hex colours are one colour state: a code replaces the
+      // colours it sets, of either kind. A bare code ends them all; a
+      // foreground alone keeps the background.
+      const [ownFg, ownBg, otherFg, otherBg] = (code === '\x03' ? ['fg', 'bg', 'hexFg', 'hexBg'] : ['hexFg', 'hexBg', 'fg', 'bg']) as (keyof FormattingState & ('fg' | 'bg' | 'hexFg' | 'hexBg'))[];
+      state[ownFg!] = fg;
+      state[otherFg!] = undefined;
+      if (fg === undefined || bg !== undefined) state[otherBg!] = undefined;
+      state[ownBg!] = fg === undefined ? undefined : (bg ?? state[ownBg!]);
     }
   }
 }

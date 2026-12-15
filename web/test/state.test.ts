@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type Batch, joinMultiline } from '../src/irc/client';
 import { parse } from '../src/irc/message';
 import { multilineChunks } from '../src/state';
+import { styleRuns } from '../src/ui/format';
 import { fakeChat } from './helpers';
 
 const bytes = (s: string) => new TextEncoder().encode(s).length;
@@ -564,6 +565,35 @@ describe('chat model', () => {
         expectFits(fake.sent.slice(before), mask);
         // And every batch within max-bytes, restore codes included.
         for (const ref of refs) expect(batchBytes(lines.filter((m) => m.tags.batch === ref))).toBeLessThanOrEqual(40000);
+      });
+
+      it('keeps a moved line formatted when it is cut and moved again', () => {
+        const fake = inChannel(true);
+        // Two lines a batch: a cut takes the batch over and moves lines on.
+        fake.chat.client.available.set('draft/multiline', 'max-bytes=4096,max-lines=2');
+        // The send bucket is used up: the message waits.
+        for (let i = 0; i < 20; i++) fake.chat.client.send('PING', [`${i}`]);
+        fake.chat.say(fake.c, `\x02${'b'.repeat(300)}\n${'x'.repeat(480)}`);
+        // A host (and nick) long enough to leave less than half the room:
+        // the moved line, with its restore code, is cut in three and its
+        // last piece moved again.
+        const long = Array.from({ length: 4 }, () => 'h'.repeat(62)).join('.');
+        fake.feed(`:me!u@h CHGHOST ident ${long}`);
+        // And a longer nick on top.
+        const nick = `me${'e'.repeat(28)}`;
+        fake.feed(`:me!ident@${long} NICK ${nick}`);
+        vi.advanceTimersByTime(120_000);
+        // Each batch as its receiver reads it: every x is bold.
+        const messages = new Map<string, string>();
+        for (const m of privmsgs(fake.sent)) {
+          const ref = m.tags.batch!;
+          const before = messages.get(ref);
+          messages.set(ref, before === undefined ? m.params[1]! : before + ('draft/multiline-concat' in m.tags ? '' : '\n') + m.params[1]!);
+        }
+        expect(messages.size).toBeGreaterThan(2);
+        expect([...messages.values()].join('').replaceAll(/[^x]/g, '')).toHaveLength(480);
+        for (const text of messages.values()) for (const run of styleRuns(text)) if (run.text.includes('x')) expect(run.style.bold).toBe(true);
+        expectFits(fake.sent.filter((l) => !/^(?:PING|BATCH)/.test(l)).slice(1), `${nick}!ident@${long}`);
       });
 
       it('does not read a colour code across a line feed when restoring', () => {

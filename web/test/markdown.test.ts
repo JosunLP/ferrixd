@@ -363,6 +363,12 @@ describe('second review regressions', () => {
     expect(el.querySelector('a')?.getAttribute('href')).toBe('https://www.example.org');
   });
 
+  it('links after a hex colour code as plain text does, previews included', () => {
+    const el = md('\x04FF0000https://example.org/a **ok**');
+    expect(el.querySelector('a')?.getAttribute('href')).toBe('https://example.org/a');
+    expect(findLinks('\x04FF0000,00FF00www.example.org').map((l) => l.href)).toEqual(['https://www.example.org']);
+  });
+
   it('does not open a code span at an escaped backtick in a table cell', () => {
     const [table] = parseMarkdown('| a | b |\n|---|---|\n| x\\` | y\\` |');
     expect(table?.t).toBe('table');

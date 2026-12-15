@@ -61,11 +61,11 @@ const LINK_GLUE = /[\p{L}\p{N}._\-/@:]/u;
 type BareLink = { len: number; text: string; href: string };
 
 /** Whether a bare link may start at `i`: not glued to a word, address or
- * path before it. An mIRC colour code right before the link is
+ * path before it. An mIRC colour code (numeric or hex) right before the link is
  * formatting, not text: its digits do not glue (plain text strips them
  * first). */
 function linkMayStart(s: string, i: number): boolean {
-  if (/\x03(?:\d{1,2}(?:,\d{1,2})?)?$/.test(s.slice(Math.max(0, i - 6), i))) return true;
+  if (/(?:\x03(?:\d{1,2}(?:,\d{1,2})?)?|\x04(?:[0-9a-fA-F]{6}(?:,[0-9a-fA-F]{6})?)?)$/.test(s.slice(Math.max(0, i - 14), i))) return true;
   const before = s[i - 1];
   return before === undefined || !LINK_GLUE.test(before);
 }

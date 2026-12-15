@@ -32,11 +32,12 @@ describe('splitText', () => {
 
 describe('splitStandalone', () => {
   it('stays within maxBytes with the restored codes', () => {
-    const text = `\x02\x1d\x1f\x1e\x11\x16\x0312,04\x04ff00ff,00ff00${'x'.repeat(300)}`;
+    // A hex foreground replaces the numeric one and keeps its background.
+    const text = `\x02\x1d\x1f\x1e\x11\x16\x0312,04\x04ff00ff${'x'.repeat(300)}`;
     const pieces = splitStandalone(text, 100);
     expect(pieces.length).toBeGreaterThan(1);
     for (const p of pieces) expect(utf8Bytes(p)).toBeLessThanOrEqual(100);
-    for (const p of pieces.slice(1)) expect(p.startsWith('\x02\x1d\x1f\x1e\x11\x16\x0312,04\x04ff00ff,00ff00')).toBe(true);
+    for (const p of pieces.slice(1)) expect(p.startsWith('\x02\x1d\x1f\x1e\x11\x16\x0399,04\x04ff00ff')).toBe(true);
   });
 
   it('pads a colour so a following digit or comma stays text', () => {
@@ -150,6 +151,19 @@ describe('formatting across pieces', () => {
     const pieces = multilinePieces(['\x02a', 'b'.repeat(20)], 34);
     for (const p of pieces) expect(utf8Bytes((p.restore ?? '') + p.text)).toBeLessThanOrEqual(34);
     expect(pieces.map((p) => p.text).join('')).toBe(`\x02a${'b'.repeat(20)}`);
+  });
+
+  it('reads hex and numeric colours as one colour state, as the renderer does', () => {
+    const fg = (t: string) => styleRuns(t).at(-1)!.style.fg;
+    // A bare hex code ends the numeric colour; a hex foreground replaces it.
+    expect(fg('\x0304red\x04plain')).toBeNull();
+    expect(fg('\x0304red\x040000FFblue')).toBeNull();
+    expect(styleRuns('\x0304,02a\x040000FFb').at(-1)!.style.bg).toBe(2);
+    // So nothing of the numeric colour is restored after them.
+    for (const text of ['\x0304red\x04plain', '\x0304red\x040000FFblue']) {
+      const shown = multilinePieces([text, 'next'], 400).map((p) => (p.restore ?? '') + p.text);
+      expect(styleRuns(shown[1]!).at(-1)!.style.fg).toBeNull();
+    }
   });
 });
 

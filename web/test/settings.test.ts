@@ -18,7 +18,7 @@ function profile() {
     nick.form!.requestSubmit();
   };
   const status = () => [...el.querySelectorAll('[role=status]')].map((s) => s.textContent).join('|');
-  return { feed, sent, rename, status, dispose: () => scope.dispose() };
+  return { chat, feed, sent, rename, status, dispose: () => scope.dispose() };
 }
 
 describe('settings: nick', () => {
@@ -65,6 +65,33 @@ describe('settings: nick', () => {
     // Freed meanwhile: the second one goes through.
     feed(':me!u@h NICK bob');
     expect(status()).toContain(t('settings.nickChanged', { nick: 'bob' }));
+    dispose();
+  });
+
+  it('starts afresh once the connection a rename was sent on closes', () => {
+    const { chat, feed, rename, status, dispose } = profile();
+    rename('bob');
+    // The connection ends before the answer; the next one gets another nick.
+    (chat.client as unknown as { closed(): void }).closed();
+    feed(':srv 001 me_ :Welcome');
+    rename('carol');
+    feed(':me_!u@h NICK carol');
+    expect(status()).toContain(t('settings.nickChanged', { nick: 'carol' }));
+    dispose();
+  });
+
+  it('says so, and waits for nothing, when a rename cannot be sent', () => {
+    const { chat, feed, sent, rename, status, dispose } = profile();
+    const ws = (chat.client as unknown as { ws: { readyState: number } }).ws;
+    ws.readyState = 3;
+    rename('bob');
+    expect(sent).not.toContain('NICK bob');
+    expect(status()).toContain(t('upgrade.offline'));
+    // Back, and asked again: the answer is this rename's.
+    ws.readyState = 1;
+    rename('carol');
+    feed(':me!u@h NICK carol');
+    expect(status()).toContain(t('settings.nickChanged', { nick: 'carol' }));
     dispose();
   });
 

@@ -34,6 +34,34 @@ export function styleRuns(text: string): Run[] {
   return styleRunsFrom(text, plain()).runs;
 }
 
+/** Apply the mIRC colour code whose digits start `rest` to `style`;
+ * returns how many characters of `rest` it takes. */
+function colour(style: Style, rest: string): number {
+  const m = /^(\d{1,2})(?:,(\d{1,2}))?/.exec(rest);
+  if (!m) {
+    style.fg = null;
+    style.bg = null;
+    return 0;
+  }
+  // 0–15 are the base colours we style; 99 means "default", and the
+  // extended 16–98 palette is shown as default too.
+  const base = (code: string) => (Number(code) <= 15 ? Number(code) : null);
+  style.fg = base(m[1] ?? '');
+  if (m[2] !== undefined) style.bg = base(m[2]);
+  return m[0].length;
+}
+
+/** Apply a hex colour code (\x04RRGGBB[,RRGGBB]) whose digits start
+ * `rest` to `style`: its code is not shown, and it replaces the colours it
+ * sets (bare, both), though it is drawn as the default (only the 16 base
+ * colours are styled). Returns how many characters of `rest` it takes. */
+function hexColour(style: Style, rest: string): number {
+  const m = /^([0-9a-fA-F]{6})(?:,([0-9a-fA-F]{6}))?/.exec(rest);
+  style.fg = null;
+  if (!m || m[2] !== undefined) style.bg = null;
+  return m ? m[0].length : 0;
+}
+
 /** Split text into styled runs, starting in `initial` (not changed); also
  * returns the style in effect at the end, so formatting can carry on
  * across the pieces of a Markdown message. */
@@ -76,30 +104,14 @@ export function styleRunsFrom(text: string, initial: Style): { runs: Run[]; styl
         flush();
         [style.fg, style.bg] = [style.bg, style.fg];
         break;
-      case '\x04': {
-        // A hex colour (\x04RRGGBB[,RRGGBB]): its code is not shown; the
-        // colour itself is not (only the 16 base colours are styled).
+      case '\x04':
         flush();
-        const m = /^[0-9a-fA-F]{6}(?:,[0-9a-fA-F]{6})?/.exec(text.slice(i + 1));
-        if (m) i += m[0].length;
+        i += hexColour(style, text.slice(i + 1));
         break;
-      }
-      case '\x03': {
+      case '\x03':
         flush();
-        const m = /^(\d{1,2})(?:,(\d{1,2}))?/.exec(text.slice(i + 1));
-        if (m) {
-          // 0–15 are the base colours we style; 99 means "default", and the
-          // extended 16–98 palette is shown as default too.
-          const colour = (code: string) => (Number(code) <= 15 ? Number(code) : null);
-          style.fg = colour(m[1] ?? '');
-          if (m[2] !== undefined) style.bg = colour(m[2]);
-          i += m[0].length;
-        } else {
-          style.fg = null;
-          style.bg = null;
-        }
+        i += colour(style, text.slice(i + 1));
         break;
-      }
       default:
         buf += c;
     }

@@ -471,7 +471,8 @@ async function main(): Promise<void> {
           account,
           (code) => {
             try {
-              client.send('VERIFY', [account, code]);
+              // Not sent (no connection): the code can be sent again once it is back.
+              if (!client.send('VERIFY', [account, code])) view.fail(t('upgrade.offline'));
             } catch (err) {
               view.fail(err instanceof Error ? err.message : String(err));
             }
