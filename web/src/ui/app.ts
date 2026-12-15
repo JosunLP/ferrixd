@@ -16,7 +16,7 @@ import { callButtons, callPanel, ringingView } from './call';
 import { Scope, h, icon } from './dom';
 import { messagePane, nickColour } from './messages';
 import { avatar, openProfileCard } from './profile';
-import { type Density, type Theme, settingsView } from './settings';
+import { type Density, type SettingsTab, type Theme, settingsView } from './settings';
 
 export type { Theme } from './settings';
 
@@ -27,12 +27,33 @@ export interface AppOptions {
   canUpload: () => boolean;
   uploadTarget: () => UploadTarget | null;
   logout: () => void;
+  /** Ways to an account for a session without one (see `AccountOffer`). */
+  accountOffer?: AccountOffer;
+  /** Build the app again (in a newly chosen language). */
+  relocalize?: () => void;
+  /** Open the settings on this tab once shown. */
+  settingsTab?: SettingsTab;
+}
+
+/** How a session without an account gets one without being lost. */
+export interface AccountOffer {
+  /** Back to the login screen, on the account tab. */
+  login: () => void;
+  /** Register the current nick as an account (when the server allows it):
+   * the server's reason when it refused, or null. */
+  register?: (email: string, password: string, remember: boolean) => Promise<string | null>;
+  /** An account registered here that still waits for its e-mail code
+   * (the verification screen was left for later), and the way back to it. */
+  verification?: { account: () => string | null; resume: () => void };
 }
 
 export const theme = persistedSignal<Theme>('ferrix.theme', 'system');
 export const density = persistedSignal<Density>('ferrix.density', 'comfortable');
 const showEvents = persistedSignal('ferrix.showEvents', true);
 const markdown = persistedSignal('ferrix.markdown', true);
+
+/** Whether messages are shown with Markdown (for previews outside the app). */
+export const markdownEnabled = (): boolean => markdown.peek();
 
 export function applyTheme(value: Theme): void {
   if (value === 'system') delete document.documentElement.dataset.theme;
@@ -90,6 +111,8 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
   };
 
   const channelsList = h('ul', { class: 'buffers', 'aria-label': t('nav.channels') });
+  // Nothing joined yet (a first visit, say): say how to start.
+  const noChannels = h('p', { class: 'sidebar-empty muted small' }, t('nav.noChannels'));
   const queriesList = h('ul', { class: 'buffers', 'aria-label': t('nav.direct') });
   const serverList = h('ul', { class: 'buffers' });
   let rendered: Buffer[] = [];
@@ -98,7 +121,9 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
     if (buffers.length === rendered.length && buffers.every((b, i) => b === rendered[i])) return;
     rendered = buffers;
     serverList.replaceChildren(...buffers.filter((b) => b.kind === 'server').map(bufferButton));
-    channelsList.replaceChildren(...buffers.filter((b) => b.kind === 'channel').map(bufferButton));
+    const channels = buffers.filter((b) => b.kind === 'channel');
+    channelsList.replaceChildren(...channels.map(bufferButton));
+    noChannels.hidden = channels.length > 0;
     queriesList.replaceChildren(...buffers.filter((b) => b.kind === 'query').map(bufferButton));
   });
 
@@ -135,10 +160,12 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
     serverList,
     h('h2', {}, t('nav.channels')),
     channelsList,
+    noChannels,
     quickForm(t('nav.join'), t('nav.joinPlaceholder'), (v) => chat.join(client.isChannel(v) ? v : `#${v}`)),
     h('h2', {}, t('nav.direct')),
     queriesList,
     quickForm(t('nav.message'), t('nav.messagePlaceholder'), (v) => chat.openQuery(v)),
+    accountCard(),
     h(
       'footer',
       { class: 'me-card' },
@@ -148,7 +175,7 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
         scope.text(name, () => chat.profiles.displayName(client.nick.value));
         scope.text(sub, () => {
           const p = chat.profiles.get(client.nick.value);
-          return p.status || (client.account.value ? `@${client.account.value}` : client.nick.value);
+          return p.status || (client.account.value ? `@${client.account.value}` : '');
         });
         return h(
           'button',
@@ -160,6 +187,30 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
       h('button', { type: 'button', class: 'icon-button', title: t('nav.settings'), 'aria-label': t('nav.settings'), onclick: () => openSettings() }, icon('gear')),
     ),
   );
+
+  /** Without an account: that the nick is not registered, and the way to keep it. */
+  function accountCard(): HTMLElement | null {
+    const offer = options.accountOffer;
+    if (!offer) return null;
+    const card = h(
+      'div',
+      { class: 'account-card' },
+      h('p', {}, h('strong', {}, t('nav.noAccountTitle')), ' ', h('span', { class: 'muted' }, t('nav.noAccountText'))),
+      h('button', { type: 'button', class: 'primary small-button', onclick: () => openSettings('profile') }, icon('userPlus'), offer.register ? t('upgrade.cta') : t('upgrade.login')),
+    );
+    // A registration waiting for its code: the way back to entering it.
+    const pending = offer.verification;
+    const resume = pending ? h('button', { type: 'button', class: 'small-button verify-resume', onclick: pending.resume }) : null;
+    if (resume) card.append(resume);
+    scope.effect(() => {
+      card.hidden = Boolean(client.account.value) || client.state.value !== 'connected';
+      const account = pending?.account() ?? null;
+      if (!resume) return;
+      resume.hidden = !account;
+      resume.textContent = account ? t('upgrade.verifyPending', { account }) : '';
+    });
+    return card;
+  }
 
   // ----- header -------------------------------------------------------------
 
@@ -184,11 +235,17 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
     leaveButton.setAttribute('aria-label', leaveButton.title);
   });
   const reconnect = h('button', { type: 'button', class: 'link', onclick: () => client.kick() }, t('state.reconnect'));
+  // Why the connection ended, when the client waits for "Reconnect".
+  const reason = h('span', { class: 'muted state-error', role: 'status' });
   scope.effect(() => {
-    reconnect.hidden = client.state.value !== 'disconnected';
+    const down = client.state.value === 'disconnected';
+    reconnect.hidden = !down;
+    reason.textContent = down ? (client.lastError.value ?? '') : '';
+    reason.hidden = !reason.textContent;
+    reason.title = reason.textContent;
   });
   const calling = callButtons(scope, options.calls, () => active.value, chat);
-  const header = h('header', { class: 'topbar' }, menuButton, h('div', { class: 'titles' }, title, topic), reconnect, calling, membersButton, leaveButton);
+  const header = h('header', { class: 'topbar' }, menuButton, h('div', { class: 'titles' }, title, topic), reason, reconnect, calling, membersButton, leaveButton);
 
   // ----- members ------------------------------------------------------------
 
@@ -267,13 +324,13 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
   const settings = h('dialog', { class: 'settings', 'aria-label': t('settings.heading') });
   let trap: ReturnType<typeof trapFocus> | null = null;
   let settingsScope: Scope | null = null;
-  const openSettings = (tab?: 'profile') => {
+  const openSettings = (tab?: SettingsTab) => {
     settingsScope?.dispose();
     settingsScope = new Scope();
     settings.replaceChildren(
       settingsView(
         settingsScope,
-        { chat, calls: options.calls, uploadTarget: options.uploadTarget, theme, applyTheme, density, showEvents, markdown, logout: options.logout },
+        { chat, calls: options.calls, uploadTarget: options.uploadTarget, theme, applyTheme, density, showEvents, markdown, logout: options.logout, ...(options.accountOffer ? { accountOffer: options.accountOffer } : {}), ...(options.relocalize ? { relocalize: options.relocalize } : {}) },
         () => settings.close(),
         tab,
       ),
@@ -281,12 +338,16 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
     settings.showModal();
     trap = trapFocus(settings);
   };
-  settings.addEventListener('close', () => {
+  const closeSettings = () => {
     if (trap) releaseFocus(trap);
     trap = null;
     settingsScope?.dispose();
     settingsScope = null;
-  });
+  };
+  settings.addEventListener('close', closeSettings);
+  // The app can be rebuilt with the dialog open (a language change): a
+  // removed dialog fires no `close`, so its focus trap is released here.
+  scope.onCleanup(closeSettings);
   settings.addEventListener('click', (e) => {
     if (e.target === settings) settings.close();
   });
@@ -358,6 +419,14 @@ export function appView(scope: Scope, options: AppOptions): HTMLElement {
     else if (dx < -70 && touchX > window.innerWidth - 30 && active.peek().kind === 'channel') membersOpen.value = true;
     else if (dx > 70 && membersOpen.peek()) membersOpen.value = false;
   }, { passive: true });
+
+  if (options.settingsTab) {
+    const tab = options.settingsTab;
+    // Once the shell is in the document (a dialog opens only there).
+    setTimeout(() => {
+      if (shell.isConnected) openSettings(tab);
+    });
+  }
 
   return shell;
 }

@@ -12,9 +12,15 @@ export function fakeChat(nick = 'me'): { chat: Chat; feed: (...lines: string[]) 
   const raw = client as unknown as {
     handle(m: unknown): void;
     caps: Set<string>;
-    ws: { readyState: number; send(s: string): void } | null;
+    ws: { readyState: number; send(s: string): void; close(): void } | null;
   };
-  raw.ws = { readyState: 1, send: (s: string) => sent.push(s) };
+  raw.ws = {
+    readyState: 1,
+    send: (s: string) => sent.push(s),
+    close() {
+      this.readyState = 3;
+    },
+  };
   (globalThis as { WebSocket?: { OPEN: number } }).WebSocket ??= { OPEN: 1 } as never;
   for (const cap of ['message-tags', 'echo-message', 'batch', 'draft/chathistory', 'draft/read-marker', 'draft/message-redaction', 'draft/multiline', 'server-time']) {
     raw.caps.add(cap);

@@ -14,13 +14,20 @@ import { UploadError, upload, type UploadTarget } from '../upload';
 import { VOICE_TAG, encodeVoice, voiceMime } from '../voice';
 import { Scope, h, icon } from './dom';
 import { closeEmojiPicker, insertAtCaret, openEmojiPicker } from './emoji';
-import { previews, previewsOf, renderText } from './format';
+import { previewText, previews, previewsOf, renderText } from './format';
 import { avatar, openProfileCard } from './profile';
 import { startRecording } from './voice';
 
 const QUICK_REACTIONS = ['👍', '❤️', '😂', '😮', '😢', '🎉'];
 /** Messages by the same nick within this window are grouped. */
 const GROUP_MS = 5 * 60 * 1000;
+
+/** Unsent text per buffer: a composer rebuilt (another buffer shown and
+ * back, or the whole view after a language change) starts from it. */
+const drafts = new WeakMap<Buffer, string>();
+/** The open composer of each buffer, to give it a message back that did
+ * not go out (the one it was typed in may have closed since). */
+const composers = new WeakMap<Buffer, (text: string) => void>();
 
 /** A stable colour slot (0–11) for a nick. */
 export function nickColour(nick: string): number {
@@ -132,7 +139,7 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
       const quoteName = h('strong', { class: parent ? `nick c${nickColour(parent.nick)}` : 'nick' });
       if (parent) rowScope.text(quoteName, () => chat.profiles.displayName(parent.nick));
       content.append(
-        h('button', { type: 'button', class: 'quote', onclick: jump }, icon('reply'), parent ? quoteName : null, ' ', h('span', { class: 'quote-text' }, parent ? (parent.redacted ? t('chat.deleted') : parent.voice ? t('voice.message') : parent.text.slice(0, 140)) : '…')),
+        h('button', { type: 'button', class: 'quote', onclick: jump }, icon('reply'), parent ? quoteName : null, ' ', h('span', { class: 'quote-text' }, parent ? (parent.redacted ? t('chat.deleted') : parent.voice ? t('voice.message') : previewText(parent.text, markdown)) : '…')),
       );
     }
     if (!continuation || line.replyTo) {
@@ -274,6 +281,23 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
   }
 
   const atBottom = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 40;
+  // Whether the view follows the newest message. Kept from the user's own
+  // scrolling, not measured at render time: a pane that is rendered before
+  // it is in the layout, or rows that grow after rendering (fonts,
+  // previews, voice players), would otherwise leave it stranded mid-way.
+  let pinned = true;
+  let lastTop = 0;
+  // Where the view last was at the bottom or moved down: upward movement
+  // counts from there, so many small steps (a slow drag) add up.
+  let anchorTop = 0;
+  let lastKey: string | undefined;
+  // Instant: a smooth scroll would pass through positions that read as
+  // the user scrolling up.
+  const setTop = (top: number) => {
+    if (typeof scroller.scrollTo === 'function') scroller.scrollTo({ top, behavior: 'instant' });
+    else scroller.scrollTop = top;
+  };
+  const toBottom = () => setTop(scroller.scrollHeight);
 
   scope.effect(() => {
     const lines = buffer.lines.value;
@@ -293,7 +317,12 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     // turned off stops previews that have not been fetched yet.
     const external = externalMedia.value;
     const marker = buffer.readMarker.peek();
-    const stick = atBottom() || list.childElementCount === 0;
+    const last = lines.at(-1);
+    // Sending a message brings the view back to the newest one. Compared by
+    // key: a reaction or edit replaces the line object, not the message.
+    const ownNew = !!last?.self && last.key !== lastKey;
+    lastKey = last?.key;
+    const stick = pinned || ownNew || list.childElementCount === 0;
     const firstBefore = list.firstElementChild;
     const prevHeight = scroller.scrollHeight;
     const prevTop = scroller.scrollTop;
@@ -337,14 +366,40 @@ export function messagePane(scope: Scope, ctx: MessageContext, buffer: Buffer): 
     // to the body); a focus still on the same node needs no restore.
     if (focusedKey && document.activeElement !== focused) focusReactToggle(focusedKey);
     if (stick) {
-      scroller.scrollTop = scroller.scrollHeight;
+      pinned = true;
+      toBottom();
     } else if (firstBefore && list.firstElementChild !== firstBefore) {
       // History was prepended: keep the visible messages in place.
-      scroller.scrollTop = prevTop + (scroller.scrollHeight - prevHeight);
+      setTop(prevTop + (scroller.scrollHeight - prevHeight));
     }
   });
 
+  // Rows that change size, and the pane entering the layout, keep a pinned
+  // view at the bottom.
+  if (typeof ResizeObserver !== 'undefined') {
+    const ro = new ResizeObserver(() => {
+      if (pinned) toBottom();
+    });
+    ro.observe(scroller);
+    ro.observe(list);
+    scope.onCleanup(() => ro.disconnect());
+  }
+
   scroller.addEventListener('scroll', () => {
+    // A hidden or detached pane reports no size: that is no scrolling.
+    if (scroller.clientHeight === 0) return;
+    // Only scrolling up lets go of the bottom; content added above (older
+    // history) moves the position down and keeps the choice.
+    const top = scroller.scrollTop;
+    if (atBottom()) {
+      pinned = true;
+      anchorTop = top;
+    } else if (top >= lastTop) {
+      anchorTop = top;
+    } else if (top < anchorTop - 1) {
+      pinned = false;
+    }
+    lastTop = top;
     if (atBottom() && buffer.unread.peek() > 0) chat.markRead(buffer);
   });
 
@@ -367,24 +422,64 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
   const { chat } = ctx;
   const input = h('textarea', { rows: 1, enterkeyhint: 'send', 'aria-label': t('chat.placeholder', { target: buffer.name.peek() }) });
   scope.attr(input, 'placeholder', () => t('chat.placeholder', { target: buffer.name.value }));
+  input.value = drafts.get(buffer) ?? '';
+  let closed = false;
+  // A message that did not go out (the connection closed while it waited):
+  // its text back into this buffer's composer, unless something new is there.
+  const restore = (text: string) => {
+    if (input.value) return;
+    input.value = text;
+    form.classList.add('has-text');
+    resize();
+  };
+  composers.set(buffer, restore);
+  scope.onCleanup(() => {
+    closed = true;
+    if (composers.get(buffer) === restore) composers.delete(buffer);
+    if (input.value) drafts.set(buffer, input.value);
+    else drafts.delete(buffer);
+  });
   const busy = signal('');
 
   const resize = () => {
     input.style.height = 'auto';
     input.style.height = `${Math.min(input.scrollHeight, 160)}px`;
   };
+  // To the composer open for the buffer now (this one, or one opened
+  // since), else as its draft.
+  const unsent = (text: string) => () => {
+    const open = composers.get(buffer);
+    if (open) open(text);
+    else if (!drafts.get(buffer)) drafts.set(buffer, text);
+    chat.toast(t('chat.notSent'), 'error');
+  };
   const send = () => {
     const text = input.value.replace(/\s+$/, '');
     if (!text.trim()) return;
-    if (text.startsWith('/') && !text.startsWith('/me ') && !text.startsWith('//')) {
-      command(chat, buffer, text.slice(1));
-    } else {
-      chat.say(buffer, text.startsWith('//') ? text.slice(1) : text, replyTo.peek()?.msgid);
-    }
+    const reply = replyTo.peek();
+    const parent = reply?.msgid;
+    // Cleared first: a command may switch buffers (`/query`, `/msg`), and
+    // the composer saves what it still holds as this buffer's draft.
     input.value = '';
     replyTo.value = null;
     form.classList.remove('has-text');
     resize();
+    try {
+      if (text.startsWith('/') && !text.startsWith('/me ') && !text.startsWith('//')) {
+        command(chat, buffer, text.slice(1));
+      } else {
+        chat.say(buffer, text.startsWith('//') ? text.slice(1) : text, parent, {}, unsent(text));
+      }
+    } catch (err) {
+      // Not sent (a line break in a command, say): give the text back, as
+      // this buffer's draft if the command switched away from it already.
+      if (closed) drafts.set(buffer, text);
+      input.value = text;
+      replyTo.value = reply;
+      form.classList.add('has-text');
+      resize();
+      chat.toast(err instanceof Error ? err.message : String(err), 'error');
+    }
   };
   input.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
@@ -406,7 +501,7 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
     busy.value = t('chat.uploading');
     try {
       const url = await upload(target.endpoint, target.auth, file, name);
-      chat.say(buffer, url, replyTo.peek()?.msgid, tags);
+      chat.say(buffer, url, replyTo.peek()?.msgid, tags, () => chat.toast(t('chat.notSent'), 'error'));
       replyTo.value = null;
     } catch (err) {
       chat.toast(err instanceof UploadError ? err.message : String(err), 'error');
@@ -460,6 +555,9 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
       bar = started.el;
       row.hidden = true;
       row.after(bar);
+      // The bar's send button takes the focus (the mic button just hid):
+      // Enter sends, Escape discards.
+      bar.querySelector<HTMLButtonElement>('button.primary')?.focus();
     } finally {
       starting = false;
     }
@@ -518,7 +616,7 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
     replyBanner.replaceChildren();
     if (line) {
       replyBanner.append(
-        h('span', {}, t('chat.replyingTo', { nick: line.nick }), ': ', h('span', { class: 'muted' }, line.text.slice(0, 80))),
+        h('span', {}, t('chat.replyingTo', { nick: line.nick }), ': ', h('span', { class: 'muted' }, line.voice ? t('voice.message') : previewText(line.text, ctx.markdown(), 80))),
         h('button', { type: 'button', class: 'icon-button', 'aria-label': t('chat.cancel'), onclick: () => (replyTo.value = null) }, icon('close')),
       );
       input.focus();
@@ -530,6 +628,9 @@ function composer(scope: Scope, ctx: MessageContext, buffer: Buffer, replyTo: Re
   // Drag and drop onto the composer.
   const row = h('div', { class: 'composer-row' }, attach, input, emojiButton, mic, sendButton);
   const form = h('div', { class: 'composer' }, replyBanner, status, row, fileInput);
+  form.classList.toggle('has-text', input.value.trim().length > 0);
+  // A restored draft of several lines: sized once the composer is laid out.
+  if (input.value) requestAnimationFrame(resize);
   form.addEventListener('dragover', (e) => {
     if (ctx.canUpload()) e.preventDefault();
   });
@@ -559,7 +660,7 @@ export function command(chat: Chat, buffer: Buffer, line: string): void {
       if (rest[0]) {
         chat.openQuery(rest[0]);
         const text = rest.slice(1).join(' ');
-        if (text) chat.say(chat.buffer(rest[0], 'query'), text);
+        if (text) chat.say(chat.buffer(rest[0], 'query'), text, undefined, {}, () => chat.toast(t('chat.notSent'), 'error'));
       }
       break;
     case 'nick':
@@ -575,7 +676,7 @@ export function command(chat: Chat, buffer: Buffer, line: string): void {
       chat.client.send('TOPIC', arg ? [buffer.name.peek(), arg] : [buffer.name.peek()]);
       break;
     case 'me':
-      chat.say(buffer, `/me ${arg}`);
+      chat.say(buffer, `/me ${arg}`, undefined, {}, () => chat.toast(t('chat.notSent'), 'error'));
       break;
     case 'quote':
     case 'raw':

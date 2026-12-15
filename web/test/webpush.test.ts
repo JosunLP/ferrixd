@@ -6,7 +6,7 @@ import { fromBase64Url } from '../src/filecrypt';
 import { WANTED_CAPS } from '../src/irc/client';
 import type { IrcClient } from '../src/irc/client';
 import { PushOpener, validTarget } from '../src/pushopen';
-import { PUSH_CAPS, disablePush, enablePush, logoutPush, pushRevokePending, pushWanted, sameServerKey, serverVapidKey, subscriptionKeys, syncPush } from '../src/webpush';
+import { PUSH_CAPS, disablePush, enablePush, forgetUnconfirmedPush, logoutPush, pushRevokePending, pushWanted, sameServerKey, serverVapidKey, subscriptionKeys, syncPush } from '../src/webpush';
 
 interface Note {
   title: string;
@@ -25,6 +25,9 @@ function loadWorker(): (line: string) => Note | null {
   expect(listeners).toEqual(expect.arrayContaining(['push', 'notificationclick', 'fetch']));
   return parse;
 }
+
+// Each test starts without an unregistration an earlier one left unconfirmed.
+afterEach(() => forgetUnconfirmedPush());
 
 describe('web push', () => {
   const client = (caps: string[], isupport: Record<string, string>) => ({
@@ -141,9 +144,13 @@ describe('push opt-in failure', () => {
       account: { peek: () => 'alice' },
       onMessage: () => () => undefined,
       send: (command: string, params: string[]) => sent.push([command, ...params]),
+      has: () => false,
+      onClose: () => () => undefined,
+      sendFirst: (command: string, params: string[]) => Promise.resolve(sent.push([command, ...params]) > 0),
     } as unknown as IrcClient;
     const result = enablePush(client);
-    await vi.advanceTimersByTimeAsync(16_000);
+    // 15 s for the lost answer, then the unregistration's (unanswered) tries.
+    await vi.advanceTimersByTimeAsync(40_000);
     expect(await result).toBe(false);
     expect(pushWanted('alice')).toBe(false);
     expect(sent).toContainEqual(['WEBPUSH', 'REGISTER', sub.endpoint, expect.any(String)]);
@@ -182,6 +189,9 @@ describe('push opt-in failure', () => {
       account: { peek: () => 'alice' },
       onMessage: () => () => undefined,
       send: (command: string, params: string[]) => sent.push([command, ...params]),
+      has: () => false,
+      onClose: () => () => undefined,
+      sendFirst: (command: string, params: string[]) => Promise.resolve(sent.push([command, ...params]) > 0),
     } as unknown as IrcClient;
     const result = enablePush(client);
     // Meanwhile, another tab's opt-in succeeds.
@@ -218,6 +228,12 @@ describe('push subscription lifecycle', () => {
         return () => (handler = null);
       },
       send: (command: string, params: string[]) => onSend(command, params, (m) => handler?.(m)),
+      has: () => false,
+      onClose: () => () => undefined,
+      sendFirst: (command: string, params: string[]) => {
+        onSend(command, params, (m) => handler?.(m));
+        return Promise.resolve(true);
+      },
     } as unknown as IrcClient;
   }
 
@@ -321,6 +337,9 @@ describe('push subscription lifecycle', () => {
       account: { peek: () => 'alice' },
       onMessage,
       send,
+      has: () => false,
+      onClose: () => () => undefined,
+      sendFirst: (command: string, params: string[]) => Promise.resolve(send(command, params) ?? true),
     } as unknown as IrcClient;
 
     const renewal = syncPush(client);
@@ -337,9 +356,18 @@ describe('push subscription lifecycle', () => {
     expect(pushWanted('alice')).toBe(false);
 
     receive({ command: 'WEBPUSH', params: ['REGISTER', endpoint] });
-    await Promise.all([renewal, turnOff]);
+    await vi.advanceTimersByTimeAsync(0);
     expect(send).toHaveBeenLastCalledWith('WEBPUSH', ['UNREGISTER', endpoint]);
+    // The turn-off waits for the server's answer before it counts.
+    let off: boolean | undefined;
+    void turnOff.then((r) => (off = r));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(off).toBeUndefined();
+    onMessage.mock.calls.at(-1)![0]({ command: 'WEBPUSH', params: ['UNREGISTER', endpoint] });
+    await Promise.all([renewal, turnOff]);
+    expect(await turnOff).toBe(true);
     expect(sub.unsubscribe).toHaveBeenCalledTimes(1);
+    // The REGISTER listener is gone; unregistrations share one per endpoint.
     expect(unsubscribeFromIrc).toHaveBeenCalledTimes(1);
   });
 });
@@ -461,6 +489,9 @@ describe('push ownership', () => {
       account: { peek: () => account },
       onMessage: () => () => undefined,
       send,
+      has: () => false,
+      onClose: () => () => undefined,
+      sendFirst: (command: string, params: string[]) => Promise.resolve(send(command, params) ?? true),
     } as unknown as IrcClient;
     return { client, send, unsubscribe, clear: () => (current = null) };
   }
@@ -473,7 +504,7 @@ describe('push ownership', () => {
     localStorage.removeItem('ferrix.push.ok');
   });
 
-  it("drops another account's subscription when a guest connects", async () => {
+  it("drops another account's subscription when someone without an account connects", async () => {
     localStorage.setItem('ferrix.push', 'alice');
     const { client, unsubscribe, send } = setup(null);
     await syncPush(client);
@@ -509,20 +540,56 @@ describe('push ownership', () => {
     expect(send.mock.calls.some(([, params]) => params[0] === 'UNREGISTER')).toBe(false);
   });
 
-  it('drops the browser subscription on logout when unregistering cannot finish in time', async () => {
+  it('unregisters and drops the subscription on logout when a renewal holds the queue', async () => {
     localStorage.setItem('ferrix.push', 'alice');
-    const { client, unsubscribe } = setup('alice');
+    const { client, send, unsubscribe } = setup('alice');
     vi.useFakeTimers();
     // A renewal is waiting for an answer that never comes.
     const renewal = syncPush(client);
     await vi.advanceTimersByTimeAsync(0);
     const loggedOut = logoutPush(client, 1_000);
     await vi.advanceTimersByTimeAsync(1_000);
-    await loggedOut;
+    // The server still hears of it, after the pending REGISTER.
+    const lines = send.mock.calls.map(([, params]) => params[0]);
+    expect(lines).toEqual(['REGISTER', 'UNREGISTER']);
     expect(unsubscribe).toHaveBeenCalled();
+    // Never answered: the logout goes on, reporting it unconfirmed.
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(await loggedOut).toBe(false);
     expect(pushWanted('alice')).toBe(false);
     await vi.advanceTimersByTimeAsync(15_000);
     await renewal;
+    // The turn-off queued behind the renewal runs (and gives up) too, so
+    // the next test's turn-off does not wait behind it.
+    await vi.advanceTimersByTimeAsync(30_000);
+  });
+
+  it('does not count a logout as finished while the browser keeps the subscription, even confirmed', async () => {
+    localStorage.setItem('ferrix.push', 'alice');
+    const { client, unsubscribe } = setup('alice', async () => false);
+    // The server confirms the unregistration, never the renewal.
+    const handlers = new Set<(m: { command: string; params: string[] }) => void>();
+    Object.assign(client, {
+      onMessage: (h: (m: { command: string; params: string[] }) => void) => {
+        handlers.add(h);
+        return () => handlers.delete(h);
+      },
+      sendFirst: (command: string, params: string[]) => {
+        if (params[0] === 'UNREGISTER') queueMicrotask(() => handlers.forEach((h) => h({ command, params })));
+        return Promise.resolve(true);
+      },
+    });
+    vi.useFakeTimers();
+    const renewal = syncPush(client);
+    await vi.advanceTimersByTimeAsync(0);
+    const loggedOut = logoutPush(client, 1_000);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(unsubscribe).toHaveBeenCalled();
+    expect(await loggedOut).toBe(false);
+    expect(pushRevokePending()).toBe(true);
+    await vi.advanceTimersByTimeAsync(15_000);
+    await renewal;
+    await vi.advanceTimersByTimeAsync(30_000);
   });
 });
 
@@ -549,6 +616,9 @@ describe('logout without a ready service worker', () => {
       account: { peek: () => 'alice' },
       onMessage: () => () => undefined,
       send: vi.fn(),
+      has: () => false,
+      onClose: () => () => undefined,
+      sendFirst: vi.fn(() => Promise.resolve(true)),
     } as unknown as IrcClient;
     vi.useFakeTimers();
     let finished = false;
@@ -557,5 +627,211 @@ describe('logout without a ready service worker', () => {
     await done;
     expect(finished).toBe(true);
     expect(pushWanted('alice')).toBe(false);
+    // The turn-off itself gives up on `ready` later: let it, so the next
+    // test's turn-off does not queue behind it.
+    await vi.advanceTimersByTimeAsync(10_000);
+  });
+});
+
+describe('turning push off without the server confirming', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    Reflect.deleteProperty(navigator, 'serviceWorker');
+    localStorage.removeItem('ferrix.push');
+  });
+
+  function setup(unsubscribe: () => Promise<boolean>) {
+    type Sub = { endpoint: string; unsubscribe: () => Promise<boolean>; options?: unknown; getKey?: () => ArrayBuffer };
+    const key = new Uint8Array(65).fill(4);
+    const subscription = (endpoint: string): Sub => ({
+      endpoint,
+      // (For a renewal: made for this server's key.)
+      options: { applicationServerKey: key.buffer },
+      getKey: () => key.buffer,
+      unsubscribe: async () => {
+        const dropped = await unsubscribe();
+        if (dropped) current = null;
+        return dropped;
+      },
+    });
+    let current: Sub | null = subscription('https://push.example/laptop');
+    // A new subscription: the push service answers when `finishSubscribe` says so.
+    let finish: (() => void) | undefined;
+    const subscribe = () =>
+      new Promise<Sub>((resolve) => {
+        finish = () => resolve((current = subscription('https://push.example/new')));
+      });
+    const reg = { pushManager: { getSubscription: async () => current, subscribe } };
+    vi.stubGlobal('Notification', { permission: 'granted' });
+    vi.stubGlobal('PushManager', function PushManager() {});
+    Object.defineProperty(navigator, 'serviceWorker', {
+      configurable: true,
+      value: { getRegistration: async () => reg, ready: Promise.resolve(reg) },
+    });
+    const sent: string[][] = [];
+    // The server answers every request: with a storage error until told otherwise.
+    let ok = false;
+    // Whether renewals go unanswered (holding the queue).
+    let holdRegisters = false;
+    const handlers = new Set<(m: { command: string; params: string[] }) => void>();
+    const client = {
+      available: new Map([['draft/webpush', '']]),
+      isupport: new Map([['VAPID', toB64(new Uint8Array(65).fill(4))]]),
+      account: { peek: () => 'alice' },
+      onMessage: (h: (m: { command: string; params: string[] }) => void) => {
+        handlers.add(h);
+        return () => handlers.delete(h);
+      },
+      send: vi.fn(),
+      has: () => false,
+      onClose: () => () => undefined,
+      sendFirst: (command: string, params: string[]) => {
+        sent.push([command, ...params]);
+        if (holdRegisters && params[0] === 'REGISTER') return Promise.resolve(true);
+        const reply = ok ? { command, params } : { command: 'FAIL', params: ['WEBPUSH', 'INTERNAL_ERROR', ...params] };
+        queueMicrotask(() => handlers.forEach((h) => h(reply)));
+        return Promise.resolve(true);
+      },
+    } as unknown as IrcClient;
+    return {
+      client,
+      sent,
+      present: () => current !== null,
+      clear: () => (current = null),
+      resubscribe: (endpoint: string) => (current = subscription(endpoint)),
+      answerFromNowOn: () => (ok = true),
+      holdRegisters: () => (holdRegisters = true),
+      finishSubscribe: () => finish?.(),
+    };
+  }
+
+  /** Log out (waiting `wait` ms for the server) while a renewal of push is
+   * under way and holds the queue. */
+  async function logoutDuringRenewal(client: IrcClient, wait: number) {
+    localStorage.setItem('ferrix.push', 'alice');
+    vi.useFakeTimers();
+    const renewal = syncPush(client);
+    await vi.advanceTimersByTimeAsync(0);
+    const loggedOut = logoutPush(client, 1_000);
+    await vi.advanceTimersByTimeAsync(wait);
+    return { renewal, loggedOut };
+  }
+
+  it('reports it, and tells the server again at the next turn-off', async () => {
+    const { client, sent, present, answerFromNowOn } = setup(async () => true);
+    vi.useFakeTimers();
+    const first = disablePush(client);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await first).toBe(false);
+    expect(present()).toBe(false);
+    expect(pushRevokePending()).toBe(true);
+    // The browser subscription is gone, but its endpoint is unregistered again.
+    answerFromNowOn();
+    const again = disablePush(client);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await again).toBe(true);
+    expect(sent.at(-1)).toEqual(['WEBPUSH', 'UNREGISTER', 'https://push.example/laptop']);
+    expect(pushRevokePending()).toBe(false);
+  });
+
+  it('keeps an earlier unconfirmed endpoint when a newer one is turned off', async () => {
+    const { client, sent, answerFromNowOn, resubscribe } = setup(async () => true);
+    const vapid = (client.isupport as Map<string, string>).get('VAPID') ?? '';
+    (client.isupport as Map<string, string>).delete('VAPID');
+    // Not told (no push offer): the laptop endpoint stays pending.
+    expect(await disablePush(client)).toBe(false);
+    // Push on again, with a new endpoint, then off with the server answering.
+    resubscribe('https://push.example/laptop-2');
+    (client.isupport as Map<string, string>).set('VAPID', vapid);
+    answerFromNowOn();
+    expect(await disablePush(client)).toBe(true);
+    const unregistered = sent.filter((l) => l[1] === 'UNREGISTER').map((l) => l[2]);
+    expect(unregistered.sort()).toEqual(['https://push.example/laptop', 'https://push.example/laptop-2']);
+    expect(pushRevokePending()).toBe(false);
+  });
+
+  it('tells the server of every pending endpoint when logging out past a held queue', async () => {
+    const { client, sent, answerFromNowOn, resubscribe, holdRegisters } = setup(async () => true);
+    const isupport = client.isupport as Map<string, string>;
+    const vapid = isupport.get('VAPID') ?? '';
+    isupport.delete('VAPID');
+    // Not told (no push offer): the laptop endpoint stays pending.
+    expect(await disablePush(client)).toBe(false);
+    // Push on again with a new endpoint; its renewal is never answered.
+    resubscribe('https://push.example/laptop-2');
+    isupport.set('VAPID', vapid);
+    answerFromNowOn();
+    holdRegisters();
+    const { renewal, loggedOut } = await logoutDuringRenewal(client, 5_000);
+    // Both endpoints, not only the browser's current one.
+    const unregistered = sent.filter((l) => l[1] === 'UNREGISTER').map((l) => l[2]);
+    expect(unregistered.sort()).toEqual(['https://push.example/laptop', 'https://push.example/laptop-2']);
+    expect(await loggedOut).toBe(true);
+    expect(pushRevokePending()).toBe(false);
+    await vi.advanceTimersByTimeAsync(15_000);
+    await renewal;
+    await vi.advanceTimersByTimeAsync(30_000);
+  });
+
+  it('does not count a subscription still being made at logout as cleaned up', async () => {
+    const { client, clear, finishSubscribe } = setup(async () => true);
+    // No subscription yet: the renewal makes one, and the push service takes its time.
+    clear();
+    const { renewal, loggedOut } = await logoutDuringRenewal(client, 1_000);
+    // None there when the logout looked, but one on its way.
+    expect(await loggedOut).toBe(false);
+    expect(pushRevokePending()).toBe(true);
+    finishSubscribe();
+    await vi.advanceTimersByTimeAsync(60_000);
+    await renewal;
+  });
+
+  it('counts a subscription the browser kept as not turned off', async () => {
+    const { client, present, answerFromNowOn } = setup(async () => false);
+    answerFromNowOn();
+    await expect(disablePush(client)).rejects.toThrow();
+    expect(present()).toBe(true);
+    expect(pushRevokePending()).toBe(true);
+  });
+
+  it('counts a turn-off the server could not be told of (no push offer) as unconfirmed', async () => {
+    const { client, sent } = setup(async () => true);
+    (client.isupport as Map<string, string>).delete('VAPID');
+    expect(await disablePush(client)).toBe(false);
+    expect(sent).toEqual([]);
+    expect(pushRevokePending()).toBe(true);
+  });
+
+  it('tells the server again of an endpoint the browser dropped before failing', async () => {
+    let drop = () => undefined as unknown;
+    const { client, sent, present, answerFromNowOn, clear } = setup(async () => {
+      drop();
+      throw new Error('push service hiccup');
+    });
+    drop = clear;
+    await expect(disablePush(client)).rejects.toThrow();
+    expect(present()).toBe(false);
+    expect(pushRevokePending()).toBe(true);
+    answerFromNowOn();
+    expect(await disablePush(client)).toBe(true);
+    expect(sent.at(-1)).toEqual(['WEBPUSH', 'UNREGISTER', 'https://push.example/laptop']);
+    expect(pushRevokePending()).toBe(false);
+  });
+
+  it('still drops the browser subscription at logout when unsubscribing failed once', async () => {
+    let tries = 0;
+    const { client, present, answerFromNowOn } = setup(async () => {
+      tries++;
+      if (tries === 1) throw new Error('push service down');
+      return true;
+    });
+    answerFromNowOn();
+    vi.useFakeTimers();
+    const done = logoutPush(client, 1_000);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(await done).toBe(false);
+    expect(tries).toBe(2);
+    expect(present()).toBe(false);
   });
 });

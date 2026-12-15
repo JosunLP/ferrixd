@@ -9,8 +9,16 @@ import { batch, effect, signal, type Signal } from '@bquery/bquery/reactive';
 import { CALL_FAIL_CODES } from './calls/codes';
 import type { Batch, IrcClient } from './irc/client';
 import { type Message, formatTime, parseTime } from './irc/message';
+import { ACTION_OVERHEAD, type MultilinePiece, multilinePieces, splitStandalone } from './irc/split';
 import { Profiles } from './profiles';
 import { VOICE_TAG, type VoiceMeta, decodeVoice } from './voice';
+
+/** Numerics kept out of the server buffer: machine-readable lines (004
+ * server modes, 005 ISUPPORT) and replies other views show (names, channel
+ * modes, creation and topic times). */
+const QUIET_NUMERICS = new Set([4, 5, 324, 329, 333, 353, 366]);
+/** Numerics shown by their text alone (their counts are in it). */
+const TEXT_ONLY = new Set([265, 266]);
 
 export type LineKind =
   | 'privmsg'
@@ -170,6 +178,7 @@ export class Chat {
    * echo answers the oldest (echoes come in the order the sends went). */
   private readonly sentReacts = new Map<string, { want: boolean; id: number }[]>();
   private nextReactId = 0;
+  private nextBatchRef = 0;
   /** Reactions this client knows to be its own (acknowledged by the
    * server), by buffer, message and emoji: an anonymous channel's echo does
    * not name me, so my nick in the list cannot tell. */
@@ -678,14 +687,18 @@ export class Chat {
     // it) answers the reaction toggles waiting on that target: none of
     // them will come back as an echo.
     if ((code === 401 || code === 403 || code === 404) && msg.params[1]) this.clearOldestPendingReactTo(msg.params[1]);
-    const text = msg.params.slice(1).join(' ');
+    // Replies whose leading parameters are counts already repeated in the
+    // text (265/266: "1 1 :Current local users 1, max 1") show the text.
+    const text = TEXT_ONLY.has(code) ? (msg.params.at(-1) ?? '') : msg.params.slice(1).join(' ');
     // Errors (4xx/5xx) surface as toasts; the rest goes to the server buffer.
-    // 422 (no MOTD) and 433 (nick in use, handled during registration) are
-    // routine, not errors worth interrupting the user for.
-    if (code >= 400 && code < 600 && code !== 433 && code !== 422) {
+    // 422 (no MOTD) is routine, and so is 433 (nick in use) while
+    // connecting, where the client picks another nick by itself.
+    if (code === 433 && this.client.state.peek() !== 'connected') return;
+    if (code >= 400 && code < 600 && code !== 422) {
       this.toast(msg.params.at(-1) ?? text, 'error');
       this.info(text, 'error');
-    } else if (![5, 353, 366, 324, 329, 333].includes(code)) {
+    } else if (!QUIET_NUMERICS.has(code) && !(code >= 760 && code <= 775)) {
+      // (760–775: metadata replies, which the profile store reads.)
       this.info(text);
     }
   }
@@ -802,21 +815,59 @@ export class Chat {
     this.select(this.key(nick));
   }
 
-  /** Send text to a buffer: one message per line, or a multiline batch. */
-  say(buffer: Buffer, text: string, replyTo?: string, extraTags: Record<string, string> = {}): void {
+  /**
+   * Send text to a buffer: one message per line, or multiline batches.
+   * Lines longer than an IRC line allows are cut: inside a batch the later
+   * pieces are `draft/multiline-concat`, so they join back without a line
+   * break; without multiline each piece is a message of its own.
+   */
+  /**
+   * Send `text` to `buffer`. `unsent` runs (once) when it could not all go
+   * out: no connection, or the connection closed while its lines waited
+   * for the send bucket.
+   */
+  say(buffer: Buffer, text: string, replyTo?: string, extraTags: Record<string, string> = {}, unsent?: () => void): void {
     const target = buffer.name.peek();
+    let lost = false;
+    const dropped = () => {
+      if (lost) return;
+      lost = true;
+      unsent?.();
+    };
+    const send = (command: string, params: string[], lineTags: Record<string, string> = {}) => {
+      if (!this.client.send(command, params, lineTags, { dropped })) dropped();
+    };
     const tags: Record<string, string> = { ...(replyTo ? replyTags(replyTo) : {}), ...(this.client.has('message-tags') ? extraTags : {}) };
     const lines = text.replace(/\r/g, '').split('\n');
     const action = lines.length === 1 && text.startsWith('/me ');
-    const send = (line: string, extra: Record<string, string> = {}) =>
-      this.client.send('PRIVMSG', [target, action ? `\x01ACTION ${line.slice(4)}\x01` : line || ' '], { ...tags, ...extra });
-    if (lines.length > 1 && this.client.has('draft/multiline') && this.client.has('batch')) {
-      const ref = `ml${Date.now().toString(36)}`;
-      this.client.send('BATCH', [`+${ref}`, 'draft/multiline', target], tags);
-      for (const line of lines) this.client.send('PRIVMSG', [target, line || ' '], { batch: ref });
-      this.client.send('BATCH', [`-${ref}`]);
+    const budget = this.client.textBudget(target);
+    if (action) {
+      // Each piece a whole CTCP ACTION: a batch would split the CTCP.
+      for (const piece of splitStandalone(lines[0]!.slice(4), budget - ACTION_OVERHEAD)) {
+        send('PRIVMSG', [target, `\x01ACTION ${piece}\x01`], tags);
+      }
+    } else if (this.client.has('draft/multiline') && this.client.has('batch')) {
+      const limits = this.client.multilineLimits();
+      // Within the server's limits: a longer text goes out as several
+      // batches rather than one the server refuses.
+      for (const chunk of multilineChunks(multilinePieces(lines, Math.min(budget, limits.maxBytes)), limits)) {
+        // A run of one line (one too long for a batch) is a plain message:
+        // the server counts it as a full command, and so does the bucket.
+        if (chunk.length === 1) {
+          send('PRIVMSG', [target, chunk[0]!.text], tags);
+          continue;
+        }
+        const ref = `ml${Date.now().toString(36)}${(++this.nextBatchRef).toString(36)}`;
+        send('BATCH', [`+${ref}`, 'draft/multiline', target], tags);
+        for (const piece of chunk) {
+          send('PRIVMSG', [target, piece.text], piece.concat ? { batch: ref, 'draft/multiline-concat': '' } : { batch: ref });
+        }
+        send('BATCH', [`-${ref}`]);
+      }
     } else {
-      for (const line of lines) send(line);
+      // Each piece a message of its own, with the formatting the text
+      // had where it starts.
+      for (const piece of multilinePieces(lines, budget)) send('PRIVMSG', [target, (piece.restore ?? '') + piece.text], tags);
     }
     if (this.client.has('message-tags')) this.client.send('TAGMSG', [target], { '+typing': 'done' });
     if (!this.client.has('echo-message')) {
@@ -932,7 +983,19 @@ export class Chat {
       saved = [];
     }
     const channels = new Set([...this.joinedChannels(), ...saved]);
-    for (const channel of channels) this.client.send('JOIN', [channel]);
+    // Comma-separated JOINs: one line per ~400 bytes instead of one per
+    // channel, so reconnecting with many channels is not slowed by pacing.
+    const utf8 = new TextEncoder();
+    let batch: string[] = [];
+    for (const channel of channels) {
+      // Bytes, not characters: channel names may be non-ASCII.
+      if (batch.length && utf8.encode(`JOIN ${[...batch, channel].join(',')}`).length > 400) {
+        this.client.send('JOIN', [batch.join(',')]);
+        batch = [];
+      }
+      batch.push(channel);
+    }
+    if (batch.length) this.client.send('JOIN', [batch.join(',')]);
   }
 }
 
@@ -985,4 +1048,46 @@ export function replyTag(tags: Record<string, string>): string | undefined {
  * that only know the draft. */
 export function replyTags(msgid: string): Record<string, string> {
   return { '+reply': msgid, '+draft/reply': msgid };
+}
+
+const lineBytes = new TextEncoder();
+
+/**
+ * Split multiline text into runs that fit one batch each: at most
+ * `maxLines` lines, and at most `maxBytes` bytes of text, counting a line
+ * break between lines that are not `draft/multiline-concat` pieces. A line
+ * longer than `maxBytes` on its own is a run of its own. A run never starts
+ * with a concat piece (there is nothing in it to join to): one that would
+ * starts a new message instead.
+ */
+export function multilineChunks<T extends string | MultilinePiece>(lines: readonly T[], { maxBytes, maxLines }: { maxBytes: number; maxLines: number }): T[][] {
+  const chunks: T[][] = [];
+  let chunk: T[] = [];
+  let bytes = 0;
+  for (const line of lines) {
+    const text = typeof line === 'string' ? line : line.text;
+    const concat = typeof line !== 'string' && line.concat;
+    const size = lineBytes.encode(text).length;
+    const joiner = concat ? 0 : 1;
+    if (chunk.length && (chunk.length >= maxLines || bytes + joiner + size > maxBytes)) {
+      chunks.push(chunk);
+      chunk = [];
+    }
+    if (chunk.length) {
+      bytes += joiner + size;
+      chunk.push(line);
+    } else if (typeof line !== 'string' && (concat || (line as MultilinePiece).restore)) {
+      // Starting a message of its own: with the formatting the text had
+      // there (room for it was left).
+      const piece = line as MultilinePiece;
+      const restored = (piece.restore ?? '') + piece.text;
+      bytes = lineBytes.encode(restored).length;
+      chunk.push({ text: restored, concat: false } as T);
+    } else {
+      bytes = size;
+      chunk.push(line);
+    }
+  }
+  if (chunk.length) chunks.push(chunk);
+  return chunks;
 }

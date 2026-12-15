@@ -6,6 +6,75 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.9.0] — 2026-12-15
+
+A web client release: a session without an account can register one, richer
+Markdown, long messages that are split instead of refused, and a logout that
+revokes its tokens for real. On the server, lines inside a `draft/multiline`
+batch now cost a tenth of a command against the flood limit (advertised as
+`ISUPPORT ferrix.chat/MULTILINE-COST`), so long multi-line messages no longer
+disconnect with "Excess Flood". No configuration, CLI, S2S or plugin-ABI
+changes; a drop-in upgrade from 1.8.
+
+### Added
+
+- **Web client: a session without an account can become one.** Settings →
+  Profile offers a registration form (`draft/account-registration`), or a
+  switch to logging in with an existing account. A nick without an account
+  can be remembered to reconnect automatically.
+- **Web client Markdown:** nested and task lists, tables, horizontal rules,
+  heading levels 4–6 and link titles (`[text](url "title")`).
+
+### Fixed
+
+- **Web client Markdown rendering:** lists, quotes and code blocks no longer
+  break on indentation or blank lines; replies and notifications show a clean
+  plain-text preview. Bare links (including `www.`) are detected the same way
+  with and without Markdown, whether logged in or not.
+- **Long multi-line messages and joining many channels no longer disconnect
+  with "Excess Flood".** Lines inside an open `draft/multiline` batch (within
+  its `max-lines` and `max-bytes`) cost a tenth of a token on the server,
+  advertised as `ISUPPORT ferrix.chat/MULTILINE-COST`, and the web client
+  paces what it sends by it. A text longer than one batch may hold goes out
+  as several batches instead of being refused.
+- **Logging out revokes for real.** The login token, upload tokens and the
+  push subscription count as revoked only once the server confirms it;
+  anything unconfirmed is reported. No login token stays in the browser
+  after a logout, not even one whose revocation went unconfirmed, nor one
+  issued while logging out. Account revocations count as confirmed only from
+  a labelled answer, the one way to tell which request it answers.
+- **The message list follows new messages again.** After joining a channel
+  with history, switching channels, or when messages arrived quickly, the
+  view could stay mid-way or at the top. Reconnecting rejoins channels in
+  batches, so many channels no longer slow it down.
+- **Connecting without an account:** an invalid or taken nickname is reported (or a free
+  variant is picked) instead of hanging at "Logging in…".
+- **Web client UI:** settings panels, the profile card and the call
+  participant list scroll; the call preview and device dialogs fit on small
+  screens; call buttons are hidden where calls are not allowed; Enter sends a
+  recorded voice message; account settings give feedback for nick and away
+  changes; switching the language no longer reloads the page.
+- **Long messages from the web client are no longer refused.** A line longer
+  than an IRC line allows (512 bytes with the sender's prefix) was sent whole
+  and refused with `417 ERR_INPUTTOOLONG`. The client now cuts it on UTF-8
+  code point boundaries, at a space where it can and never inside a
+  formatting code, sized from its nick, user and host as the server shows
+  them. With `draft/multiline` the pieces go in the batch with
+  `draft/multiline-concat`, so they rejoin as one line, and batches respect
+  the advertised `max-bytes` and `max-lines`; without it each piece is a
+  message of its own, as is each piece of a long `/me`, and starts with the
+  formatting (bold, colours, …) in effect where the previous one ended.
+  A piece still waiting for the send bucket when the nick or host changes
+  (`NICK`, `CHGHOST`, `396`) is cut again before it goes out, so the server
+  does not cut off its end.
+- **Calls no longer break when the browser is refused the microphone or
+  camera.** Starting a call (1:1 or in a channel) after refusing access
+  ended it at once; now it goes ahead listening only, as joining one
+  already did, and the microphone can be switched on once allowed. The
+  preview switches the refused devices off, says so, and does not ask the
+  browser again. When only one of them is refused, the other stays on: a
+  refused microphone no longer costs the camera.
+
 ## [1.8.2] — 2026-12-14
 
 Patch release for the web client. No configuration, protocol, CLI, S2S or
@@ -1406,7 +1475,8 @@ daemon is the product, the crates are its implementation.
 - Bounded SendQ, token-bucket rate limits, per-IP connection throttling, ping
   timeouts, K/D/G-lines, and HMAC host cloaking.
 
-[Unreleased]: https://github.com/ferrixd/ferrixd/compare/v1.8.2...HEAD
+[Unreleased]: https://github.com/ferrixd/ferrixd/compare/v1.9.0...HEAD
+[1.9.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.9.0
 [1.8.2]: https://github.com/ferrixd/ferrixd/releases/tag/v1.8.2
 [1.8.1]: https://github.com/ferrixd/ferrixd/releases/tag/v1.8.1
 [1.8.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.8.0

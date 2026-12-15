@@ -51,7 +51,14 @@ export function callButtons(scope: Scope, calls: CallManager, active: () => Buff
     const buf = active();
     const call = calls.call.value;
     const running = buf.kind === 'channel' ? calls.channelCalls.value.get(chat.key(buf.name.value)) : undefined;
-    const usable = calls.client.state.value === 'connected' && calls.available() && (buf.kind === 'query' || (buf.kind === 'channel' && buf.joined.value && calls.groupAvailable()));
+    const client = calls.client;
+    // A server that wants an account for calls refuses one without: no
+    // buttons then (rather than ones that fail), nor for a query with
+    // oneself.
+    const allowed = !(calls.info.value?.requireAccount && !client.account.value);
+    const self = buf.kind === 'query' && client.fold(buf.name.value) === client.fold(client.nick.value);
+    const usable =
+      client.state.value === 'connected' && calls.available() && allowed && !self && (buf.kind === 'query' || (buf.kind === 'channel' && buf.joined.value && calls.groupAvailable()));
     const inThis = call?.kind === 'group' && running && call.id === running.id;
     wrap.hidden = !usable;
     join.hidden = !running || !!inThis;
@@ -82,7 +89,7 @@ export type PreviewTarget =
  * user's click that opened the dialog. */
 export function previewDialog(calls: CallManager, target: PreviewTarget): void {
   const scope = new Scope();
-  const dialog = h('dialog', { class: 'settings call-preview', 'aria-labelledby': 'call-preview-title' });
+  const dialog = h('dialog', { class: 'sheet call-preview', 'aria-labelledby': 'call-preview-title' });
   const withVideo = signal(target.video);
   const withAudio = signal(true);
   const preview = h('video', { autoplay: true, playsinline: true, class: 'preview-video', 'aria-hidden': 'true' });
@@ -96,30 +103,48 @@ export function previewDialog(calls: CallManager, target: PreviewTarget): void {
   // newer refresh started, or after the dialog closed, is stopped at once.
   let generation = 0;
 
+  const mediaMessage = (err: unknown) => t(`call.errors.${err instanceof MediaError ? err.kind : 'media'}`);
   const refresh = async () => {
     const mine = ++generation;
     stopStream(stream);
     stream = null;
     preview.srcObject = null;
     error.textContent = '';
-    if (closed || (!withVideo.peek() && !withAudio.peek())) return;
-    try {
-      const captured = await capture(withAudio.peek(), withVideo.peek(), calls.devices.peek());
+    const audio = withAudio.peek();
+    const video = withVideo.peek();
+    if (closed || (!video && !audio)) return;
+    // As asked, then each device alone: a refused microphone need not cost
+    // the camera, nor a refused camera the microphone.
+    const attempts: [boolean, boolean][] = audio && video ? [[true, true], [true, false], [false, true]] : [[audio, video]];
+    let failure: unknown;
+    for (const [a, v] of attempts) {
+      let captured: MediaStream;
+      try {
+        captured = await capture(a, v, calls.devices.peek());
+      } catch (err) {
+        if (closed || mine !== generation) return;
+        failure ??= err;
+        continue;
+      }
       if (closed || mine !== generation) {
         stopStream(captured);
         return;
       }
       stream = captured;
       preview.srcObject = stream;
-      await fillDevices(selects, calls);
-    } catch (err) {
-      if (closed || mine !== generation) return;
-      error.textContent = t(`call.errors.${err instanceof MediaError ? err.kind : 'media'}`);
-      if (withVideo.peek()) {
-        withVideo.value = false;
-        await refresh();
+      if (failure !== undefined) {
+        withAudio.value = a;
+        withVideo.value = v;
+        error.textContent = mediaMessage(failure);
       }
+      await fillDevices(selects, calls);
+      return;
     }
+    // Nothing to capture: the call goes ahead listening only, and is not
+    // asked for again (the browser would only refuse once more).
+    withAudio.value = false;
+    withVideo.value = false;
+    error.textContent = `${mediaMessage(failure)} ${t('call.listenOnly')}`;
   };
 
   const selects = deviceSelects(calls, async () => refresh());
@@ -140,6 +165,9 @@ export function previewDialog(calls: CallManager, target: PreviewTarget): void {
   micToggle.addEventListener('change', () => {
     withAudio.value = micToggle.checked;
     void refresh();
+  });
+  scope.effect(() => {
+    micToggle.checked = withAudio.value;
   });
   scope.effect(() => {
     const on = withVideo.value;
@@ -189,6 +217,8 @@ export function previewDialog(calls: CallManager, target: PreviewTarget): void {
     dialog.remove();
   });
   dialog.showModal();
+  // Start at the top (the focus trap may have scrolled to a later control).
+  form.scrollTop = 0;
   if (!mediaSupported()) {
     error.textContent = t('call.errors.unsupported');
     go.disabled = true;
@@ -242,7 +272,7 @@ async function fillDevices(selects: Selects, calls: CallManager): Promise<void> 
 
 /** Switch devices during a call. */
 function devicesDialog(calls: CallManager): void {
-  const dialog = h('dialog', { class: 'settings', 'aria-labelledby': 'call-devices-title' });
+  const dialog = h('dialog', { class: 'sheet', 'aria-labelledby': 'call-devices-title' });
   const selects = deviceSelects(calls, (kind) => {
     const value = (kind === 'audioInput' ? selects.mic : kind === 'videoInput' ? selects.cam : selects.out).value;
     return calls.useDevice(kind, value);

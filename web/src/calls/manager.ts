@@ -665,25 +665,34 @@ export class CallManager {
     this.setLocal(stream);
   }
 
+  /** Start `call`, one we place: shown at once, then its media and its
+   * keys (`frames`: sent in call frames, as a direct call's are). Without
+   * media (access denied, no device) the call still goes ahead: we can
+   * listen and watch, and switch the microphone on once allowed. Whether
+   * it is encrypted; undefined once it was cancelled meanwhile, or ended
+   * because it could not be encrypted as required. */
+  private async beginOwnCall(call: ActiveCall, frames: boolean): Promise<boolean | undefined> {
+    this.clearEnded();
+    this.call.value = call;
+    const epoch = this.epoch;
+    await this.openMedia(true, call.video);
+    if (epoch !== this.epoch) return undefined; // cancelled meanwhile
+    const secure = await this.prepareE2ee(call.id, frames);
+    if (epoch !== this.epoch) return undefined;
+    if (secure === null) {
+      this.finish('e2ee', false);
+      return undefined;
+    }
+    return secure;
+  }
+
   /** Call `nick`. */
   async startDirect(nick: string, video: boolean): Promise<void> {
     if (!this.available() || this.call.peek()) return;
     const id = newCallId();
-    this.clearEnded();
-    this.call.value = { kind: 'direct', id, peer: nick, mode: 'p2p', status: 'outgoing', video, since: 0, e2ee: false };
+    const secure = await this.beginOwnCall({ kind: 'direct', id, peer: nick, mode: 'p2p', status: 'outgoing', video, since: 0, e2ee: false }, true);
+    if (secure === undefined) return;
     const epoch = this.epoch;
-    const opened = await this.openMedia(true, video);
-    if (epoch !== this.epoch) return; // cancelled meanwhile
-    if (!opened) {
-      this.finish('media', false);
-      return;
-    }
-    const secure = await this.prepareE2ee(id, true);
-    if (epoch !== this.epoch) return;
-    if (secure === null) {
-      this.finish('e2ee', false);
-      return;
-    }
     const ice = await this.fetchIce();
     if (epoch !== this.epoch) return;
     this.setSelfTile();
@@ -780,21 +789,8 @@ export class CallManager {
   /** Start a call in `channel` (joining it). */
   async startGroup(channel: string, video: boolean): Promise<void> {
     if (!this.groupAvailable() || this.call.peek()) return;
-    this.clearEnded();
-    this.call.value = { kind: 'group', id: '', peer: channel, mode: 'mesh', status: 'connecting', video, since: 0, e2ee: false };
-    const epoch = this.epoch;
-    const opened = await this.openMedia(true, video);
-    if (epoch !== this.epoch) return; // cancelled meanwhile
-    if (!opened) {
-      this.finish('media', false);
-      return;
-    }
-    const secure = await this.prepareE2ee('', false);
-    if (epoch !== this.epoch) return;
-    if (secure === null) {
-      this.finish('e2ee', false);
-      return;
-    }
+    const secure = await this.beginOwnCall({ kind: 'group', id: '', peer: channel, mode: 'mesh', status: 'connecting', video, since: 0, e2ee: false }, false);
+    if (secure === undefined) return;
     const encrypt = secure && (this.preferE2ee.peek() || this.e2eePolicy() === 'required');
     this.pendingTarget = channel;
     this.client.send('CALL', ['START', channel, video ? 'video' : 'audio', ...(encrypt ? ['e2ee'] : []), ...this.keyOption()]);
@@ -1500,7 +1496,8 @@ export class CallManager {
   }
 
   /** Open the microphone (and camera); `false` on failure (with a problem
-   * set). An already open stream is reused. */
+   * set). An already open stream is reused. A failure does not end the call:
+   * it goes on without our media. */
   private async openMedia(audio: boolean, video: boolean): Promise<boolean> {
     const current = this.local.peek();
     if (current.stream) return true;
@@ -1526,12 +1523,15 @@ export class CallManager {
     } catch (err) {
       if (epoch !== this.epoch) return false;
       this.problem.value = err instanceof MediaError ? err.kind : 'media';
-      // A camera problem should not cost the call: try audio alone.
-      if (video) {
-        try {
-          return install(await this.deps.capture(audio, false, this.devices.peek()));
-        } catch {
-          /* fall through */
+      // A problem with one device should not cost the other: try the
+      // microphone alone, then the camera alone.
+      if (audio && video) {
+        for (const [a, v] of [[true, false], [false, true]] as const) {
+          try {
+            return install(await this.deps.capture(a, v, this.devices.peek()));
+          } catch {
+            if (epoch !== this.epoch) return false;
+          }
         }
       }
       return false;
@@ -1876,13 +1876,20 @@ export class CallManager {
       };
       // On timeout, drop the waiter too: repeated attempts without a reply
       // must not pile up callbacks.
-      const timer = setTimeout(() => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const giveUp = () => {
         const at = this.iceWaiters.indexOf(waiter);
         if (at >= 0) this.iceWaiters.splice(at, 1);
         resolve({});
-      }, 5000);
+      };
       this.iceWaiters.push(waiter);
-      this.client.send('CALL', ['ICE']);
+      // Ahead of lines waiting for the send bucket (a call right after
+      // rejoining many channels); the 5 s for the answer count from when
+      // the request went out.
+      void this.client.sendFirst('CALL', ['ICE']).then((sent) => {
+        if (!sent) giveUp();
+        else if (this.iceWaiters.includes(waiter)) timer = setTimeout(giveUp, 5000);
+      }, giveUp);
     });
   }
 }

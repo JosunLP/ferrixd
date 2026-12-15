@@ -87,7 +87,7 @@ caveats:
 
 ### Features
 
-- **Login**: as a guest, with an account (SASL SCRAM-SHA-256 with a PLAIN
+- **Login**: with just a nickname (no account), with an account (SASL SCRAM-SHA-256 with a PLAIN
   fallback), with a **passkey** (SASL `WEBAUTHN`, when `[passkeys]` is on),
   or by creating an account in the client (`draft/account-registration`,
   including e-mail verification codes). Passkeys are added, renamed and
@@ -107,7 +107,9 @@ caveats:
   `/away`, `/nick`, `/quote`.
 - **Modern IRC**: history with infinite scroll (`draft/chathistory`),
   unread counts and read markers synced across devices
-  (`draft/read-marker`), multi-line messages (`draft/multiline`), replies,
+  (`draft/read-marker`), multi-line messages (`draft/multiline`; a line
+  longer than one IRC line is sent in pieces joined with
+  `draft/multiline-concat`, or as several messages without multiline), replies,
   emoji reactions, typing indicators, deleting your own messages
   (`draft/message-redaction`), `server-time`, `echo-message`.
 - **Files and voice messages**: attach, paste or drop files. The microphone
@@ -187,7 +189,7 @@ credential.
   multiclient without editing the config. A switch overrides the file across
   `REHASH`; with `overrides` set it also survives restarts. The same switches
   are available as `ferrixd ctl settings` / `ferrixd ctl set`.
-- **Users**: filters (operators, guests, away, without TLS, idle, new),
+- **Users**: filters (operators, logged in or not, away, without TLS, idle, new),
   details, server notices, kill and ban (the ban dialog suggests the mask and
   previews which local users it would hit); several users at once.
 - **Channels**: registered channels with their founder (also empty ones),

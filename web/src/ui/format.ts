@@ -11,10 +11,9 @@ import { t } from '../i18n';
 import { hostOf, mayAutoload } from '../trust';
 import type { VoiceMeta } from '../voice';
 import { type Scope, h, icon } from './dom';
-import { type Block, type Inline, MAX_MARKDOWN, hasMarkdown, parseMarkdown, plainText } from './markdown';
+import { type Block, type Inline, MAX_MARKDOWN, blocksText, findLinks, hasMarkdown, parseMarkdown, plainText } from './markdown';
 import { voicePlayer } from './voice';
 
-const URL_RE = /\bhttps?:\/\/[^\s<>"']+[^\s<>"'.,;:!?)\]}]/g;
 
 interface Style {
   bold: boolean;
@@ -33,6 +32,34 @@ type Run = { text: string; style: Style };
 /** Split text into styled runs. */
 export function styleRuns(text: string): Run[] {
   return styleRunsFrom(text, plain()).runs;
+}
+
+/** Apply the mIRC colour code whose digits start `rest` to `style`;
+ * returns how many characters of `rest` it takes. */
+function colour(style: Style, rest: string): number {
+  const m = /^(\d{1,2})(?:,(\d{1,2}))?/.exec(rest);
+  if (!m) {
+    style.fg = null;
+    style.bg = null;
+    return 0;
+  }
+  // 0–15 are the base colours we style; 99 means "default", and the
+  // extended 16–98 palette is shown as default too.
+  const base = (code: string) => (Number(code) <= 15 ? Number(code) : null);
+  style.fg = base(m[1] ?? '');
+  if (m[2] !== undefined) style.bg = base(m[2]);
+  return m[0].length;
+}
+
+/** Apply a hex colour code (\x04RRGGBB[,RRGGBB]) whose digits start
+ * `rest` to `style`: its code is not shown, and it replaces the colours it
+ * sets (bare, both), though it is drawn as the default (only the 16 base
+ * colours are styled). Returns how many characters of `rest` it takes. */
+function hexColour(style: Style, rest: string): number {
+  const m = /^([0-9a-fA-F]{6})(?:,([0-9a-fA-F]{6}))?/.exec(rest);
+  style.fg = null;
+  if (!m || m[2] !== undefined) style.bg = null;
+  return m ? m[0].length : 0;
 }
 
 /** Split text into styled runs, starting in `initial` (not changed); also
@@ -77,22 +104,14 @@ export function styleRunsFrom(text: string, initial: Style): { runs: Run[]; styl
         flush();
         [style.fg, style.bg] = [style.bg, style.fg];
         break;
-      case '\x03': {
+      case '\x04':
         flush();
-        const m = /^(\d{1,2})(?:,(\d{1,2}))?/.exec(text.slice(i + 1));
-        if (m) {
-          // 0–15 are the base colours we style; 99 means "default", and the
-          // extended 16–98 palette is shown as default too.
-          const colour = (code: string) => (Number(code) <= 15 ? Number(code) : null);
-          style.fg = colour(m[1] ?? '');
-          if (m[2] !== undefined) style.bg = colour(m[2]);
-          i += m[0].length;
-        } else {
-          style.fg = null;
-          style.bg = null;
-        }
+        i += hexColour(style, text.slice(i + 1));
         break;
-      }
+      case '\x03':
+        flush();
+        i += colour(style, text.slice(i + 1));
+        break;
       default:
         buf += c;
     }
@@ -122,15 +141,32 @@ export function renderText(text: string, markdown = false): Node[] {
   const out: Node[] = [];
   for (const run of styleRuns(text)) {
     let last = 0;
-    for (const match of run.text.matchAll(URL_RE)) {
-      const index = match.index ?? 0;
-      if (index > last) out.push(styled(run.text.slice(last, index), run.style));
-      out.push(h('a', linkAttrs(match[0]), match[0]));
-      last = index + match[0].length;
+    // The same links Markdown finds (see bareLinkAt): what is a link does
+    // not depend on the Markdown setting.
+    for (const link of findLinks(run.text)) {
+      if (link.index > last) out.push(styled(run.text.slice(last, link.index), run.style));
+      out.push(h('a', linkAttrs(link.href), link.text));
+      last = link.index + link.text.length;
     }
     if (last < run.text.length) out.push(styled(run.text.slice(last), run.style));
   }
   return out;
+}
+
+/** Message text as one plain line for a preview (a quoted reply, a
+ * notification): without mIRC codes and, with `markdown`, without its
+ * markers; newlines become spaces. At most `max` characters. */
+export function previewText(text: string, markdown = false, max = 140): string {
+  // The whole message is parsed (up to the Markdown limit) before cutting:
+  // a cut first could split a link and show its raw markers.
+  const head = markdown && text.length <= MAX_MARKDOWN ? text : text.slice(0, Math.max(max * 4, 400));
+  const md = markdown && hasMarkdown(head) ? blocksText(parseMarkdown(head)) : head;
+  const plainLine = styleRuns(md)
+    .map((run) => run.text)
+    .join('')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return plainLine.length > max ? `${plainLine.slice(0, max - 1)}…` : plainLine;
 }
 
 /** Markdown → nodes. Built with createElement and text nodes only: the
@@ -157,12 +193,13 @@ export function renderMarkdown(text: string): Node[] {
       case 'del':
         return [h('del', {}, ...inline(node.c))];
       case 'url':
-        return [h('a', linkAttrs(node.href), node.href)];
+        return [h('a', linkAttrs(node.href), node.v ?? node.href)];
       case 'link': {
         const label = inline(node.c);
         // A label can claim to be any site: name the real one beside it.
         const host = plainText(node.c) === node.href ? null : h('span', { class: 'md-host' }, ` (${hostOf(node.href)})`);
-        return [h('a', { ...linkAttrs(node.href), title: node.href }, ...label), ...(host ? [host] : [])];
+        // A title is shown on hover, above the real address.
+        return [h('a', { ...linkAttrs(node.href), title: node.title ? `${node.title}\n${node.href}` : node.href }, ...label), ...(host ? [host] : [])];
       }
       case 'image':
         // Never loaded here: the preview row below the message handles
@@ -172,7 +209,7 @@ export function renderMarkdown(text: string): Node[] {
         return [
           h(
             'a',
-            { ...linkAttrs(node.href), title: node.href, class: 'md-image' },
+            { ...linkAttrs(node.href), title: node.title ? `${node.title}\n${node.href}` : node.href, class: 'md-image' },
             icon('link'),
             ...(node.alt ? runs(node.alt) : [document.createTextNode(hostOf(node.href))]),
           ),
@@ -185,14 +222,45 @@ export function renderMarkdown(text: string): Node[] {
       case 'para':
         return h('p', { class: 'md-p' }, ...inline(node.c));
       case 'heading':
-        return h('p', { class: `md-h md-h${node.level}` }, ...inline(node.c));
+        // Not real <h1>–<h6>: a message must not add to the page's outline.
+        return h('p', { class: `md-h md-h${Math.min(node.level, 6)}`, role: 'heading', 'aria-level': String(Math.min(node.level + 2, 6)) }, ...inline(node.c));
       case 'code':
-        return h('pre', { class: 'md-pre' }, h('code', {}, ...runs(node.v)));
+        return h('pre', { class: 'md-pre', tabindex: '0' }, h('code', {}, ...runs(node.v)));
       case 'quote':
         return h('blockquote', { class: 'md-quote' }, ...node.c.map(block));
+      case 'hr':
+        return h('hr', { class: 'md-hr' });
       case 'list': {
-        const items = node.items.map((item) => h('li', {}, ...inline(item)));
+        const items = node.items.map((item) => {
+          const li = h('li', item.checked === null ? {} : { class: 'md-task' });
+          if (item.checked !== null) {
+            li.append(h('input', { type: 'checkbox', disabled: true, checked: item.checked, tabindex: '-1', 'aria-label': item.checked ? t('chat.taskDone') : t('chat.taskOpen') }));
+          }
+          // An item's first paragraph stays inline (a tight list); later
+          // blocks (more paragraphs, nested lists, code) follow it.
+          item.c.forEach((child, index) => {
+            if (index === 0 && child.t === 'para') li.append(...inline(child.c));
+            else li.append(block(child));
+          });
+          return li;
+        });
         return node.ordered ? h('ol', { class: 'md-list', start: node.start }, ...items) : h('ul', { class: 'md-list' }, ...items);
+      }
+      case 'table': {
+        const cell = (tag: 'th' | 'td', content: Inline[], column: number) => {
+          const align = node.align[column];
+          return h(tag, align ? { class: `md-${align}` } : {}, ...inline(content));
+        };
+        return h(
+          'div',
+          { class: 'md-table-wrap', tabindex: '0' },
+          h(
+            'table',
+            { class: 'md-table' },
+            h('thead', {}, h('tr', {}, ...node.head.map((c, n) => cell('th', c, n)))),
+            h('tbody', {}, ...node.rows.map((row) => h('tr', {}, ...row.map((c, n) => cell('td', c, n))))),
+          ),
+        );
       }
     }
   };
@@ -325,7 +393,7 @@ export interface PreviewConsent {
  * `consent` remembers external previews the reader loaded (for this
  * message), so a rebuilt row shows them again without another click. */
 export function previews(text: string, voice: VoiceMeta | null = null, scope?: Scope, consent?: PreviewConsent): HTMLElement[] {
-  return previewsOf(Array.from(text.matchAll(URL_RE), (m) => m[0]), voice, scope, consent);
+  return previewsOf(findLinks(text).map((link) => link.href), voice, scope, consent);
 }
 
 /** {@link previews} for URLs already picked out of the text (the link

@@ -6,8 +6,9 @@
  * entity decoding.
  *
  * Supported: **bold**, *italic* / _italic_, ~~strikethrough~~, `code`,
- * fenced code blocks, > quotes, - / 1. lists, # headings (1–3), [links](url)
- * and bare or <angle-bracket> links. Link targets must be http(s) URLs;
+ * fenced code blocks, > quotes, - / 1. lists (nested by indenting, with
+ * continuation lines and `[ ]` / `[x]` task items), # headings (1–6),
+ * --- rules, GFM tables, [links](url) and bare or <angle-bracket> links. Link targets must be http(s) URLs;
  * anything else (javascript:, data:, relative paths) stays literal text.
  * ![images](url) become plain links: nothing is fetched while rendering.
  * mIRC formatting codes pass through untouched as text.
@@ -17,16 +18,28 @@ export type Inline =
   | { t: 'text'; v: string }
   | { t: 'code'; v: string }
   | { t: 'strong' | 'em' | 'del'; c: Inline[] }
-  | { t: 'link'; href: string; c: Inline[] }
-  | { t: 'image'; href: string; alt: string }
-  | { t: 'url'; href: string };
+  | { t: 'link'; href: string; c: Inline[]; title?: string }
+  | { t: 'image'; href: string; alt: string; title?: string }
+  | { t: 'url'; href: string; v?: string };
+
+/** One list item: its blocks (the first is usually its text) and, for a
+ * task item (`- [ ]` / `- [x]`), whether it is ticked. */
+export interface ListItem {
+  checked: boolean | null;
+  c: Block[];
+}
+
+/** A table column's alignment (from `:--`, `--:`, `:-:`). */
+export type Align = 'left' | 'center' | 'right' | null;
 
 export type Block =
   | { t: 'para'; c: Inline[] }
   | { t: 'code'; v: string }
   | { t: 'quote'; c: Block[] }
-  | { t: 'list'; ordered: boolean; start: number; items: Inline[][] }
-  | { t: 'heading'; level: number; c: Inline[] };
+  | { t: 'list'; ordered: boolean; start: number; items: ListItem[] }
+  | { t: 'heading'; level: number; c: Inline[] }
+  | { t: 'hr' }
+  | { t: 'table'; align: Align[]; head: Inline[][]; rows: Inline[][][] };
 
 /** Longer messages are shown without Markdown (keeps parsing cheap). */
 export const MAX_MARKDOWN = 16_000;
@@ -38,6 +51,89 @@ const MAX_DEPTH = 6;
  * `_`, `~` or `*` stays part of it: emphasis around a URL is matched before
  * the URL is looked at, so such a character never closes one here. */
 const BARE_URL = /https?:\/\/[^\s<>"'\x00-\x1f\x7f]+[^\s<>"'.,;:!?)\]}\x00-\x1f\x7f]/y;
+/** A bare `www.` address (linked as https://). The path's trailing
+ * punctuation is cut by {@link bareLinkAt}. */
+const WWW_URL = /www\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+(?:[/?#][^\s<>"'\x00-\x1f\x7f]*)?/iy;
+/** What may not come right before a bare link (it would be inside a word,
+ * an address or a path). */
+const LINK_GLUE = /[\p{L}\p{N}._\-/@:]/u;
+
+type BareLink = { len: number; text: string; href: string };
+
+/** Whether a bare link may start at `i`: not glued to a word, address or
+ * path before it. An mIRC colour code (numeric or hex) right before the link is
+ * formatting, not text: its digits do not glue (plain text strips them
+ * first). */
+function linkMayStart(s: string, i: number): boolean {
+  if (/(?:\x03(?:\d{1,2}(?:,\d{1,2})?)?|\x04(?:[0-9a-fA-F]{6}(?:,[0-9a-fA-F]{6})?)?)$/.test(s.slice(Math.max(0, i - 14), i))) return true;
+  const before = s[i - 1];
+  return before === undefined || !LINK_GLUE.test(before);
+}
+
+/** An `http(s)://` link at `i`. */
+function urlLinkAt(s: string, i: number): BareLink | null {
+  BARE_URL.lastIndex = i;
+  const m = BARE_URL.exec(s);
+  const href = m ? safeHref(m[0]) : null;
+  return m && href ? { len: m[0].length, text: m[0], href } : null;
+}
+
+/** Cut trailing punctuation (keeping at least `www.`). */
+const trimPunct = (text: string) => {
+  while (text.length > 4 && /[.,;:!?)\]}']$/.test(text)) text = text.slice(0, -1);
+  return text;
+};
+
+/** The emphasis closing a link that `**`, `_`, `~~` … open right before
+ * `i` (`**www.example.org**`), or ''. A lone `~` is no delimiter
+ * (strikethrough takes two). */
+function closingMarks(s: string, i: number): string {
+  let open = i;
+  while (open > 0 && i - open < 3 && '*_~'.includes(s[open - 1] ?? '')) open--;
+  const wrap = s.slice(open, i);
+  return /^(?:[*_]{1,3}|~~)$/.test(wrap) ? [...wrap].reverse().join('') : '';
+}
+
+/** A `www.` link at `i`. Trailing `*`, `_` or `~` are cut only when they
+ * close the emphasis opening right before it; otherwise they belong to
+ * the path. */
+function wwwLinkAt(s: string, i: number): BareLink | null {
+  WWW_URL.lastIndex = i;
+  const m = WWW_URL.exec(s);
+  if (!m) return null;
+  let text = trimPunct(m[0]);
+  const close = closingMarks(s, i);
+  if (close && text.endsWith(close) && text.length - close.length > 4) text = trimPunct(text.slice(0, -close.length));
+  const href = safeHref(`https://${text}`);
+  return href ? { len: text.length, text, href } : null;
+}
+
+/** A bare link (`https://…`, `http://…` or `www.…`) starting at `i`: its
+ * length, shown text and target, or null. Plain text and Markdown find
+ * links with this one function, so both agree on what is a link. */
+export function bareLinkAt(s: string, i: number): BareLink | null {
+  if (!linkMayStart(s, i)) return null;
+  const c = s[i]?.toLowerCase();
+  if (c === 'h') return urlLinkAt(s, i);
+  if (c === 'w') return wwwLinkAt(s, i);
+  return null;
+}
+
+/** Every bare link in `text`, in order. */
+export function findLinks(text: string): { index: number; text: string; href: string }[] {
+  const out: { index: number; text: string; href: string }[] = [];
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c !== 'h' && c !== 'H' && c !== 'w' && c !== 'W') continue;
+    const link = bareLinkAt(text, i);
+    if (!link) continue;
+    out.push({ index: i, text: link.text, href: link.href });
+    i += link.len - 1;
+  }
+  return out;
+}
+
+const ESCAPABLE_TITLE = new Set(['"', "'", ')', '(', '\\']);
 const ESCAPABLE = new Set('\\`*_~[]()#+-.!>|<'.split(''));
 
 /** An http(s) URL that is safe as a link target, or null. */
@@ -56,7 +152,7 @@ const isWordChar = (c: string | undefined) => c !== undefined && /[\p{L}\p{N}]/u
 
 /** Whether `text` uses any Markdown at all (a fast path for plain chat). */
 export function hasMarkdown(text: string): boolean {
-  return /[*_~`[\]<>#\\]|^\s*(?:[-+]|\d+[.)])\s|https?:\/\//m.test(text);
+  return /[*_~`[\]<>#\\|]|^\s*(?:[-+]|\d+[.)])\s|^ {0,3}-{3,}\s*$|https?:\/\//m.test(text);
 }
 
 // ----- blocks ---------------------------------------------------------------
@@ -66,7 +162,26 @@ const QUOTE = /^ {0,3}> ?(.*)$/;
 // Only the prefix: the closing hashes are cut by `heading` with linear
 // scans (a lazy `(.*?)( +#+)? *$` backtracks quadratically on long runs
 // of spaces).
-const HEADING = /^ {0,3}(#{1,3}) +/;
+const HEADING = /^ {0,3}(#{1,6}) +/;
+/** A thematic break: three or more `-`, `*` or `_` (spaces allowed). */
+const RULE = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
+/** A list item: indent, marker, the spaces after it, and its text. */
+const ITEM = /^( {0,3})([-*+]|\d{1,9}[.)])( +)(\S.*)$/;
+const TASK = /^\[([ xX])\][ \t]+(?=\S)/;
+/** One delimiter-row cell: `---`, `:--`, `--:` or `:-:`. */
+const DELIM_CELL = /^:?-+:?$/;
+
+/** A table's delimiter row. Checked cell by cell: one regex over the whole
+ * row has overlapping whitespace runs that backtrack quadratically. */
+function isDelimRow(line: string): boolean {
+  if (leading(line) > 3) return false;
+  let s = line.trim();
+  if (s.startsWith('|')) s = s.slice(1);
+  if (s.endsWith('|')) s = s.slice(0, -1);
+  return s.split('|').every((cell) => DELIM_CELL.test(cell.trim()));
+}
+/** Columns beyond this are dropped (a hostile row cannot blow up the DOM). */
+const MAX_COLUMNS = 32;
 
 /** A heading line's level and text, or null. */
 function heading(line: string): { level: number; text: string } | null {
@@ -83,11 +198,216 @@ function heading(line: string): { level: number; text: string } | null {
   }
   return { level: m[1]?.length ?? 1, text: line.slice(m[0].length, end) };
 }
-const BULLET = /^ {0,3}[-*+] +(.*)$/;
-const ORDERED = /^ {0,3}(\d{1,9})[.)] +(.*)$/;
 
-function startsBlock(line: string): boolean {
-  return FENCE.test(line) || QUOTE.test(line) || HEADING.test(line) || BULLET.test(line) || ORDERED.test(line);
+const leading = (line: string) => line.length - line.trimStart().length;
+const isOrdered = (marker: string) => marker[0] !== undefined && marker[0] >= '0' && marker[0] <= '9';
+
+/** Whether the character at `i` follows an odd number of backslashes. */
+function escapedAt(s: string, i: number): boolean {
+  let n = 0;
+  while (i - n - 1 >= 0 && s[i - n - 1] === '\\') n++;
+  return n % 2 === 1;
+}
+
+/** How an escape at `i` reads inside a cell: `\\` stays (it escapes
+ * nothing after it), `\|` is a literal pipe, `\`` stays escaped (it
+ * opens no code span; the cell's own parse unescapes it). Null when
+ * `s[i]` starts no such escape. */
+function cellEscape(s: string, i: number): string | null {
+  if (s[i] !== '\\') return null;
+  const next = s[i + 1];
+  if (next === '|') return '|';
+  return next === '\\' || next === '`' ? `\\${next}` : null;
+}
+
+/** Split a table row into its cells: `|` separates them, except escaped
+ * (`\|`) or inside a code span. */
+function splitRow(line: string): string[] {
+  let s = line.trim();
+  if (s.startsWith('|')) s = s.slice(1);
+  if (s.endsWith('|') && !escapedAt(s, s.length - 1)) s = s.slice(0, -1);
+  const cells: string[] = [];
+  let cur = '';
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i] ?? '';
+    const escape = cellEscape(s, i);
+    if (escape !== null) {
+      cur += escape;
+      i++;
+    } else if (c === '`') {
+      // A code span keeps its pipes (unclosed: just the backtick run).
+      const span = codeSpanEnd(s, i);
+      const end = span.close === -1 ? i + span.len : span.close + span.len;
+      cur += s.slice(i, end);
+      i = end - 1;
+    } else if (c !== '|') {
+      cur += c;
+    } else {
+      cells.push(cur.trim());
+      cur = '';
+      if (cells.length >= MAX_COLUMNS) return cells;
+    }
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+/** Whether `lines[i]` starts a table: a header row, then a delimiter row
+ * with as many cells. */
+function tableAt(lines: string[], i: number): boolean {
+  const head = lines[i] ?? '';
+  const delim = lines[i + 1] ?? '';
+  if (!head.includes('|') || !delim.includes('-') || !isDelimRow(delim)) return false;
+  if (!delim.includes('|') && !head.trim().startsWith('|')) return false;
+  return splitRow(head).length === splitRow(delim).length;
+}
+
+/** Whether `lines[i]`, after a paragraph line, starts a block of its own.
+ * An ordered list interrupts a paragraph only from 1, so "born in\n1999.
+ * Then…" stays text. */
+function interrupts(lines: string[], i: number): boolean {
+  const line = lines[i] ?? '';
+  if (FENCE.test(line) || QUOTE.test(line) || HEADING.test(line) || RULE.test(line) || tableAt(lines, i)) return true;
+  const item = ITEM.exec(line);
+  return !!item && (!isOrdered(item[2] ?? '') || Number.parseInt(item[2] ?? '', 10) === 1);
+}
+
+/** A block reader: the block that starts at `lines[i]` and the index of the
+ * line after it, or null when the line does not start such a block. */
+type Read = { block: Block | null; next: number } | null;
+
+/** A fenced code block. A backtick fence's info string cannot hold a
+ * backtick (CommonMark): "```a``` b" on one line is inline code. */
+function readFence(lines: string[], i: number): Read {
+  const line = lines[i] ?? '';
+  const fence = FENCE.exec(line);
+  if (!fence || (fence[1]?.startsWith('`') && fence[2]?.includes('`'))) return null;
+  const marker = fence[1] ?? '```';
+  // An indented fence takes that indent off its lines.
+  const indent = leading(line);
+  const body: string[] = [];
+  let j = i + 1;
+  for (; j < lines.length; j++) {
+    const raw = lines[j] ?? '';
+    const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(raw);
+    if (close && close[1]?.[0] === marker[0] && (close[1]?.length ?? 0) >= marker.length) {
+      j++;
+      break;
+    }
+    body.push(raw.slice(Math.min(indent, leading(raw))));
+  }
+  return { block: { t: 'code', v: body.join('\n') }, next: j };
+}
+
+function readQuote(lines: string[], i: number, depth: number): Read {
+  if (depth >= MAX_DEPTH || !QUOTE.test(lines[i] ?? '')) return null;
+  const inner: string[] = [];
+  let j = i;
+  for (let m = QUOTE.exec(lines[j] ?? ''); m; m = QUOTE.exec(lines[++j] ?? '')) inner.push(m[1] ?? '');
+  return { block: { t: 'quote', c: parseMarkdown(inner.join('\n'), depth + 1) }, next: j };
+}
+
+function readHeading(lines: string[], i: number, depth: number): Read {
+  const head = heading(lines[i] ?? '');
+  if (!head?.text) return null;
+  return { block: { t: 'heading', level: head.level, c: parseInline(head.text, depth) }, next: i + 1 };
+}
+
+function cellAlign(cell: string): Align {
+  const left = cell.startsWith(':');
+  const right = cell.endsWith(':');
+  if (left && right) return 'center';
+  if (right) return 'right';
+  return left ? 'left' : null;
+}
+
+function readTable(lines: string[], i: number, depth: number): Read {
+  if (!tableAt(lines, i)) return null;
+  const header = splitRow(lines[i] ?? '');
+  const align = splitRow(lines[i + 1] ?? '').map(cellAlign);
+  const rows: Inline[][][] = [];
+  let j = i + 2;
+  for (; j < lines.length; j++) {
+    const row = lines[j] ?? '';
+    // Another block's start ends the table, even with a `|` in it.
+    if (!row.trim() || !row.includes('|') || FENCE.test(row) || QUOTE.test(row) || HEADING.test(row) || ITEM.test(row) || RULE.test(row)) break;
+    const cells = splitRow(row);
+    rows.push(header.map((_, n) => parseInline(cells[n] ?? '', depth)));
+  }
+  return { block: { t: 'table', align, head: header.map((cell) => parseInline(cell, depth)), rows }, next: j };
+}
+
+/** The lines of one list item after its first: lines indented by two or
+ * more spaces (more text, a nested list, a code block), and blank lines
+ * followed by such a line. Returns the index after the item. */
+function itemBody(lines: string[], i: number, indent: number, width: number, body: string[], sameList: (j: number) => boolean): number {
+  // A marker no deeper than this item's own starts a sibling, not a child.
+  const continues = (line: string) => {
+    const lead = leading(line);
+    return lead >= 2 && !(lead <= indent && ITEM.test(line));
+  };
+  while (i < lines.length) {
+    const next = lines[i] ?? '';
+    if (!next.trim()) {
+      let j = i;
+      while (j < lines.length && !lines[j]?.trim()) j++;
+      if (j < lines.length && continues(lines[j] ?? '')) {
+        for (; i < j; i++) body.push('');
+        continue;
+      }
+      // Blank lines between two items keep one list ("loose" list).
+      return sameList(j) ? j : i;
+    }
+    if (!continues(next)) return i;
+    const lead = leading(next);
+    body.push(next.slice(Math.min(lead, width)));
+    i++;
+  }
+  return i;
+}
+
+function readList(lines: string[], i: number, depth: number): Read {
+  const first = ITEM.exec(lines[i] ?? '');
+  if (!first) return null;
+  const ordered = isOrdered(first[2] ?? '');
+  const delimiter = (first[2] ?? '').slice(-1);
+  // Another kind of marker starts another list.
+  const itemAt = (j: number): RegExpExecArray | null => {
+    const m = ITEM.exec(lines[j] ?? '');
+    if (!m || RULE.test(lines[j] ?? '') || isOrdered(m[2] ?? '') !== ordered) return null;
+    return !ordered || (m[2] ?? '').endsWith(delimiter) ? m : null;
+  };
+  const items: ListItem[] = [];
+  let j = i;
+  for (let m = itemAt(j); m; m = itemAt(j)) {
+    const width = (m[1]?.length ?? 0) + (m[2]?.length ?? 0) + (m[3]?.length ?? 0);
+    const body = [m[4] ?? ''];
+    j = itemBody(lines, j + 1, m[1]?.length ?? 0, width, body, (k) => !!itemAt(k));
+    const task = TASK.exec(body[0] ?? '');
+    if (task) body[0] = (body[0] ?? '').slice(task[0].length);
+    const content = body.join('\n');
+    items.push({
+      checked: task ? task[1] !== ' ' : null,
+      c: depth < MAX_DEPTH ? parseMarkdown(content, depth + 1) : [{ t: 'para', c: parseInline(content, depth) }],
+    });
+  }
+  const start = ordered ? Number.parseInt(first[2] ?? '1', 10) : 1;
+  return { block: { t: 'list', ordered, start, items }, next: j };
+}
+
+/** Whether `lines[i]` ends the paragraph before it: any block start does,
+ * and after a blank line so does an ordered item at any number (only a
+ * `1.` may interrupt a paragraph directly, as in CommonMark). */
+function endsPara(lines: string[], i: number): boolean {
+  return interrupts(lines, i) || (!(lines[i - 1] ?? '').trim() && ITEM.test(lines[i] ?? ''));
+}
+
+function readPara(lines: string[], i: number, depth: number): Read {
+  const para: string[] = [];
+  let j = i;
+  while (j < lines.length && (para.length === 0 || !endsPara(lines, j))) para.push(lines[j++] ?? '');
+  while (para.length && !para.at(-1)?.trim()) para.pop();
+  return { block: para.length ? { t: 'para', c: parseInline(para.join('\n'), depth) } : null, next: j };
 }
 
 /** Parse a whole message into blocks. */
@@ -97,64 +417,18 @@ export function parseMarkdown(text: string, depth = 0): Block[] {
   let i = 0;
   while (i < lines.length) {
     const line = lines[i] ?? '';
-    const fence = FENCE.exec(line);
-    // A backtick fence's info string cannot hold a backtick (CommonMark):
-    // "```a``` b" on one line is inline code, not a block.
-    if (fence && !(fence[1]?.startsWith('`') && fence[2]?.includes('`'))) {
-      const marker = fence[1] ?? '```';
-      const body: string[] = [];
-      i++;
-      while (i < lines.length) {
-        const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(lines[i] ?? '');
-        if (close && close[1]?.[0] === marker[0] && (close[1]?.length ?? 0) >= marker.length) {
-          i++;
-          break;
-        }
-        body.push(lines[i] ?? '');
-        i++;
-      }
-      blocks.push({ t: 'code', v: body.join('\n') });
-      continue;
-    }
-    if (QUOTE.test(line) && depth < MAX_DEPTH) {
-      const inner: string[] = [];
-      while (i < lines.length) {
-        const m = QUOTE.exec(lines[i] ?? '');
-        if (!m) break;
-        inner.push(m[1] ?? '');
-        i++;
-      }
-      blocks.push({ t: 'quote', c: parseMarkdown(inner.join('\n'), depth + 1) });
-      continue;
-    }
-    const head = heading(line);
-    if (head && head.text) {
-      blocks.push({ t: 'heading', level: head.level, c: parseInline(head.text, depth) });
-      i++;
-      continue;
-    }
-    const ordered = ORDERED.exec(line);
-    if (BULLET.test(line) || ordered) {
-      const re = ordered ? ORDERED : BULLET;
-      const items: Inline[][] = [];
-      while (i < lines.length) {
-        const m = re.exec(lines[i] ?? '');
-        if (!m) break;
-        items.push(parseInline((ordered ? m[2] : m[1]) ?? '', depth));
-        i++;
-      }
-      blocks.push({ t: 'list', ordered: Boolean(ordered), start: ordered ? Number(ordered[1]) : 1, items });
-      continue;
-    }
-    const para: string[] = [];
-    while (i < lines.length && (para.length === 0 || !startsBlock(lines[i] ?? ''))) {
-      para.push(lines[i] ?? '');
-      i++;
-    }
-    // Blank lines around blocks are spacing, not content.
-    while (para.length && !para[0]?.trim()) para.shift();
-    while (para.length && !para.at(-1)?.trim()) para.pop();
-    if (para.length) blocks.push({ t: 'para', c: parseInline(para.join('\n'), depth) });
+    // Blank lines between blocks are spacing, not content.
+    const read: Read = !line.trim()
+      ? { block: null, next: i + 1 }
+      : (readFence(lines, i) ??
+        (RULE.test(line) ? { block: { t: 'hr' }, next: i + 1 } : null) ??
+        readQuote(lines, i, depth) ??
+        readHeading(lines, i, depth) ??
+        readTable(lines, i, depth) ??
+        readList(lines, i, depth) ??
+        readPara(lines, i, depth));
+    if (read?.block) blocks.push(read.block);
+    i = Math.max(read?.next ?? i + 1, i + 1);
   }
   return blocks;
 }
@@ -237,7 +511,7 @@ function findCloser(s: string, from: number, ch: string, len: number, budget: Sc
 }
 
 /** `[label](url)` starting at `i` (the `[`): the label and URL, or null. */
-function linkAt(s: string, i: number, budget: ScanBudget): { label: string; url: string; end: number } | null {
+function linkAt(s: string, i: number, budget: ScanBudget): { label: string; url: string; end: number; title?: string } | null {
   let depth = 0;
   let j = i;
   for (; j < s.length; j++) {
@@ -260,18 +534,63 @@ function linkAt(s: string, i: number, budget: ScanBudget): { label: string; url:
     else if (c === '\n') return null;
   }
   if (j >= s.length || s[j + 1] !== '(') return null;
-  let parens = 0;
+  // `(url)`, `(<url>)`, either with an optional title: `(url "title")`,
+  // `(url 'title')` or `(url (title))`. All on one line.
   let k = j + 2;
-  for (; k < s.length; k++) {
-    // The URL scan counts too: many `[x](` would rescan the rest each.
-    if (--budget.left < 0) return null;
-    const c = s[k];
-    if (c === '(') parens++;
-    else if (c === ')' && parens-- === 0) break;
-    else if (isSpace(c)) return null;
+  const blanks = () => {
+    while (s[k] === ' ' || s[k] === '\t') k++;
+  };
+  blanks();
+  let url: string;
+  if (s[k] === '<') {
+    const close = s.indexOf('>', k + 1);
+    const nl = s.indexOf('\n', k + 1);
+    if (close === -1 || (nl !== -1 && nl < close)) return null;
+    budget.left -= close - k;
+    if (budget.left < 0) return null;
+    url = s.slice(k + 1, close);
+    if (url.includes('<')) return null;
+    k = close + 1;
+  } else {
+    const start = k;
+    let parens = 0;
+    for (; k < s.length; k++) {
+      // The URL scan counts too: many `[x](` would rescan the rest each.
+      if (--budget.left < 0) return null;
+      const c = s[k];
+      if (c === '(') parens++;
+      else if (c === ')' && parens === 0) break;
+      else if (c === ')') parens--;
+      else if (isSpace(c)) break;
+    }
+    if (parens !== 0) return null;
+    url = s.slice(start, k);
   }
-  if (k >= s.length) return null;
-  return { label: s.slice(i + 1, j), url: s.slice(j + 2, k), end: k + 1 };
+  const afterUrl = k;
+  blanks();
+  let title: string | undefined;
+  const open = s[k];
+  if (k > afterUrl && (open === '"' || open === "'" || open === '(')) {
+    const closer = open === '(' ? ')' : open;
+    let t = '';
+    k++;
+    for (; k < s.length; k++) {
+      if (--budget.left < 0) return null;
+      const c = s[k];
+      if (c === '\n' || (open === '(' && c === '(')) return null;
+      if (c === '\\' && ESCAPABLE_TITLE.has(s[k + 1] ?? '')) {
+        t += s[k + 1];
+        k++;
+      } else if (c === closer) break;
+      else t += c;
+    }
+    if (k >= s.length) return null;
+    title = t;
+    k++;
+    blanks();
+  }
+  if (s[k] !== ')') return null;
+  return { label: s.slice(i + 1, j), url, end: k + 1, ...(title !== undefined ? { title } : {}) };
 }
 
 /** Parse inline Markdown. Links inside links are left as text. */
@@ -305,14 +624,12 @@ export function parseInline(s: string, depth = 0, inLink = false, budget: ScanBu
       i = span.close + span.len;
       continue;
     }
-    if (!inLink && (c === 'h' || c === 'H') && !isWordChar(s[i - 1])) {
-      BARE_URL.lastIndex = i;
-      const m = BARE_URL.exec(s);
-      const href = m ? safeHref(m[0]) : null;
-      if (m && href) {
+    if (!inLink && (c === 'h' || c === 'H' || c === 'w' || c === 'W')) {
+      const link = bareLinkAt(s, i);
+      if (link) {
         flush();
-        out.push({ t: 'url', href });
-        i += m[0].length;
+        out.push(link.text === link.href ? { t: 'url', href: link.href } : { t: 'url', href: link.href, v: link.text });
+        i += link.len;
         continue;
       }
     }
@@ -332,8 +649,9 @@ export function parseInline(s: string, depth = 0, inLink = false, budget: ScanBu
       const href = link ? safeHref(link.url) : null;
       if (link && href) {
         flush();
-        if (image) out.push({ t: 'image', href, alt: link.label });
-        else out.push({ t: 'link', href, c: link.label ? parseInline(link.label, depth + 1, true, newBudget(link.label)) : [{ t: 'text', v: href }] });
+        const title = link.title ? { title: link.title } : {};
+        if (image) out.push({ t: 'image', href, alt: link.label, ...title });
+        else out.push({ t: 'link', href, c: link.label ? parseInline(link.label, depth + 1, true, newBudget(link.label)) : [{ t: 'text', v: href }], ...title });
         i = link.end;
         continue;
       }
@@ -382,7 +700,7 @@ export function plainText(nodes: Inline[]): string {
         case 'code':
           return n.v;
         case 'url':
-          return n.href;
+          return n.v ?? n.href;
         case 'image':
           return n.alt;
         default:
@@ -390,4 +708,29 @@ export function plainText(nodes: Inline[]): string {
       }
     })
     .join('');
+}
+
+/** The plain text of a message's blocks, a line per block: for previews
+ * (a quoted reply, a notification) that show no formatting. */
+export function blocksText(blocks: Block[]): string {
+  return blocks
+    .map((b): string => {
+      switch (b.t) {
+        case 'para':
+        case 'heading':
+          return plainText(b.c);
+        case 'code':
+          return b.v;
+        case 'quote':
+          return blocksText(b.c);
+        case 'list':
+          return b.items.map((item) => blocksText(item.c)).join('\n');
+        case 'table':
+          return [b.head, ...b.rows].map((row) => row.map(plainText).join(' · ')).join('\n');
+        case 'hr':
+          return '';
+      }
+    })
+    .filter(Boolean)
+    .join('\n');
 }

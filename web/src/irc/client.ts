@@ -8,7 +8,16 @@
 import { signal, type Signal } from '@bquery/bquery/reactive';
 
 import { type Message, type Tags, fold, parse, serialize } from './message';
+import { t } from '../i18n';
 import { ScramSha256, chunkAuthenticate, fromBase64, plainPayload, toBase64 } from './sasl';
+import { ACTION_OVERHEAD, restoreFormatting, splitStandalone, splitText, textBudget, utf8Bytes } from './split';
+
+/** Lines the client sends at once, then per second: below ferrixd's default
+ * inbound limit (a burst of 20, then 10 a second), with room for a margin. */
+const SEND_BURST = 14;
+const SEND_RATE = 6;
+/** The least a line of a multiline batch may cost (see `batchLineCost`). */
+const MIN_BATCH_LINE_COST = 0.1;
 
 export type ConnectionState = 'disconnected' | 'connecting' | 'registering' | 'connected';
 
@@ -87,6 +96,65 @@ type Listener<T> = (value: T) => void;
 /** Close codes/reasons that should not be retried automatically. */
 class FatalError extends Error {}
 
+interface OutLine {
+  line: string;
+  cost: number;
+  /** What `line` was serialized from, to cut a message again (see `refit`). */
+  command: string;
+  params: readonly string[];
+  tags: Tags;
+  /** For a line of a multiline batch: the batch's text ahead of it, whose
+   * formatting it continues (see `splitBatch`). */
+  before?: string;
+  /** Goes ahead of ordinary lines (PONG, logout revocations). */
+  first?: boolean;
+  sent?: () => void;
+  dropped?: () => void;
+}
+
+/** A multiline batch we opened and have not yet closed on the wire:
+ * its lines and bytes against the server's `max-lines` and `max-bytes`,
+ * and its text so far (lines joined by line feeds, as the receiver reads
+ * it), whose formatting a later line continues. */
+interface OutBatch {
+  lines: number;
+  bytes: number;
+  open: OutLine;
+  text: string;
+}
+
+const isConcat = (item: OutLine): boolean => 'draft/multiline-concat' in item.tags;
+
+/** What a line adds to its batch's `max-bytes`: its text, and the line
+ * feed that joins it to the one before (none for the first or a concat
+ * line). */
+function batchBytes(item: OutLine, first: boolean): number {
+  return utf8Bytes(item.params[1] ?? '') + (first || isConcat(item) ? 0 : 1);
+}
+
+/** The lines `item` (to `target`) becomes when cut into `pieces`: the
+ * later ones of a batch line `draft/multiline-concat`, of a message
+ * messages of their own (without its label). It counts as sent once all
+ * of it is. */
+function cutLines(item: OutLine, target: string, pieces: readonly string[]): OutLine[] {
+  const ref = item.tags.batch;
+  const { sent, dropped, first } = item;
+  const later: Tags = ref ? { batch: ref, 'draft/multiline-concat': '' } : Object.fromEntries(Object.entries(item.tags).filter(([key]) => key !== 'label'));
+  let before = item.before ?? '';
+  const items = pieces.map((piece, i): OutLine => {
+    const tags = i ? later : item.tags;
+    const params = [target, piece];
+    // `before` matters only to a batch line (see `splitBatch`).
+    const out: OutLine = { line: serialize(item.command, params, tags), cost: item.cost, command: item.command, params, tags, before, ...(first ? { first } : {}) };
+    before += piece;
+    return out;
+  });
+  const last = items.at(-1)!;
+  if (sent) last.sent = sent;
+  if (dropped) last.dropped = dropped;
+  return items;
+}
+
 export class IrcClient {
   readonly state: Signal<ConnectionState> = signal('disconnected');
   readonly nick: Signal<string> = signal('');
@@ -110,6 +178,10 @@ export class IrcClient {
   readonly available = new Map<string, string>();
   /** RPL_ISUPPORT tokens. */
   readonly isupport = new Map<string, string>();
+  /** My username and host as the server shows them (welcome, CHGHOST,
+   * my own echoes), once known: they size the prefix of what I send. */
+  user: string | null = null;
+  host: string | null = null;
   /** A bearer token for uploads (`ACCOUNT TOKEN`), while logged in. */
   readonly uploadToken: Signal<string | null> = signal(null);
   /** Runs the WebAuthn prompt for a passkey login (set by the UI). */
@@ -131,12 +203,26 @@ export class IrcClient {
   private scram: ScramSha256 | null = null;
   /** SCRAM failed once this connection: PLAIN was tried as a fallback. */
   private triedPlain = false;
+  /** The paced send queue (see `send`). */
+  /** Lines waiting for the send bucket. `sent` runs once a line went out,
+   * `dropped` when the connection closed before it could. */
+  private outQueue: OutLine[] = [];
+  private outTokens = SEND_BURST;
+  private outStamp = 0;
+  private outTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Lines queued so far for each multiline batch we opened and have not
+   * yet closed on the wire, against the server's `max-lines`. */
+  private outBatchLines = new Map<string, OutBatch>();
+  private outBatchSplits = 0;
+  /** Other nicks tried for this connection after a 433 at registration. */
+  private nickTries = 0;
   private saslBuffer = '';
   /** `renames`: nick changes seen while the batch was open (folded old
    * nick to new nick), applied to the snapshot rows that arrive later. */
   private readonly openBatches = new Map<string, Batch & { parent?: string; live?: Set<string>; renames?: Map<string, string> }>();
   private readonly messageListeners = new Set<Listener<Message>>();
   private readonly batchListeners = new Set<Listener<Batch>>();
+  private readonly closeListeners = new Set<() => void>();
   private labelSeq = 0;
   private readonly pendingLabels = new Map<string, (messages: Message[]) => void>();
 
@@ -147,6 +233,17 @@ export class IrcClient {
         if (document.visibilityState === 'visible') this.kick();
       });
     }
+  }
+
+  /** Called whenever a connection ends: answers still awaited on it will
+   * not come. */
+  onClose(fn: () => void): () => void {
+    this.closeListeners.add(fn);
+    return () => this.closeListeners.delete(fn);
+  }
+
+  private closed(): void {
+    for (const fn of this.closeListeners) fn();
   }
 
   /** Subscribe to every message not inside a batch. */
@@ -186,6 +283,12 @@ export class IrcClient {
     this.open();
   }
 
+  /** The longest nick the server takes (ISUPPORT NICKLEN, else 30). */
+  maxNickLength(): number {
+    const n = Number(this.isupport.get('NICKLEN'));
+    return Number.isInteger(n) && n > 0 ? n : 30;
+  }
+
   /** Use these credentials (SASL) from the next connection on, e.g. after
    * an in-client `REGISTER`. */
   setCredentials(credentials: Credentials): void {
@@ -206,10 +309,15 @@ export class IrcClient {
   disconnect(reason = 'Leaving'): void {
     this.wantReconnect = false;
     clearTimeout(this.retryTimer);
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) this.send('QUIT', [reason]);
-    this.ws?.close();
+    // QUIT goes out at once, past the bucket: the connection ends with it.
+    // (Lines that must reach the server first are sent with `sendFirst`.)
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(serialize('QUIT', [reason]));
+    const ws = this.ws;
+    ws?.close();
+    this.dropQueue();
     this.ws = null;
     this.state.value = 'disconnected';
+    if (ws) this.closed();
   }
 
   /** Reconnect now if we should be connected but are not. */
@@ -221,31 +329,262 @@ export class IrcClient {
     }
   }
 
-  /** Send a line; false when there is no open connection to send it on. */
-  send(command: string, params: readonly string[] = [], tags: Tags = {}): boolean {
+  /** Send a line; false when there is no open connection to send it on.
+   * Lines go out through a token bucket below the server's inbound flood
+   * limit: joining (or rejoining after a reconnect) many channels at once
+   * queues the extra lines instead of getting the connection dropped as a
+   * flood. A PONG jumps the queue. `hooks.dropped` runs when the line is
+   * forgotten instead, the connection having closed before it went out. */
+  send(command: string, params: readonly string[] = [], tags: Tags = {}, hooks: Pick<OutLine, 'dropped'> = {}): boolean {
+    return this.enqueue(command, params, tags, hooks);
+  }
+
+  /** Send a line ahead of everything waiting for the send bucket, and
+   * resolve once it went out (true) or the connection closed first
+   * (false). For lines that must reach the server before a disconnect,
+   * such as a logout's token revocations. */
+  sendFirst(command: string, params: readonly string[] = []): Promise<boolean> {
+    return new Promise((resolve) => {
+      const queued = this.enqueue(command, params, {}, { first: true, sent: () => resolve(true), dropped: () => resolve(false) });
+      if (!queued) resolve(false);
+    });
+  }
+
+  /** The server's limits on one multiline batch (`draft/multiline`
+   * `max-bytes`, `max-lines`): bytes of the lines' text joined by line
+   * breaks, and lines. */
+  multilineLimits(): { maxBytes: number; maxLines: number } {
+    const limits = new Map((this.available.get('draft/multiline') ?? '').split(',').map((kv) => kv.split('=') as [string, string]));
+    const limit = (key: string, fallback: number) => {
+      const value = Number(limits.get(key));
+      return Number.isInteger(value) && value > 0 ? value : fallback;
+    };
+    return { maxBytes: limit('max-bytes', 4096), maxLines: limit('max-lines', Infinity) };
+  }
+
+  /** What a line of a multiline batch costs in the send bucket: what the
+   * server says it charges (`ISUPPORT ferrix.chat/MULTILINE-COST`), else a
+   * full command, as any server without that discount counts it. */
+  private batchLineCost(): number {
+    const advertised = Number(this.isupport.get('ferrix.chat/MULTILINE-COST'));
+    return Number.isFinite(advertised) && advertised > 0 ? Math.min(1, Math.max(MIN_BATCH_LINE_COST, advertised)) : 1;
+  }
+
+  /** The bytes a `command target :text` from us leaves for its text, as
+   * the server relays it: from our nick, user and host as it shows them,
+   * else an upper bound from ISUPPORT USERLEN / HOSTLEN. */
+  textBudget(target: string, command = 'PRIVMSG'): number {
+    const len = (key: string) => {
+      const n = Number(this.isupport.get(key));
+      return Number.isInteger(n) && n > 0 ? n : undefined;
+    };
+    return textBudget({ nick: this.nick.value, user: this.user ?? undefined, host: this.host ?? undefined, userLen: len('USERLEN'), hostLen: len('HOSTLEN') }, target, command);
+  }
+
+  /**
+   * Cut the message at the head of the queue again if it no longer fits
+   * the 512-byte line as relayed. Messages are cut when queued, for the
+   * nick and host known then; a NICK or a new host (CHGHOST, 396) while
+   * they wait for the send bucket makes the relayed prefix longer, and the
+   * server would cut off their end. A line of a multiline batch becomes
+   * several, the later ones `draft/multiline-concat` (a batch they take
+   * past `max-lines` is split in two, see `splitBatch`); any other message
+   * becomes several messages (a `/me` several whole ACTIONs). Other lines
+   * are left alone.
+   */
+  private refit(): void {
+    const item = this.outQueue[0];
+    if (!item || (item.command !== 'PRIVMSG' && item.command !== 'NOTICE') || item.params.length !== 2) return;
+    const [target, text] = item.params as [string, string];
+    const budget = this.textBudget(target, item.command);
+    if (utf8Bytes(text) <= budget) return;
+    const ref = item.tags.batch;
+    const action = /^\x01ACTION ([\s\S]*)\x01$/.exec(text);
+    let pieces: string[];
+    try {
+      if (ref) pieces = splitText(text, budget);
+      else if (action) pieces = splitStandalone(action[1]!, budget - ACTION_OVERHEAD).map((piece) => `\x01ACTION ${piece}\x01`);
+      else if (text.startsWith('\x01')) return; // another CTCP: not cut
+      else pieces = splitStandalone(text, budget);
+    } catch {
+      return; // no room to cut into: the server cuts it instead
+    }
+    if (pieces.length < 2) return;
+    const batch = ref ? this.outBatchLines.get(ref) : undefined;
+    if (ref && !batch) return; // not a batch of ours
+    const items = cutLines(item, target, pieces);
+    this.outQueue.splice(0, 1, ...items);
+    if (ref && batch) {
+      batch.lines += pieces.length - 1;
+      this.splitBatch(ref);
+    }
+  }
+
+  /**
+   * Keep the batch `ref` within the server's `max-lines` and `max-bytes`
+   * (a batch over either is refused whole): close it after as many lines as it may hold and
+   * carry its queued rest in a new batch, opened like it, and so on. The
+   * first line of the new batch starts a new message (a batch may not
+   * start with a concat line), so nothing of the text is lost; it starts
+   * with the formatting codes in effect there, so it looks the same.
+   */
+  private splitBatch(ref: string): void {
+    const batch = this.outBatchLines.get(ref);
+    const { maxLines, maxBytes } = this.multilineLimits();
+    if (!batch || (batch.lines <= maxLines && batch.bytes <= maxBytes)) return;
+    const queued = this.outQueue.flatMap((item, i) => (item.tags.batch === ref ? [i] : []));
+    // What went out already, then as many queued lines as still fit.
+    let lines = batch.lines - queued.length;
+    let bytes = batch.bytes - queued.reduce((sum, i, n) => sum + batchBytes(this.outQueue[i]!, lines + n === 0), 0);
+    const keep = queued.findIndex((i) => {
+      bytes += batchBytes(this.outQueue[i]!, lines === 0);
+      return ++lines > maxLines || bytes > maxBytes;
+    });
+    if (keep === -1) return;
+    const cut = queued[Math.max(1, keep)];
+    if (cut === undefined) return;
+    const fresh = `${ref}s${(++this.outBatchSplits).toString(36)}`;
+    const [, type = 'draft/multiline', ...rest] = batch.open.params;
+    const line = (command: string, params: readonly string[], tags: Tags, from?: OutLine): OutLine => ({
+      ...from,
+      line: serialize(command, params, tags),
+      cost: from?.cost ?? 1,
+      command,
+      params,
+      tags,
+    });
+    const open = line('BATCH', [`+${fresh}`, type, ...rest], batch.open.tags);
+    let moved = 0;
+    let movedBytes = 0;
+    let freshBytes = 0;
+    for (let i = cut; i < this.outQueue.length; i++) {
+      const item = this.outQueue[i]!;
+      if (item.tags.batch === ref) {
+        const tags: Tags = { ...item.tags, batch: fresh };
+        let params = item.params;
+        movedBytes += batchBytes(item, false);
+        if (!moved++) {
+          delete tags['draft/multiline-concat'];
+          const [target, text = ''] = params;
+          params = [target!, restoreFormatting(item.before ?? '', text) + text];
+        }
+        this.outQueue[i] = line(item.command, params, tags, item);
+        // It starts a message now: its restore codes are its context, not
+        // to be applied again on top of the text before it when it is cut.
+        if (moved === 1) this.outQueue[i]!.before = '';
+        freshBytes += batchBytes(this.outQueue[i]!, moved === 1);
+      } else if (item.command === 'BATCH' && item.params[0] === `-${ref}`) {
+        this.outQueue[i] = line('BATCH', [`-${fresh}`], item.tags, item);
+      }
+    }
+    this.outQueue.splice(cut, 0, line('BATCH', [`-${ref}`], {}), open);
+    batch.lines -= moved;
+    batch.bytes -= movedBytes;
+    this.outBatchLines.set(fresh, { lines: moved, bytes: freshBytes, open, text: batch.text });
+    this.splitBatch(fresh);
+  }
+
+  private enqueue(command: string, params: readonly string[], tags: Tags, hooks: Pick<OutLine, 'first' | 'sent' | 'dropped'> = {}): boolean {
     if (this.ws?.readyState !== WebSocket.OPEN) return false;
-    this.ws.send(serialize(command, params, tags));
+    // A line of a client batch (a multiline message) is part of one message:
+    // the server charges it a fraction of a command, and so does the bucket.
+    const item: OutLine = { line: serialize(command, params, tags), cost: tags.batch ? this.batchLineCost() : 1, command, params, tags, ...hooks };
+    if (command === 'BATCH' && params[0]?.startsWith('+')) this.outBatchLines.set(params[0].slice(1), { lines: 0, bytes: 0, open: item, text: '' });
+    const batch = tags.batch ? this.outBatchLines.get(tags.batch) : undefined;
+    if (batch) {
+      const first = batch.lines++ === 0;
+      batch.bytes += batchBytes(item, first);
+      // A line feed between lines: formatting codes do not run across it.
+      item.before = batch.text + (first || isConcat(item) ? '' : '\n');
+      batch.text = item.before + (params[1] ?? '');
+    }
+    if (command === 'PONG') item.first = true;
+    if (item.first) {
+      // After the lines already let ahead, so they keep their order.
+      const at = this.outQueue.findIndex((queued) => !queued.first);
+      this.outQueue.splice(at === -1 ? this.outQueue.length : at, 0, item);
+    } else {
+      this.outQueue.push(item);
+    }
+    this.flushOut();
     return true;
   }
 
+  /** Forget the queued lines (the connection is gone) and tell their
+   * senders. */
+  private dropQueue(): void {
+    clearTimeout(this.outTimer);
+    const dropped = this.outQueue;
+    this.outQueue = [];
+    this.outBatchLines.clear();
+    for (const item of dropped) item.dropped?.();
+  }
+
+  /** Lines waiting for the send bucket (for tests and diagnostics). */
+  get queued(): number {
+    return this.outQueue.length;
+  }
+
+  private flushOut(): void {
+    const ws = this.ws;
+    clearTimeout(this.outTimer);
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      this.dropQueue();
+      return;
+    }
+    const now = Date.now();
+    this.outTokens = Math.min(SEND_BURST, this.outTokens + (Math.max(0, now - this.outStamp) / 1000) * SEND_RATE);
+    this.outStamp = now;
+    while (this.outQueue.length) {
+      this.refit();
+      const next = this.outQueue[0];
+      if (!next || this.outTokens < next.cost) break;
+      this.outQueue.shift();
+      this.outTokens -= next.cost;
+      ws.send(next.line);
+      if (next.command === 'BATCH' && next.params[0]?.startsWith('-')) this.outBatchLines.delete(next.params[0].slice(1));
+      next.sent?.();
+    }
+    const next = this.outQueue[0];
+    if (next) this.outTimer = setTimeout(() => this.flushOut(), Math.max(20, ((next.cost - this.outTokens) / SEND_RATE) * 1000));
+  }
+
   /** Send with a `label` and resolve with the labelled response (or after
-   * a timeout with what arrived). Falls back to an immediate resolve. */
-  request(command: string, params: readonly string[] = [], tags: Tags = {}): Promise<Message[]> {
+   * a timeout with what arrived). Falls back to an immediate resolve.
+   * `first` sends it ahead of the send bucket's queue, as `sendFirst`;
+   * `sent` runs once the line has gone out. */
+  request(
+    command: string,
+    params: readonly string[] = [],
+    tags: Tags = {},
+    { first = false, timeoutMs = 15_000, sent }: { first?: boolean; timeoutMs?: number; sent?: (label?: string) => void } = {},
+  ): Promise<Message[]> {
     if (!this.has('labeled-response')) {
-      this.send(command, params, tags);
+      this.enqueue(command, params, tags, sent ? { first, sent } : { first });
       return Promise.resolve([]);
     }
     const label = `l${++this.labelSeq}`;
     return new Promise((resolve) => {
-      const timer = setTimeout(() => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const give = () => {
         this.pendingLabels.delete(label);
         resolve([]);
-      }, 15_000);
+      };
       this.pendingLabels.set(label, (messages) => {
         clearTimeout(timer);
         resolve(messages);
       });
-      this.send(command, params, { ...tags, label });
+      // The wait for an answer starts when the line goes out, not while it
+      // waits for the send bucket; a line never sent resolves empty.
+      const queued = this.enqueue(command, params, { ...tags, label }, {
+        first,
+        sent: () => {
+          timer = setTimeout(give, timeoutMs);
+          sent?.(label);
+        },
+        dropped: give,
+      });
+      if (!queued) give();
     });
   }
 
@@ -255,8 +594,16 @@ export class IrcClient {
     this.caps.clear();
     this.available.clear();
     this.isupport.clear();
+    this.user = null;
+    this.host = null;
     this.openBatches.clear();
     this.triedPlain = false;
+    this.nickTries = 0;
+    // A new connection starts with a full bucket and nothing left over.
+    this.dropQueue();
+    this.outTokens = SEND_BURST;
+    this.outStamp = Date.now();
+    clearTimeout(this.outTimer);
     this.submittedSecret = null;
     // A new connection starts without the previous attempt's rejection.
     // (`authRetry` stays: the server said the credential was not checked,
@@ -294,7 +641,12 @@ export class IrcClient {
           } catch (err) {
             if (err instanceof FatalError) {
               this.lastError.value = err.message;
-              this.wantReconnect = false;
+              // Before the first welcome this ends the attempt (the login
+              // screen shows why). A session that was in (its nick taken
+              // on a reconnect, say) waits for "Reconnect" instead: no
+              // loop, and no dead end.
+              if (this.welcomedOnce) this.needsGesture = true;
+              else this.wantReconnect = false;
               ws.close();
               return;
             }
@@ -307,7 +659,9 @@ export class IrcClient {
       if (this.ws !== ws) return;
       clearInterval(this.pingTimer);
       this.ws = null;
+      this.dropQueue();
       this.state.value = 'disconnected';
+      this.closed();
       this.scheduleReconnect();
     };
     ws.onerror = () => {
@@ -410,6 +764,7 @@ export class IrcClient {
       this.pendingLabels.get(label)?.([msg]);
       this.pendingLabels.delete(label);
     }
+    this.learnUserHost(msg);
 
     switch (msg.command) {
       case 'PING':
@@ -487,9 +842,19 @@ export class IrcClient {
         break;
       case '433':
         if (this.state.value === 'registering') {
-          const next = `${msg.params[1] ?? this.options?.nick ?? 'web'}_`.slice(0, 30);
-          this.send('NICK', [next]);
+          // Taken: try the nick with a `_`, then with a few random digits
+          // (a nick at the length limit cannot grow), and give up after a
+          // few tries instead of looping.
+          if (++this.nickTries > 4) throw new FatalError(t('login.nickInUse', { nick: this.options?.nick ?? '' }));
+          const base = this.options?.nick ?? msg.params[1] ?? 'web';
+          const suffix = this.nickTries === 1 ? '_' : String(Math.floor(Math.random() * 900) + 100);
+          this.send('NICK', [`${base.slice(0, Math.max(1, this.maxNickLength() - suffix.length))}${suffix}`]);
         }
+        break;
+      case '432':
+        // An invalid nick never gets a welcome: stop here with the reason
+        // instead of waiting for the server's registration timeout.
+        if (this.state.value === 'registering') throw new FatalError(t('login.badNick', { nick: msg.params[1] ?? this.options?.nick ?? '' }));
         break;
       case 'NICK':
         if (msg.source && this.fold(msg.source.name) === this.fold(this.nick.value)) {
@@ -506,6 +871,30 @@ export class IrcClient {
         break;
     }
     this.emit(msg);
+  }
+
+  /** Keep my username and host as the server shows them. */
+  private learnUserHost(msg: Message): void {
+    const mine = (name: string | undefined) => !!name && !!this.nick.value && this.fold(name) === this.fold(this.nick.value);
+    if (msg.command === '001') {
+      // "Welcome to the … Network, nick!user@host"
+      const mask = /(\S+)!(\S+)@(\S+)\s*$/.exec(msg.params.at(-1) ?? '');
+      if (mask && mask[1] === msg.params[0]) {
+        this.user = mask[2] ?? null;
+        this.host = mask[3] ?? null;
+      }
+    } else if (msg.command === 'CHGHOST' && mine(msg.source?.name) && msg.params.length >= 2) {
+      this.user = msg.params[0] ?? null;
+      this.host = msg.params[1] ?? null;
+    } else if (msg.command === '396' && msg.params[1]) {
+      // RPL_VISIBLEHOST: `[user@]host`
+      const at = msg.params[1].lastIndexOf('@');
+      if (at > 0) this.user = msg.params[1].slice(0, at);
+      this.host = msg.params[1].slice(at + 1);
+    } else if (msg.source?.user && msg.source.host && mine(msg.source.name)) {
+      this.user = msg.source.user;
+      this.host = msg.source.host;
+    }
   }
 
   private handleBatch(msg: Message): void {
