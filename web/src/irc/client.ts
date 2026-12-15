@@ -112,6 +112,26 @@ interface OutLine {
   dropped?: () => void;
 }
 
+/** A multiline batch we opened and have not yet closed on the wire:
+ * its lines and bytes against the server's `max-lines` and `max-bytes`,
+ * and its text so far (lines joined by line feeds, as the receiver reads
+ * it), whose formatting a later line continues. */
+interface OutBatch {
+  lines: number;
+  bytes: number;
+  open: OutLine;
+  text: string;
+}
+
+const isConcat = (item: OutLine): boolean => 'draft/multiline-concat' in item.tags;
+
+/** What a line adds to its batch's `max-bytes`: its text, and the line
+ * feed that joins it to the one before (none for the first or a concat
+ * line). */
+function batchBytes(item: OutLine, first: boolean): number {
+  return utf8Bytes(item.params[1] ?? '') + (first || isConcat(item) ? 0 : 1);
+}
+
 /** The lines `item` (to `target`) becomes when cut into `pieces`: the
  * later ones of a batch line `draft/multiline-concat`, of a message
  * messages of their own (without its label). It counts as sent once all
@@ -192,7 +212,7 @@ export class IrcClient {
   private outTimer: ReturnType<typeof setTimeout> | undefined;
   /** Lines queued so far for each multiline batch we opened and have not
    * yet closed on the wire, against the server's `max-lines`. */
-  private outBatchLines = new Map<string, { lines: number; open: OutLine; text: string }>();
+  private outBatchLines = new Map<string, OutBatch>();
   private outBatchSplits = 0;
   /** Other nicks tried for this connection after a 433 at registration. */
   private nickTries = 0;
@@ -400,8 +420,8 @@ export class IrcClient {
   }
 
   /**
-   * Keep the batch `ref` within the server's `max-lines` (a batch over it
-   * is refused whole): close it after as many lines as it may hold and
+   * Keep the batch `ref` within the server's `max-lines` and `max-bytes`
+   * (a batch over either is refused whole): close it after as many lines as it may hold and
    * carry its queued rest in a new batch, opened like it, and so on. The
    * first line of the new batch starts a new message (a batch may not
    * start with a concat line), so nothing of the text is lost; it starts
@@ -409,10 +429,17 @@ export class IrcClient {
    */
   private splitBatch(ref: string): void {
     const batch = this.outBatchLines.get(ref);
-    const max = this.multilineLimits().maxLines;
-    if (!batch || batch.lines <= max) return;
+    const { maxLines, maxBytes } = this.multilineLimits();
+    if (!batch || (batch.lines <= maxLines && batch.bytes <= maxBytes)) return;
     const queued = this.outQueue.flatMap((item, i) => (item.tags.batch === ref ? [i] : []));
-    const keep = max - (batch.lines - queued.length);
+    // What went out already, then as many queued lines as still fit.
+    let lines = batch.lines - queued.length;
+    let bytes = batch.bytes - queued.reduce((sum, i, n) => sum + batchBytes(this.outQueue[i]!, lines + n === 0), 0);
+    const keep = queued.findIndex((i) => {
+      bytes += batchBytes(this.outQueue[i]!, lines === 0);
+      return ++lines > maxLines || bytes > maxBytes;
+    });
+    if (keep === -1) return;
     const cut = queued[Math.max(1, keep)];
     if (cut === undefined) return;
     const fresh = `${ref}s${(++this.outBatchSplits).toString(36)}`;
@@ -427,24 +454,29 @@ export class IrcClient {
     });
     const open = line('BATCH', [`+${fresh}`, type, ...rest], batch.open.tags);
     let moved = 0;
+    let movedBytes = 0;
+    let freshBytes = 0;
     for (let i = cut; i < this.outQueue.length; i++) {
       const item = this.outQueue[i]!;
       if (item.tags.batch === ref) {
         const tags: Tags = { ...item.tags, batch: fresh };
         let params = item.params;
+        movedBytes += batchBytes(item, false);
         if (!moved++) {
           delete tags['draft/multiline-concat'];
           const [target, text = ''] = params;
           params = [target!, restoreFormatting(item.before ?? '', text) + text];
         }
         this.outQueue[i] = line(item.command, params, tags, item);
+        freshBytes += batchBytes(this.outQueue[i]!, moved === 1);
       } else if (item.command === 'BATCH' && item.params[0] === `-${ref}`) {
         this.outQueue[i] = line('BATCH', [`-${fresh}`], item.tags, item);
       }
     }
     this.outQueue.splice(cut, 0, line('BATCH', [`-${ref}`], {}), open);
     batch.lines -= moved;
-    this.outBatchLines.set(fresh, { lines: moved, open, text: batch.text });
+    batch.bytes -= movedBytes;
+    this.outBatchLines.set(fresh, { lines: moved, bytes: freshBytes, open, text: batch.text });
     this.splitBatch(fresh);
   }
 
@@ -453,12 +485,14 @@ export class IrcClient {
     // A line of a client batch (a multiline message) is part of one message:
     // the server charges it a fraction of a command, and so does the bucket.
     const item: OutLine = { line: serialize(command, params, tags), cost: tags.batch ? this.batchLineCost() : 1, command, params, tags, ...hooks };
-    if (command === 'BATCH' && params[0]?.startsWith('+')) this.outBatchLines.set(params[0].slice(1), { lines: 0, open: item, text: '' });
+    if (command === 'BATCH' && params[0]?.startsWith('+')) this.outBatchLines.set(params[0].slice(1), { lines: 0, bytes: 0, open: item, text: '' });
     const batch = tags.batch ? this.outBatchLines.get(tags.batch) : undefined;
     if (batch) {
-      batch.lines++;
-      item.before = batch.text;
-      batch.text += params[1] ?? '';
+      const first = batch.lines++ === 0;
+      batch.bytes += batchBytes(item, first);
+      // A line feed between lines: formatting codes do not run across it.
+      item.before = batch.text + (first || isConcat(item) ? '' : '\n');
+      batch.text = item.before + (params[1] ?? '');
     }
     if (command === 'PONG') item.first = true;
     if (item.first) {

@@ -7,6 +7,11 @@ import { fakeChat } from './helpers';
 
 const bytes = (s: string) => new TextEncoder().encode(s).length;
 
+/** The bytes a batch's lines count against `max-bytes`: their text, and a
+ * line feed between them except before a concat line. */
+const batchBytes = (lines: { params: string[]; tags: Record<string, string | undefined> }[]): number =>
+  lines.reduce((sum, m, i) => sum + new TextEncoder().encode(m.params[1]!).length + (i && !('draft/multiline-concat' in m.tags) ? 1 : 0), 0);
+
 /** The messages a receiver sees for what was sent (multiline batches joined). */
 function received(sent: string[]): string[] {
   const out: string[] = [];
@@ -557,6 +562,22 @@ describe('chat model', () => {
         const restored = lines.map((m, i) => (i && m.tags.batch !== lines[i - 1]!.tags.batch ? m.params[1]!.slice(4) : m.params[1]!));
         expect(restored.join('')).toBe(text);
         expectFits(fake.sent.slice(before), mask);
+        // And every batch within max-bytes, restore codes included.
+        for (const ref of refs) expect(batchBytes(lines.filter((m) => m.tags.batch === ref))).toBeLessThanOrEqual(40000);
+      });
+
+      it('does not read a colour code across a line feed when restoring', () => {
+        const fake = inChannel(true);
+        fake.chat.client.available.set('draft/multiline', 'max-bytes=40000,max-lines=30');
+        // A bare colour code ends the line: the next one starts with the text "04".
+        fake.chat.say(fake.c, `\x03\n04 ${words(2600)}`);
+        fake.feed(`:me!u@h CHGHOST ident ${host}`);
+        vi.advanceTimersByTime(60_000);
+        const lines = privmsgs(fake.sent);
+        const refs = [...new Set(lines.map((m) => m.tags.batch!))];
+        expect(refs.length).toBeGreaterThan(1);
+        // No formatting is in effect where a batch was cut: nothing to restore.
+        for (const ref of refs.slice(1)) expect(lines.find((m) => m.tags.batch === ref)!.params[1]).not.toMatch(/^\x03/);
       });
     });
   });
