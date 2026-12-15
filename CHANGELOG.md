@@ -49,6 +49,22 @@ older servers ignore.
   `BATCH` frames of a STATUSMSG batch reached nobody and its blank lines
   reached every multiline-capable member; both now reach only the members
   with the status, as its other lines do.
+- **Each device of a multiclient user gets messages as it negotiated.** A
+  line was rendered once for the capabilities of all of the user's
+  connections, so a device without `draft/multiline` got `BATCH` frames,
+  blank batch lines and `batch` references it could not use (and the same
+  for other capability-dependent forms, such as `extended-join`). Each
+  connection now gets the line rendered for its own capabilities, and a
+  line meant only for some capability reaches only the devices that have it.
+- **A multi-line message from a linked server can't overflow a SendQ.** It
+  reached each device as one queue entry, rendered for that device, so a
+  message of more lines than a client's SendQ (`sendq_lines`) no longer
+  disconnects it, and its lines stay together.
+- **A deletion can't overtake the message it deletes.** A `REDACT` made
+  while a multi-line message was being stored and relayed (on its server or
+  on one it passes through) could reach a linked server before the message,
+  which then kept it. Storing, delivering and relaying a multi-line message
+  and redacting one now happen in order per channel or conversation.
 
 ### Added
 

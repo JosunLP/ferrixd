@@ -140,11 +140,15 @@ async fn bot_task(
                 let bytes = match line {
                     Outbound::Line(bytes) | Outbound::Close(bytes) => bytes,
                 };
-                if let Some(payload) = addressed_to_bot(&bytes, &entry.nick())
-                    && let Some(plugins) = server.plugins()
-                {
-                    let outcome = plugins.on_bot_message(&plugin, &payload);
-                    server.apply_plugin_actions(outcome.actions);
+                // A queue entry can hold several lines (a relayed multiline
+                // message comes as one).
+                for line in bytes.split_inclusive(|b| *b == b'\n') {
+                    if let Some(payload) = addressed_to_bot(line, &entry.nick())
+                        && let Some(plugins) = server.plugins()
+                    {
+                        let outcome = plugins.on_bot_message(&plugin, &payload);
+                        server.apply_plugin_actions(outcome.actions);
+                    }
                 }
             }
         }

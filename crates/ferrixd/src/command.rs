@@ -2204,11 +2204,18 @@ impl Session {
         // its whole text), so CHATHISTORY replays it as a batch again.
         // Recorded before the batch closes: a multiline client acts on the
         // message only then, so a REDACT of it always finds it.
+        // From the record to the relay, in the history order (see
+        // `Server::history_order`): a REDACT that finds the message goes to
+        // the links only after its lines, so no server gets them after it.
+        let server = self.server.clone();
+        let order_key = self.multiline_history.as_ref().map(|p| p.folded.clone());
+        let order = order_key.as_deref().map(|key| server.history_order(key));
         if let Some(pending) = self.multiline_history.take() {
             self.store_history(&pending.folded, pending.destination, pending.message);
         }
         self.multiline_frame(&batch.target, &send, false);
         self.relay_batch(&batch.target, &send, batch.is_notice);
+        drop(order);
         // Web Push for a channel batch: once, on the whole text.
         if let Some(push) = self.multiline_send.take().and_then(|ml| ml.channel_push)
             && let Some(channel) = self.server.find_channel(&push.channel)
@@ -2451,10 +2458,9 @@ impl Session {
                     Some(self.entry.id),
                 );
             }
-        } else if let Some(dest) = self.server.find_client(&self.server.fold(target))
-            && dest.caps().has(Cap::Multiline)
-        {
-            deliver::to_client(&dest, &event);
+        } else if let Some(dest) = self.server.find_client(&self.server.fold(target)) {
+            // Of a multiclient recipient, only the devices with the cap.
+            deliver::to_client_capped(&dest, &event, Cap::Multiline);
         }
         // The sender sees its own batch frames only with echo-message.
         let caps = self.caps();
@@ -3764,10 +3770,14 @@ impl Session {
             }
             // A SILENCE'd sender is dropped without telling either side (the
             // point of a server-side ignore).
-            if !dest.silences(&source_mask)
-                && !(blank_batch_line && !dest.caps().has(Cap::Multiline))
-            {
-                deliver::to_client(&dest, &event);
+            if !dest.silences(&source_mask) {
+                // A blank batch line exists only inside the batch: it goes
+                // to the recipient's devices with the cap alone.
+                if blank_batch_line {
+                    deliver::to_client_capped(&dest, &event, Cap::Multiline);
+                } else {
+                    deliver::to_client(&dest, &event);
+                }
                 // One push per multiline batch, not one per line: the
                 // first line that would push uses it.
                 if !is_notice
@@ -7795,6 +7805,11 @@ impl Session {
                 );
                 return;
             }
+            // From the lookup to the relay, in the channel's history order: a
+            // multiline message being committed meanwhile is found only once
+            // its lines are on the links, so this goes out after them.
+            let server = self.server.clone();
+            let _order = server.history_order(&folded);
             let Some(stored) = self.server.history.find(&folded, msgid) else {
                 self.fail(
                     "REDACT",
@@ -7860,6 +7875,9 @@ impl Session {
                 &self.server.dm_identity(&self.entry.nick()),
                 &self.server.dm_identity_lookup(target),
             );
+            // In the conversation's history order (see the channel case).
+            let server = self.server.clone();
+            let _order = server.history_order(&pair);
             let Some(stored) = self.server.history.find(&pair, msgid) else {
                 self.fail(
                     "REDACT",

@@ -230,7 +230,7 @@ pub struct ServerInfo {
 const MAX_REMOTE_BATCHES: usize = 256;
 
 /// A multiline message a peer relays (`SMULTI`), collected line by line.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct RemoteBatch {
     /// The peer it arrives from.
     origin_sid: String,
@@ -330,17 +330,11 @@ impl RemoteMultiline<'_> {
         if self.notice { "NOTICE" } else { "PRIVMSG" }
     }
 
-    /// Deliver the message through `send(event, multiline_only, blank)`: a
-    /// `draft/multiline` batch to recipients with that cap (its frames are
-    /// `multiline_only`), each non-blank line as a message of its own to the
-    /// others (a `blank` line only exists inside the batch). Returns the
-    /// first non-blank line's event, which carries the msgid (for Web Push).
-    fn deliver(
-        &self,
-        history: &History,
-        lines: &[(String, bool)],
-        send: impl Fn(&crate::deliver::Event, bool, bool),
-    ) -> Option<crate::deliver::Event> {
+    /// The message as recipients get it: a `draft/multiline` batch to those
+    /// with that cap, each non-blank line as a message of its own to the
+    /// others (a blank line only exists inside the batch). Each part says
+    /// whether only batch recipients get it.
+    fn parts(&self, history: &History, lines: &[(String, bool)]) -> RemoteParts {
         use crate::cap::Cap;
         let time = format_server_time(self.time_ms);
         let reference = history.next_msgid();
@@ -355,7 +349,8 @@ impl RemoteMultiline<'_> {
         if let Some(tags) = self.tags {
             start = start.with_client_tags(tags.to_owned());
         }
-        send(&start, true, false);
+        let mut parts = Vec::with_capacity(lines.len() + 2);
+        parts.push((start, true));
         let mut first = None;
         for (text, concat) in lines {
             let mut event = crate::deliver::Event::new(format!(
@@ -379,14 +374,17 @@ impl RemoteMultiline<'_> {
                 event = event.with_msgid(self.msgid.to_owned());
                 first = Some(event.clone());
             }
-            send(&event, false, text.is_empty());
+            parts.push((event, text.is_empty()));
         }
-        send(
-            &crate::deliver::Event::new(format!(":{} BATCH -{reference}", self.source)),
+        parts.push((
+            crate::deliver::Event::new(format!(":{} BATCH -{reference}", self.source)),
             true,
-            false,
-        );
-        first
+        ));
+        RemoteParts {
+            parts,
+            first,
+            rendered: Vec::new(),
+        }
     }
 
     /// The link frames that pass the message on: `SMULTI +`, its lines (as
@@ -453,6 +451,52 @@ impl RemoteMultiline<'_> {
         frames
     }
 }
+
+/// A relayed multiline message rendered for local recipients (see
+/// [`RemoteMultiline::parts`]).
+struct RemoteParts {
+    /// Each line or batch frame, and whether only batch recipients get it.
+    parts: Vec<(crate::deliver::Event, bool)>,
+    /// The first non-blank line, which carries the msgid (for Web Push).
+    first: Option<crate::deliver::Event>,
+    /// The whole message as rendered so far, by the recipient's caps.
+    rendered: Vec<(u64, Bytes)>,
+}
+
+impl RemoteParts {
+    /// Every line a connection with `caps` gets, in one piece.
+    fn bytes_for(&mut self, caps: crate::cap::CapSet) -> Bytes {
+        if let Some((_, bytes)) = self.rendered.iter().find(|(k, _)| *k == caps.bits()) {
+            return bytes.clone();
+        }
+        let batch = caps.has(crate::cap::Cap::Multiline);
+        let mut out = Vec::new();
+        for (event, batch_only) in &self.parts {
+            if batch || !batch_only {
+                out.extend_from_slice(&event.render_for(caps));
+            }
+        }
+        let bytes = Bytes::from(out);
+        self.rendered.push((caps.bits(), bytes.clone()));
+        bytes
+    }
+
+    /// Queue the message on each of `entry`'s connections, rendered for
+    /// the caps that connection negotiated, as one queue entry: a message of
+    /// more lines than the connection's SendQ holds does not overflow it,
+    /// and its lines reach the socket in order, with nothing in between.
+    fn send_to(&mut self, entry: &ClientEntry) {
+        entry.for_each_connection(|conn| {
+            let bytes = self.bytes_for(conn.own_caps());
+            if !bytes.is_empty() {
+                conn.send_direct(bytes);
+            }
+        });
+    }
+}
+
+/// How many locks [`Server::history_order`] spreads conversations over.
+const HISTORY_ORDER_STRIPES: usize = 64;
 
 /// How many local multiline messages [`RelayedLines`] remembers.
 const MAX_RELAYED_BATCHES: usize = 4096;
@@ -1103,6 +1147,9 @@ pub struct Server {
     /// by batch msgid: a REDACT of the batch also names them, for linked
     /// servers older than 1.9.1 that stored the lines one by one.
     relayed_lines: Mutex<RelayedLines>,
+    /// Orders, per conversation, a message's commit against a redaction of
+    /// it: see [`Server::history_order`].
+    history_order: Box<[Mutex<()>]>,
     /// Secondary index of remote users by UID → folded nick, so uid lookups are
     /// O(1). Kept consistent via [`Server::remote_insert`] /
     /// [`Server::remote_remove_by_uid`].
@@ -1277,6 +1324,7 @@ impl Server {
             remote_users: DashMap::new(),
             remote_batches: Mutex::new(HashMap::new()),
             relayed_lines: Mutex::new(RelayedLines::default()),
+            history_order: (0..HISTORY_ORDER_STRIPES).map(|_| Mutex::new(())).collect(),
             remote_by_uid: DashMap::new(),
             remote_epochs: DashMap::new(),
             remote_channels: DashMap::new(),
@@ -4763,21 +4811,11 @@ impl Server {
     /// deliver it to local recipients, record it, and pass it on.
     pub fn remote_batch_close(&self, origin_sid: &str, msgid: &str, source: &str, target: &str) {
         let folded = self.fold(target);
-        let batch = {
-            let mut open = self.remote_batches.lock();
-            match open.get(msgid) {
-                Some(b)
-                    if b.origin_sid == origin_sid
-                        && b.source == source
-                        && b.names(self, &folded) =>
-                {
-                    open.remove(msgid)
-                }
-                _ => None,
-            }
-        };
-        if let Some(batch) = batch {
-            self.deliver_remote_batch(msgid.to_owned(), batch);
+        let ours = self.remote_batches.lock().get(msgid).is_some_and(|b| {
+            b.origin_sid == origin_sid && b.source == source && b.names(self, &folded)
+        });
+        if ours {
+            self.deliver_remote_batch(msgid);
         }
     }
 
@@ -4822,57 +4860,60 @@ impl Server {
     /// Deliver, with what it has, the multiline message `msgid` from
     /// `origin_sid` whose end never came; it is delivered once.
     pub fn flush_expired_remote_batch(&self, origin_sid: &str, msgid: &str) {
-        let batch = {
-            let mut open = self.remote_batches.lock();
-            match open.get(msgid) {
-                Some(b) if b.origin_sid == origin_sid && b.expired() => open.remove(msgid),
-                _ => None,
-            }
-        };
-        if let Some(batch) = batch {
-            self.deliver_remote_batch(msgid.to_owned(), batch);
+        let expired = self
+            .remote_batches
+            .lock()
+            .get(msgid)
+            .is_some_and(|b| b.origin_sid == origin_sid && b.expired());
+        if expired {
+            self.deliver_remote_batch(msgid);
         }
     }
 
     /// Deliver (and drop) the collected multiline messages `which` selects.
     fn flush_remote_batches(&self, which: impl Fn(&RemoteBatch) -> bool) {
-        let done: Vec<(String, RemoteBatch)> = {
-            let mut open = self.remote_batches.lock();
-            let ids: Vec<String> = open
-                .iter()
-                .filter(|(_, b)| which(b))
-                .map(|(id, _)| id.clone())
-                .collect();
-            ids.into_iter()
-                .filter_map(|id| open.remove(&id).map(|b| (id, b)))
-                .collect()
-        };
-        for (msgid, batch) in done {
-            self.deliver_remote_batch(msgid, batch);
+        let ids: Vec<String> = self
+            .remote_batches
+            .lock()
+            .iter()
+            .filter(|(_, b)| which(b))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for msgid in ids {
+            self.deliver_remote_batch(&msgid);
         }
     }
 
     /// A complete multiline message from a peer: to a channel or a user, as
-    /// one message, the way a local one is delivered.
-    fn deliver_remote_batch(&self, msgid: String, batch: RemoteBatch) {
+    /// one message, the way a local one is delivered. It stays among the
+    /// open ones, where a redaction marks it, until it is committed under
+    /// [`Self::history_order`]: a redaction either comes first and it is
+    /// dropped, or comes after it is stored, shown and passed on.
+    fn deliver_remote_batch(&self, msgid: &str) {
+        let Some(batch) = self.remote_batches.lock().get(msgid).cloned() else {
+            return;
+        };
         if batch.overflowed {
+            self.remote_batches.lock().remove(msgid);
             tracing::warn!(peer = %batch.origin_sid, %msgid, "dropping a relayed multiline message over the limits");
-            return;
-        }
-        if batch.redacted {
-            return;
-        }
-        if batch.lines.iter().all(|(text, _)| text.is_empty()) {
             return;
         }
         if self.is_channel(batch.target.trim_start_matches(['@', '+'])) {
             self.deliver_remote_channel_batch(msgid, batch);
         } else {
-            self.deliver_remote_user_batch(msgid, batch);
+            self.deliver_remote_user_batch(msgid, &batch);
         }
     }
 
-    fn deliver_remote_channel_batch(&self, msgid: String, batch: RemoteBatch) {
+    /// Take the open multiline message `msgid` out to commit it, holding
+    /// the history order (see [`Self::deliver_remote_batch`]): `None` when
+    /// it was redacted meanwhile (or is gone).
+    fn take_remote_batch(&self, msgid: &str) -> Option<RemoteBatch> {
+        let batch = self.remote_batches.lock().remove(msgid)?;
+        (!batch.redacted).then_some(batch)
+    }
+
+    fn deliver_remote_channel_batch(&self, msgid: &str, batch: RemoteBatch) {
         let (status, base_name) = match batch.target.split_at_checked(1) {
             Some(("@", rest)) => (Some(true), rest),
             Some(("+", rest)) => (Some(false), rest),
@@ -4880,6 +4921,7 @@ impl Server {
         };
         let folded = self.fold(base_name);
         let Some(channel) = self.find_channel(&folded) else {
+            self.remote_batches.lock().remove(msgid);
             return;
         };
         let source_nick = batch.source.split('!').next().unwrap_or(&batch.source);
@@ -4903,6 +4945,12 @@ impl Server {
             lines.push((text, *concat));
             ids.push(id.clone());
         }
+        // Committed in the history order (see `deliver_remote_batch`); the
+        // plugins ran before it.
+        let _order = self.history_order(&folded);
+        if self.take_remote_batch(msgid).is_none() {
+            return;
+        }
         if lines.iter().all(|(text, _)| text.is_empty()) {
             return;
         }
@@ -4914,7 +4962,7 @@ impl Server {
                 &folded,
                 Some(&channel),
                 Arc::new(crate::history::StoredMessage {
-                    msgid: msgid.clone(),
+                    msgid: msgid.to_owned(),
                     time_ms: batch.time_ms,
                     source: batch.source.clone(),
                     account: account.clone(),
@@ -4930,7 +4978,7 @@ impl Server {
             None => display.clone(),
         };
         let message = RemoteMultiline {
-            msgid: &msgid,
+            msgid,
             source: &batch.source,
             target: &wire_target,
             notice: batch.notice,
@@ -4940,24 +4988,21 @@ impl Server {
             bot,
             oper,
         };
-        let first = message.deliver(&self.history, &lines, |event, multiline_only, blank| {
-            if multiline_only || blank {
-                crate::deliver::to_channel_capped_status(
-                    &channel,
-                    event,
-                    crate::cap::Cap::Multiline,
-                    status,
-                    None,
-                );
-            } else {
-                match status {
-                    Some(op_only) => {
-                        crate::deliver::to_channel_status(&channel, event, op_only, None);
-                    }
-                    None => crate::deliver::to_channel(&channel, event, None),
-                }
-            }
-        });
+        // The local members it reaches (a STATUSMSG batch: those holding the
+        // status), each as one message (see `RemoteParts::send_to`).
+        let members: Vec<Arc<ClientEntry>> = channel
+            .data
+            .lock()
+            .members
+            .values()
+            .filter(|m| status.is_none_or(|op_only| m.prefix.op || (!op_only && m.prefix.voice)))
+            .map(|m| m.entry.clone())
+            .collect();
+        let mut parts = message.parts(&self.history, &lines);
+        for member in &members {
+            parts.send_to(member);
+        }
+        let first = parts.first.take();
         if status.is_none()
             && !batch.notice
             && crate::webpush::pushable(&joined)
@@ -4979,17 +5024,25 @@ impl Server {
         }
     }
 
-    fn deliver_remote_user_batch(&self, msgid: String, batch: RemoteBatch) {
+    fn deliver_remote_user_batch(&self, msgid: &str, batch: &RemoteBatch) {
         let folded_target = self.fold(&batch.target);
         let source_nick = batch.source.split('!').next().unwrap_or(&batch.source);
+        let key = self.dm_key(source_nick, &folded_target);
+        // Committed in the history order (see `deliver_remote_batch`).
+        let _order = self.history_order(&key);
+        if self.take_remote_batch(msgid).is_none()
+            || batch.lines.iter().all(|(text, _)| text.is_empty())
+        {
+            return;
+        }
         let (account, bot, oper) = self.remote_source_meta(&batch.source);
         if let Some(client) = self.find_client(&folded_target) {
             let target_nick = client.nick();
             let joined = join_batch_lines(&batch.lines);
             self.history.record(
-                &self.dm_key(source_nick, &folded_target),
+                &key,
                 Arc::new(crate::history::StoredMessage {
-                    msgid: msgid.clone(),
+                    msgid: msgid.to_owned(),
                     time_ms: batch.time_ms,
                     source: batch.source.clone(),
                     account: account.clone(),
@@ -5003,7 +5056,7 @@ impl Server {
                 return;
             }
             let message = RemoteMultiline {
-                msgid: &msgid,
+                msgid,
                 source: &batch.source,
                 target: &target_nick,
                 notice: batch.notice,
@@ -5013,16 +5066,10 @@ impl Server {
                 bot,
                 oper,
             };
-            let multiline = client.caps().has(crate::cap::Cap::Multiline);
-            let first = message.deliver(
-                &self.history,
-                &batch.lines,
-                |event, multiline_only, blank| {
-                    if multiline || !(multiline_only || blank) {
-                        crate::deliver::to_client(&client, event);
-                    }
-                },
-            );
+            // Each device as it negotiated, the whole message at once.
+            let mut parts = message.parts(&self.history, &batch.lines);
+            parts.send_to(&client);
+            let first = parts.first.take();
             if !batch.notice
                 && crate::webpush::pushable(&joined)
                 && let Some(event) = first
@@ -5032,7 +5079,7 @@ impl Server {
         } else if let Some(remote) = self.find_remote_user(&folded_target) {
             // Multi-hop: on towards the target's server, still one message.
             let message = RemoteMultiline {
-                msgid: &msgid,
+                msgid,
                 source: &batch.source,
                 target: &remote.nick,
                 notice: batch.notice,
@@ -7229,6 +7276,21 @@ impl Server {
         self.propagate_to_links(&msg.to_line());
     }
 
+    /// Hold this while committing a multiline message to the history `key`
+    /// (a channel's folded name, a conversation's pair key) — storing,
+    /// delivering and relaying it — or while redacting a message there,
+    /// from the lookup to the relay. A redaction then either finds the
+    /// message and goes out after its lines, on every link, or finds
+    /// nothing (an open batch it marks instead). Never held across plugin
+    /// calls or an `.await`, and never two at once.
+    pub fn history_order(&self, key: &str) -> parking_lot::MutexGuard<'_, ()> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut hasher);
+        let stripe = usize::try_from(hasher.finish() % HISTORY_ORDER_STRIPES as u64).unwrap_or(0);
+        self.history_order[stripe].lock()
+    }
+
     /// Propagate a local message redaction to all peers (S2S). Flooded like
     /// WALLOPS: every server holding replayable history for the target must
     /// delete the message.
@@ -7295,14 +7357,24 @@ impl Server {
     /// Apply a message redaction arriving over a link: delete the message from
     /// local history and tell capable local clients (draft/message-redaction).
     pub fn remote_redact(&self, source: &str, target: &str, msgid: &str, reason: &str) {
+        let mask = self.remote_source_mask(source);
+        // In the history order of the conversation (see
+        // [`Self::history_order`]): a multiline message from a peer being
+        // completed meanwhile is either still open here, or already stored.
+        let (_, base) = match target.split_at_checked(1) {
+            Some((s @ ("@" | "+"), rest)) if self.is_channel(rest) => (s, rest),
+            _ => ("", target),
+        };
+        let key = if self.is_channel(base) {
+            self.fold(base)
+        } else {
+            self.dm_key(mask.split('!').next().unwrap_or(&mask), target)
+        };
+        let _order = self.history_order(&key);
         // A multiline message still being collected is redacted before it is
         // complete: its remaining lines are still taken in, and its end then
         // delivers and stores nothing.
         {
-            let (_, base) = match target.split_at_checked(1) {
-                Some((s @ ("@" | "+"), rest)) if self.is_channel(rest) => (s, rest),
-                _ => ("", target),
-            };
             let folded = self.fold(base);
             if let Some(batch) = self.remote_batches.lock().get_mut(msgid) {
                 let batch_base = batch.target.trim_start_matches(['@', '+']);
@@ -7311,7 +7383,6 @@ impl Server {
                 }
             }
         }
-        let mask = self.remote_source_mask(source);
         let build = |display: &str, msgid: &str| {
             let mut line = Line::server(&mask)
                 .command("REDACT")
@@ -8830,6 +8901,27 @@ impl ClientEntry {
             } else {
                 self.send_direct(bytes);
             }
+        }
+    }
+
+    /// Whether other connections are attached to this user (multiclient).
+    #[must_use]
+    pub fn has_attached(&self) -> bool {
+        self.has_attached.load(Ordering::Relaxed)
+    }
+
+    /// Call `f` with every open connection serving this user: the attached
+    /// ones, then its own. Each is its own entry, so `f` sees the
+    /// capabilities that connection negotiated ([`Self::own_caps`]) and
+    /// queues on it alone ([`Self::send_direct`]).
+    pub fn for_each_connection(&self, mut f: impl FnMut(&ClientEntry)) {
+        if self.has_attached.load(Ordering::Relaxed) {
+            for conn in self.attached.lock().iter() {
+                f(conn);
+            }
+        }
+        if self.primary_alive.load(Ordering::Relaxed) {
+            f(self);
         }
     }
 
@@ -11441,6 +11533,128 @@ mod tests {
             .map(|m| m.msgid.clone())
             .collect();
         assert_eq!(stored, ["K"]);
+    }
+
+    /// Relay the multiline message `msgid` of `lines` from `n!u@h` on peer
+    /// `2BB` to `target`, start to end.
+    fn relay_batch_from_peer(server: &Server, msgid: &str, target: &str, lines: &[&str]) {
+        server.remote_batch_open(
+            "2BB",
+            msgid.to_owned(),
+            "n!u@h".to_owned(),
+            target.to_owned(),
+            false,
+            1,
+            None,
+        );
+        for (index, text) in lines.iter().enumerate() {
+            let id = crate::s2s::batch_line_msgid(msgid, index, false);
+            assert!(server.remote_batch_line("2BB", "n!u@h", target, false, Some(&id), text));
+        }
+        server.remote_batch_close("2BB", msgid, "n!u@h", target);
+    }
+
+    #[test]
+    fn a_relayed_batch_longer_than_a_sendq_reaches_the_client_whole() {
+        let server = test_server();
+        let lines: Vec<String> = (0..10).map(|i| format!("line {i}")).collect();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        for multiline in [false, true] {
+            // A SendQ of four lines, empty, and a message of ten.
+            let (entry, mut rx) = ClientEntry::new(1, "127.0.0.1".to_owned(), 4);
+            entry.data.lock().nick = "bob".to_owned();
+            if multiline {
+                entry.set_caps(caps_of(&[
+                    crate::cap::Cap::Batch,
+                    crate::cap::Cap::Multiline,
+                ]));
+            }
+            let (channel, _) = server.get_or_create_channel("#a", "#a");
+            channel.data.lock().members.insert(
+                1,
+                Member {
+                    entry: entry.clone(),
+                    prefix: MemberPrefix::default(),
+                },
+            );
+            relay_batch_from_peer(&server, if multiline { "M" } else { "P" }, "#a", &lines);
+            assert!(!entry.overflowed());
+            let got = drain_mailbox(&mut rx);
+            assert_eq!(got.matches("PRIVMSG #a :line ").count(), 10, "{got}");
+            assert_eq!(got.contains("BATCH +"), multiline, "{got}");
+            let order: Vec<usize> = (0..10)
+                .map(|i| got.find(&format!(":line {i}\r\n")).unwrap_or(usize::MAX))
+                .collect();
+            assert!(order.is_sorted(), "{got}");
+        }
+    }
+
+    #[test]
+    fn a_relayed_batch_reaches_each_device_as_it_negotiated() {
+        let server = test_server();
+        let (plain, mut plain_rx) = ClientEntry::new(1, "127.0.0.1".to_owned(), 64);
+        let (device, mut device_rx) = ClientEntry::new(2, "127.0.0.1".to_owned(), 64);
+        plain.data.lock().nick = "bob".to_owned();
+        device.set_caps(caps_of(&[
+            crate::cap::Cap::Batch,
+            crate::cap::Cap::Multiline,
+            crate::cap::Cap::MessageTags,
+        ]));
+        plain.attach(device);
+        server.claim_nick("bob", &plain);
+        relay_batch_from_peer(&server, "D", "bob", &["one", "", "two"]);
+        let plain_got = drain_mailbox(&mut plain_rx);
+        let device_got = drain_mailbox(&mut device_rx);
+        // The device without the cap: the lines alone, no frame, no blank
+        // line, no reference to a batch it never saw.
+        assert_eq!(
+            plain_got,
+            ":n!u@h PRIVMSG bob :one\r\n:n!u@h PRIVMSG bob :two\r\n"
+        );
+        // The one with it: the whole batch.
+        assert!(device_got.contains(" BATCH +"), "{device_got}");
+        assert!(device_got.contains("PRIVMSG bob :\r\n"), "{device_got}");
+        assert!(device_got.contains(" BATCH -"), "{device_got}");
+        // A local line in a batch, the same way.
+        let event = crate::deliver::Event::new(":a!u@h PRIVMSG bob :x".to_owned())
+            .with_batch(crate::cap::Cap::Multiline, "r".to_owned());
+        crate::deliver::to_client(&plain, &event);
+        crate::deliver::to_client_capped(&plain, &event, crate::cap::Cap::Multiline);
+        assert_eq!(drain_mailbox(&mut plain_rx), ":a!u@h PRIVMSG bob :x\r\n");
+        assert_eq!(
+            drain_mailbox(&mut device_rx),
+            "@batch=r :a!u@h PRIVMSG bob :x\r\n".repeat(2)
+        );
+    }
+
+    #[test]
+    fn a_redaction_racing_a_completing_batch_leaves_nothing_behind() {
+        let server = test_server();
+        let (bob, mut bob_rx) = local_in_channel(&server, 1, "bob", "#a", false);
+        bob.set_caps(caps_of(&[crate::cap::Cap::MessageRedaction]));
+        // Hold the channel's history order so the batch's end and the
+        // redaction both wait for it, then let them race.
+        let order = server.history_order("#a");
+        let closing = {
+            let server = server.clone();
+            std::thread::spawn(move || relay_batch_from_peer(&server, "B", "#a", &["one", "two"]))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let redacting = {
+            let server = server.clone();
+            std::thread::spawn(move || server.remote_redact("2BBaaa", "#a", "B", ""))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        drop(order);
+        closing.join().expect("the end of the batch");
+        redacting.join().expect("the redaction");
+        // Whichever went first, the message is not left in the history, and a
+        // client that saw it saw its redaction after it.
+        assert!(server.history.find("#a", "B").is_none());
+        let got = drain_mailbox(&mut bob_rx);
+        if let Some(shown) = got.find("PRIVMSG #a :one") {
+            assert!(got[shown..].contains("REDACT"), "{got}");
+        }
     }
 
     #[test]

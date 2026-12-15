@@ -356,7 +356,45 @@ impl Event {
 
 /// Deliver an event to a single client, tailored to its capabilities.
 pub fn to_client(entry: &ClientEntry, event: &Event) {
-    entry.send(event.render_for(entry.caps()));
+    if entry.has_attached() {
+        to_connections(entry, event, None);
+    } else {
+        entry.send(event.render_for(entry.caps()));
+    }
+}
+
+/// [`to_client`], only to the user's connections that negotiated `required`
+/// themselves: of a multiclient user, a device without it gets nothing,
+/// even when another one has it.
+pub fn to_client_capped(entry: &ClientEntry, event: &Event, required: Cap) {
+    to_connections(entry, event, Some(required));
+}
+
+/// Render `event` for each of the user's connections with the capabilities
+/// that connection negotiated, and queue it there (if it has `required`).
+/// A multiclient user's line is not rendered once for the union of its
+/// devices' caps: what a cap decides beyond a tag (a `batch` reference, the
+/// multiline fallback tags, an `extended-join` suffix, whether the line is
+/// sent at all) must follow each device's own caps.
+fn to_connections(entry: &ClientEntry, event: &Event, required: Option<Cap>) {
+    let mask = event.variant_mask() | required.map_or(0, Cap::bit);
+    let mut cache: SmallVec<[(u64, Bytes); 2]> = SmallVec::new();
+    entry.for_each_connection(|conn| {
+        let caps = conn.own_caps();
+        if required.is_some_and(|cap| !caps.has(cap)) {
+            return;
+        }
+        let key = caps.masked(mask).bits();
+        let bytes = match cache.iter().find(|(k, _)| *k == key) {
+            Some((_, bytes)) => bytes.clone(),
+            None => {
+                let bytes = event.render_for(caps);
+                cache.push((key, bytes.clone()));
+                bytes
+            }
+        };
+        conn.send_direct(bytes);
+    });
 }
 
 /// Deliver an event to every member of a channel, optionally skipping one
@@ -426,6 +464,11 @@ fn to_channel_filtered(
             && !member.prefix.op
             && (op_only || !member.prefix.voice)
         {
+            continue;
+        }
+        // A multiclient member: each device as it negotiated.
+        if member.entry.has_attached() {
+            to_connections(&member.entry, event, required);
             continue;
         }
         let key = caps.masked(mask).bits();
