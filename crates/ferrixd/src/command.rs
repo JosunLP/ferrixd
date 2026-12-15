@@ -2162,11 +2162,13 @@ impl Session {
             client_tags: batch.client_tags.clone(),
             pushed: std::collections::HashSet::new(),
             concat: false,
+            line_index: 0,
             channel_push: None,
         };
         self.multiline_send = Some(send.clone());
         self.multiline_history = None;
         self.multiline_frame(&batch.target, &send, true);
+        self.relay_multiline_frame(&batch.target, &send, batch.is_notice, true);
         for (line, concat) in &batch.lines {
             // The concat marker (a spec tag, not a client-only one) rides in
             // the line's tag string, so batch recipients and other servers
@@ -2190,6 +2192,7 @@ impl Session {
             self.store_history(&pending.folded, pending.destination, pending.message);
         }
         self.multiline_frame(&batch.target, &send, false);
+        self.relay_multiline_frame(&batch.target, &send, batch.is_notice, false);
         // Web Push for a channel batch: once, on the whole text.
         if let Some(push) = self.multiline_send.take().and_then(|ml| ml.channel_push)
             && let Some(channel) = self.server.find_channel(&push.channel)
@@ -2205,6 +2208,72 @@ impl Session {
         self.multiline_send = None;
         if batch.label.is_some() {
             self.end_label();
+        }
+    }
+
+    /// Tell linked servers that a multiline message starts (`SMULTI +`) or
+    /// is complete (`SMULTI -`): they collect its lines, relayed in between,
+    /// into one message. Sent where its lines go: to the peers with members
+    /// of the channel, or towards a remote recipient's server.
+    fn relay_multiline_frame(
+        &self,
+        target: &str,
+        send: &crate::session::MultilineSend,
+        notice: bool,
+        open: bool,
+    ) {
+        let channel = self.server.is_channel(target);
+        let peers: Vec<String> = if channel {
+            match self.server.channel_link_peers(target) {
+                Some(peers) => peers.into_iter().collect(),
+                None => return,
+            }
+        } else {
+            let folded = self.server.fold(target);
+            if self.server.find_client(&folded).is_some() {
+                return;
+            }
+            match self.server.find_remote_user(&folded) {
+                Some(remote) => vec![remote.server_sid],
+                None => return,
+            }
+        };
+        // The source the lines carry: `+a` channels relay them anonymously.
+        let anonymous = channel
+            && self
+                .server
+                .find_channel(&self.server.fold(target))
+                .is_some_and(|c| c.data.lock().modes.anonymous);
+        let source = if anonymous {
+            let (n, u, h) = state::ANONYMOUS;
+            format!("{n}!{u}@{h}")
+        } else {
+            let (n, u, h) = self.identity();
+            format!("{n}!{u}@{h}")
+        };
+        let frame = if open {
+            crate::s2s::LinkMessage::MultilineStart {
+                msgid: send.msgid.clone(),
+                source,
+                target: target.to_owned(),
+                notice,
+                time_ms: send.time_ms,
+                tags: send.client_tags.clone(),
+            }
+        } else {
+            crate::s2s::LinkMessage::MultilineEnd {
+                msgid: send.msgid.clone(),
+                source,
+                target: target.to_owned(),
+            }
+        }
+        .to_line();
+        for peer in peers {
+            if channel {
+                self.server.send_to_link(&peer, frame.clone());
+            } else {
+                self.server.send_towards(&peer, frame.clone());
+            }
         }
     }
 
@@ -3228,7 +3297,10 @@ impl Session {
         // A line of a multiline batch being delivered shares the batch's time;
         // its msgid is on the batch start (fallback recipients see it on the
         // first non-blank line), and blank lines reach only batch recipients.
-        let (now_ms, shown_msgid, fallback_tags, blank_batch_line) =
+        // Linked servers get a batch line under a msgid naming the batch and
+        // the line's place (`SMULTI` collects them into one message), with
+        // the batch's client tags.
+        let (now_ms, shown_msgid, fallback_tags, blank_batch_line, relay) =
             match (batch_ref, self.multiline_send.as_mut()) {
                 (Some(_), Some(ml)) => {
                     let blank = text.is_empty();
@@ -3236,10 +3308,23 @@ impl Session {
                         ml.msgid_pending = false;
                         ml.msgid.clone()
                     });
-                    (ml.time_ms, shown, ml.client_tags.clone(), blank)
+                    let relay_msgid =
+                        crate::s2s::batch_line_msgid(&ml.msgid, ml.line_index, ml.concat);
+                    ml.line_index += 1;
+                    (
+                        ml.time_ms,
+                        shown,
+                        ml.client_tags.clone(),
+                        blank,
+                        Some((relay_msgid, ml.client_tags.clone())),
+                    )
                 }
-                _ => (state::now_millis(), Some(msgid.clone()), None, false),
+                _ => (state::now_millis(), Some(msgid.clone()), None, false, None),
             };
+        let (relay_msgid, relay_tags) = match relay {
+            Some((id, tags)) => (id, tags),
+            None => (msgid.clone(), client_tags.clone()),
+        };
         let account = self.account();
 
         // STATUSMSG: a leading `@`/`+` on a channel target restricts delivery
@@ -3451,9 +3536,9 @@ impl Session {
                 &source_mask,
                 &wire_target,
                 is_notice,
-                Some(msgid),
+                Some(relay_msgid),
                 Some(now_ms),
-                client_tags,
+                relay_tags,
                 text,
                 None,
             );
@@ -3505,9 +3590,9 @@ impl Session {
                         source: source_mask.clone(),
                         target: remote.nick.clone(),
                         notice: is_notice,
-                        msgid: Some(msgid.clone()),
+                        msgid: Some(relay_msgid),
                         time_ms: Some(now_ms),
-                        tags: client_tags.clone(),
+                        tags: relay_tags,
                         text: text.to_owned(),
                     };
                     self.server

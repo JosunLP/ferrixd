@@ -240,6 +240,9 @@ pub struct MultilineSend {
     /// Whether the line being delivered continues the previous one
     /// (`draft/multiline-concat`).
     pub concat: bool,
+    /// The index of the next line relayed to linked servers (see
+    /// [`crate::s2s::batch_line_msgid`]).
+    pub line_index: usize,
     /// A channel batch's mention push, made once when the batch ends, from
     /// the reassembled text (a nick split over concatenated lines still
     /// counts).

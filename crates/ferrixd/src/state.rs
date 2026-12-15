@@ -225,6 +225,180 @@ pub struct ServerInfo {
     pub sts: Option<crate::config::StsConfig>,
 }
 
+/// At most this many multiline messages are collected from peers at once
+/// (beyond it, a message's lines are delivered one by one).
+const MAX_REMOTE_BATCHES: usize = 256;
+
+/// A multiline message a peer relays (`SMULTI`), collected line by line.
+#[derive(Debug)]
+pub struct RemoteBatch {
+    /// The peer it arrives from.
+    origin_sid: String,
+    source: String,
+    target: String,
+    notice: bool,
+    time_ms: u64,
+    /// The batch's client-only tags.
+    tags: Option<String>,
+    /// The lines and whether each continues the one before it.
+    lines: Vec<(String, bool)>,
+    bytes: usize,
+    opened: std::time::Instant,
+}
+
+fn message_kind(notice: bool) -> crate::history::MessageKind {
+    if notice {
+        crate::history::MessageKind::Notice
+    } else {
+        crate::history::MessageKind::PrivMsg
+    }
+}
+
+/// A multiline message's text: lines joined by line feeds, a continued
+/// line without one.
+fn join_batch_lines(lines: &[(String, bool)]) -> String {
+    let mut text = String::new();
+    for (i, (line, concat)) in lines.iter().enumerate() {
+        if i > 0 && !concat {
+            text.push('\n');
+        }
+        text.push_str(line);
+    }
+    text
+}
+
+/// A multiline message relayed from a peer, as it is delivered and passed on.
+struct RemoteMultiline<'a> {
+    msgid: &'a str,
+    source: &'a str,
+    /// The target as recipients see it (a channel, with its STATUSMSG
+    /// sigil, or the recipient's nick).
+    target: &'a str,
+    notice: bool,
+    time_ms: u64,
+    tags: Option<&'a str>,
+    account: Option<String>,
+    bot: bool,
+    oper: bool,
+}
+
+impl RemoteMultiline<'_> {
+    fn command(&self) -> &'static str {
+        if self.notice { "NOTICE" } else { "PRIVMSG" }
+    }
+
+    /// Deliver the message through `send(event, multiline_only, blank)`: a
+    /// `draft/multiline` batch to recipients with that cap (its frames are
+    /// `multiline_only`), each non-blank line as a message of its own to the
+    /// others (a `blank` line only exists inside the batch). Returns the
+    /// first non-blank line's event, which carries the msgid (for Web Push).
+    fn deliver(
+        &self,
+        history: &History,
+        lines: &[(String, bool)],
+        send: impl Fn(&crate::deliver::Event, bool, bool),
+    ) -> Option<crate::deliver::Event> {
+        use crate::cap::Cap;
+        let time = format_server_time(self.time_ms);
+        let reference = history.next_msgid();
+        let mut start = crate::deliver::Event::new(format!(
+            ":{} BATCH +{reference} draft/multiline {}",
+            self.source, self.target
+        ))
+        .with_msgid(self.msgid.to_owned())
+        .with_time(time.clone())
+        .with_account(self.account.clone())
+        .with_oper(self.oper);
+        if let Some(tags) = self.tags {
+            start = start.with_client_tags(tags.to_owned());
+        }
+        send(&start, true, false);
+        let mut first = None;
+        for (text, concat) in lines {
+            let mut event = crate::deliver::Event::new(format!(
+                ":{} {} {} :{text}",
+                self.source,
+                self.command(),
+                self.target
+            ))
+            .with_time(time.clone())
+            .with_account(self.account.clone())
+            .with_bot(self.bot)
+            .with_oper(self.oper)
+            .with_batch(Cap::Multiline, reference.clone())
+            .with_fallback_tags(self.tags.map(str::to_owned));
+            if *concat {
+                event = event.with_client_tags("draft/multiline-concat".to_owned());
+            }
+            // Recipients outside the batch see the msgid on the first line
+            // they get.
+            if first.is_none() && !text.is_empty() {
+                event = event.with_msgid(self.msgid.to_owned());
+                first = Some(event.clone());
+            }
+            send(&event, false, text.is_empty());
+        }
+        send(
+            &crate::deliver::Event::new(format!(":{} BATCH -{reference}", self.source)),
+            true,
+            false,
+        );
+        first
+    }
+
+    /// The link frames that pass the message on: `SMULTI +`, its lines (as
+    /// channel or user messages), `SMULTI -`.
+    fn frames(&self, lines: &[(String, bool)], channel: bool) -> Vec<Bytes> {
+        use crate::s2s::LinkMessage;
+        let mut frames = Vec::with_capacity(lines.len() + 2);
+        frames.push(
+            LinkMessage::MultilineStart {
+                msgid: self.msgid.to_owned(),
+                source: self.source.to_owned(),
+                target: self.target.to_owned(),
+                notice: self.notice,
+                time_ms: self.time_ms,
+                tags: self.tags.map(str::to_owned),
+            }
+            .to_line(),
+        );
+        for (index, (text, concat)) in lines.iter().enumerate() {
+            let msgid = Some(crate::s2s::batch_line_msgid(self.msgid, index, *concat));
+            let line = if channel {
+                LinkMessage::ChanMessage {
+                    source: self.source.to_owned(),
+                    channel: self.target.to_owned(),
+                    notice: self.notice,
+                    msgid,
+                    time_ms: Some(self.time_ms),
+                    tags: self.tags.map(str::to_owned),
+                    text: text.clone(),
+                }
+            } else {
+                LinkMessage::UserMessage {
+                    source: self.source.to_owned(),
+                    target: self.target.to_owned(),
+                    notice: self.notice,
+                    msgid,
+                    time_ms: Some(self.time_ms),
+                    tags: self.tags.map(str::to_owned),
+                    text: text.clone(),
+                }
+            };
+            frames.push(line.to_line());
+        }
+        frames.push(
+            LinkMessage::MultilineEnd {
+                msgid: self.msgid.to_owned(),
+                source: self.source.to_owned(),
+                target: self.target.to_owned(),
+            }
+            .to_line(),
+        );
+        frames
+    }
+}
+
 /// A user on a linked (remote) server, learned over S2S.
 #[derive(Debug, Clone)]
 pub struct RemoteUser {
@@ -826,6 +1000,9 @@ pub struct Server {
     remote_servers: DashMap<String, RemoteServer>,
     /// Users on linked servers, keyed by folded nickname (S2S).
     remote_users: DashMap<String, RemoteUser>,
+    /// Multiline messages relayed from peers (`SMULTI`), by msgid, collected
+    /// until they are complete.
+    remote_batches: Mutex<HashMap<String, RemoteBatch>>,
     /// Secondary index of remote users by UID → folded nick, so uid lookups are
     /// O(1). Kept consistent via [`Server::remote_insert`] /
     /// [`Server::remote_remove_by_uid`].
@@ -998,6 +1175,7 @@ impl Server {
             net_joins: DashMap::new(),
             remote_servers: DashMap::new(),
             remote_users: DashMap::new(),
+            remote_batches: Mutex::new(HashMap::new()),
             remote_by_uid: DashMap::new(),
             remote_epochs: DashMap::new(),
             remote_channels: DashMap::new(),
@@ -3110,6 +3288,9 @@ impl Server {
     /// and tell the rest of the network the subtree is gone.
     pub fn drop_link(&self, sid: &str) {
         self.links.remove(sid);
+        // Multiline messages the peer had not finished are delivered with
+        // the lines that arrived (before their senders split off).
+        self.flush_remote_batches(|batch| batch.origin_sid == sid);
         // Forget every SID that was reachable through this peer, and quit all
         // users behind those SIDs (a whole subtree splits with the peer).
         let split_sids: Vec<String> = self
@@ -4327,6 +4508,315 @@ impl Server {
             };
             self.send_towards(&remote.server_sid, msg.to_line());
         }
+    }
+
+    /// A peer starts relaying a multiline message (`SMULTI +`): collect its
+    /// lines until [`Server::remote_batch_close`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn remote_batch_open(
+        &self,
+        origin_sid: &str,
+        msgid: String,
+        source: String,
+        target: String,
+        notice: bool,
+        time_ms: u64,
+        tags: Option<String>,
+    ) {
+        // A batch whose end never came is delivered with what it has.
+        self.flush_remote_batches(|batch| {
+            batch.opened.elapsed() > crate::session::CLIENT_BATCH_TIMEOUT
+        });
+        let mut open = self.remote_batches.lock();
+        if open.len() >= MAX_REMOTE_BATCHES || open.contains_key(&msgid) {
+            // Its lines are then delivered one by one, as from an older peer.
+            return;
+        }
+        open.insert(
+            msgid,
+            RemoteBatch {
+                origin_sid: origin_sid.to_owned(),
+                source,
+                target,
+                notice,
+                time_ms,
+                tags,
+                lines: Vec::new(),
+                bytes: 0,
+                opened: std::time::Instant::now(),
+            },
+        );
+    }
+
+    /// Whether a relayed line belongs to a multiline message being collected
+    /// from the same peer and source: it is kept for the whole message then,
+    /// not delivered on its own.
+    pub fn remote_batch_line(
+        &self,
+        origin_sid: &str,
+        source: &str,
+        msgid: Option<&str>,
+        text: &str,
+    ) -> bool {
+        let Some((batch, concat)) = msgid.and_then(crate::s2s::parse_batch_line_msgid) else {
+            return false;
+        };
+        let mut open = self.remote_batches.lock();
+        let Some(collecting) = open
+            .get_mut(batch)
+            .filter(|b| b.origin_sid == origin_sid && b.source == source)
+        else {
+            return false;
+        };
+        // The sender's limits hold for what it relays; past them (a
+        // misbehaving peer) further lines are dropped.
+        if collecting.lines.len() < crate::cap::MULTILINE_MAX_LINES
+            && collecting.bytes + text.len() <= 2 * crate::cap::MULTILINE_MAX_BYTES
+        {
+            collecting.bytes += text.len() + 1;
+            collecting.lines.push((text.to_owned(), concat));
+        }
+        true
+    }
+
+    /// A peer finished relaying the multiline message `msgid` (`SMULTI -`):
+    /// deliver it to local recipients, record it, and pass it on.
+    pub fn remote_batch_close(&self, origin_sid: &str, msgid: &str, source: &str) {
+        let batch = {
+            let mut open = self.remote_batches.lock();
+            match open.get(msgid) {
+                Some(b) if b.origin_sid == origin_sid && b.source == source => open.remove(msgid),
+                _ => None,
+            }
+        };
+        if let Some(batch) = batch {
+            self.deliver_remote_batch(msgid.to_owned(), batch);
+        }
+    }
+
+    /// Deliver (and drop) the collected multiline messages `which` selects.
+    fn flush_remote_batches(&self, which: impl Fn(&RemoteBatch) -> bool) {
+        let done: Vec<(String, RemoteBatch)> = {
+            let mut open = self.remote_batches.lock();
+            let ids: Vec<String> = open
+                .iter()
+                .filter(|(_, b)| which(b))
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| open.remove(&id).map(|b| (id, b)))
+                .collect()
+        };
+        for (msgid, batch) in done {
+            self.deliver_remote_batch(msgid, batch);
+        }
+    }
+
+    /// A complete multiline message from a peer: to a channel or a user, as
+    /// one message, the way a local one is delivered.
+    fn deliver_remote_batch(&self, msgid: String, batch: RemoteBatch) {
+        if batch.lines.iter().all(|(text, _)| text.is_empty()) {
+            return;
+        }
+        if self.is_channel(batch.target.trim_start_matches(['@', '+'])) {
+            self.deliver_remote_channel_batch(msgid, batch);
+        } else {
+            self.deliver_remote_user_batch(msgid, batch);
+        }
+    }
+
+    fn deliver_remote_channel_batch(&self, msgid: String, batch: RemoteBatch) {
+        let (status, base_name) = match batch.target.split_at_checked(1) {
+            Some(("@", rest)) => (Some(true), rest),
+            Some(("+", rest)) => (Some(false), rest),
+            _ => (None, batch.target.as_str()),
+        };
+        let folded = self.fold(base_name);
+        let Some(channel) = self.find_channel(&folded) else {
+            return;
+        };
+        let source_nick = batch.source.split('!').next().unwrap_or(&batch.source);
+        // The plugin policy, line by line as for a local batch (and never
+        // for server-originated output, see `deliver_channel_message`).
+        let from_server = self.server_source_sid(&batch.source).is_some();
+        let mut lines = Vec::with_capacity(batch.lines.len());
+        for (text, concat) in &batch.lines {
+            let text = match self.plugins().filter(|_| !from_server) {
+                Some(host) => {
+                    let outcome = host.on_channel_message(source_nick, base_name, text);
+                    self.apply_plugin_actions(outcome.actions);
+                    if outcome.verdict == crate::plugin::Verdict::Block {
+                        continue;
+                    }
+                    outcome.replacement.unwrap_or_else(|| text.clone())
+                }
+                None => text.clone(),
+            };
+            lines.push((text, *concat));
+        }
+        if lines.iter().all(|(text, _)| text.is_empty()) {
+            return;
+        }
+        let display = channel.data.lock().name.clone();
+        let (account, bot, oper) = self.remote_source_meta(&batch.source);
+        let joined = join_batch_lines(&lines);
+        if status.is_none() {
+            self.record_channel_history(
+                &folded,
+                Some(&channel),
+                Arc::new(crate::history::StoredMessage {
+                    msgid: msgid.clone(),
+                    time_ms: batch.time_ms,
+                    source: batch.source.clone(),
+                    account: account.clone(),
+                    kind: message_kind(batch.notice),
+                    target: display.clone(),
+                    text: joined.clone(),
+                }),
+            );
+        }
+        let wire_target = match status {
+            Some(true) => format!("@{display}"),
+            Some(false) => format!("+{display}"),
+            None => display.clone(),
+        };
+        let message = RemoteMultiline {
+            msgid: &msgid,
+            source: &batch.source,
+            target: &wire_target,
+            notice: batch.notice,
+            time_ms: batch.time_ms,
+            tags: batch.tags.as_deref(),
+            account: account.clone(),
+            bot,
+            oper,
+        };
+        let first = message.deliver(&self.history, &lines, |event, multiline_only, blank| {
+            if multiline_only || blank {
+                crate::deliver::to_channel_capped(
+                    &channel,
+                    event,
+                    crate::cap::Cap::Multiline,
+                    None,
+                );
+            } else {
+                match status {
+                    Some(op_only) => {
+                        crate::deliver::to_channel_status(&channel, event, op_only, None);
+                    }
+                    None => crate::deliver::to_channel(&channel, event, None),
+                }
+            }
+        });
+        if status.is_none()
+            && !batch.notice
+            && crate::webpush::pushable(&joined)
+            && let Some(event) = first
+        {
+            self.push_mentions(&channel, &event, &joined, None, account.as_deref());
+        }
+        // On to the other peers with members, as one message again.
+        if let Some(peers) = self.channel_link_peers(&wire_target) {
+            let frames = message.frames(&lines, true);
+            for peer in peers {
+                if peer == batch.origin_sid {
+                    continue;
+                }
+                for frame in &frames {
+                    self.send_to_link(&peer, frame.clone());
+                }
+            }
+        }
+    }
+
+    fn deliver_remote_user_batch(&self, msgid: String, batch: RemoteBatch) {
+        let folded_target = self.fold(&batch.target);
+        let source_nick = batch.source.split('!').next().unwrap_or(&batch.source);
+        let (account, bot, oper) = self.remote_source_meta(&batch.source);
+        if let Some(client) = self.find_client(&folded_target) {
+            let target_nick = client.nick();
+            let joined = join_batch_lines(&batch.lines);
+            self.history.record(
+                &self.dm_key(source_nick, &folded_target),
+                Arc::new(crate::history::StoredMessage {
+                    msgid: msgid.clone(),
+                    time_ms: batch.time_ms,
+                    source: batch.source.clone(),
+                    account: account.clone(),
+                    kind: message_kind(batch.notice),
+                    target: target_nick.clone(),
+                    text: joined.clone(),
+                }),
+            );
+            // The recipient's SILENCE list applies to remote senders too.
+            if client.silences(&batch.source) {
+                return;
+            }
+            let message = RemoteMultiline {
+                msgid: &msgid,
+                source: &batch.source,
+                target: &target_nick,
+                notice: batch.notice,
+                time_ms: batch.time_ms,
+                tags: batch.tags.as_deref(),
+                account: account.clone(),
+                bot,
+                oper,
+            };
+            let multiline = client.caps().has(crate::cap::Cap::Multiline);
+            let first = message.deliver(
+                &self.history,
+                &batch.lines,
+                |event, multiline_only, blank| {
+                    if multiline || !(multiline_only || blank) {
+                        crate::deliver::to_client(&client, event);
+                    }
+                },
+            );
+            if !batch.notice
+                && crate::webpush::pushable(&joined)
+                && let Some(event) = first
+            {
+                self.push_to(&client, &event, account.as_deref());
+            }
+        } else if let Some(remote) = self.find_remote_user(&folded_target) {
+            // Multi-hop: on towards the target's server, still one message.
+            let message = RemoteMultiline {
+                msgid: &msgid,
+                source: &batch.source,
+                target: &remote.nick,
+                notice: batch.notice,
+                time_ms: batch.time_ms,
+                tags: batch.tags.as_deref(),
+                account,
+                bot,
+                oper,
+            };
+            for frame in message.frames(&batch.lines, false) {
+                self.send_towards(&remote.server_sid, frame);
+            }
+        }
+    }
+
+    /// The directly linked peers that route a member of `channel_name` (a
+    /// STATUSMSG sigil is ignored), or `None` when there are none.
+    pub fn channel_link_peers(&self, channel_name: &str) -> Option<HashSet<String>> {
+        if self.links.is_empty() {
+            return None;
+        }
+        let folded = self.fold(channel_name.trim_start_matches(['@', '+']));
+        let channel = self.find_channel(&folded)?;
+        let sids: HashSet<String> = channel
+            .data
+            .lock()
+            .remote_members
+            .values()
+            .map(|m| m.server_sid.clone())
+            .collect();
+        if sids.is_empty() {
+            return None;
+        }
+        Some(sids.iter().filter_map(|sid| self.route_for(sid)).collect())
     }
 
     /// The account and bot flag of a relayed message's remote source. Extracts
@@ -7534,31 +8024,12 @@ impl Server {
         text: &str,
         origin_sid: Option<&str>,
     ) {
-        // Common single-node case: no peers, so nothing to relay. Bail before
-        // taking the extra channel lock and scanning remote members.
-        if self.links.is_empty() {
-            return;
-        }
-        // A STATUSMSG target (`@#chan`/`+#chan`) travels with its sigil; the
-        // membership lookup uses the bare channel name.
-        let folded = self.fold(channel_name.trim_start_matches(['@', '+']));
-        let Some(channel) = self.find_channel(&folded) else {
-            return;
-        };
-        let sids: HashSet<String> = channel
-            .data
-            .lock()
-            .remote_members
-            .values()
-            .map(|m| m.server_sid.clone())
-            .collect();
-        if sids.is_empty() {
-            return;
-        }
         // Resolve each member's server to the directly-connected peer that
         // routes it (multi-hop), deduping so a peer fronting several servers
         // gets exactly one copy.
-        let peers: HashSet<String> = sids.iter().filter_map(|sid| self.route_for(sid)).collect();
+        let Some(peers) = self.channel_link_peers(channel_name) else {
+            return;
+        };
         let bytes = crate::s2s::LinkMessage::ChanMessage {
             source: source.to_owned(),
             channel: channel_name.to_owned(),

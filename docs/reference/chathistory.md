@@ -94,7 +94,10 @@ live counterpart.
   against a query's limit and replays as a `draft/multiline` batch nested
   in the `chathistory` (or `SEARCH`) batch; a client without
   `draft/multiline` gets one message per non-blank line, the msgid on the
-  first. Batches stored before 1.9.1 replay line by line.
+  first. Batches stored before 1.9.1 replay line by line. A batch from a
+  linked server is stored the same way, under the same msgid, when every
+  server on its path runs 1.9.1 or later (`SMULTI`, see the
+  [S2S protocol](/reference/s2s-protocol)).
 - **Redaction** — `REDACT` removes a message from memory and from the
   database (and so from the search index); a multiline message is removed
   whole, by its batch msgid.

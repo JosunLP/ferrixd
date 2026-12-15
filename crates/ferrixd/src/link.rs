@@ -586,6 +586,10 @@ where
                 text,
             } => {
                 if server.remote_source_authorized(peer_sid, &source) {
+                    // A line of a multiline message is kept for the whole.
+                    if server.remote_batch_line(peer_sid, &source, msgid.as_deref(), &text) {
+                        continue;
+                    }
                     // Delivers locally, or forwards towards the target's server.
                     server.deliver_remote_message(
                         &source, &target, notice, msgid, time_ms, tags, &text,
@@ -593,6 +597,25 @@ where
                 } else {
                     warn!(%peer_sid, %source, "rejecting relayed DM with forged source");
                 }
+            }
+            LinkMessage::MultilineStart {
+                msgid,
+                source,
+                target,
+                notice,
+                time_ms,
+                tags,
+            } => {
+                if server.remote_source_authorized(peer_sid, &source) {
+                    server
+                        .remote_batch_open(peer_sid, msgid, source, target, notice, time_ms, tags);
+                } else {
+                    warn!(%peer_sid, %source, "rejecting SMULTI with forged source");
+                }
+            }
+            LinkMessage::MultilineEnd { msgid, source, .. } => {
+                // Delivers, records and passes on the whole message.
+                server.remote_batch_close(peer_sid, &msgid, &source);
             }
             LinkMessage::TagMessage {
                 source,
@@ -644,6 +667,10 @@ where
                 text,
             } => {
                 if server.remote_source_authorized(peer_sid, &source) {
+                    // A line of a multiline message is kept for the whole.
+                    if server.remote_batch_line(peer_sid, &source, msgid.as_deref(), &text) {
+                        continue;
+                    }
                     // Delivers locally and relays to other peers with members.
                     server.deliver_channel_message(
                         peer_sid, &source, &channel, notice, msgid, time_ms, tags, &text,

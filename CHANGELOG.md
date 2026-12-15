@@ -8,8 +8,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [1.9.1] — 2026-12-15
 
-A fix release for multi-line messages. No configuration, CLI, S2S or
-plugin-ABI changes; a drop-in upgrade from 1.9.0.
+A fix release for multi-line messages. No configuration, CLI or plugin-ABI
+changes; a drop-in upgrade from 1.9.0. One new S2S frame (`SMULTI`), which
+older servers ignore.
 
 ### Fixed
 
@@ -24,6 +25,14 @@ plugin-ABI changes; a drop-in upgrade from 1.9.0.
 - **Multi-line messages can be deleted.** `REDACT` with the msgid clients see
   for a batch answered `UNKNOWN_MSGID`, because the history only knew the
   msgids of the single lines.
+- **Multi-line messages cross linked servers whole.** A batch was relayed as
+  single lines, so users on other servers got it line by line (code blocks
+  and tables broke there even live), their history stored each line, and a
+  `REDACT` by the batch msgid did not reach it. The lines now travel inside
+  new `SMULTI` frames: a 1.9.1 server delivers them as one
+  `draft/multiline` batch with the origin's msgid, stores one message and
+  passes the frames on, for channels and private messages alike. Servers
+  before 1.9.1 ignore the frames and still show the single lines.
 
 ### Added
 

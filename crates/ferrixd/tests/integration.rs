@@ -8488,3 +8488,135 @@ async fn multiline_history_replays_one_message_and_redacts_by_batch_msgid() {
         "redacted message replayed: {after}"
     );
 }
+
+/// Reads the `msgid` tag off the `BATCH +` line of a multiline batch.
+fn multiline_batch_msgid(lines: &str) -> String {
+    lines
+        .lines()
+        .find(|l| l.contains("BATCH +") && l.contains("draft/multiline"))
+        .and_then(|l| l.split("msgid=").nth(1))
+        .and_then(|s| s.split([';', ' ']).next())
+        .unwrap_or_else(|| panic!("no multiline batch msgid: {lines}"))
+        .to_owned()
+}
+
+#[tokio::test]
+async fn multiline_messages_span_linked_servers() {
+    let (_hub, _leaf, hub_ctx, leaf_ctx) = linked_call_servers("multiline").await;
+    let ml_caps = "draft/multiline batch message-tags server-time echo-message draft/chathistory draft/message-redaction";
+    let mut alice = Conn::spawn(hub_ctx.clone(), 12304);
+    alice.register_caps("alice", ml_caps).await;
+    let mut bob = Conn::spawn(leaf_ctx.clone(), 12305);
+    bob.register_caps("bob", ml_caps).await;
+    let mut carol = Conn::spawn(leaf_ctx.clone(), 12306);
+    carol
+        .register_caps("carol", "batch message-tags draft/chathistory")
+        .await;
+    alice.send("JOIN #mls").await;
+    alice.expect("End of /NAMES").await;
+    for c in [&mut bob, &mut carol] {
+        c.send("JOIN #mls").await;
+        c.expect("End of /NAMES").await;
+    }
+    alice.expect("carol!").await;
+
+    // A channel batch arrives on the leaf as one batch, under the msgid
+    // its author saw.
+    alice.send("BATCH +ml draft/multiline #mls").await;
+    alice.send("@batch=ml PRIVMSG #mls :```").await;
+    alice.send("@batch=ml PRIVMSG #mls :fn main() {").await;
+    alice.send("@batch=ml PRIVMSG #mls :").await;
+    alice.send("@batch=ml PRIVMSG #mls :    let x =").await;
+    alice
+        .send("@batch=ml;draft/multiline-concat PRIVMSG #mls : 1;")
+        .await;
+    alice.send("@batch=ml PRIVMSG #mls :}").await;
+    alice.send("@batch=ml PRIVMSG #mls :```").await;
+    alice.send("BATCH -ml").await;
+    let msgid = multiline_batch_msgid(&alice.expect("BATCH -").await);
+    let live = bob.expect("BATCH -").await;
+    assert_eq!(multiline_batch_msgid(&live), msgid, "{live}");
+    let inner: Vec<&str> = live
+        .lines()
+        .filter(|l| l.contains("PRIVMSG #mls"))
+        .collect();
+    assert_eq!(inner.len(), 7, "{live}");
+    assert!(inner[2].ends_with("PRIVMSG #mls :"), "{live}");
+    assert!(inner[4].contains("draft/multiline-concat"), "{live}");
+    assert!(
+        !live.contains(&format!("{msgid}/")),
+        "line msgids leaked: {live}"
+    );
+
+    // Without the cap: the non-blank lines, the msgid on the first.
+    let mut fallback = String::new();
+    while !fallback.contains("PRIVMSG #mls :}") {
+        fallback += &carol.expect("PRIVMSG #mls").await;
+        fallback.push('\n');
+    }
+    fallback += &carol.expect("PRIVMSG #mls :```").await;
+    let lines: Vec<&str> = fallback
+        .lines()
+        .filter(|l| l.contains("PRIVMSG #mls"))
+        .collect();
+    assert_eq!(lines.len(), 6, "{fallback}");
+    assert!(lines[0].contains(&format!("msgid={msgid}")), "{fallback}");
+    assert!(!fallback.contains("BATCH"), "{fallback}");
+
+    // History on the leaf holds it as one message.
+    alice.send("PRIVMSG #mls :after").await;
+    bob.expect("after").await;
+    bob.send("CHATHISTORY LATEST #mls * 10").await;
+    let replay = bob.expect("after").await + &bob.sync().await;
+    let start = replay
+        .lines()
+        .find(|l| l.contains("draft/multiline #mls"))
+        .unwrap_or_else(|| panic!("no nested multiline batch: {replay}"));
+    assert!(start.contains(&format!("msgid={msgid}")), "{start}");
+    let inner = replay
+        .lines()
+        .filter(|l| l.contains("PRIVMSG #mls") && !l.contains("after"))
+        .count();
+    assert_eq!(inner, 6, "{replay}");
+
+    // Redacting by the batch msgid on the hub removes it on the leaf.
+    alice.send(&format!("REDACT #mls {msgid}")).await;
+    let redact = bob.expect("REDACT").await;
+    assert!(redact.contains(&msgid), "{redact}");
+    bob.send("CHATHISTORY LATEST #mls * 10").await;
+    let after = bob.expect("after").await + &bob.sync().await;
+    assert!(
+        !after.contains("fn main"),
+        "redacted message replayed: {after}"
+    );
+
+    // A private batch to a user on the leaf: one batch, one history record,
+    // and redactable by its msgid.
+    alice.send("BATCH +dm draft/multiline bob").await;
+    alice.send("@batch=dm PRIVMSG bob :| a | b |").await;
+    alice.send("@batch=dm PRIVMSG bob :|---|---|").await;
+    alice.send("@batch=dm PRIVMSG bob :| 1 | 2 |").await;
+    alice.send("BATCH -dm").await;
+    let dm_id = multiline_batch_msgid(&alice.expect("BATCH -").await);
+    let dm = bob.expect("BATCH -").await;
+    assert_eq!(multiline_batch_msgid(&dm), dm_id, "{dm}");
+    assert_eq!(
+        dm.lines().filter(|l| l.contains("PRIVMSG bob")).count(),
+        3,
+        "{dm}"
+    );
+    bob.send("CHATHISTORY LATEST alice * 10").await;
+    let replay = bob.expect("BATCH -").await + &bob.sync().await;
+    assert!(replay.contains(&format!("msgid={dm_id}")), "{replay}");
+    assert_eq!(
+        replay
+            .lines()
+            .filter(|l| l.contains("draft/multiline bob") || l.contains("draft/multiline alice"))
+            .count(),
+        1,
+        "{replay}"
+    );
+    alice.send(&format!("REDACT bob {dm_id}")).await;
+    let redact = bob.expect("REDACT").await;
+    assert!(redact.contains(&dm_id), "{redact}");
+}

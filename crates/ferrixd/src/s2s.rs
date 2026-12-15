@@ -185,6 +185,28 @@ pub enum LinkMessage {
         msgid: String,
         reason: String,
     },
+    /// `SMULTI +<msgid> <source> <target> <P|N> <time_ms> <tags|*>` — a
+    /// `draft/multiline` message starts. Its lines follow as ordinary
+    /// `SMSG`/`SCMSG` frames whose msgid is [`batch_line_msgid`] (so a peer
+    /// that does not know `SMULTI` still shows every line), then
+    /// [`LinkMessage::MultilineEnd`] closes it. A peer that knows it collects
+    /// the lines and delivers, stores and redacts the message as one, under
+    /// `msgid`, exactly like a local multiline message.
+    MultilineStart {
+        msgid: String,
+        source: String,
+        target: String,
+        notice: bool,
+        time_ms: u64,
+        tags: Option<String>,
+    },
+    /// `SMULTI -<msgid> <source> <target>` — the multiline message `msgid`
+    /// is complete.
+    MultilineEnd {
+        msgid: String,
+        source: String,
+        target: String,
+    },
     /// `SRENAME <source> <old> <new> :<reason>` — a channel rename
     /// (draft/channel-rename), applied network-wide.
     Srename {
@@ -383,7 +405,9 @@ impl LinkMessage {
             | LinkMessage::CallSync { channel, .. } => local(channel),
             LinkMessage::UserMessage { target, .. }
             | LinkMessage::TagMessage { target, .. }
-            | LinkMessage::Sredact { target, .. } => local(target),
+            | LinkMessage::Sredact { target, .. }
+            | LinkMessage::MultilineStart { target, .. }
+            | LinkMessage::MultilineEnd { target, .. } => local(target),
             LinkMessage::Srename { old, new, .. } => local(old) || local(new),
             _ => false,
         }
@@ -601,6 +625,32 @@ impl LinkMessage {
                     _ => line.trailing(tags).build(),
                 }
             }
+            LinkMessage::MultilineStart {
+                msgid,
+                source,
+                target,
+                notice,
+                time_ms,
+                tags,
+            } => Line::bare()
+                .command("SMULTI")
+                .param(&format!("+{msgid}"))
+                .param(source)
+                .param(target)
+                .param(if *notice { "N" } else { "P" })
+                .param(&time_ms.to_string())
+                .param(tags.as_deref().unwrap_or("*"))
+                .build(),
+            LinkMessage::MultilineEnd {
+                msgid,
+                source,
+                target,
+            } => Line::bare()
+                .command("SMULTI")
+                .param(&format!("-{msgid}"))
+                .param(source)
+                .param(target)
+                .build(),
             LinkMessage::Sredact {
                 source,
                 target,
@@ -1036,6 +1086,25 @@ impl LinkMessage {
                     Some((msgid.to_owned(), time.parse().ok()?))
                 }),
             }),
+            "SMULTI" => {
+                let reference = p.first()?;
+                if let Some(msgid) = reference.strip_prefix('+') {
+                    Some(LinkMessage::MultilineStart {
+                        msgid: msgid.to_owned(),
+                        source: s(1)?,
+                        target: s(2)?,
+                        notice: p.get(3).is_some_and(|f| f.eq_ignore_ascii_case("N")),
+                        time_ms: p.get(4)?.parse().ok()?,
+                        tags: p.get(5).filter(|t| **t != "*").map(|t| (*t).to_owned()),
+                    })
+                } else {
+                    Some(LinkMessage::MultilineEnd {
+                        msgid: reference.strip_prefix('-')?.to_owned(),
+                        source: s(1)?,
+                        target: s(2)?,
+                    })
+                }
+            }
             "SREDACT" => Some(LinkMessage::Sredact {
                 source: s(0)?,
                 target: s(1)?,
@@ -1082,6 +1151,27 @@ pub enum HandshakeError {
     UnexpectedServer,
     /// A message was missing or malformed.
     Protocol,
+}
+
+/// The msgid a line of the multiline message `batch` carries on the link:
+/// `<batch>/<index>`, with a trailing `c` when the line continues the one
+/// before it (`draft/multiline-concat`).
+#[must_use]
+pub fn batch_line_msgid(batch: &str, index: usize, concat: bool) -> String {
+    format!("{batch}/{index}{}", if concat { "c" } else { "" })
+}
+
+/// The multiline message a relayed line belongs to and whether it continues
+/// the line before it, from its [`batch_line_msgid`].
+#[must_use]
+pub fn parse_batch_line_msgid(msgid: &str) -> Option<(&str, bool)> {
+    let (batch, index) = msgid.rsplit_once('/')?;
+    let (digits, concat) = match index.strip_suffix('c') {
+        Some(digits) => (digits, true),
+        None => (index, false),
+    };
+    (!batch.is_empty() && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        .then_some((batch, concat))
 }
 
 /// Run the S2S authentication handshake over an already-connected stream.
@@ -1207,6 +1297,44 @@ mod tests {
         let text = &line[..line.len() - 2]; // strip CRLF
         let parsed = Message::parse(text).unwrap();
         assert_eq!(LinkMessage::from_message(&parsed), Some(msg));
+    }
+
+    #[test]
+    fn multiline_frames_round_trip() {
+        roundtrip(LinkMessage::MultilineStart {
+            msgid: "42T-00000000000000a1".to_owned(),
+            source: "alice!a@h".to_owned(),
+            target: "#rust".to_owned(),
+            notice: false,
+            time_ms: 1_700_000_000_000,
+            tags: Some("+draft/reply=x".to_owned()),
+        });
+        roundtrip(LinkMessage::MultilineStart {
+            msgid: "m1".to_owned(),
+            source: "alice!a@h".to_owned(),
+            target: "bob".to_owned(),
+            notice: true,
+            time_ms: 5,
+            tags: None,
+        });
+        roundtrip(LinkMessage::MultilineEnd {
+            msgid: "m1".to_owned(),
+            source: "alice!a@h".to_owned(),
+            target: "bob".to_owned(),
+        });
+    }
+
+    #[test]
+    fn batch_line_msgids_round_trip() {
+        assert_eq!(batch_line_msgid("42T-a", 3, false), "42T-a/3");
+        assert_eq!(parse_batch_line_msgid("42T-a/3"), Some(("42T-a", false)));
+        assert_eq!(
+            parse_batch_line_msgid(&batch_line_msgid("42T-a", 0, true)),
+            Some(("42T-a", true))
+        );
+        assert_eq!(parse_batch_line_msgid("42T-0000000000000005"), None);
+        assert_eq!(parse_batch_line_msgid("/3"), None);
+        assert_eq!(parse_batch_line_msgid("a/x"), None);
     }
 
     #[test]

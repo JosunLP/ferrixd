@@ -916,10 +916,14 @@ pub fn encode_outbound(
             None => Vec::new(),
         },
         // Message redaction, channel rename and tags-only messages cannot be
-        // mapped onto TS6; dropped at the bridge (documented divergence).
+        // mapped onto TS6; dropped at the bridge (documented divergence). A
+        // multiline message's frame is dropped too: its lines go on as
+        // ordinary messages.
         LinkMessage::Sredact { .. }
         | LinkMessage::Srename { .. }
-        | LinkMessage::TagMessage { .. } => Vec::new(),
+        | LinkMessage::TagMessage { .. }
+        | LinkMessage::MultilineStart { .. }
+        | LinkMessage::MultilineEnd { .. } => Vec::new(),
         LinkMessage::Schghost { uid, host } => match mapper.to_ts6(uid) {
             // charybdis-family servers accept an encapsulated CHGHOST.
             Some(alias) => vec![
