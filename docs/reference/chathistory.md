@@ -78,8 +78,8 @@ live counterpart.
 - **Ring buffers** — per-target retention is `history_len` (default 500);
   the number of distinct targets is bounded by `history_max_targets`
   (default 50,000) with least-recently-active eviction.
-- **What's recorded** — `PRIVMSG` and `NOTICE` to channels and users
-  (including multiline batch parts); channel events (`JOIN`, `PART`,
+- **What's recorded** — `PRIVMSG` and `NOTICE` to channels and users;
+  channel events (`JOIN`, `PART`,
   `QUIT`, `NICK`, `KICK`, `TOPIC`, `MODE`) for `draft/event-playback`; and
   `TAGMSG`s meant to last — those carrying `+draft/persist` or a
   `+draft/react` reaction (or its `+draft/unreact` withdrawal). Other
@@ -88,8 +88,16 @@ live counterpart.
   linked server are stored too (for channels and DMs whose history is
   kept), under the origin's msgid and time when the link carries them, and
   replay like local ones.
+- **Multiline messages** — a `draft/multiline` batch is recorded as one
+  message under the batch's msgid, its lines joined by line feeds (a
+  `draft/multiline-concat` line without one). It counts as one message
+  against a query's limit and replays as a `draft/multiline` batch nested
+  in the `chathistory` (or `SEARCH`) batch; a client without
+  `draft/multiline` gets one message per non-blank line, the msgid on the
+  first. Batches stored before 1.9.1 replay line by line.
 - **Redaction** — `REDACT` removes a message from memory and from the
-  database (and so from the search index).
+  database (and so from the search index); a multiline message is removed
+  whole, by its batch msgid.
 - **DM identity** — a direct conversation is filed under its participants'
   identities: a logged-in user's **account**, a guest's session (its
   network-wide UID and the server run). Logging in to an account named
