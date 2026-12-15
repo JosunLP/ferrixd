@@ -547,6 +547,11 @@ describe('fence container review regressions', () => {
     expect(JSON.stringify(blocks.at(-1))).toContain('note');
   });
 
+  it('ends an unclosed fence of a nested item at its sibling', () => {
+    const blocks = parseMarkdown('- outer\n  - ```\n    code\n  - ref[^a]\n  [^a]: note');
+    expect(blocks.at(-1)).toMatchObject({ t: 'footnotes', items: [{ n: 1 }] });
+  });
+
   it('ends an unclosed fence of a list item at the next sibling item', () => {
     const blocks = parseMarkdown('- ```\n  code\n- ref[^a]\n\n[^a]: note');
     expect(blocks.at(-1)).toMatchObject({ t: 'footnotes', items: [{ n: 1 }] });

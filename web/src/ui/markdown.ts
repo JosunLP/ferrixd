@@ -517,13 +517,11 @@ interface Notes {
 }
 let notes: Notes | null = null;
 
-/** A fence open while footnotes are taken: its marker, the indent a
- * closing fence may have at most, and the column of its container (the
- * text of a list item; 0 outside a list). */
+/** A fence open while footnotes are taken: its marker and the indent a
+ * closing fence may have at most. */
 interface OpenFence {
   marker: string;
   maxClose: number;
-  column: number;
 }
 
 /** List markers a fence may follow on its line (`- ```` `), spaced as
@@ -556,47 +554,60 @@ function fenceAfter(line: string, open: OpenFence | null, itemColumn = 0): OpenF
   else if (itemColumn > 0 && indent >= itemColumn && indent - itemColumn <= 3) container = itemColumn;
   else if (indent <= 3) container = 0;
   else return null;
-  return { marker: fence[1] ?? '```', maxClose: container + 3, column: container };
+  return { marker: fence[1] ?? '```', maxClose: container + 3 };
 }
 
-/** The text column of the list item `line` is in, given the one before:
- * an item's marker sets it, a line indented less than it (but not blank)
- * leaves the list. */
-function itemColumnAfter(line: string, column: number): number {
-  const prefix = ITEM_PREFIX.exec(line)?.[0] ?? '';
-  if (prefix.trim() && line.length > prefix.length) return prefix.length;
-  return line.trim() && leading(line) < column ? 0 : column;
-}
+/** A list marker at the start of a line, with the spaces after it. */
+const MARKER = /^ *(?:[-*+]|\d{1,9}[.)]) +(?=\S)/;
 
 /** Follows the code blocks of a message line by line, as footnotes are
  * taken out of it. */
 class CodeTracker {
   private fence: OpenFence | null = null;
-  // The text column of the list item the lines are in (0 outside a list),
-  // and the indent of the marker of the list's outermost item.
-  private itemColumn = 0;
-  private listMarker = 0;
+  // The list items the lines are in, outermost first: the indent of each
+  // marker and the column of its text.
+  private items: { marker: number; column: number }[] = [];
+  // The marker indent of the item an open fence is in (-1 outside a list).
+  private owner = -1;
 
   /** Whether `line` is outside code; moves past it either way. */
   outside(line: string): boolean {
-    // A fence in a list ends with the list: as in `itemBody`, at a line
-    // indented less than two spaces or a marker of the outermost list. A
-    // line still in the list stays in the fence, as code.
-    if (this.fence && this.fence.column > 0 && this.leavesList(line)) this.fence = null;
+    if (this.fence && this.owner >= 0 && this.endsOwner(line)) this.fence = null;
     if (this.fence) {
-      this.fence = fenceAfter(line, this.fence, this.itemColumn);
+      this.fence = fenceAfter(line, this.fence, this.items.at(-1)?.column ?? 0);
       return false;
     }
-    const inList = this.itemColumn > 0;
-    this.itemColumn = itemColumnAfter(line, this.itemColumn);
-    if (this.itemColumn > 0 && !inList) this.listMarker = leading(line);
-    this.fence = fenceAfter(line, null, this.itemColumn);
+    this.follow(line);
+    const top = this.items.at(-1);
+    this.fence = fenceAfter(line, null, top?.column ?? 0);
+    this.owner = this.fence && top ? top.marker : -1;
     return true;
   }
 
-  private leavesList(line: string): boolean {
+  /** Whether `line` ends the item a fence is in, as `itemBody` ends it: a
+   * line indented less than two spaces, or a marker at or left of the
+   * item's own. Any other line stays in the fence, as code. */
+  private endsOwner(line: string): boolean {
     const lead = leading(line);
-    return !!line.trim() && (lead < 2 || (lead <= this.listMarker && ITEM.test(line)));
+    return !!line.trim() && (lead < 2 || (lead <= this.owner && MARKER.test(line)));
+  }
+
+  /** Move the item stack past `line` (outside code). */
+  private follow(line: string): void {
+    if (!line.trim()) return;
+    const lead = leading(line);
+    const marker = MARKER.exec(line);
+    // A marker ends the items it is not nested in; any other line ends
+    // those it is not indented two spaces into.
+    while (this.items.length) {
+      const below = this.items.at(-2)?.column ?? 0;
+      const top = this.items.at(-1);
+      const ends = marker ? lead <= (top?.marker ?? 0) : lead < below + 2;
+      if (!ends) break;
+      this.items.pop();
+    }
+    // `- - x` opens two items: the text is after both markers.
+    if (marker) this.items.push({ marker: lead, column: (ITEM_PREFIX.exec(line)?.[0] ?? marker[0]).length });
   }
 }
 
