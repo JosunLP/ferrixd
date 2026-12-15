@@ -395,10 +395,17 @@ function readList(lines: string[], i: number, depth: number): Read {
   return { block: { t: 'list', ordered, start, items }, next: j };
 }
 
+/** Whether `lines[i]` ends the paragraph before it: any block start does,
+ * and after a blank line so does an ordered item at any number (only a
+ * `1.` may interrupt a paragraph directly, as in CommonMark). */
+function endsPara(lines: string[], i: number): boolean {
+  return interrupts(lines, i) || (!(lines[i - 1] ?? '').trim() && ITEM.test(lines[i] ?? ''));
+}
+
 function readPara(lines: string[], i: number, depth: number): Read {
   const para: string[] = [];
   let j = i;
-  while (j < lines.length && (para.length === 0 || !interrupts(lines, j))) para.push(lines[j++] ?? '');
+  while (j < lines.length && (para.length === 0 || !endsPara(lines, j))) para.push(lines[j++] ?? '');
   while (para.length && !para.at(-1)?.trim()) para.pop();
   return { block: para.length ? { t: 'para', c: parseInline(para.join('\n'), depth) } : null, next: j };
 }

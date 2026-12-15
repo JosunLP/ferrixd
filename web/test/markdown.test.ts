@@ -385,6 +385,20 @@ describe('second review regressions', () => {
     expect(blocksText([{ t: 'para', c: table.rows[0]?.[1] ?? [] }])).toBe('y\\');
   });
 
+  it('starts an ordered list at any number after a blank line, but not directly after a paragraph', () => {
+    const blocks = parseMarkdown('para\n\n3. three\n4. four');
+    expect(blocks.map((b) => b.t)).toEqual(['para', 'list']);
+    const list = blocks[1];
+    if (list?.t !== 'list') throw new Error('no list');
+    expect(list.ordered).toBe(true);
+    expect(list.start).toBe(3);
+    expect(list.items).toHaveLength(2);
+    // A paragraph line that merely starts with a number stays text.
+    expect(parseMarkdown('in\n2024. was a year').map((b) => b.t)).toEqual(['para']);
+    // A blank line inside a paragraph still keeps it one block.
+    expect(parseMarkdown('a\n\nb').map((b) => b.t)).toEqual(['para']);
+  });
+
   it('ends a table at a heading or list item', () => {
     const blocks = parseMarkdown('| a | b |\n|---|---|\n| 1 | 2 |\n# head | x\n- item | y');
     expect(blocks.map((b) => b.t)).toEqual(['table', 'heading', 'list']);
