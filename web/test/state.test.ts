@@ -409,6 +409,12 @@ describe('chat model', () => {
       }
     });
 
+    it('drops a carriage return from a /me', () => {
+      const { chat, sent, c } = inChannel(false);
+      say(chat, c, '/me waves\r');
+      expect(privmsgs(sent).map((m) => m.params[1])).toEqual(['\x01ACTION waves\x01']);
+    });
+
     it('sizes the prefix from CHGHOST, or assumes a long one', () => {
       const unknown = fakeChat();
       (unknown.chat.client as unknown as { caps: Set<string> }).caps.delete('draft/multiline');

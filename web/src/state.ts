@@ -829,7 +829,7 @@ export class Chat {
     const budget = this.textBudget(target);
     if (action) {
       // Each piece a whole CTCP ACTION: a batch would split the CTCP.
-      for (const piece of splitText(text.slice(4), budget - ACTION_OVERHEAD)) {
+      for (const piece of splitText(lines[0]!.slice(4), budget - ACTION_OVERHEAD)) {
         this.client.send('PRIVMSG', [target, `\x01ACTION ${piece}\x01`], tags);
       }
     } else if (this.client.has('draft/multiline') && this.client.has('batch')) {
