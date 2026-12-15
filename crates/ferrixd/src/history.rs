@@ -433,31 +433,32 @@ impl History {
     /// [`History::redact`], returning every message removed: the one named
     /// by `msgid` (first), and the stored lines of the batch it names.
     pub fn redact_all(&self, folded_target: &str, msgid: &str) -> Vec<Arc<StoredMessage>> {
-        let removed: Vec<Arc<StoredMessage>> = {
-            let Some(ring) = self.log.get(folded_target) else {
-                return Vec::new();
-            };
-            let mut ring = ring.lock();
-            let mut removed: Vec<Arc<StoredMessage>> = ring
-                .iter()
-                .position(|m| m.msgid == msgid)
-                .and_then(|index| ring.remove(index))
-                .into_iter()
-                .collect();
-            // The other lines of a batch stored line by line (it came
-            // through a server older than 1.9.1; its first line is the
-            // batch msgid itself).
-            let lines = format!("{msgid}/");
-            ring.retain(|m| {
-                let line = m.msgid.starts_with(&lines)
-                    && crate::s2s::parse_batch_line_msgid(&m.msgid)
-                        .is_some_and(|(batch, _)| batch == msgid);
-                if line {
-                    removed.push(m.clone());
-                }
-                !line
-            });
-            removed
+        // A target whose ring left memory may still have rows on disk.
+        let removed: Vec<Arc<StoredMessage>> = match self.log.get(folded_target) {
+            None => Vec::new(),
+            Some(ring) => {
+                let mut ring = ring.lock();
+                let mut removed: Vec<Arc<StoredMessage>> = ring
+                    .iter()
+                    .position(|m| m.msgid == msgid)
+                    .and_then(|index| ring.remove(index))
+                    .into_iter()
+                    .collect();
+                // The other lines of a batch stored line by line (it came
+                // through a server older than 1.9.1; its first line is the
+                // batch msgid itself).
+                let lines = format!("{msgid}/");
+                ring.retain(|m| {
+                    let line = m.msgid.starts_with(&lines)
+                        && crate::s2s::parse_batch_line_msgid(&m.msgid)
+                            .is_some_and(|(batch, _)| batch == msgid);
+                    if line {
+                        removed.push(m.clone());
+                    }
+                    !line
+                });
+                removed
+            }
         };
         // On disk whatever is still there: a line that left memory may not
         // have left the database.
@@ -961,6 +962,20 @@ mod tests {
         // An exact msgid still names only its own message.
         assert_eq!(h.redact_all("#c", "C/1").len(), 1);
         assert!(h.redact_all("#c", "nothing").is_empty());
+    }
+
+    #[test]
+    fn a_redaction_reaches_the_disk_when_the_target_left_memory() {
+        let h = History::new(100, 1000);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        h.attach_persistence(PersistSink::new(tx, Arc::new(PersistProgress::default())));
+        // No ring for #gone: its rows are only on disk.
+        assert!(h.redact_all("#gone", "B").is_empty());
+        let delete = rx.try_recv().ok();
+        assert!(
+            matches!(&delete, Some(PersistOp::Delete { folded, msgid }) if folded == "#gone" && msgid == "B"),
+            "expected a delete, got {delete:?}"
+        );
     }
 
     #[test]
