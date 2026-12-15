@@ -2142,29 +2142,39 @@ impl Server {
             (None, None) => self.is_channel_registered(folded),
             (None, Some(_)) => false,
         };
-        let was_live = live.is_some();
-        drop(live);
+        // The registry guard is held through the write, so the channel
+        // cannot be reaped and created anew under this name in between.
         if current {
             self.history.record(folded, message);
+            drop(live);
             return;
         }
+        let was_live = live.is_some();
+        drop(live);
         let Some(expected) = channel else {
             return;
         };
         // Renamed since the message was accepted (a multiline batch is
         // recorded when it closes): its history moved to the new name, and
-        // the record follows it there.
+        // the record follows it there, written while the entry is held.
+        // Bound first: the scan's guards end with this statement, before
+        // the lookup below takes one again.
         let renamed = self
             .channels
             .iter()
-            .find(|entry| Arc::ptr_eq(entry.value(), expected))
-            .map(|entry| entry.key().clone());
-        match renamed {
-            Some(key) => self.history.record(&key, message),
-            None if !was_live && self.is_channel_registered(folded) => {
+            .find(|entry| Arc::ptr_eq(entry.value(), expected));
+        if let Some(entry) = renamed {
+            self.history.record(entry.key(), message);
+            drop(entry);
+        } else if !was_live {
+            // Gone: only a registered channel keeps history between lives.
+            // Checked again under the guard of this name, so no channel
+            // created meanwhile under it gets the record.
+            let live = self.channels.get(folded);
+            if live.is_none() && self.is_channel_registered(folded) {
                 self.history.record(folded, message);
             }
-            None => {}
+            drop(live);
         }
     }
 
@@ -10917,6 +10927,46 @@ mod tests {
         assert!(parts.iter().all(|p| p.len() <= 101));
         assert_eq!(parts.concat(), text);
         assert_eq!(split_utf8("short", 10), ["short"]);
+    }
+
+    #[test]
+    fn a_late_history_record_follows_its_channel_and_skips_a_new_one() {
+        let server = test_server();
+        let msg = |id: &str| {
+            Arc::new(crate::history::StoredMessage {
+                msgid: id.to_owned(),
+                time_ms: 1,
+                source: "n!u@h".to_owned(),
+                account: None,
+                kind: crate::history::MessageKind::PrivMsg,
+                target: "#a".to_owned(),
+                text: id.to_owned(),
+            })
+        };
+        let ids = |folded: &str| -> Vec<String> {
+            server
+                .history
+                .latest(folded, &crate::history::Selector::Latest, 10, true)
+                .iter()
+                .map(|m| m.msgid.clone())
+                .collect()
+        };
+        let (old, _) = server.get_or_create_channel("#a", "#a");
+        // Accepted under #a, recorded after a rename to #b: it goes to #b.
+        assert!(server.rename_channel("#a", "#b").is_ok());
+        server.record_channel_history("#a", Some(&old), msg("m1"));
+        assert_eq!(ids("#b"), ["m1"]);
+        assert!(ids("#a").is_empty());
+        // A new #a is another channel: a late record of the old one stays
+        // out of it, and still lands where the old one lives now.
+        server.get_or_create_channel("#a", "#a");
+        server.record_channel_history("#a", Some(&old), msg("m2"));
+        assert!(ids("#a").is_empty());
+        assert_eq!(ids("#b"), ["m1", "m2"]);
+        // Once the old channel is gone and unregistered, nothing is kept.
+        server.reap_channel("#b");
+        server.record_channel_history("#b", Some(&old), msg("m3"));
+        assert!(ids("#b").is_empty());
     }
 
     #[test]
