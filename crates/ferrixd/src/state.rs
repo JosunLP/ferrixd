@@ -2204,11 +2204,15 @@ impl Server {
         }
     }
 
-    /// [`Server::record_channel_history`] for a name no live channel holds:
-    /// renamed away (the record follows it), or gone, when only a
-    /// registered channel keeps history between lives. The name's slot is
-    /// held through the check and the write, so no JOIN creates a channel
-    /// under it in between (it would get the old channel's message).
+    /// [`Server::record_channel_history`] for a name no live channel holds.
+    /// A message of a known channel (`channel`) follows it if it was renamed;
+    /// if it is gone, the record is dropped: a channel under the name now,
+    /// or a registration found for it, may be a later channel's, and the
+    /// entry cannot tell. (Its sender being a member keeps a channel alive
+    /// while it speaks, so this needs an outside sender that left nobody.)
+    /// Without a known channel, only a registered name keeps history between
+    /// lives, checked and written while the name's slot is held, so no JOIN
+    /// creates a channel under it in between.
     fn record_gone_channel_history(
         &self,
         folded: &str,
@@ -2223,8 +2227,8 @@ impl Server {
             if let Some(entry) = renamed {
                 self.history.record(entry.key(), message);
                 drop(entry);
-                return;
             }
+            return;
         }
         if let Entry::Vacant(slot) = self.channels.entry(folded.to_owned()) {
             if self.is_channel_registered(folded) {
@@ -11167,16 +11171,26 @@ mod tests {
         server.reap_channel("#b");
         server.record_channel_history("#b", Some(&old), msg("m3"));
         assert!(ids("#b").is_empty());
-        // A registered channel keeps history while it is empty …
-        let (reg, _) = server.get_or_create_channel("#r", "#r");
+        // A registered name keeps history while no channel holds it …
+        let (a, _) = server.get_or_create_channel("#r", "#r");
         assert!(server.register_channel("#r", "founder"));
         server.reap_channel("#r");
-        server.record_channel_history("#r", Some(&reg), msg("r1"));
+        server.record_channel_history("#r", None, msg("r1"));
         assert_eq!(ids("#r"), ["r1"]);
-        // … and once its registration is dropped, a late record is not kept.
+        // … but a late record of a channel that is gone is not kept: the
+        // registration may be a later channel's. Here #r was dropped, a new
+        // #r created, registered and emptied again before A's record came.
         server.drop_channel_registration("#r");
-        server.record_channel_history("#r", Some(&reg), msg("r2"));
-        assert_eq!(ids("#r"), ["r1"]);
+        let (b, _) = server.get_or_create_channel("#r", "#r");
+        assert!(!Arc::ptr_eq(&a, &b));
+        assert!(server.register_channel("#r", "founder"));
+        server.reap_channel("#r");
+        server.record_channel_history("#r", Some(&a), msg("r2"));
+        assert!(!ids("#r").contains(&"r2".to_owned()));
+        // Nor once a name's registration is dropped.
+        server.drop_channel_registration("#r");
+        server.record_channel_history("#r", None, msg("r3"));
+        assert!(!ids("#r").contains(&"r3".to_owned()));
     }
 
     #[test]
