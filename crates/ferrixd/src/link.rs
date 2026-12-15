@@ -362,6 +362,10 @@ async fn read_loop<R>(
 where
     R: AsyncRead + Unpin,
 {
+    // A multiline message from this peer whose end never came is delivered
+    // with what it has once its time is up (see `RemoteBatch`).
+    let mut batch_expiry = tokio::time::interval(std::time::Duration::from_secs(5));
+    batch_expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         // Never let this peer's lines outrun the other links' queues.
         server.room_on_other_links(peer_sid).await;
@@ -370,6 +374,14 @@ where
             () = shutdown.notified() => {
                 info!(%peer_sid, "link closed by local SQUIT");
                 return Ok(());
+            }
+            _ = batch_expiry.tick() => {
+                let frames = server.expired_remote_batch_frames(peer_sid);
+                if frames > 0 {
+                    server.room_on_other_links_for(peer_sid, frames).await;
+                    server.flush_expired_remote_batches(peer_sid);
+                }
+                continue;
             }
             frame = reader.next() => frame,
         };
@@ -390,6 +402,12 @@ where
         if link_msg.names_local_channel() {
             warn!(%peer_sid, "dropping S2S frame about a server-local & channel");
             continue;
+        }
+        // The end of a multiline message fans out into all its lines at
+        // once: room for every one of them first.
+        if let LinkMessage::MultilineEnd { msgid, .. } = &link_msg {
+            let frames = server.remote_batch_frames(msgid);
+            server.room_on_other_links_for(peer_sid, frames).await;
         }
         // Serialized copy for multi-hop forwarding: state changes applied from
         // this link are re-announced down every OTHER link (loop-free on a

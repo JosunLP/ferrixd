@@ -251,6 +251,12 @@ pub struct RemoteBatch {
     overflowed: bool,
 }
 
+impl RemoteBatch {
+    fn expired(&self) -> bool {
+        self.opened.elapsed() > crate::session::CLIENT_BATCH_TIMEOUT
+    }
+}
+
 /// The most lines a collected multiline message from a peer may have: a
 /// valid sender's lines re-cut to the wire (see
 /// [`crate::history::MIN_PIECE`]).
@@ -3674,6 +3680,7 @@ impl Server {
         updated.nick = new_nick.to_owned();
         // Same uid, new nick key: `remote_insert` re-points the uid index.
         self.remote_insert(new_folded.clone(), updated);
+        self.retarget_remote_batches(&old_folded, new_nick);
         // 1:1 calls with this user match its frames by nick.
         let key = crate::calls::party_key(self, old.account.as_deref(), new_nick);
         self.calls
@@ -4029,14 +4036,21 @@ impl Server {
     /// [`LINK_ROOM_WAIT`] is stalled: the reader goes on, and that link
     /// closes once its queue is full.
     pub async fn room_on_other_links(&self, origin_sid: &str) {
+        self.room_on_other_links_for(origin_sid, LINK_ROOM_LINES)
+            .await;
+    }
+
+    /// [`Self::room_on_other_links`] for an inbound frame that fans out into
+    /// up to `lines` lines (the end of a relayed multiline message).
+    pub async fn room_on_other_links_for(&self, origin_sid: &str, lines: usize) {
         let others: Vec<LinkHandle> = self
             .links
             .iter()
-            .filter(|l| l.sid != origin_sid && l.tx.capacity() < LINK_ROOM_LINES)
+            .filter(|l| l.sid != origin_sid && l.tx.capacity() < lines)
             .map(|l| l.clone())
             .collect();
         for link in others {
-            if tokio::time::timeout(LINK_ROOM_WAIT, link.room_for(LINK_ROOM_LINES))
+            if tokio::time::timeout(LINK_ROOM_WAIT, link.room_for(lines))
                 .await
                 .is_err()
             {
@@ -4635,10 +4649,6 @@ impl Server {
         time_ms: u64,
         tags: Option<String>,
     ) {
-        // A batch whose end never came is delivered with what it has.
-        self.flush_remote_batches(|batch| {
-            batch.opened.elapsed() > crate::session::CLIENT_BATCH_TIMEOUT
-        });
         let mut open = self.remote_batches.lock();
         if open.len() >= MAX_REMOTE_BATCHES || open.contains_key(&msgid) {
             // Its lines are then delivered one by one, as from an older peer.
@@ -4733,6 +4743,47 @@ impl Server {
         if let Some(batch) = batch {
             self.deliver_remote_batch(msgid.to_owned(), batch);
         }
+    }
+
+    /// A destination was renamed (a channel, or a user's nick) while
+    /// multiline messages to it are still being collected: they follow it,
+    /// rather than going to whatever takes the old name meanwhile.
+    pub fn retarget_remote_batches(&self, old_folded: &str, new_name: &str) {
+        for batch in self.remote_batches.lock().values_mut() {
+            let (sigil, base) = match batch.target.split_at_checked(1) {
+                Some((s @ ("@" | "+"), rest)) if self.is_channel(rest) => (s, rest),
+                _ => ("", batch.target.as_str()),
+            };
+            if self.fold(base) == old_folded {
+                batch.target = format!("{sigil}{new_name}");
+            }
+        }
+    }
+
+    /// The link lines the multiline message `msgid` being collected fans out
+    /// into when it ends (its lines and frames), for backpressure.
+    pub fn remote_batch_frames(&self, msgid: &str) -> usize {
+        self.remote_batches
+            .lock()
+            .get(msgid)
+            .map_or(0, |batch| batch.lines.len() + 2)
+    }
+
+    /// The link lines the multiline messages from `origin_sid` whose end
+    /// never came fan out into (see [`Self::flush_expired_remote_batches`]).
+    pub fn expired_remote_batch_frames(&self, origin_sid: &str) -> usize {
+        self.remote_batches
+            .lock()
+            .values()
+            .filter(|b| b.origin_sid == origin_sid && b.expired())
+            .map(|b| b.lines.len() + 2)
+            .sum()
+    }
+
+    /// Deliver, with what they have, the multiline messages from
+    /// `origin_sid` whose end never came; each is delivered once.
+    pub fn flush_expired_remote_batches(&self, origin_sid: &str) {
+        self.flush_remote_batches(|b| b.origin_sid == origin_sid && b.expired());
     }
 
     /// Deliver (and drop) the collected multiline messages `which` selects.
@@ -4840,10 +4891,11 @@ impl Server {
         };
         let first = message.deliver(&self.history, &lines, |event, multiline_only, blank| {
             if multiline_only || blank {
-                crate::deliver::to_channel_capped(
+                crate::deliver::to_channel_capped_status(
                     &channel,
                     event,
                     crate::cap::Cap::Multiline,
+                    status,
                     None,
                 );
             } else {
@@ -6500,6 +6552,7 @@ impl Server {
                 moved_registration = true;
             }
             self.channels.remove(old_folded);
+            self.retarget_remote_batches(old_folded, new_name);
         }
         drop(moving);
         let (local_ids, remote_uids) = {
@@ -11205,6 +11258,39 @@ mod tests {
         let _ = sredact_ids(&mut rx);
         server.propagate_redact(7, "#a", "B", "", &[]);
         assert_eq!(sredact_ids(&mut rx), ["B", "B/1c", "B/2", "B/3"]);
+    }
+
+    #[test]
+    fn a_collected_batch_follows_its_renamed_destination() {
+        let server = test_server();
+        let open = |msgid: &str, target: &str| {
+            server.remote_batch_open(
+                "2BB",
+                msgid.to_owned(),
+                "2BBaaa".to_owned(),
+                target.to_owned(),
+                false,
+                1,
+                None,
+            );
+        };
+        open("B", "#Old");
+        open("S", "@#old");
+        open("D", "Bob");
+        assert!(server.remote_batch_line("2BB", "2BBaaa", "#old", false, Some("B"), "one"));
+        assert_eq!(server.remote_batch_frames("B"), 3);
+        assert_eq!(server.expired_remote_batch_frames("2BB"), 0);
+        server.retarget_remote_batches("#old", "#new");
+        server.retarget_remote_batches("bob", "robert");
+        // Lines and the end now name the new destination, not the old.
+        assert!(!server.remote_batch_line("2BB", "2BBaaa", "#old", false, Some("B/1"), "x"));
+        assert!(server.remote_batch_line("2BB", "2BBaaa", "#NEW", false, Some("B/1"), "two"));
+        assert!(server.remote_batch_line("2BB", "2BBaaa", "@#new", false, Some("S"), "ops"));
+        assert!(server.remote_batch_line("2BB", "2BBaaa", "robert", false, Some("D"), "hi"));
+        server.remote_batch_close("2BB", "B", "2BBaaa", "#old");
+        assert_eq!(server.remote_batch_frames("B"), 4);
+        server.remote_batch_close("2BB", "B", "2BBaaa", "#new");
+        assert_eq!(server.remote_batch_frames("B"), 0);
     }
 
     #[test]

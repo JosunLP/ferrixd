@@ -40,7 +40,15 @@ older servers ignore.
   link in the pieces its stored text cuts into, not in the client's
   `draft/multiline-concat` pieces (the text is the same; local recipients
   still get the client's pieces), so the line msgids follow from the
-  stored message. The first line carries the batch msgid itself.
+  stored message. The first line carries the batch msgid itself. A batch
+  that arrived line by line through a server before 1.9.1 is removed,
+  shown and named over the link line by line too. A server waits for room
+  on its other links before it passes a whole batch on, and delivers a
+  batch whose end never came after 30 seconds.
+- **Multi-line messages to `@#channel` stay with their audience.** The
+  `BATCH` frames of a STATUSMSG batch reached nobody and its blank lines
+  reached every multiline-capable member; both now reach only the members
+  with the status, as its other lines do.
 
 ### Added
 

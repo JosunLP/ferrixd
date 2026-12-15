@@ -8817,3 +8817,41 @@ async fn relayed_multiline_line_msgids_follow_from_the_stored_message() {
     assert_eq!(sredacts.len(), 2 * derived.len(), "{sredacts:?}");
     assert_eq!(sredacts[derived.len()..], derived[..], "{sredacts:?}");
 }
+
+#[tokio::test]
+async fn a_statusmsg_multiline_batch_reaches_only_the_status_members() {
+    let ctx = test_context();
+    let caps = "draft/multiline batch message-tags";
+    let mut alice = Conn::spawn(ctx.clone(), 12311);
+    alice.register_caps("alice", caps).await;
+    let mut carol = Conn::spawn(ctx.clone(), 12312);
+    carol.register_caps("carol", caps).await;
+    let mut bob = Conn::spawn(ctx.clone(), 12313);
+    bob.register_caps("bob", caps).await;
+    alice.send("JOIN #st").await;
+    alice.expect("366").await;
+    for c in [&mut carol, &mut bob] {
+        c.send("JOIN #st").await;
+        c.expect("366").await;
+    }
+    alice.send("MODE #st +o carol").await;
+    bob.expect("MODE #st +o carol").await;
+
+    alice.send("BATCH +s draft/multiline @#st").await;
+    alice.send("@batch=s PRIVMSG @#st :ops only").await;
+    alice.send("@batch=s PRIVMSG @#st :").await;
+    alice.send("@batch=s PRIVMSG @#st :still ops").await;
+    alice.send("BATCH -s").await;
+    let seen = carol.expect("BATCH -").await;
+    assert!(seen.contains("draft/multiline @#st"), "{seen}");
+    assert_eq!(
+        seen.lines().filter(|l| l.contains("PRIVMSG @#st")).count(),
+        3,
+        "{seen}"
+    );
+
+    // Neither the frames nor the blank line reach a member without status.
+    alice.send("PRIVMSG #st :barrier").await;
+    let rest = bob.expect("barrier").await;
+    assert!(!rest.contains("BATCH") && !rest.contains("@#st"), "{rest}");
+}

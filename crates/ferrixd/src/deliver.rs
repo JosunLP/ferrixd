@@ -387,6 +387,19 @@ pub fn to_channel_status(
     to_channel_filtered(channel, event, except, None, Some(op_only));
 }
 
+/// [`to_channel_capped`] limited to a STATUSMSG audience (`status`, see
+/// [`to_channel_status`]) when there is one: the frames and blank lines of a
+/// `draft/multiline` batch to `@#chan` reach only the members its lines do.
+pub fn to_channel_capped_status(
+    channel: &ChannelEntry,
+    event: &Event,
+    required: Cap,
+    status: Option<bool>,
+    except: Option<u64>,
+) {
+    to_channel_filtered(channel, event, except, Some(required), status);
+}
+
 fn to_channel_filtered(
     channel: &ChannelEntry,
     event: &Event,

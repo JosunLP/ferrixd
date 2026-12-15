@@ -2160,8 +2160,9 @@ impl Session {
         }
         // A sender who may not speak in the channel gets one refusal, and
         // nobody sees an (empty) batch from them.
-        if self.server.is_channel(&batch.target)
-            && let Some(channel) = self.server.find_channel(&self.server.fold(&batch.target))
+        let (_, channel_name) = split_status(&self.server, &batch.target);
+        if self.server.is_channel(channel_name)
+            && let Some(channel) = self.server.find_channel(&self.server.fold(channel_name))
             && let Some((display, reason)) = self.channel_send_refusal(&channel)
         {
             if !batch.is_notice {
@@ -2314,7 +2315,9 @@ impl Session {
         notice: bool,
         open: bool,
     ) {
-        let channel = self.server.is_channel(target);
+        // A STATUSMSG target (`@#chan`) is a channel batch too.
+        let (_, channel_name) = split_status(&self.server, target);
+        let channel = self.server.is_channel(channel_name);
         let peers: Vec<String> = if channel {
             match self.server.channel_link_peers(target) {
                 Some(peers) => peers.into_iter().collect(),
@@ -2334,7 +2337,7 @@ impl Session {
         let anonymous = channel
             && self
                 .server
-                .find_channel(&self.server.fold(target))
+                .find_channel(&self.server.fold(channel_name))
                 .is_some_and(|c| c.data.lock().modes.anonymous);
         let source = if anonymous {
             let (n, u, h) = state::ANONYMOUS;
@@ -2394,12 +2397,14 @@ impl Session {
     }
 
     fn multiline_frame(&self, target: &str, send: &crate::session::MultilineSend, open: bool) {
+        // A STATUSMSG batch (`@#chan`) goes to the members its lines reach.
+        let (status, channel_name) = split_status(&self.server, target);
         // RFC 2811 `+a`: the frames must not unmask the sender either (the
         // lines inside already come from `anonymous`).
-        let anonymous = self.server.is_channel(target)
+        let anonymous = self.server.is_channel(channel_name)
             && self
                 .server
-                .find_channel(&self.server.fold(target))
+                .find_channel(&self.server.fold(channel_name))
                 .is_some_and(|c| c.data.lock().modes.anonymous);
         let (nick, user, host) = if anonymous {
             let (n, u, h) = state::ANONYMOUS;
@@ -2428,9 +2433,15 @@ impl Session {
                 event = event.with_client_tags(tags.clone());
             }
         }
-        if self.server.is_channel(target) {
-            if let Some(channel) = self.server.find_channel(&self.server.fold(target)) {
-                deliver::to_channel_capped(&channel, &event, Cap::Multiline, Some(self.entry.id));
+        if self.server.is_channel(channel_name) {
+            if let Some(channel) = self.server.find_channel(&self.server.fold(channel_name)) {
+                deliver::to_channel_capped_status(
+                    &channel,
+                    &event,
+                    Cap::Multiline,
+                    status,
+                    Some(self.entry.id),
+                );
             }
         } else if let Some(dest) = self.server.find_client(&self.server.fold(target))
             && dest.caps().has(Cap::Multiline)
@@ -2713,6 +2724,10 @@ impl Session {
         // The owner is back: its hold has done its job.
         self.server.nicks.release(&folded);
         self.entry.data.lock().nick = nick.to_owned();
+        if !current_folded.is_empty() {
+            // Multiline messages to us still arriving follow the new nick.
+            self.server.retarget_remote_batches(&current_folded, nick);
+        }
         if enforce && self.reserved_for_other(&folded) {
             self.start_reservation_grace(nick, &folded);
         }
@@ -3524,10 +3539,11 @@ impl Session {
                 event = event.with_batch(Cap::Multiline, reference.to_owned());
             }
             match status {
-                _ if blank_batch_line => deliver::to_channel_capped(
+                _ if blank_batch_line => deliver::to_channel_capped_status(
                     &channel,
                     &event,
                     Cap::Multiline,
+                    status,
                     Some(self.entry.id),
                 ),
                 Some(op_only) => {
