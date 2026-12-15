@@ -465,3 +465,15 @@ describe('extended syntax (markdownlang.com/extended)', () => {
     expect(el.querySelector('pre code')?.textContent).toBe('{\n  "firstName": "John",\n  "age": 25\n}');
   });
 });
+
+describe('heading IDs', () => {
+  it('drops a heading ID in linear time and keeps a bare one', () => {
+    expect(parseMarkdown('# Title  {#a-b_c}')).toEqual([{ t: 'heading', level: 1, c: [{ t: 'text', v: 'Title' }] }]);
+    expect(parseMarkdown('# {#only}')).toEqual([{ t: 'heading', level: 1, c: [{ t: 'text', v: '{#only}' }] }]);
+    expect(parseMarkdown('# a{#x}')).toEqual([{ t: 'heading', level: 1, c: [{ t: 'text', v: 'a{#x}' }] }]);
+    const long = '# a' + ' '.repeat(40_000) + '{#x y}';
+    const start = performance.now();
+    for (let i = 0; i < 20; i++) parseMarkdown(long);
+    expect(performance.now() - start).toBeLessThan(500);
+  });
+});

@@ -215,14 +215,20 @@ function heading(line: string): { level: number; text: string } | null {
     while (end > m[0].length && line[end - 1] === ' ') end--;
   }
   let text = line.slice(m[0].length, end);
-  // A custom heading ID (`{#id}`) names an anchor; a message has none.
-  const id = HEADING_ID.exec(text);
-  if (id && id.index > 0) text = text.slice(0, id.index);
-  return { level: m[1]?.length ?? 1, text };
+  return { level: m[1]?.length ?? 1, text: withoutHeadingId(text) };
 }
 
-/** A custom heading ID at the end of a heading's text. */
-const HEADING_ID = /[ \t]+\{#[\w-]+\}$/;
+/** A heading's text without a custom heading ID (`{#id}`) at its end: it
+ * names an anchor, and a message has none. Linear scans only: a regex
+ * like `/[ \t]+\{#[\w-]+\}$/` retries from every space of a long run. */
+function withoutHeadingId(text: string): string {
+  if (!text.endsWith('}')) return text;
+  const open = text.lastIndexOf('{#');
+  if (open < 1 || !/^[\w-]+$/.test(text.slice(open + 2, -1))) return text;
+  let end = open;
+  while (end > 0 && (text[end - 1] === ' ' || text[end - 1] === '\t')) end--;
+  return end < open && end > 0 ? text.slice(0, end) : text;
+}
 /** A definition: `: ` and its text, after a term. */
 const DEFINITION = /^ {0,3}:[ \t]+(\S.*)$/;
 /** A footnote definition: `[^label]: text`. */
