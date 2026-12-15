@@ -233,16 +233,24 @@ pub struct StoredMessage {
 #[must_use]
 pub fn line_text_max(source_len: usize, command: &str, target_len: usize) -> usize {
     let overhead = 1 + source_len + 1 + command.len() + 1 + target_len + 2;
-    510usize.saturating_sub(overhead).max(4)
+    510usize.saturating_sub(overhead)
 }
 
+/// The smallest piece [`text_pieces`] cuts. A source and target long enough
+/// to leave less (an absurd `CHGHOST`) get pieces over the frame limit
+/// rather than a flood of tiny ones: a multiline message is then at most
+/// [`crate::cap::MULTILINE_MAX_LINES`] lines plus its bytes over this many
+/// pieces.
+pub const MIN_PIECE: usize = 64;
+
 /// The text of a multiline message cut into wire lines: each line (split at
-/// line feeds) in pieces of at most `max` bytes, cut on char boundaries. A
+/// line feeds) in pieces of at most `max` (but at least [`MIN_PIECE`])
+/// bytes, cut on char boundaries. A
 /// piece after a line's first continues it (`draft/multiline-concat`); a
 /// blank line is one empty piece.
 #[must_use]
 pub fn text_pieces(text: &str, max: usize) -> Vec<(&str, bool)> {
-    let max = max.max(4);
+    let max = max.max(MIN_PIECE);
     let mut pieces = Vec::new();
     for line in text.split('\n') {
         let mut rest = line;
@@ -959,12 +967,22 @@ mod tests {
             text_pieces("ab\n\ncd", 10),
             [("ab", false), ("", false), ("cd", false)]
         );
+        let long = format!("{}\nk", "a".repeat(150));
         assert_eq!(
-            text_pieces("abcdefghij\nk", 4),
-            [("abcd", false), ("efgh", true), ("ij", true), ("k", false)]
+            text_pieces(&long, 70),
+            [
+                (&long[..70], false),
+                (&long[70..140], true),
+                (&long[140..150], true),
+                ("k", false)
+            ]
         );
-        // Never inside a char.
-        assert_eq!(text_pieces("aaaé", 4), [("aaa", false), ("é", true)]);
+        // Never inside a char, and never below the floor.
+        let accent = format!("{}é", "a".repeat(63));
+        assert_eq!(
+            text_pieces(&accent, 1),
+            [(&accent[..63], false), ("é", true)]
+        );
         let mut m = (*msg(1, 1)).clone();
         m.text = "x".repeat(1000);
         let max = line_text_max(m.source.len(), "PRIVMSG", m.target.len());

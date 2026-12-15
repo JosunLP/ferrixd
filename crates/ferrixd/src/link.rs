@@ -587,7 +587,14 @@ where
             } => {
                 if server.remote_source_authorized(peer_sid, &source) {
                     // A line of a multiline message is kept for the whole.
-                    if server.remote_batch_line(peer_sid, &source, msgid.as_deref(), &text) {
+                    if server.remote_batch_line(
+                        peer_sid,
+                        &source,
+                        &target,
+                        notice,
+                        msgid.as_deref(),
+                        &text,
+                    ) {
                         continue;
                     }
                     // Delivers locally, or forwards towards the target's server.
@@ -613,9 +620,13 @@ where
                     warn!(%peer_sid, %source, "rejecting SMULTI with forged source");
                 }
             }
-            LinkMessage::MultilineEnd { msgid, source, .. } => {
+            LinkMessage::MultilineEnd {
+                msgid,
+                source,
+                target,
+            } => {
                 // Delivers, records and passes on the whole message.
-                server.remote_batch_close(peer_sid, &msgid, &source);
+                server.remote_batch_close(peer_sid, &msgid, &source, &target);
             }
             LinkMessage::TagMessage {
                 source,
@@ -668,7 +679,14 @@ where
             } => {
                 if server.remote_source_authorized(peer_sid, &source) {
                     // A line of a multiline message is kept for the whole.
-                    if server.remote_batch_line(peer_sid, &source, msgid.as_deref(), &text) {
+                    if server.remote_batch_line(
+                        peer_sid,
+                        &source,
+                        &channel,
+                        notice,
+                        msgid.as_deref(),
+                        &text,
+                    ) {
                         continue;
                     }
                     // Delivers locally and relays to other peers with members.

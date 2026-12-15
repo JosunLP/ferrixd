@@ -991,7 +991,7 @@ fn stored_lines(message: &StoredMessage) -> Option<Vec<(&str, bool)>> {
         message.kind.command(),
         message.target.len(),
     );
-    if !message.text.contains('\n') && message.text.len() <= max {
+    if !message.text.contains('\n') && message.text.len() <= max.max(crate::history::MIN_PIECE) {
         return None;
     }
     Some(crate::history::text_pieces(&message.text, max))
@@ -7789,37 +7789,45 @@ impl Session {
                 );
                 return;
             }
-            self.server.history.redact(&folded, msgid);
+            // A batch that came through a server older than 1.9.1 was stored
+            // (and shown) line by line: each line goes, under its own msgid.
+            let mut removed = self.server.history.redact_all(&folded, msgid);
+            if removed.is_empty() {
+                // Removed meanwhile by another REDACT: still named.
+                removed.push(stored);
+            }
             // RFC 2811 `+a`: the redaction must not unmask who made it.
             let (rn, ru, rh) = if anonymous {
                 state::ANONYMOUS
             } else {
                 (nick.as_str(), user.as_str(), host.as_str())
             };
-            let mut line = Line::user(rn, ru, rh)
-                .command("REDACT")
-                .param(&display)
-                .param(msgid);
-            if !reason.is_empty() {
-                line = line.trailing(reason);
-            }
-            // Nor may its account or oper tag.
-            let event = if anonymous {
-                Event::new(line.body()).with_time(self.now_time())
-            } else {
-                self.event(line.body())
-            };
-            deliver::to_channel_capped(
-                &channel,
-                &event,
-                Cap::MessageRedaction,
-                Some(self.entry.id),
-            );
-            if self.caps().has(Cap::MessageRedaction) {
-                self.deliver_self(&event);
+            for shown in removed.iter().map(|m| m.msgid.as_str()) {
+                let mut line = Line::user(rn, ru, rh)
+                    .command("REDACT")
+                    .param(&display)
+                    .param(shown);
+                if !reason.is_empty() {
+                    line = line.trailing(reason);
+                }
+                // Nor may its account or oper tag.
+                let event = if anonymous {
+                    Event::new(line.body()).with_time(self.now_time())
+                } else {
+                    self.event(line.body())
+                };
+                deliver::to_channel_capped(
+                    &channel,
+                    &event,
+                    Cap::MessageRedaction,
+                    Some(self.entry.id),
+                );
+                if self.caps().has(Cap::MessageRedaction) {
+                    self.deliver_self(&event);
+                }
             }
             self.server
-                .propagate_redact(self.entry.id, &display, msgid, reason, Some(&stored));
+                .propagate_redact(self.entry.id, &display, msgid, reason, &removed);
         } else {
             // A direct message: history lives under the symmetric pair key, and
             // only the author may redact.
@@ -7846,26 +7854,32 @@ impl Session {
                 );
                 return;
             }
-            self.server.history.redact(&pair, msgid);
-            let mut line = Line::user(&nick, &user, &host)
-                .command("REDACT")
-                .param(target)
-                .param(msgid);
-            if !reason.is_empty() {
-                line = line.trailing(reason);
+            let mut removed = self.server.history.redact_all(&pair, msgid);
+            if removed.is_empty() {
+                // Removed meanwhile by another REDACT: still named.
+                removed.push(stored);
             }
-            let event = self.event(line.body());
-            if let Some(dest) = self.server.find_client(&folded_target)
-                && dest.id != self.entry.id
-                && dest.caps().has(Cap::MessageRedaction)
-            {
-                deliver::to_client(&dest, &event);
-            }
-            if self.caps().has(Cap::MessageRedaction) {
-                self.deliver_self(&event);
+            for shown in removed.iter().map(|m| m.msgid.as_str()) {
+                let mut line = Line::user(&nick, &user, &host)
+                    .command("REDACT")
+                    .param(target)
+                    .param(shown);
+                if !reason.is_empty() {
+                    line = line.trailing(reason);
+                }
+                let event = self.event(line.body());
+                if let Some(dest) = self.server.find_client(&folded_target)
+                    && dest.id != self.entry.id
+                    && dest.caps().has(Cap::MessageRedaction)
+                {
+                    deliver::to_client(&dest, &event);
+                }
+                if self.caps().has(Cap::MessageRedaction) {
+                    self.deliver_self(&event);
+                }
             }
             self.server
-                .propagate_redact(self.entry.id, target, msgid, reason, Some(&stored));
+                .propagate_redact(self.entry.id, target, msgid, reason, &removed);
         }
     }
 

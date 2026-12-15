@@ -8804,9 +8804,9 @@ async fn relayed_multiline_line_msgids_follow_from_the_stored_message() {
 
     // Not remembered (as after a restart): the REDACT names the same lines.
     ctx.server
-        .propagate_redact(0, "#rc", &msgid, "", Some(&record));
+        .propagate_redact(0, "#rc", &msgid, "", std::slice::from_ref(&record));
     ctx.server
-        .propagate_redact(0, "#rc", &msgid, "", Some(&record));
+        .propagate_redact(0, "#rc", &msgid, "", std::slice::from_ref(&record));
     let mut sredacts = Vec::new();
     while let Ok(frame) = link.try_recv() {
         let line = String::from_utf8_lossy(&frame).trim_end().to_owned();

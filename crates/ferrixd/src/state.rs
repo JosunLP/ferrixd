@@ -242,9 +242,20 @@ pub struct RemoteBatch {
     tags: Option<String>,
     /// The lines and whether each continues the one before it.
     lines: Vec<(String, bool)>,
+    /// The msgid each line arrived under: forwarded unchanged, so a server
+    /// older than 1.9.1 further on stores what the origin's `REDACT` names.
+    ids: Vec<String>,
     bytes: usize,
     opened: std::time::Instant,
+    /// More arrived than a valid sender relays: the message is dropped.
+    overflowed: bool,
 }
+
+/// The most lines a collected multiline message from a peer may have: a
+/// valid sender's lines re-cut to the wire (see
+/// [`crate::history::MIN_PIECE`]).
+const MAX_REMOTE_BATCH_LINES: usize = crate::cap::MULTILINE_MAX_LINES
+    + crate::cap::MULTILINE_MAX_BYTES.div_ceil(crate::history::MIN_PIECE);
 
 fn message_kind(notice: bool) -> crate::history::MessageKind {
     if notice {
@@ -348,7 +359,7 @@ impl RemoteMultiline<'_> {
 
     /// The link frames that pass the message on: `SMULTI +`, its lines (as
     /// channel or user messages), `SMULTI -`.
-    fn frames(&self, lines: &[(String, bool)], channel: bool) -> Vec<Bytes> {
+    fn frames(&self, lines: &[(String, bool)], ids: &[String], channel: bool) -> Vec<Bytes> {
         use crate::s2s::LinkMessage;
         let mut frames = Vec::with_capacity(lines.len() + 2);
         frames.push(
@@ -363,7 +374,11 @@ impl RemoteMultiline<'_> {
             .to_line(),
         );
         for (index, (text, concat)) in lines.iter().enumerate() {
-            let msgid = Some(crate::s2s::batch_line_msgid(self.msgid, index, *concat));
+            let msgid = Some(
+                ids.get(index)
+                    .cloned()
+                    .unwrap_or_else(|| crate::s2s::batch_line_msgid(self.msgid, index, *concat)),
+            );
             let line = if channel {
                 LinkMessage::ChanMessage {
                     source: self.source.to_owned(),
@@ -423,6 +438,12 @@ impl RelayedLines {
         }
         self.order.push_back(batch.to_owned());
         self.lines.insert(batch.to_owned(), vec![line.to_owned()]);
+    }
+
+    fn knows(&self, batch: &str, line: &str) -> bool {
+        self.lines
+            .get(batch)
+            .is_some_and(|lines| lines.iter().any(|l| l == line))
     }
 
     fn take(&mut self, batch: &str) -> Vec<String> {
@@ -4633,8 +4654,10 @@ impl Server {
                 time_ms,
                 tags,
                 lines: Vec::new(),
+                ids: Vec::new(),
                 bytes: 0,
                 opened: std::time::Instant::now(),
+                overflowed: false,
             },
         );
     }
@@ -4646,6 +4669,8 @@ impl Server {
         &self,
         origin_sid: &str,
         source: &str,
+        target: &str,
+        notice: bool,
         msgid: Option<&str>,
         text: &str,
     ) -> bool {
@@ -4654,21 +4679,30 @@ impl Server {
         };
         // The first line carries the batch msgid itself.
         let (batch, concat) = crate::s2s::parse_batch_line_msgid(msgid).unwrap_or((msgid, false));
+        let folded = self.fold(target);
         let mut open = self.remote_batches.lock();
-        let Some(collecting) = open
-            .get_mut(batch)
-            .filter(|b| b.origin_sid == origin_sid && b.source == source)
-        else {
+        // Only a line for the same destination, of the same kind, belongs
+        // to it; any other is delivered on its own.
+        let Some(collecting) = open.get_mut(batch).filter(|b| {
+            b.origin_sid == origin_sid
+                && b.source == source
+                && b.notice == notice
+                && self.fold(&b.target) == folded
+        }) else {
             return false;
         };
-        // The sender's limits hold for what it relays (its lines re-cut to
-        // fit the wire: at most twice as many); past them (a misbehaving
-        // peer) further lines are dropped.
-        if collecting.lines.len() < 2 * crate::cap::MULTILINE_MAX_LINES
-            && collecting.bytes + text.len() <= 2 * crate::cap::MULTILINE_MAX_BYTES
+        // The sender's limits hold for what it relays: its lines re-cut to
+        // fit the wire are at most its lines plus its bytes over the
+        // smallest piece. Past them (a misbehaving peer) the message is
+        // dropped whole, not delivered in part.
+        if collecting.lines.len() >= MAX_REMOTE_BATCH_LINES
+            || collecting.bytes + text.len() > 2 * crate::cap::MULTILINE_MAX_BYTES
         {
+            collecting.overflowed = true;
+        } else {
             collecting.bytes += text.len() + 1;
             collecting.lines.push((text.to_owned(), concat));
+            collecting.ids.push(msgid.to_owned());
             drop(open);
             // A REDACT made here names the line too, for servers older than
             // 1.9.1 that stored it on its own (see `propagate_redact`).
@@ -4681,11 +4715,18 @@ impl Server {
 
     /// A peer finished relaying the multiline message `msgid` (`SMULTI -`):
     /// deliver it to local recipients, record it, and pass it on.
-    pub fn remote_batch_close(&self, origin_sid: &str, msgid: &str, source: &str) {
+    pub fn remote_batch_close(&self, origin_sid: &str, msgid: &str, source: &str, target: &str) {
+        let folded = self.fold(target);
         let batch = {
             let mut open = self.remote_batches.lock();
             match open.get(msgid) {
-                Some(b) if b.origin_sid == origin_sid && b.source == source => open.remove(msgid),
+                Some(b)
+                    if b.origin_sid == origin_sid
+                        && b.source == source
+                        && self.fold(&b.target) == folded =>
+                {
+                    open.remove(msgid)
+                }
                 _ => None,
             }
         };
@@ -4715,6 +4756,10 @@ impl Server {
     /// A complete multiline message from a peer: to a channel or a user, as
     /// one message, the way a local one is delivered.
     fn deliver_remote_batch(&self, msgid: String, batch: RemoteBatch) {
+        if batch.overflowed {
+            tracing::warn!(peer = %batch.origin_sid, %msgid, "dropping a relayed multiline message over the limits");
+            return;
+        }
         if batch.lines.iter().all(|(text, _)| text.is_empty()) {
             return;
         }
@@ -4740,7 +4785,8 @@ impl Server {
         // for server-originated output, see `deliver_channel_message`).
         let from_server = self.server_source_sid(&batch.source).is_some();
         let mut lines = Vec::with_capacity(batch.lines.len());
-        for (text, concat) in &batch.lines {
+        let mut ids = Vec::with_capacity(batch.lines.len());
+        for ((text, concat), id) in batch.lines.iter().zip(&batch.ids) {
             let text = match self.plugins().filter(|_| !from_server) {
                 Some(host) => {
                     let outcome = host.on_channel_message(source_nick, base_name, text);
@@ -4753,6 +4799,7 @@ impl Server {
                 None => text.clone(),
             };
             lines.push((text, *concat));
+            ids.push(id.clone());
         }
         if lines.iter().all(|(text, _)| text.is_empty()) {
             return;
@@ -4817,7 +4864,7 @@ impl Server {
         }
         // On to the other peers with members, as one message again.
         if let Some(peers) = self.channel_link_peers(&wire_target) {
-            let frames = message.frames(&lines, true);
+            let frames = message.frames(&lines, &ids, true);
             for peer in peers {
                 if peer == batch.origin_sid {
                     continue;
@@ -4892,7 +4939,7 @@ impl Server {
                 bot,
                 oper,
             };
-            for frame in message.frames(&batch.lines, false) {
+            for frame in message.frames(&batch.lines, &batch.ids, false) {
                 self.send_towards(&remote.server_sid, frame);
             }
         }
@@ -7087,7 +7134,7 @@ impl Server {
         target: &str,
         msgid: &str,
         reason: &str,
-        removed: Option<&crate::history::StoredMessage>,
+        removed: &[Arc<crate::history::StoredMessage>],
     ) {
         let mut lines = self.relayed_lines.lock().take(msgid);
         if self.links.is_empty() {
@@ -7098,7 +7145,9 @@ impl Server {
         // into, so the line msgids follow from it. The first line is the
         // batch msgid itself; a message of one piece has no others.
         if lines.is_empty()
-            && let Some(message) = removed.filter(|m| m.kind.is_message())
+            && let Some(message) = removed
+                .iter()
+                .find(|m| m.msgid == msgid && m.kind.is_message())
         {
             lines = crate::history::message_pieces(message)
                 .into_iter()
@@ -7106,6 +7155,14 @@ impl Server {
                 .skip(1)
                 .map(|(index, (_, concat))| crate::s2s::batch_line_msgid(msgid, index, concat))
                 .collect();
+        }
+        // Lines this server stored one by one (the batch came through a
+        // server older than 1.9.1): every server on that path stored them
+        // under the same msgids.
+        for message in removed {
+            if message.msgid != msgid && !lines.contains(&message.msgid) {
+                lines.push(message.msgid.clone());
+            }
         }
         let source = self.local_uid(client_id);
         // The batch msgid for 1.9.1 servers, then each line msgid for older
@@ -7153,7 +7210,12 @@ impl Server {
                 // A line msgid that names nothing here was sent for servers
                 // that stored the lines one by one: this one stored (and
                 // showed) the whole batch, which its own REDACT covers.
-                if crate::s2s::parse_batch_line_msgid(msgid).is_some() {
+                // Only when this server took the line into a batch it
+                // collected: a line it showed on its own (from a server
+                // older than 1.9.1) that left its history is still named.
+                let collected = crate::s2s::parse_batch_line_msgid(msgid)
+                    .is_some_and(|(batch, _)| self.relayed_lines.lock().knows(batch, msgid));
+                if collected {
                     Vec::new()
                 } else {
                     vec![msgid.to_owned()]
@@ -11052,7 +11114,7 @@ mod tests {
             server.note_relayed_line("B", line);
         }
         server.note_relayed_line("C", "C/1");
-        server.propagate_redact(7, "#a", "B", "oops", None);
+        server.propagate_redact(7, "#a", "B", "oops", &[]);
         let mut sent = Vec::new();
         while let Ok(line) = rx.try_recv() {
             sent.push(String::from_utf8_lossy(&line).trim_end().to_owned());
@@ -11061,10 +11123,10 @@ mod tests {
         assert_eq!(ids, ["B", "B/1c", "B/2"], "{sent:?}");
         assert!(sent.iter().all(|l| l.contains("SREDACT")), "{sent:?}");
         // Named once: a second REDACT of the batch sends only its msgid.
-        server.propagate_redact(7, "#a", "B", "oops", None);
+        server.propagate_redact(7, "#a", "B", "oops", &[]);
         assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).count(), 1);
         // A plain message has no lines to name.
-        server.propagate_redact(7, "#a", "X", "", None);
+        server.propagate_redact(7, "#a", "X", "", &[]);
         assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).count(), 1);
     }
 
@@ -11092,15 +11154,25 @@ mod tests {
             target: "#a".to_owned(),
             text: "one\n\nthree".to_owned(),
         };
-        server.propagate_redact(7, "#a", "B", "", Some(&stored));
+        server.propagate_redact(7, "#a", "B", "", &[Arc::new(stored.clone())]);
         assert_eq!(sredact_ids(&mut rx), ["B", "B/1", "B/2"]);
         // A single-line message names only itself.
         let single = crate::history::StoredMessage {
             text: "one".to_owned(),
-            ..stored
+            ..stored.clone()
         };
-        server.propagate_redact(7, "#a", "B", "", Some(&single));
+        server.propagate_redact(7, "#a", "B", "", &[Arc::new(single.clone())]);
         assert_eq!(sredact_ids(&mut rx), ["B"]);
+        // A batch stored line by line here (it came through a server older
+        // than 1.9.1): every line removed is named.
+        let line = |id: &str| {
+            Arc::new(crate::history::StoredMessage {
+                msgid: id.to_owned(),
+                ..single.clone()
+            })
+        };
+        server.propagate_redact(7, "#a", "B", "", &[line("B"), line("B/1"), line("B/2c")]);
+        assert_eq!(sredact_ids(&mut rx), ["B", "B/1", "B/2c"]);
     }
 
     #[test]
@@ -11121,12 +11193,18 @@ mod tests {
         );
         // The first line carries the batch msgid itself.
         for (line, text) in [("B", "one"), ("B/1c", " more"), ("B/2", "two")] {
-            assert!(server.remote_batch_line("2BB", "2BBaaa", Some(line), text));
+            assert!(server.remote_batch_line("2BB", "2BBaaa", "#a", false, Some(line), text));
         }
-        server.remote_batch_close("2BB", "B", "2BBaaa");
+        // A line for another destination, or a notice, is not the batch's.
+        assert!(!server.remote_batch_line("2BB", "2BBaaa", "#b", false, Some("B/3"), "x"));
+        assert!(!server.remote_batch_line("2BB", "2BBaaa", "#a", true, Some("B/3"), "x"));
+        // Nor does a close for another destination end it.
+        server.remote_batch_close("2BB", "B", "2BBaaa", "#b");
+        assert!(server.remote_batch_line("2BB", "2BBaaa", "#A", false, Some("B/3"), "four"));
+        server.remote_batch_close("2BB", "B", "2BBaaa", "#a");
         let _ = sredact_ids(&mut rx);
-        server.propagate_redact(7, "#a", "B", "", None);
-        assert_eq!(sredact_ids(&mut rx), ["B", "B/1c", "B/2"]);
+        server.propagate_redact(7, "#a", "B", "", &[]);
+        assert_eq!(sredact_ids(&mut rx), ["B", "B/1c", "B/2", "B/3"]);
     }
 
     #[test]
