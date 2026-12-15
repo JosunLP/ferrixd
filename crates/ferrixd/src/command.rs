@@ -2182,12 +2182,14 @@ impl Session {
                 Some(&reference),
             );
         }
-        self.multiline_frame(&batch.target, &send, false);
         // The history keeps the batch as the one message it is (its msgid,
         // its whole text), so CHATHISTORY replays it as a batch again.
+        // Recorded before the batch closes: a multiline client acts on the
+        // message only then, so a REDACT of it always finds it.
         if let Some(pending) = self.multiline_history.take() {
             self.store_history(&pending.folded, pending.destination, pending.message);
         }
+        self.multiline_frame(&batch.target, &send, false);
         // Web Push for a channel batch: once, on the whole text.
         if let Some(push) = self.multiline_send.take().and_then(|ml| ml.channel_push)
             && let Some(channel) = self.server.find_channel(&push.channel)

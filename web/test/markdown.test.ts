@@ -477,3 +477,18 @@ describe('heading IDs', () => {
     expect(performance.now() - start).toBeLessThan(500);
   });
 });
+
+describe('footnote review regressions', () => {
+  it('keeps footnote-like lines inside a nested, deeper indented code block', () => {
+    const blocks = parseMarkdown('- a\n  - b\n      ```\n   [^1]: y\n      ```\nref[^1]');
+    expect(blocks.some((b) => b.t === 'footnotes')).toBe(false);
+    expect(JSON.stringify(blocks)).toContain('[^1]: y');
+  });
+
+  it('scans many footnote openers in linear time', () => {
+    const text = 'a[^x]\n\n[^x]: n\n\n' + '[^'.repeat(50_000) + ']';
+    const start = performance.now();
+    parseMarkdown(text);
+    expect(performance.now() - start).toBeLessThan(500);
+  });
+});

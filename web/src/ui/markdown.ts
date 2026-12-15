@@ -507,11 +507,13 @@ let notes: Notes | null = null;
 /** The fence open after `line`: a fence it opens, null when it closes
  * the `open` one, else `open` unchanged. */
 function fenceAfter(line: string, open: string | null): string | null {
+  // Any indent: a fence nested in a list item may be indented further
+  // than a top-level one, and its lines are still code.
   if (open) {
-    const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+    const close = /^[ \t]*(`{3,}|~{3,})[ \t]*$/.exec(line);
     return close && close[1]?.[0] === open[0] && (close[1]?.length ?? 0) >= open.length ? null : open;
   }
-  const fence = FENCE.exec(line);
+  const fence = /^[ \t]*(`{3,}|~{3,})(.*)$/.exec(line);
   return fence && !(fence[1]?.startsWith('`') && fence[2]?.includes('`')) ? (fence[1] ?? '```') : null;
 }
 
@@ -815,7 +817,8 @@ export function parseInline(s: string, depth = 0, inLink = false, budget: ScanBu
       }
     }
     if (c === '[' && s[i + 1] === '^' && notes) {
-      const close = s.indexOf(']', i + 2);
+      // A label is at most 32 characters: look no further for its `]`.
+      const close = s.slice(i + 2, i + 35).indexOf(']') + i + 2;
       const label = close > i + 2 ? s.slice(i + 2, close).toLowerCase() : '';
       if (label && notes.defs.has(label)) {
         let n = notes.order.get(label);
