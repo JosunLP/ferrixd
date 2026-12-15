@@ -4649,9 +4649,11 @@ impl Server {
         msgid: Option<&str>,
         text: &str,
     ) -> bool {
-        let Some((batch, concat)) = msgid.and_then(crate::s2s::parse_batch_line_msgid) else {
+        let Some(msgid) = msgid else {
             return false;
         };
+        // The first line carries the batch msgid itself.
+        let (batch, concat) = crate::s2s::parse_batch_line_msgid(msgid).unwrap_or((msgid, false));
         let mut open = self.remote_batches.lock();
         let Some(collecting) = open
             .get_mut(batch)
@@ -4659,9 +4661,10 @@ impl Server {
         else {
             return false;
         };
-        // The sender's limits hold for what it relays; past them (a
-        // misbehaving peer) further lines are dropped.
-        if collecting.lines.len() < crate::cap::MULTILINE_MAX_LINES
+        // The sender's limits hold for what it relays (its lines re-cut to
+        // fit the wire: at most twice as many); past them (a misbehaving
+        // peer) further lines are dropped.
+        if collecting.lines.len() < 2 * crate::cap::MULTILINE_MAX_LINES
             && collecting.bytes + text.len() <= 2 * crate::cap::MULTILINE_MAX_BYTES
         {
             collecting.bytes += text.len() + 1;
@@ -4669,8 +4672,8 @@ impl Server {
             drop(open);
             // A REDACT made here names the line too, for servers older than
             // 1.9.1 that stored it on its own (see `propagate_redact`).
-            if let Some(line) = msgid {
-                self.relayed_lines.lock().note(batch, line);
+            if msgid != batch {
+                self.relayed_lines.lock().note(batch, msgid);
             }
         }
         true
@@ -7090,15 +7093,18 @@ impl Server {
         if self.links.is_empty() {
             return;
         }
-        // Not remembered (relayed before a restart, or long ago): the line
-        // msgids follow from the stored message, one per line. Lines a client
-        // continued with `draft/multiline-concat` shift the numbering after
-        // them, so those are only found while remembered.
+        // Not remembered (relayed before a restart, or long ago): a
+        // multiline message was relayed in the pieces its stored text cuts
+        // into, so the line msgids follow from it. The first line is the
+        // batch msgid itself; a message of one piece has no others.
         if lines.is_empty()
-            && let Some(message) = removed.filter(|m| m.text.contains('\n'))
+            && let Some(message) = removed.filter(|m| m.kind.is_message())
         {
-            lines = (0..message.text.split('\n').count())
-                .map(|index| crate::s2s::batch_line_msgid(msgid, index, false))
+            lines = crate::history::message_pieces(message)
+                .into_iter()
+                .enumerate()
+                .skip(1)
+                .map(|(index, (_, concat))| crate::s2s::batch_line_msgid(msgid, index, concat))
                 .collect();
         }
         let source = self.local_uid(client_id);
@@ -7119,7 +7125,8 @@ impl Server {
     /// Remember that a line of the local multiline message `batch` was
     /// relayed under `line` (see [`Server::propagate_redact`]).
     pub fn note_relayed_line(&self, batch: &str, line: &str) {
-        if !self.links.is_empty() {
+        // The first line is the batch msgid itself, named anyway.
+        if !self.links.is_empty() && line != batch {
             self.relayed_lines.lock().note(batch, line);
         }
     }
@@ -7142,9 +7149,7 @@ impl Server {
         // is stored, and was shown, line by line: each line is redacted
         // under the msgid its clients saw.
         let shown = |removed: Vec<Arc<crate::history::StoredMessage>>| -> Vec<String> {
-            if removed.iter().any(|m| m.msgid == msgid) {
-                vec![msgid.to_owned()]
-            } else if removed.is_empty() {
+            if removed.is_empty() {
                 // A line msgid that names nothing here was sent for servers
                 // that stored the lines one by one: this one stored (and
                 // showed) the whole batch, which its own REDACT covers.
@@ -11042,17 +11047,18 @@ mod tests {
         let server = test_server();
         let (link, mut rx) = link_handle("2BB", "irc.b");
         server.register_link(link);
-        for line in ["B/0", "B/1c", "B/2"] {
+        // The first line is the batch msgid itself, named anyway.
+        for line in ["B", "B/1c", "B/2"] {
             server.note_relayed_line("B", line);
         }
-        server.note_relayed_line("C", "C/0");
+        server.note_relayed_line("C", "C/1");
         server.propagate_redact(7, "#a", "B", "oops", None);
         let mut sent = Vec::new();
         while let Ok(line) = rx.try_recv() {
             sent.push(String::from_utf8_lossy(&line).trim_end().to_owned());
         }
         let ids: Vec<&str> = sent.iter().filter_map(|l| l.split(' ').nth(3)).collect();
-        assert_eq!(ids, ["B", "B/0", "B/1c", "B/2"], "{sent:?}");
+        assert_eq!(ids, ["B", "B/1c", "B/2"], "{sent:?}");
         assert!(sent.iter().all(|l| l.contains("SREDACT")), "{sent:?}");
         // Named once: a second REDACT of the batch sends only its msgid.
         server.propagate_redact(7, "#a", "B", "oops", None);
@@ -11087,7 +11093,7 @@ mod tests {
             text: "one\n\nthree".to_owned(),
         };
         server.propagate_redact(7, "#a", "B", "", Some(&stored));
-        assert_eq!(sredact_ids(&mut rx), ["B", "B/0", "B/1", "B/2"]);
+        assert_eq!(sredact_ids(&mut rx), ["B", "B/1", "B/2"]);
         // A single-line message names only itself.
         let single = crate::history::StoredMessage {
             text: "one".to_owned(),
@@ -11113,13 +11119,14 @@ mod tests {
             1,
             None,
         );
-        for (line, text) in [("B/0", "one"), ("B/1c", " more"), ("B/2", "two")] {
+        // The first line carries the batch msgid itself.
+        for (line, text) in [("B", "one"), ("B/1c", " more"), ("B/2", "two")] {
             assert!(server.remote_batch_line("2BB", "2BBaaa", Some(line), text));
         }
         server.remote_batch_close("2BB", "B", "2BBaaa");
         let _ = sredact_ids(&mut rx);
         server.propagate_redact(7, "#a", "B", "", None);
-        assert_eq!(sredact_ids(&mut rx), ["B", "B/0", "B/1c", "B/2"]);
+        assert_eq!(sredact_ids(&mut rx), ["B", "B/1c", "B/2"]);
     }
 
     #[test]

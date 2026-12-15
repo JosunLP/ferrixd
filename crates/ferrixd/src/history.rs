@@ -227,6 +227,58 @@ pub struct StoredMessage {
     pub text: String,
 }
 
+/// The longest text a line `:<source> <COMMAND> <target> :<text>` can carry
+/// within the 510-byte frame (512 with CRLF), given the lengths of its
+/// source and target.
+#[must_use]
+pub fn line_text_max(source_len: usize, command: &str, target_len: usize) -> usize {
+    let overhead = 1 + source_len + 1 + command.len() + 1 + target_len + 2;
+    510usize.saturating_sub(overhead).max(4)
+}
+
+/// The text of a multiline message cut into wire lines: each line (split at
+/// line feeds) in pieces of at most `max` bytes, cut on char boundaries. A
+/// piece after a line's first continues it (`draft/multiline-concat`); a
+/// blank line is one empty piece.
+#[must_use]
+pub fn text_pieces(text: &str, max: usize) -> Vec<(&str, bool)> {
+    let max = max.max(4);
+    let mut pieces = Vec::new();
+    for line in text.split('\n') {
+        let mut rest = line;
+        let mut concat = false;
+        loop {
+            let mut cut = rest.len().min(max);
+            while !rest.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            let (piece, tail) = rest.split_at(cut);
+            pieces.push((piece, concat));
+            if tail.is_empty() {
+                break;
+            }
+            rest = tail;
+            concat = true;
+        }
+    }
+    pieces
+}
+
+/// The wire lines of a stored multiline message, as its sender relayed
+/// them: [`text_pieces`] at the length its source and target leave. A
+/// multiline message is sent in exactly these pieces (whatever pieces its
+/// client cut), so the line msgids it was relayed under follow from the
+/// stored message alone, also after a restart.
+#[must_use]
+pub fn message_pieces(message: &StoredMessage) -> Vec<(&str, bool)> {
+    let max = line_text_max(
+        message.source.len(),
+        message.kind.command(),
+        message.target.len(),
+    );
+    text_pieces(&message.text, max)
+}
+
 /// The private history key for a direct-message conversation between two folded
 /// nicks (symmetric; contains a NUL so it cannot collide with a channel name).
 #[must_use]
@@ -369,29 +421,33 @@ impl History {
     }
 
     /// [`History::redact`], returning every message removed: the one named
-    /// by `msgid`, or all the stored lines of the batch it names.
+    /// by `msgid` (first), and the stored lines of the batch it names.
     pub fn redact_all(&self, folded_target: &str, msgid: &str) -> Vec<Arc<StoredMessage>> {
         let removed: Vec<Arc<StoredMessage>> = {
             let Some(ring) = self.log.get(folded_target) else {
                 return Vec::new();
             };
             let mut ring = ring.lock();
-            if let Some(index) = ring.iter().position(|m| m.msgid == msgid) {
-                ring.remove(index).into_iter().collect()
-            } else {
-                let lines = format!("{msgid}/");
-                let mut lines_removed = Vec::new();
-                ring.retain(|m| {
-                    let line = m.msgid.starts_with(&lines)
-                        && crate::s2s::parse_batch_line_msgid(&m.msgid)
-                            .is_some_and(|(batch, _)| batch == msgid);
-                    if line {
-                        lines_removed.push(m.clone());
-                    }
-                    !line
-                });
-                lines_removed
-            }
+            let mut removed: Vec<Arc<StoredMessage>> = ring
+                .iter()
+                .position(|m| m.msgid == msgid)
+                .and_then(|index| ring.remove(index))
+                .into_iter()
+                .collect();
+            // The other lines of a batch stored line by line (it came
+            // through a server older than 1.9.1; its first line is the
+            // batch msgid itself).
+            let lines = format!("{msgid}/");
+            ring.retain(|m| {
+                let line = m.msgid.starts_with(&lines)
+                    && crate::s2s::parse_batch_line_msgid(&m.msgid)
+                        .is_some_and(|(batch, _)| batch == msgid);
+                if line {
+                    removed.push(m.clone());
+                }
+                !line
+            });
+            removed
         };
         if let Some(sink) = self.persist.get() {
             for message in &removed {
@@ -879,7 +935,7 @@ mod tests {
     #[test]
     fn redacting_a_batch_msgid_removes_its_relayed_lines() {
         let h = seeded();
-        for (i, id) in ["B/0", "B/1c", "B/2", "BX/0", "C/0"].iter().enumerate() {
+        for (i, id) in ["B", "B/1c", "B/2", "BX/1", "C/1"].iter().enumerate() {
             let mut m = (*msg(10 + i as u64, 100 + i as u64)).clone();
             m.msgid = (*id).to_owned();
             h.record("#c", Arc::new(m));
@@ -889,12 +945,32 @@ mod tests {
             .iter()
             .map(|m| m.msgid.clone())
             .collect();
-        assert_eq!(removed, ["B/0", "B/1c", "B/2"]);
+        assert_eq!(removed, ["B", "B/1c", "B/2"]);
         let left = h.latest("#c", &Selector::Latest, 100, true);
         assert_eq!(left.len(), 7);
         // An exact msgid still names only its own message.
-        assert_eq!(h.redact_all("#c", "C/0").len(), 1);
+        assert_eq!(h.redact_all("#c", "C/1").len(), 1);
         assert!(h.redact_all("#c", "nothing").is_empty());
+    }
+
+    #[test]
+    fn a_message_is_cut_into_the_same_pieces_whoever_cuts_it() {
+        assert_eq!(
+            text_pieces("ab\n\ncd", 10),
+            [("ab", false), ("", false), ("cd", false)]
+        );
+        assert_eq!(
+            text_pieces("abcdefghij\nk", 4),
+            [("abcd", false), ("efgh", true), ("ij", true), ("k", false)]
+        );
+        // Never inside a char.
+        assert_eq!(text_pieces("aaaé", 4), [("aaa", false), ("é", true)]);
+        let mut m = (*msg(1, 1)).clone();
+        m.text = "x".repeat(1000);
+        let max = line_text_max(m.source.len(), "PRIVMSG", m.target.len());
+        let pieces = message_pieces(&m);
+        assert_eq!(pieces.len(), 1000usize.div_ceil(max));
+        assert!(pieces[1..].iter().all(|(_, concat)| *concat));
     }
 
     #[test]

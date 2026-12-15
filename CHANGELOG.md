@@ -36,10 +36,12 @@ older servers ignore.
   before 1.9.1 ignore the frames and still show the single lines; a
   `REDACT` of the batch, on whichever server it is made, also names each
   line msgid over the link, so those servers, and 1.9.1 servers behind
-  them, remove the lines too. (The line msgids of the last 4096 batches a
-  server sent or received are remembered; for older ones, or after a
-  restart, they are derived from the stored message, which misses lines
-  after a `draft/multiline-concat` continuation.)
+  them, remove the lines too, also after a restart: a batch is sent in the
+  pieces its stored text cuts into (a line too long for the wire is
+  continued with `draft/multiline-concat` instead of cut short, and short
+  `draft/multiline-concat` pieces are joined; the text is the same), so
+  the line msgids follow from the stored message. The first line carries
+  the batch msgid itself.
 
 ### Added
 

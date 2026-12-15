@@ -967,6 +967,16 @@ fn render_stored_line(
     Bytes::from(out)
 }
 
+/// A STATUSMSG target (`@#chan`, `+#chan`) split into whether only ops
+/// (`Some(true)`) or ops and voiced (`Some(false)`) get it, and the channel.
+fn split_status<'a>(server: &state::Server, target: &'a str) -> (Option<bool>, &'a str) {
+    match target.split_at_checked(1) {
+        Some(("@", rest)) if server.is_channel(rest) => (Some(true), rest),
+        Some(("+", rest)) if server.is_channel(rest) => (Some(false), rest),
+        _ => (None, target),
+    }
+}
+
 /// The lines of a stored PRIVMSG/NOTICE that does not fit one IRC line: a
 /// multiline message (its text holds line feeds) or, defensively, one too
 /// long for a line. Each line is `(text, concat)`: a piece cut from a line
@@ -976,32 +986,15 @@ fn stored_lines(message: &StoredMessage) -> Option<Vec<(&str, bool)>> {
     if !message.kind.is_message() {
         return None;
     }
-    // `:<source> <COMMAND> <target> :<text>` within 510 bytes.
-    let overhead =
-        1 + message.source.len() + 1 + message.kind.command().len() + 1 + message.target.len() + 2;
-    let max = 510usize.saturating_sub(overhead).max(4);
+    let max = crate::history::line_text_max(
+        message.source.len(),
+        message.kind.command(),
+        message.target.len(),
+    );
     if !message.text.contains('\n') && message.text.len() <= max {
         return None;
     }
-    let mut lines = Vec::new();
-    for line in message.text.split('\n') {
-        let mut rest = line;
-        let mut concat = false;
-        loop {
-            let mut cut = rest.len().min(max);
-            while !rest.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            let (piece, tail) = rest.split_at(cut);
-            lines.push((piece, concat));
-            if tail.is_empty() {
-                break;
-            }
-            rest = tail;
-            concat = true;
-        }
-    }
-    Some(lines)
+    Some(crate::history::text_pieces(&message.text, max))
 }
 
 /// Re-serialize a message's client-only (`+`-prefixed) tags into the compact
@@ -2066,6 +2059,26 @@ impl Session {
     /// being delivered is collected instead: the batch is recorded once, as
     /// one message with the batch's msgid and its lines joined by `\n`, when
     /// it ends (see [`Session::flush_multiline`]).
+    /// The longest text a PRIVMSG/NOTICE from this client to `wire_target`
+    /// (with any STATUSMSG prefix) can carry on one line. On an anonymous
+    /// channel the source is the anonymous mask.
+    fn message_text_max(&self, command: &str, wire_target: &str) -> usize {
+        let (_, target) = split_status(&self.server, wire_target);
+        let anonymous = self.server.is_channel(target)
+            && self
+                .server
+                .find_channel(&self.server.fold(target))
+                .is_some_and(|c| c.data.lock().modes.anonymous);
+        let source_len = if anonymous {
+            let (n, u, h) = state::ANONYMOUS;
+            n.len() + u.len() + h.len() + 2
+        } else {
+            let (n, u, h) = self.identity();
+            n.len() + u.len() + h.len() + 2
+        };
+        crate::history::line_text_max(source_len, command, wire_target.len())
+    }
+
     fn record_message(
         &mut self,
         folded: &str,
@@ -2156,6 +2169,25 @@ impl Session {
             }
             return;
         }
+        // The lines go out in the pieces the stored message cuts into
+        // (`history::message_pieces`), not in the ones the client cut: the
+        // msgids of the lines relayed to other servers then follow from the
+        // record alone, so a REDACT names every line a server older than
+        // 1.9.1 stored, also after a restart. The text is the same; a line
+        // too long for the wire is continued, not cut short.
+        let command = if batch.is_notice { "NOTICE" } else { "PRIVMSG" };
+        let mut text = String::new();
+        for (index, (line, concat)) in batch.lines.iter().enumerate() {
+            if index > 0 && !concat {
+                text.push('\n');
+            }
+            text.push_str(line);
+        }
+        let lines: Vec<(String, bool)> =
+            crate::history::text_pieces(&text, self.message_text_max(command, &batch.target))
+                .into_iter()
+                .map(|(piece, concat)| (piece.to_owned(), concat))
+                .collect();
         let reference = self.server.history.next_msgid();
         let send = crate::session::MultilineSend {
             reference: reference.clone(),
@@ -2172,7 +2204,7 @@ impl Session {
         self.multiline_history = None;
         self.multiline_frame(&batch.target, &send, true);
         self.relay_multiline_frame(&batch.target, &send, batch.is_notice, true);
-        for (line, concat) in &batch.lines {
+        for (line, concat) in &lines {
             // The concat marker (a spec tag, not a client-only one) rides in
             // the line's tag string, so batch recipients and other servers
             // get it unchanged; fallback recipients never see it.
@@ -3333,31 +3365,13 @@ impl Session {
         };
         let account = self.account();
 
-        // STATUSMSG: a leading `@`/`+` on a channel target restricts delivery
-        // to members holding at least that prefix (ops, or ops+voiced).
-        let (status, target) = match target.split_at_checked(1) {
-            Some(("@", rest)) if self.server.is_channel(rest) => (Some(true), rest),
-            Some(("+", rest)) if self.server.is_channel(rest) => (Some(false), rest),
-            _ => (None, target),
-        };
         // The relayed line (`:<mask> PRIVMSG <target> :<text>`) must fit the
         // 510-byte frame (512 with CRLF): cut the text so it does, for every
-        // recipient and the history alike. On an anonymous channel the source
-        // is the anonymous mask.
-        let anonymous = self.server.is_channel(target)
-            && self
-                .server
-                .find_channel(&self.server.fold(target))
-                .is_some_and(|c| c.data.lock().modes.anonymous);
-        let source_len = if anonymous {
-            let (n, u, h) = state::ANONYMOUS;
-            n.len() + u.len() + h.len() + 2
-        } else {
-            source_mask.len()
-        };
-        let wire_target_len = target.len() + usize::from(status.is_some());
-        let overhead = 1 + source_len + 1 + command.len() + 1 + wire_target_len + 2;
-        let text = truncate_to(text, 510usize.saturating_sub(overhead));
+        // recipient and the history alike.
+        let text = truncate_to(text, self.message_text_max(command, target));
+        // STATUSMSG: a leading `@`/`+` on a channel target restricts delivery
+        // to members holding at least that prefix (ops, or ops+voiced).
+        let (status, target) = split_status(&self.server, target);
 
         if self.server.is_channel(target) {
             let folded = self.server.fold(target);

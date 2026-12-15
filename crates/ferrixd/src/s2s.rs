@@ -187,8 +187,9 @@ pub enum LinkMessage {
     },
     /// `SMULTI +<msgid> <source> <target> <P|N> <time_ms> <tags|*>` — a
     /// `draft/multiline` message starts. Its lines follow as ordinary
-    /// `SMSG`/`SCMSG` frames whose msgid is [`batch_line_msgid`] (so a peer
-    /// that does not know `SMULTI` still shows every line), then
+    /// `SMSG`/`SCMSG` frames whose msgid is [`batch_line_msgid`] (`msgid`
+    /// itself for the first line), so a peer that does not know `SMULTI`
+    /// still shows every line; then
     /// [`LinkMessage::MultilineEnd`] closes it. A peer that knows it collects
     /// the lines and delivers, stores and redacts the message as one, under
     /// `msgid`, exactly like a local multiline message.
@@ -1154,10 +1155,17 @@ pub enum HandshakeError {
 }
 
 /// The msgid a line of the multiline message `batch` carries on the link:
-/// `<batch>/<index>`, with a trailing `c` when the line continues the one
-/// before it (`draft/multiline-concat`).
+/// the batch msgid itself for the first line, `<batch>/<index>` for the
+/// others, with a trailing `c` when the line continues the one before it
+/// (`draft/multiline-concat`). A server older than 1.9.1 stores each line on
+/// its own: the batch's own `SREDACT` then reaches its first line, and the
+/// others follow from the stored message (see
+/// [`crate::history::message_pieces`]).
 #[must_use]
 pub fn batch_line_msgid(batch: &str, index: usize, concat: bool) -> String {
+    if index == 0 && !concat {
+        return batch.to_owned();
+    }
     format!("{batch}/{index}{}", if concat { "c" } else { "" })
 }
 
@@ -1327,6 +1335,7 @@ mod tests {
     #[test]
     fn batch_line_msgids_round_trip() {
         assert_eq!(batch_line_msgid("42T-a", 3, false), "42T-a/3");
+        assert_eq!(batch_line_msgid("42T-a", 0, false), "42T-a");
         assert_eq!(parse_batch_line_msgid("42T-a/3"), Some(("42T-a", false)));
         assert_eq!(
             parse_batch_line_msgid(&batch_line_msgid("42T-a", 0, true)),

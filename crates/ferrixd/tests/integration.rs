@@ -8018,11 +8018,13 @@ async fn multiline_checks_targets_commands_and_counts_line_feeds() {
         !seen.contains("wrong target") && !seen.contains(":two"),
         "{seen}"
     );
-    assert_eq!(
-        seen.matches(&chunk).count(),
-        9,
-        "the fitting batch was not delivered"
-    );
+    // All of it, in whatever pieces fit the wire.
+    let text: usize = seen
+        .lines()
+        .filter_map(|l| l.split_once(" PRIVMSG bob :"))
+        .map(|(_, text)| text.matches('y').count())
+        .sum();
+    assert_eq!(text, 9 * chunk.len(), "the fitting batch was not delivered");
 }
 
 #[tokio::test]
@@ -8526,9 +8528,19 @@ async fn multiline_messages_span_linked_servers() {
     alice.send("@batch=ml PRIVMSG #mls :```").await;
     alice.send("@batch=ml PRIVMSG #mls :fn main() {").await;
     alice.send("@batch=ml PRIVMSG #mls :").await;
-    alice.send("@batch=ml PRIVMSG #mls :    let x =").await;
+    // A line too long for one wire line, in two client pieces: it goes on
+    // in two pieces, the second continuing the first.
     alice
-        .send("@batch=ml;draft/multiline-concat PRIVMSG #mls : 1;")
+        .send(&format!(
+            "@batch=ml PRIVMSG #mls :    let s = \"{}",
+            "a".repeat(250)
+        ))
+        .await;
+    alice
+        .send(&format!(
+            "@batch=ml;draft/multiline-concat PRIVMSG #mls :{}\";",
+            "a".repeat(250)
+        ))
         .await;
     alice.send("@batch=ml PRIVMSG #mls :}").await;
     alice.send("@batch=ml PRIVMSG #mls :```").await;
@@ -8577,7 +8589,7 @@ async fn multiline_messages_span_linked_servers() {
         .lines()
         .filter(|l| l.contains("PRIVMSG #mls") && !l.contains("after"))
         .count();
-    assert_eq!(inner, 6, "{replay}");
+    assert_eq!(inner, 7, "{replay}");
 
     // Redacting by the batch msgid on the hub removes it on the leaf.
     alice.send(&format!("REDACT #mls {msgid}")).await;
@@ -8690,4 +8702,120 @@ async fn a_history_page_of_multiline_messages_larger_than_the_sendq_is_streamed(
         assert_eq!(lines, 80, "{nick}: {reply}");
         assert!(!reply.contains("SendQ"), "{reply}");
     }
+}
+
+#[tokio::test]
+async fn relayed_multiline_line_msgids_follow_from_the_stored_message() {
+    // A server older than 1.9.1 stores a relayed multiline message line by
+    // line. The lines go out in the pieces the stored message cuts into,
+    // whatever pieces the client cut, so a REDACT can name every one from
+    // the record alone (after a restart too).
+    let ctx = test_context();
+    let (tx, mut link) = tokio::sync::mpsc::channel(256);
+    ctx.server.register_link(ferrixd::state::LinkHandle::new(
+        "9OL".to_owned(),
+        "old.test".to_owned(),
+        "d".to_owned(),
+        tx,
+    ));
+    let mut alice = Conn::spawn(ctx.clone(), 12310);
+    alice
+        .register_caps(
+            "alice",
+            "draft/multiline batch message-tags echo-message draft/message-redaction",
+        )
+        .await;
+    alice.send("JOIN #rc").await;
+    alice.expect("366").await;
+    // A member behind the old server, so the channel's lines go there.
+    ctx.server.register_remote_user(ferrixd::state::RemoteUser {
+        server_sid: "9OL".to_owned(),
+        uid: "9OLAAAAAA".to_owned(),
+        nick: "olduser".to_owned(),
+        user: "o".to_owned(),
+        host: "old.test".to_owned(),
+        account: None,
+        realname: "o".to_owned(),
+        away: None,
+        oper: false,
+        invisible: false,
+        bot: false,
+    });
+    ctx.server
+        .remote_join("#rc", "9OLAAAAAA", Default::default(), 0);
+    alice.expect("olduser").await;
+    while link.try_recv().is_ok() {}
+
+    let concat = "@batch=ml;draft/multiline-concat PRIVMSG #rc :";
+    alice.send("BATCH +ml draft/multiline #rc").await;
+    alice.send("@batch=ml PRIVMSG #rc :first").await;
+    // One line in two client pieces too long together for one wire line.
+    alice
+        .send(&format!("@batch=ml PRIVMSG #rc :{}", "x".repeat(300)))
+        .await;
+    alice.send(&format!("{concat}{}", "y".repeat(300))).await;
+    alice.send("@batch=ml PRIVMSG #rc :").await;
+    // Two short client pieces that fit one wire line.
+    alice.send("@batch=ml PRIVMSG #rc :ab").await;
+    alice.send(&format!("{concat}cd")).await;
+    alice.send("BATCH -ml").await;
+    let msgid = multiline_batch_msgid(&alice.expect("BATCH -").await);
+
+    let mut relayed = Vec::new();
+    while !relayed.iter().any(|l: &String| l.starts_with("SMULTI -")) {
+        let frame = tokio::time::timeout(Duration::from_secs(5), link.recv())
+            .await
+            .expect("the batch reaches the link")
+            .unwrap();
+        relayed.push(String::from_utf8_lossy(&frame).trim_end().to_owned());
+    }
+    let relayed_ids: Vec<String> = relayed
+        .iter()
+        .filter(|l| l.starts_with("SCMSG "))
+        .map(|l| l.split(' ').nth(4).unwrap().to_owned())
+        .collect();
+
+    let record = ctx
+        .server
+        .history
+        .latest("#rc", &ferrixd::history::Selector::Latest, 10, true)
+        .into_iter()
+        .find(|m| m.msgid == msgid)
+        .expect("the batch is one history record");
+    let x = "x".repeat(300);
+    let y = "y".repeat(300);
+    assert_eq!(record.text, format!("first\n{x}{y}\n\nabcd"));
+    let derived: Vec<String> = ferrixd::history::message_pieces(&record)
+        .into_iter()
+        .enumerate()
+        .map(|(i, (_, c))| ferrixd::s2s::batch_line_msgid(&msgid, i, c))
+        .collect();
+    assert_eq!(relayed_ids, derived, "{relayed:#?}");
+    // The long line went out continued, the short pieces as one line, and
+    // the first line under the batch msgid itself.
+    assert_eq!(
+        derived,
+        [
+            msgid.clone(),
+            format!("{msgid}/1"),
+            format!("{msgid}/2c"),
+            format!("{msgid}/3"),
+            format!("{msgid}/4"),
+        ]
+    );
+
+    // Not remembered (as after a restart): the REDACT names the same lines.
+    ctx.server
+        .propagate_redact(0, "#rc", &msgid, "", Some(&record));
+    ctx.server
+        .propagate_redact(0, "#rc", &msgid, "", Some(&record));
+    let mut sredacts = Vec::new();
+    while let Ok(frame) = link.try_recv() {
+        let line = String::from_utf8_lossy(&frame).trim_end().to_owned();
+        if line.contains("SREDACT") {
+            sredacts.push(line.split(' ').nth(3).unwrap().to_owned());
+        }
+    }
+    assert_eq!(sredacts.len(), 2 * derived.len(), "{sredacts:?}");
+    assert_eq!(sredacts[derived.len()..], derived[..], "{sredacts:?}");
 }
