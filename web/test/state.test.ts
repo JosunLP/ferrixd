@@ -1,7 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { type Batch, joinMultiline } from '../src/irc/client';
 import { parse } from '../src/irc/message';
+import { multilineChunks } from '../src/state';
 import { fakeChat } from './helpers';
 
 const bytes = (s: string) => new TextEncoder().encode(s).length;
@@ -289,10 +290,18 @@ describe('chat model', () => {
     expect(sent.filter((s) => s.includes('PRIVMSG #c'))).toHaveLength(2);
   });
   describe('long lines', () => {
+    // Long texts are many lines: let the send bucket pass them all.
+    beforeEach(() => vi.useFakeTimers());
+    afterEach(() => vi.useRealTimers());
+    const say = (chat: ReturnType<typeof fakeChat>['chat'], ...args: Parameters<ReturnType<typeof fakeChat>['chat']['say']>) => {
+      chat.say(...args);
+      vi.advanceTimersByTime(60_000);
+    };
+
     it('cuts a long line into messages at spaces without multiline', () => {
       const { chat, sent, c } = inChannel(false);
       const text = words(300);
-      chat.say(c, text);
+      say(chat, c, text);
       expect(sent.some((l) => l.includes('BATCH'))).toBe(false);
       const msgs = privmsgs(sent).map((m) => m.params[1]!);
       expect(msgs.length).toBeGreaterThan(1);
@@ -304,7 +313,7 @@ describe('chat model', () => {
     it('cuts a long line inside a multi-line message without multiline', () => {
       const { chat, sent, c } = inChannel(false);
       const long = words(200);
-      chat.say(c, `first\n${long}\nlast`);
+      say(chat, c, `first\n${long}\nlast`);
       const msgs = privmsgs(sent).map((m) => m.params[1]!);
       expect(msgs[0]).toBe('first');
       expect(msgs.at(-1)).toBe('last');
@@ -316,7 +325,7 @@ describe('chat model', () => {
     it('sends a long line as concat pieces of one multiline batch', () => {
       const { chat, sent, c } = inChannel(true);
       const text = words(300);
-      chat.say(c, text, 'parent');
+      say(chat, c, text, 'parent');
       expect(sent.filter((l) => l.includes('BATCH'))).toHaveLength(2);
       expect(parse(sent[0]!)!.tags['+reply']).toBe('parent');
       const msgs = privmsgs(sent);
@@ -331,7 +340,7 @@ describe('chat model', () => {
       const { chat, sent, c } = inChannel(true);
       const long = words(200);
       const text = `first\n${long}\n\nlast`;
-      chat.say(c, text);
+      say(chat, c, text);
       const concat = privmsgs(sent).map((m) => 'draft/multiline-concat' in m.tags);
       expect(concat[0]).toBe(false);
       expect(concat[1]).toBe(false);
@@ -345,7 +354,7 @@ describe('chat model', () => {
       const { chat, sent, c } = inChannel(true);
       chat.client.available.set('draft/multiline', 'max-bytes=1000,max-lines=3');
       const lines = [words(300), 'a', 'b', 'c', 'd'];
-      chat.say(c, lines.join('\n'));
+      say(chat, c, lines.join('\n'));
       let open: string[] = [];
       for (const line of sent) {
         const m = parse(line)!;
@@ -366,7 +375,7 @@ describe('chat model', () => {
       for (const multiline of [false, true]) {
         const { chat, sent, c } = inChannel(multiline);
         const text = 'é😀漢'.repeat(200);
-        chat.say(c, text);
+        say(chat, c, text);
         const msgs = privmsgs(sent).map((m) => m.params[1]!);
         expect(msgs.length).toBeGreaterThan(1);
         for (const m of msgs) expect(loneSurrogate.test(m)).toBe(false);
@@ -379,7 +388,7 @@ describe('chat model', () => {
     it('never cuts inside a formatting code', () => {
       const { chat, sent, c } = inChannel(false);
       const text = '\x0312,04x\x02'.repeat(150);
-      chat.say(c, text);
+      say(chat, c, text);
       const msgs = privmsgs(sent).map((m) => m.params[1]!);
       expect(msgs.length).toBeGreaterThan(1);
       for (const m of msgs) expect(m.replace(/\x0312,04x\x02/g, '')).toBe('');
@@ -390,7 +399,7 @@ describe('chat model', () => {
       for (const multiline of [false, true]) {
         const { chat, sent, c } = inChannel(multiline);
         const text = words(300);
-        chat.say(c, `/me ${text}`);
+        say(chat, c, `/me ${text}`);
         expect(sent.some((l) => l.includes('BATCH'))).toBe(false);
         const msgs = privmsgs(sent).map((m) => m.params[1]!);
         expect(msgs.length).toBeGreaterThan(1);
@@ -403,7 +412,7 @@ describe('chat model', () => {
     it('sizes the prefix from CHGHOST, or assumes a long one', () => {
       const unknown = fakeChat();
       (unknown.chat.client as unknown as { caps: Set<string> }).caps.delete('draft/multiline');
-      unknown.chat.say(unknown.chat.buffer('#c', 'channel'), words(300));
+      say(unknown.chat, unknown.chat.buffer('#c', 'channel'), words(300));
       expectFits(unknown.sent, `me!~${'u'.repeat(10)}@${'h'.repeat(63)}`);
 
       const welcomed = fakeChat();
@@ -414,9 +423,90 @@ describe('chat model', () => {
       const host = 'a-rather-long-virtual-host.example.users.network.test';
       feed(`:me!u@h CHGHOST ident ${host}`);
       sent.length = 0;
-      chat.say(c, words(300));
+      say(chat, c, words(300));
       expectFits(sent, `me!ident@${host}`);
       expect(privmsgs(sent).some((m) => bytes(`:me!ident@${host} PRIVMSG #c :${m.params[1]}\r\n`) > 500)).toBe(true);
     });
+  });
+
+  it("splits a text longer than the server's multiline limits into several batches", () => {
+    const { chat, feed, sent } = fakeChat();
+    chat.client.available.set('draft/multiline', 'max-bytes=4096,max-lines=100');
+    chat.client.isupport.set('ferrix.chat/MULTILINE-COST', '0.1');
+    feed(':me!u@h JOIN #c');
+    // 36 lines of 210 bytes: 7595 bytes, more than one batch may hold.
+    const lines = Array.from({ length: 36 }, (_, i) => `${i}`.padEnd(210, 'x'));
+    chat.say(chat.find('#c')!, lines.join('\n'));
+    const opens = sent.filter((l) => / BATCH \+/.test(` ${l}`));
+    expect(opens).toHaveLength(2);
+    // Every line once, in order, and each batch within the limit.
+    const batches = new Map<string, string[]>();
+    for (const line of sent) {
+      const m = /^@batch=(\S+) PRIVMSG #c :?(.*)$/.exec(line);
+      if (m) batches.set(m[1]!, [...(batches.get(m[1]!) ?? []), m[2]!]);
+    }
+    expect([...batches.values()].flat()).toEqual(lines);
+    for (const batch of batches.values()) expect(batch.join('\n').length).toBeLessThanOrEqual(4096);
+  });
+});
+
+describe('multiline chunks', () => {
+  it('cuts a line too long for a batch into concat pieces that fit', () => {
+    const { chat, feed, sent } = fakeChat();
+    chat.client.available.set('draft/multiline', 'max-bytes=100,max-lines=100');
+    chat.client.isupport.set('ferrix.chat/MULTILINE-COST', '0.1');
+    feed(':me!u@h JOIN #c');
+    const long = 'y'.repeat(150);
+    chat.say(chat.find('#c')!, `a\nb\n${long}\nc\nd`);
+    const open = new Map<string, string>();
+    for (const line of sent) {
+      const m = parse(line)!;
+      if (m.command === 'BATCH' && m.params[0]!.startsWith('+')) open.set(m.params[0]!.slice(1), '');
+      else if (m.command === 'PRIVMSG' && m.tags.batch) {
+        const text = open.get(m.tags.batch)!;
+        open.set(m.tags.batch, text + (text && !('draft/multiline-concat' in m.tags) ? '\n' : '') + m.params[1]);
+      }
+    }
+    for (const text of open.values()) expect(bytes(text)).toBeLessThanOrEqual(100);
+    // The text is all there; only the batch limit breaks the long line.
+    expect(received(sent).join('\n').replace(/y\ny/, 'yy')).toBe(`a\nb\n${long}\nc\nd`);
+  });
+
+  it('marks no batch as starting with a concat piece', () => {
+    const pieces = [
+      { text: 'aaa', concat: false },
+      { text: 'bbb', concat: true },
+      { text: 'ccc', concat: true },
+    ];
+    expect(multilineChunks(pieces, { maxBytes: 6, maxLines: 10 })).toEqual([
+      [pieces[0], pieces[1]],
+      [{ text: 'ccc', concat: false }],
+    ]);
+  });
+
+  it('counts bytes (with the line breaks between lines) and lines', () => {
+    expect(multilineChunks(['ab', 'cd', 'ef'], { maxBytes: 5, maxLines: 10 })).toEqual([['ab', 'cd'], ['ef']]);
+    expect(multilineChunks(['ä', 'ö'], { maxBytes: 4, maxLines: 10 })).toEqual([['ä'], ['ö']]);
+    expect(multilineChunks(['a', 'b', 'c'], { maxBytes: 100, maxLines: 2 })).toEqual([['a', 'b'], ['c']]);
+    // A line over the limit goes alone.
+    expect(multilineChunks(['a', 'toolong', 'b'], { maxBytes: 3, maxLines: 10 })).toEqual([['a'], ['toolong'], ['b']]);
+  });
+});
+
+describe('rejoin', () => {
+  it('joins saved channels in comma-separated batches', () => {
+    const names = Array.from({ length: 60 }, (_, i) => `#kanäle-größe-ü-${i}`);
+    localStorage.setItem('ferrix.channels', JSON.stringify(names));
+    try {
+      const { feed, sent } = fakeChat();
+      feed(':srv 001 me :Welcome');
+      const joins = sent.filter((l) => l.startsWith('JOIN '));
+      expect(joins.length).toBeGreaterThan(1);
+      expect(joins.length).toBeLessThan(10);
+      for (const line of joins) expect(new TextEncoder().encode(line).length).toBeLessThanOrEqual(400);
+      expect(joins.flatMap((l) => l.slice(5).split(','))).toEqual(names);
+    } finally {
+      localStorage.removeItem('ferrix.channels');
+    }
   });
 });

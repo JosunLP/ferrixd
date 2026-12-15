@@ -152,6 +152,30 @@ pub struct MultilineBatch {
     pub opened: std::time::Instant,
 }
 
+/// Which advertised limit a line would exceed, if the batch took it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MultilineOverflow {
+    Lines,
+    Bytes,
+}
+
+impl MultilineBatch {
+    /// The limit taking a line of `text_len` bytes would exceed (`concat`:
+    /// tagged `draft/multiline-concat`, so no line feed joins it), or
+    /// `None` when it fits. Each line feed that joins a line to the
+    /// previous one counts towards `max-bytes` as well.
+    pub fn overflow(&self, text_len: usize, concat: bool) -> Option<MultilineOverflow> {
+        let joiner = usize::from(!self.lines.is_empty() && !concat);
+        if self.lines.len() >= cap::MULTILINE_MAX_LINES {
+            Some(MultilineOverflow::Lines)
+        } else if self.bytes + joiner + text_len > cap::MULTILINE_MAX_BYTES {
+            Some(MultilineOverflow::Bytes)
+        } else {
+            None
+        }
+    }
+}
+
 /// Refused client batches remembered at once per connection.
 pub const MAX_IGNORED_BATCHES: usize = 8;
 
@@ -318,6 +342,30 @@ impl Session {
         });
     }
 
+    /// Whether `msg` is a line the open multiline batch will still take: a
+    /// PRIVMSG/NOTICE tagged for it that keeps it within both its
+    /// `max-lines` and `max-bytes`. (The inbound rate limit charges such
+    /// lines only a fraction of a command; a line over either limit, and
+    /// every line after it, costs a full one.)
+    pub fn is_multiline_line(&self, msg: &Message<'_>) -> bool {
+        let Some(batch) = msg.tag("batch").flatten() else {
+            return false;
+        };
+        let Command::Named(name) = msg.command else {
+            return false;
+        };
+        if !name.eq_ignore_ascii_case("PRIVMSG") && !name.eq_ignore_ascii_case("NOTICE") {
+            return false;
+        }
+        let Some(text) = msg.params.get(1) else {
+            return false;
+        };
+        let concat = msg.tag("draft/multiline-concat").is_some();
+        self.multiline.as_ref().is_some_and(|m| {
+            m.reference == batch.as_ref() && !m.failed && m.overflow(text.len(), concat).is_none()
+        })
+    }
+
     /// If `msg` is a PRIVMSG/NOTICE tagged for the open multiline batch, absorb
     /// its text into the batch and return `true` (so dispatch skips it).
     ///
@@ -404,18 +452,12 @@ impl Session {
             return true;
         }
         let concat = msg.tag("draft/multiline-concat").is_some();
-        // Each line feed that joins a line to the previous one counts
-        // towards `max-bytes` as well.
-        let joiner = usize::from(!multiline.lines.is_empty() && !concat);
-        let over_lines = multiline.lines.len() >= cap::MULTILINE_MAX_LINES;
-        let over_bytes = multiline.bytes + joiner + text.len() > cap::MULTILINE_MAX_BYTES;
-        if over_lines || over_bytes {
+        if let Some(overflow) = multiline.overflow(text.len(), concat) {
             multiline.failed = true;
             let batch_label = multiline.label.take();
-            let (code, limit) = if over_lines {
-                ("MULTILINE_MAX_LINES", cap::MULTILINE_MAX_LINES)
-            } else {
-                ("MULTILINE_MAX_BYTES", cap::MULTILINE_MAX_BYTES)
+            let (code, limit) = match overflow {
+                MultilineOverflow::Lines => ("MULTILINE_MAX_LINES", cap::MULTILINE_MAX_LINES),
+                MultilineOverflow::Bytes => ("MULTILINE_MAX_BYTES", cap::MULTILINE_MAX_BYTES),
             };
             let limit = limit.to_string();
             self.under_label(batch_label, |this| {
@@ -423,7 +465,7 @@ impl Session {
             });
             return true;
         }
-        multiline.bytes += joiner + text.len();
+        multiline.bytes += usize::from(!multiline.lines.is_empty() && !concat) + text.len();
         multiline.lines.push(((*text).to_owned(), concat));
         true
     }
@@ -1226,6 +1268,12 @@ impl Session {
                 host.config().encryption.as_str()
             ));
         }
+        // What a line of a multiline batch costs in the inbound flood limit
+        // (a command costs 1): clients may pace batch lines by it.
+        tokens.push(format!(
+            "ferrix.chat/MULTILINE-COST={}",
+            crate::connection::MULTILINE_LINE_COST
+        ));
         // draft/webpush: the VAPID public key pushes are signed with.
         if self.server.cap_available(Cap::WebPush)
             && let Some(vapid) = self.server.webpush.vapid()
@@ -1430,6 +1478,38 @@ pub(crate) fn prepend_tag(line: &[u8], tag: &str) -> Bytes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn batch(lines: usize, bytes: usize) -> MultilineBatch {
+        MultilineBatch {
+            reference: "m".to_owned(),
+            target: "#c".to_owned(),
+            is_notice: false,
+            lines: vec![(String::new(), false); lines],
+            bytes,
+            failed: false,
+            label: None,
+            client_tags: None,
+            opened: std::time::Instant::now(),
+        }
+    }
+
+    #[test]
+    fn a_multiline_line_fits_only_within_both_limits() {
+        // The first line needs no joining line feed; later ones do,
+        // unless they are concatenated.
+        assert_eq!(batch(0, 0).overflow(cap::MULTILINE_MAX_BYTES, false), None);
+        let full = cap::MULTILINE_MAX_BYTES - 10;
+        assert_eq!(batch(1, full).overflow(9, false), None);
+        assert_eq!(
+            batch(1, full).overflow(10, false),
+            Some(MultilineOverflow::Bytes)
+        );
+        assert_eq!(batch(1, full).overflow(10, true), None);
+        assert_eq!(
+            batch(cap::MULTILINE_MAX_LINES, 0).overflow(1, false),
+            Some(MultilineOverflow::Lines)
+        );
+    }
 
     #[test]
     fn lines_in_a_nested_batch_are_recognised() {

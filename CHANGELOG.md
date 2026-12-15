@@ -6,8 +6,44 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Web client: a session without an account can become one.** Settings →
+  Profile offers a registration form (`draft/account-registration`), or a
+  switch to logging in with an existing account. A nick without an account
+  can be remembered to reconnect automatically.
+- **Web client Markdown:** nested and task lists, tables, horizontal rules,
+  heading levels 4–6 and link titles (`[text](url "title")`).
+
 ### Fixed
 
+- **Web client Markdown rendering:** lists, quotes and code blocks no longer
+  break on indentation or blank lines; replies and notifications show a clean
+  plain-text preview. Bare links (including `www.`) are detected the same way
+  with and without Markdown, whether logged in or not.
+- **Long multi-line messages and joining many channels no longer disconnect
+  with "Excess Flood".** Lines inside an open `draft/multiline` batch (within
+  its `max-lines` and `max-bytes`) cost a tenth of a token on the server,
+  advertised as `ISUPPORT ferrix.chat/MULTILINE-COST`, and the web client
+  paces what it sends by it. A text longer than one batch may hold goes out
+  as several batches instead of being refused.
+- **Logging out revokes for real.** The login token, upload tokens and the
+  push subscription count as revoked only once the server confirms it;
+  anything unconfirmed is reported. No login token stays in the browser
+  after a logout, not even one whose revocation went unconfirmed, nor one
+  issued while logging out. Account revocations count as confirmed only from
+  a labelled answer, the one way to tell which request it answers.
+- **The message list follows new messages again.** After joining a channel
+  with history, switching channels, or when messages arrived quickly, the
+  view could stay mid-way or at the top. Reconnecting rejoins channels in
+  batches, so many channels no longer slow it down.
+- **Connecting without an account:** an invalid or taken nickname is reported (or a free
+  variant is picked) instead of hanging at "Logging in…".
+- **Web client UI:** settings panels, the profile card and the call
+  participant list scroll; the call preview and device dialogs fit on small
+  screens; call buttons are hidden where calls are not allowed; Enter sends a
+  recorded voice message; account settings give feedback for nick and away
+  changes; switching the language no longer reloads the page.
 - **Long messages from the web client are no longer refused.** A line longer
   than an IRC line allows (512 bytes with the sender's prefix) was sent whole
   and refused with `417 ERR_INPUTTOOLONG`. The client now cuts it on UTF-8

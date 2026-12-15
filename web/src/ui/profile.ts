@@ -170,7 +170,7 @@ export function profileEditor(scope: Scope, chat: Chat, uploadTarget: () => Uplo
     section.append(h('p', { class: 'muted' }, t('profile.unsupported')));
     return section;
   }
-  if (!client.account.peek()) section.append(h('p', { class: 'hint' }, icon('alert'), t('profile.guestHint')));
+  if (!client.account.peek()) section.append(h('p', { class: 'hint' }, icon('alert'), t('profile.noAccountHint')));
 
   const current = profiles.peek(client.nick.peek());
   const inputs = new Map<ProfileKey, HTMLInputElement | HTMLTextAreaElement>();

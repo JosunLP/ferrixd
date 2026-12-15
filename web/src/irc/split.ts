@@ -89,59 +89,10 @@ export interface MultilinePiece {
   concat: boolean;
 }
 
-/** The limits a server advertises in its `draft/multiline` cap value. */
-export interface MultilineLimits {
-  maxBytes: number;
-  maxLines?: number | undefined;
-}
-
-/** Parse `max-bytes=4096,max-lines=100`. */
-export function parseMultilineCap(value: string | undefined): MultilineLimits | null {
-  if (value === undefined) return null;
-  const limits: Partial<MultilineLimits> = {};
-  for (const item of value.split(',')) {
-    const [key, raw] = item.split('=');
-    const n = Number(raw);
-    if (!Number.isInteger(n) || n <= 0) continue;
-    if (key === 'max-bytes') limits.maxBytes = n;
-    else if (key === 'max-lines') limits.maxLines = n;
-  }
-  // `max-bytes` is mandatory; without it, assume a modest batch.
-  return { maxBytes: limits.maxBytes ?? 4096, maxLines: limits.maxLines };
-}
-
 /**
  * Lines of text as multiline pieces: each line cut to `maxBytes`, every
  * piece after a line's first marked as concatenated.
  */
 export function multilinePieces(lines: readonly string[], maxBytes: number): MultilinePiece[] {
   return lines.flatMap((line) => splitText(line || ' ', maxBytes).map((text, i) => ({ text, concat: i > 0 })));
-}
-
-/**
- * Group pieces into batches within the server's limits: at most
- * `maxLines` pieces, and at most `maxBytes` bytes of text counting a line
- * feed between pieces that are not concatenated. A batch never starts with
- * a concatenated piece (there is nothing in it to join to): one that would
- * starts a new message instead.
- */
-export function multilineChunks(pieces: readonly MultilinePiece[], limits: MultilineLimits): MultilinePiece[][] {
-  const chunks: MultilinePiece[][] = [];
-  let chunk: MultilinePiece[] = [];
-  let bytes = 0;
-  for (const piece of pieces) {
-    const size = utf8Bytes(piece.text);
-    const joiner = chunk.length && !piece.concat ? 1 : 0;
-    const full = (limits.maxLines !== undefined && chunk.length >= limits.maxLines) || bytes + joiner + size > limits.maxBytes;
-    if (chunk.length && full) {
-      chunks.push(chunk);
-      chunk = [];
-      bytes = 0;
-    }
-    const first = !chunk.length;
-    chunk.push(first ? { text: piece.text, concat: false } : piece);
-    bytes += (first || piece.concat ? 0 : 1) + size;
-  }
-  if (chunk.length) chunks.push(chunk);
-  return chunks;
 }

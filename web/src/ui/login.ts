@@ -1,5 +1,5 @@
 /**
- * The login screen: guest nick, account login (SASL), or in-client account
+ * The login screen: a nick without an account, account login (SASL), or in-client account
  * registration (`draft/account-registration`).
  */
 
@@ -24,6 +24,8 @@ export interface LoginResult {
   fromToken?: boolean;
   /** Already a retry with a token another tab saved (tried only once). */
   retried?: boolean;
+  /** Without an account: reconnect with this nick on the next visit. */
+  autoConnect?: boolean;
 }
 
 export interface SavedLogin {
@@ -35,9 +37,17 @@ export interface SavedLogin {
   /** Stored by older versions; read once to trade it for a token. */
   password?: string;
   passkey?: boolean;
+  /** Without an account: reconnect with this nick on the next visit. */
+  autoConnect?: boolean;
 }
 
-type Mode = 'guest' | 'account' | 'register';
+/** Whether `nick` is a valid IRC nickname (RFC 2812, as ferrixd checks it):
+ * ASCII letters and `[]\`_^{|}` first, then also digits and `-`. */
+export function validNick(nick: string, max = 30): boolean {
+  return nick.length > 0 && nick.length <= max && /^[A-Za-z[\]\\`_^{|}][A-Za-z0-9[\]\\`_^{|}-]*$/.test(nick);
+}
+
+type Mode = 'nick' | 'account' | 'register';
 
 export function loginView(
   scope: Scope,
@@ -48,8 +58,12 @@ export function loginView(
   /** Offered after a connection failed before the saved login token was
    * checked: tries again with it, no password needed. */
   retrySaved?: () => void,
+  initialMode?: Mode,
 ): HTMLElement {
-  const mode = signal<Mode>(saved.account ? 'account' : 'guest');
+  const mode = signal<Mode>(saved.account ? 'account' : 'nick');
+  /** Where the login screen opens: the account tab for "Log in" from a
+   * session without an account. */
+  if (initialMode) mode.value = initialMode;
   const id = (name: string) => `login-${name}`;
 
   const field = (name: string, label: string, input: HTMLInputElement) =>
@@ -71,7 +85,19 @@ export function loginView(
     autocomplete: 'nickname',
     autocapitalize: 'off',
     spellcheck: 'false',
+    'aria-describedby': id('nick-hint'),
   });
+  // Checked here, so a nick the server would refuse is caught before
+  // connecting (and explained), not after a round trip.
+  const nickHint = h('p', { class: 'field-error', id: id('nick-hint'), hidden: true }, t('login.nickHint'));
+  const checkNick = () => {
+    const bad = Boolean(nick.value.trim()) && !validNick(nick.value.trim());
+    nick.setCustomValidity(bad ? t('login.nickHint') : '');
+    nick.setAttribute('aria-invalid', String(bad));
+    nickHint.hidden = !bad;
+  };
+  nick.addEventListener('input', checkNick);
+  checkNick();
   const account = h('input', {
     id: id('account'),
     value: saved.account ?? '',
@@ -85,11 +111,14 @@ export function loginView(
     autocomplete: 'current-password',
   });
   const email = h('input', { id: id('email'), type: 'email', autocomplete: 'email' });
-  const remember = h('input', { id: id('remember'), type: 'checkbox', checked: Boolean(saved.token || saved.password) });
+  const remember = h('input', { id: id('remember'), type: 'checkbox', checked: Boolean(saved.token || saved.password || saved.autoConnect) });
+  const rememberLabel = h('label', { for: id('remember') });
 
   const serverField = field('url', t('login.server'), url);
   if (config.websocketUrl) serverField.hidden = true;
   const nickField = field('nick', t('login.nick'), nick);
+  nickField.append(nickHint);
+  const noAccountHint = h('p', { class: 'hint login-hint' }, icon('user'), h('span', {}, t('login.noAccountHint')));
   const accountField = field('account', t('login.account'), account);
   const passwordField = field('password', t('login.password'), password);
   const emailField = field('email', t('login.email'), email);
@@ -97,13 +126,18 @@ export function loginView(
   scope.effect(() => {
     const m = mode.value;
     nickField.hidden = m === 'register';
-    accountField.hidden = m === 'guest';
-    passwordField.hidden = m === 'guest';
+    accountField.hidden = m === 'nick';
+    passwordField.hidden = m === 'nick';
     emailField.hidden = m !== 'register';
-    account.required = m !== 'guest';
-    password.required = m !== 'guest';
+    account.required = m !== 'nick';
+    password.required = m !== 'nick';
     nick.required = m !== 'register';
+    // Registration takes the nick from the account name: the hidden field
+    // (and an error left on it) must not block the form.
+    nick.disabled = m === 'register';
     password.autocomplete = m === 'register' ? 'new-password' : 'current-password';
+    noAccountHint.hidden = m !== 'nick';
+    rememberLabel.textContent = m === 'nick' ? t('login.autoConnect') : t('login.remember');
   });
 
   const errorBox = h('p', { class: 'error', role: 'alert' });
@@ -146,17 +180,29 @@ export function loginView(
   scope.text(submitButton, () => (mode.value === 'register' ? t('login.registerButton') : t('login.connect')));
 
   const tab = (m: Mode, label: string) => {
-    const b = h('button', { type: 'button', role: 'tab', onclick: () => (mode.value = m) }, label);
+    const b = h('button', { type: 'button', role: 'tab', id: id(`tab-${m}`), 'aria-controls': id('panel'), onclick: () => (mode.value = m) }, label);
     scope.attr(b, 'aria-selected', () => String(mode.value === m));
+    scope.attr(b, 'tabindex', () => (mode.value === m ? '0' : '-1'));
     return b;
   };
-  const tabs = h('div', { class: 'tabs', role: 'tablist' }, tab('guest', t('login.guest')), tab('account', t('login.useAccount')));
+  const tabs = h('div', { class: 'tabs', role: 'tablist' }, tab('nick', t('login.noAccount')), tab('account', t('login.useAccount')));
   if (config.registration) tabs.append(tab('register', t('login.register')));
+  // Arrow keys move between the tabs (the ARIA tabs pattern).
+  tabs.addEventListener('keydown', (e) => {
+    const step = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0;
+    if (!step) return;
+    e.preventDefault();
+    const all = [...tabs.querySelectorAll<HTMLButtonElement>('[role=tab]')];
+    const next = all[(all.findIndex((b) => b.getAttribute('aria-selected') === 'true') + step + all.length) % all.length];
+    next?.click();
+    next?.focus();
+  });
 
   const form = h(
     'form',
     {
       class: 'card login',
+      id: id('panel'),
       onsubmit: (e: Event) => {
         e.preventDefault();
         const m = mode.peek();
@@ -165,7 +211,8 @@ export function loginView(
           nick: m === 'register' ? account.value.trim() : nick.value.trim() || account.value.trim(),
           remember: remember.checked,
         };
-        if (m !== 'guest') {
+        if (m === 'nick' && remember.checked) result.autoConnect = true;
+        if (m !== 'nick') {
           result.account = account.value.trim();
           result.password = password.value;
         }
@@ -175,12 +222,13 @@ export function loginView(
     },
     h('div', { class: 'brand' }, h('img', { src: '/icon.svg', alt: '', width: 48, height: 48 }), h('div', {}, h('h1', {}, t('login.heading', { network: config.network ?? 'IRC' })), h('p', { class: 'muted' }, t('login.tagline')))),
     tabs,
+    noAccountHint,
     serverField,
     nickField,
     accountField,
     passwordField,
     emailField,
-    h('div', { class: 'field inline' }, remember, h('label', { for: id('remember') }, t('login.remember'))),
+    h('div', { class: 'field inline' }, remember, rememberLabel),
     errorBox,
     retrySaved ? h('button', { type: 'button', class: 'block', onclick: retrySaved }, t('login.retrySaved')) : null,
     submitButton,
