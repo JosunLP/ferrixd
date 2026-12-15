@@ -240,9 +240,11 @@ export function loginView(
 }
 
 /** The e-mail verification step after `REGISTER … VERIFICATION_REQUIRED`. */
-export function verifyView(account: string, submit: (code: string) => void): HTMLElement {
+export function verifyView(account: string, submit: (code: string) => void, later: () => void): { view: HTMLElement; fail: (message: string) => void } {
   const code = h('input', { id: 'verify-code', required: true, autocomplete: 'one-time-code', inputmode: 'text' });
-  return h(
+  // The server's refusal (a wrong code, say): the code can be entered again.
+  const error = h('p', { class: 'error', role: 'alert', hidden: true });
+  const view = h(
     'main',
     { class: 'login-screen' },
     h(
@@ -251,13 +253,22 @@ export function verifyView(account: string, submit: (code: string) => void): HTM
         class: 'card login',
         onsubmit: (e: Event) => {
           e.preventDefault();
+          error.hidden = true;
           submit(code.value.trim());
         },
       },
       h('h1', {}, t('login.verifyHeading')),
       h('p', {}, t('login.verifyText', { account })),
       h('div', { class: 'field' }, h('label', { for: 'verify-code' }, t('login.code')), code),
+      error,
       h('button', { type: 'submit', class: 'primary' }, t('login.verify')),
+      h('button', { type: 'button', class: 'link', onclick: later }, t('login.verifyLater')),
     ),
   );
+  const fail = (message: string) => {
+    error.textContent = message;
+    error.hidden = false;
+    code.select();
+  };
+  return { view, fail };
 }

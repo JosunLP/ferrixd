@@ -137,5 +137,19 @@ describe('formatting across pieces', () => {
     expect(pieces.every((p) => p.restore === undefined)).toBe(true);
     expect(pieces.map((p) => p.text).join('')).toBe(`plain${'x'.repeat(500)}`);
   });
+
+  it('restores a hex colour without showing its code as text', () => {
+    const lines = ['\x04FF0000a', 'b'];
+    const shown = multilinePieces(lines, 400).map((p) => (p.restore ?? '') + p.text);
+    const text = (t: string) => styleRuns(t).map((run) => run.text).join('');
+    expect(shown.map(text)).toEqual(['a', 'b']);
+  });
+
+  it('does not throw when a long target leaves no room to restore formatting', () => {
+    // A 34-byte budget: too small for the codes and a piece of text.
+    const pieces = multilinePieces(['\x02a', 'b'.repeat(20)], 34);
+    for (const p of pieces) expect(utf8Bytes((p.restore ?? '') + p.text)).toBeLessThanOrEqual(34);
+    expect(pieces.map((p) => p.text).join('')).toBe(`\x02a${'b'.repeat(20)}`);
+  });
 });
 

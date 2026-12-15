@@ -250,6 +250,7 @@ describe('tokens issued while logging out', () => {
     const late = new LateRevocations();
     const revoked: string[] = [];
     client.onMessage((m) => {
+      late.refused(m);
       if (m.command !== 'NOTE' || m.params[1] !== 'LOGINTOKEN') return;
       late.answered(m.tags.label);
       revoked.push(m.params[3] ?? '');
@@ -307,6 +308,18 @@ describe('tokens issued while logging out', () => {
     expect(revoked).toEqual(['fxlt1.late']);
     // Revoked, and no request left unanswered.
     expect(await late.settle()).toEqual([true]);
+  });
+
+  it('takes a labelled refusal that comes after its request gave up as its answer', async () => {
+    vi.useFakeTimers();
+    const { client, feed, late, revoked } = setup(true);
+    void late.request(client);
+    void late.request(client);
+    await vi.advanceTimersByTimeAsync(15_000);
+    feed('@label=l1 :srv FAIL ACCOUNT TEMPORARILY_UNAVAILABLE :Try again later');
+    expect(revoked).toEqual([]);
+    // No token for the first; the second is still unanswered.
+    expect(await late.settle()).toEqual([false]);
   });
 
   it('does not take a late labelled answer as the answer to another request', async () => {

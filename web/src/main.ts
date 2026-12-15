@@ -12,6 +12,7 @@ import { setTrustedOrigins } from './trust';
 import { i18n, t } from './i18n';
 import { CallManager } from './calls/manager';
 import { IrcClient } from './irc/client';
+import type { Message } from './irc/message';
 import { assertPasskey } from './passkey';
 import { forgetRevocations, LateRevocations, rememberRevocation, retryRevocations, revokeLoginToken, revokeUploadTokens } from './logout';
 import { logoutPush, syncPush } from './webpush';
@@ -456,12 +457,43 @@ async function main(): Promise<void> {
       login.autoConnect = false;
       saveLogin({ url: login.url, nick: answered.account, account: answered.account });
     };
+    // The verification screen: open until the server confirms the code,
+    // so a wrong one can be entered again (or left for later).
+    let verification: { fail: (message: string) => void } | null = null;
+    const leaveVerification = () => {
+      if (!verification) return;
+      verification = null;
+      showApp();
+    };
+    const askVerification = (account: string) =>
+      show(() => {
+        const view = verifyView(
+          account,
+          (code) => {
+            try {
+              client.send('VERIFY', [account, code]);
+            } catch (err) {
+              view.fail(err instanceof Error ? err.message : String(err));
+            }
+          },
+          leaveVerification,
+        );
+        verification = view;
+        return view.view;
+      });
+    /** The server's answers to the verification step. */
+    const verificationAnswer = (msg: Message) => {
+      if (msg.command === 'REGISTER' && msg.params[0] === 'VERIFICATION_REQUIRED' && login.account) askVerification(login.account);
+      if (msg.command === 'FAIL' && msg.params[0] === 'VERIFY') verification?.fail(msg.params.at(-1) ?? '');
+      if (msg.command === 'VERIFY' && msg.params[0] === 'SUCCESS') leaveVerification();
+    };
     client.onMessage((msg) => {
       // The burst (ISUPPORT, account) is complete: renew the push subscription.
       if (msg.command === '376' || msg.command === '422') {
         void syncPush(client);
         requestLoginToken();
       }
+      lateRevocations.refused(msg);
       if (msg.command === 'NOTE' && msg.params[0] === 'ACCOUNT' && msg.params[1] === 'LOGINTOKEN' && msg.params[3]) {
         receiveLoginToken(msg.params[3], msg.params[2], msg.tags.label);
       }
@@ -485,15 +517,7 @@ async function main(): Promise<void> {
         requestLoginToken();
         chat.toast(msg.params.at(-1) ?? 'Registered');
       }
-      if (msg.command === 'REGISTER' && msg.params[0] === 'VERIFICATION_REQUIRED' && login.account) {
-        const account = login.account;
-        show(() =>
-          verifyView(account, (code) => {
-            client.send('VERIFY', [account, code]);
-            showApp();
-          }),
-        );
-      }
+      verificationAnswer(msg);
       if (msg.command === 'VERIFY' && msg.params[0] === 'SUCCESS' && login.account && login.password) {
         client.setCredentials({ account: login.account, password: login.password });
         // The server logs the session in without a 900: take the account

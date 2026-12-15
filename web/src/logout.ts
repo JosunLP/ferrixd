@@ -241,6 +241,12 @@ export class LateRevocations {
     }
   }
 
+  /** A labelled refusal (`FAIL ACCOUNT`) answers the request with that
+   * label, even one that no longer waited for it: no token will come. */
+  refused(msg: Message): void {
+    if (msg.command === 'FAIL' && msg.params[0] === 'ACCOUNT' && msg.tags.label) this.answered(msg.tags.label);
+  }
+
   /** The revocation of a token issued while logging out. */
   add(revocation: Promise<boolean>): void {
     this.pending.push(revocation);

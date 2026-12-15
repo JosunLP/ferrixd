@@ -76,6 +76,14 @@ export function styleRunsFrom(text: string, initial: Style): { runs: Run[]; styl
         flush();
         [style.fg, style.bg] = [style.bg, style.fg];
         break;
+      case '\x04': {
+        // A hex colour (\x04RRGGBB[,RRGGBB]): its code is not shown; the
+        // colour itself is not (only the 16 base colours are styled).
+        flush();
+        const m = /^[0-9a-fA-F]{6}(?:,[0-9a-fA-F]{6})?/.exec(text.slice(i + 1));
+        if (m) i += m[0].length;
+        break;
+      }
       case '\x03': {
         flush();
         const m = /^(\d{1,2})(?:,(\d{1,2}))?/.exec(text.slice(i + 1));

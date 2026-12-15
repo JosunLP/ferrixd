@@ -161,6 +161,10 @@ function register(client: IrcClient, endpoint: string, keys: string): Promise<bo
   });
 }
 
+/** Subscriptions being made, and made so far (see `logoutPush`). */
+let creating = 0;
+let created = 0;
+
 /** Subscribe (or reuse the subscription) and register it with the server. */
 async function subscribe(client: IrcClient, vapid: string): Promise<boolean> {
   const reg = await registration();
@@ -171,7 +175,17 @@ async function subscribe(client: IrcClient, vapid: string): Promise<boolean> {
     await sub.unsubscribe();
     sub = null;
   }
-  sub ??= await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: fromBase64Url(vapid) });
+  if (!sub) {
+    // Counted while it is made and once made: a logout that looked for a
+    // subscription meanwhile (and found none) did not see this one.
+    creating++;
+    try {
+      sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: fromBase64Url(vapid) });
+      created++;
+    } finally {
+      creating--;
+    }
+  }
   const p256dh = sub.getKey('p256dh');
   const auth = sub.getKey('auth');
   if (!p256dh || !auth) return false;
@@ -374,6 +388,7 @@ export async function logoutPush(client: IrcClient, timeoutMs = 5000): Promise<b
   if (unregistering) return finish(await within(done, false, timeoutMs * 4));
   // A renewal still waiting for its answer holds the queue: go past it
   // (after the REGISTER it already sent, so in order).
+  const createdBefore = created;
   const sub = await within(
     currentSubscription().catch(() => undefined),
     undefined,
@@ -384,15 +399,22 @@ export async function logoutPush(client: IrcClient, timeoutMs = 5000): Promise<b
   // This browser's endpoint and those of earlier turn-offs not confirmed,
   // as the turn-off would have told the server.
   if (sub) unconfirmed.add(sub.endpoint);
+  // A subscription made meanwhile (or still being made) was not looked
+  // at: not done, and the next turn-off tries again.
+  const raced = () => {
+    const missed = creating > 0 || created !== createdBefore;
+    if (missed) revokeFailed = true;
+    return missed;
+  };
   const endpoints = [...unconfirmed];
-  if (endpoints.length === 0) return true;
+  if (endpoints.length === 0) return !raced();
   const told = serverVapidKey(client) ? unregisterEach(client, endpoints) : Promise.resolve(false);
   // Even unconfirmed, the server forgets the endpoint at its next push.
   const dropped = sub ? await within(dropBrowserSubscription(), false, timeoutMs) : true;
   if (!dropped) revokeFailed = true;
   const confirmed = await within(told, false, timeoutMs * 4);
   // Done only when the server confirmed every one and the browser let go.
-  return confirmed && dropped;
+  return !raced() && confirmed && dropped;
 }
 
 /** This browser's push subscription, or null. */

@@ -10,7 +10,7 @@ import { signal, type Signal } from '@bquery/bquery/reactive';
 import { type Message, type Tags, fold, parse, serialize } from './message';
 import { t } from '../i18n';
 import { ScramSha256, chunkAuthenticate, fromBase64, plainPayload, toBase64 } from './sasl';
-import { ACTION_OVERHEAD, splitStandalone, splitText, textBudget, utf8Bytes } from './split';
+import { ACTION_OVERHEAD, restoreFormatting, splitStandalone, splitText, textBudget, utf8Bytes } from './split';
 
 /** Lines the client sends at once, then per second: below ferrixd's default
  * inbound limit (a burst of 20, then 10 a second), with room for a margin. */
@@ -103,10 +103,36 @@ interface OutLine {
   command: string;
   params: readonly string[];
   tags: Tags;
+  /** For a line of a multiline batch: the batch's text ahead of it, whose
+   * formatting it continues (see `splitBatch`). */
+  before?: string;
   /** Goes ahead of ordinary lines (PONG, logout revocations). */
   first?: boolean;
   sent?: () => void;
   dropped?: () => void;
+}
+
+/** The lines `item` (to `target`) becomes when cut into `pieces`: the
+ * later ones of a batch line `draft/multiline-concat`, of a message
+ * messages of their own (without its label). It counts as sent once all
+ * of it is. */
+function cutLines(item: OutLine, target: string, pieces: readonly string[]): OutLine[] {
+  const ref = item.tags.batch;
+  const { sent, dropped, first } = item;
+  const later: Tags = ref ? { batch: ref, 'draft/multiline-concat': '' } : Object.fromEntries(Object.entries(item.tags).filter(([key]) => key !== 'label'));
+  let before = item.before ?? '';
+  const items = pieces.map((piece, i): OutLine => {
+    const tags = i ? later : item.tags;
+    const params = [target, piece];
+    // `before` matters only to a batch line (see `splitBatch`).
+    const out: OutLine = { line: serialize(item.command, params, tags), cost: item.cost, command: item.command, params, tags, before, ...(first ? { first } : {}) };
+    before += piece;
+    return out;
+  });
+  const last = items.at(-1)!;
+  if (sent) last.sent = sent;
+  if (dropped) last.dropped = dropped;
+  return items;
 }
 
 export class IrcClient {
@@ -166,7 +192,7 @@ export class IrcClient {
   private outTimer: ReturnType<typeof setTimeout> | undefined;
   /** Lines queued so far for each multiline batch we opened and have not
    * yet closed on the wire, against the server's `max-lines`. */
-  private outBatchLines = new Map<string, { lines: number; open: OutLine }>();
+  private outBatchLines = new Map<string, { lines: number; open: OutLine; text: string }>();
   private outBatchSplits = 0;
   /** Other nicks tried for this connection after a 433 at registration. */
   private nickTries = 0;
@@ -365,17 +391,7 @@ export class IrcClient {
     if (pieces.length < 2) return;
     const batch = ref ? this.outBatchLines.get(ref) : undefined;
     if (ref && !batch) return; // not a batch of ours
-    const { sent, dropped, first } = item;
-    const later: Tags = ref ? { batch: ref, 'draft/multiline-concat': '' } : Object.fromEntries(Object.entries(item.tags).filter(([key]) => key !== 'label'));
-    const items = pieces.map((piece, i): OutLine => {
-      const tags = i ? later : item.tags;
-      const params = [target, piece];
-      return { line: serialize(item.command, params, tags), cost: item.cost, command: item.command, params, tags, ...(first ? { first } : {}) };
-    });
-    // The message counts as sent once all of it is.
-    const last = items.at(-1)!;
-    if (sent) last.sent = sent;
-    if (dropped) last.dropped = dropped;
+    const items = cutLines(item, target, pieces);
     this.outQueue.splice(0, 1, ...items);
     if (ref && batch) {
       batch.lines += pieces.length - 1;
@@ -388,7 +404,8 @@ export class IrcClient {
    * is refused whole): close it after as many lines as it may hold and
    * carry its queued rest in a new batch, opened like it, and so on. The
    * first line of the new batch starts a new message (a batch may not
-   * start with a concat line), so nothing of the text is lost.
+   * start with a concat line), so nothing of the text is lost; it starts
+   * with the formatting codes in effect there, so it looks the same.
    */
   private splitBatch(ref: string): void {
     const batch = this.outBatchLines.get(ref);
@@ -414,15 +431,20 @@ export class IrcClient {
       const item = this.outQueue[i]!;
       if (item.tags.batch === ref) {
         const tags: Tags = { ...item.tags, batch: fresh };
-        if (!moved++) delete tags['draft/multiline-concat'];
-        this.outQueue[i] = line(item.command, item.params, tags, item);
+        let params = item.params;
+        if (!moved++) {
+          delete tags['draft/multiline-concat'];
+          const [target, text = ''] = params;
+          params = [target!, restoreFormatting(item.before ?? '', text) + text];
+        }
+        this.outQueue[i] = line(item.command, params, tags, item);
       } else if (item.command === 'BATCH' && item.params[0] === `-${ref}`) {
         this.outQueue[i] = line('BATCH', [`-${fresh}`], item.tags, item);
       }
     }
     this.outQueue.splice(cut, 0, line('BATCH', [`-${ref}`], {}), open);
     batch.lines -= moved;
-    this.outBatchLines.set(fresh, { lines: moved, open });
+    this.outBatchLines.set(fresh, { lines: moved, open, text: batch.text });
     this.splitBatch(fresh);
   }
 
@@ -431,9 +453,13 @@ export class IrcClient {
     // A line of a client batch (a multiline message) is part of one message:
     // the server charges it a fraction of a command, and so does the bucket.
     const item: OutLine = { line: serialize(command, params, tags), cost: tags.batch ? this.batchLineCost() : 1, command, params, tags, ...hooks };
-    if (command === 'BATCH' && params[0]?.startsWith('+')) this.outBatchLines.set(params[0].slice(1), { lines: 0, open: item });
+    if (command === 'BATCH' && params[0]?.startsWith('+')) this.outBatchLines.set(params[0].slice(1), { lines: 0, open: item, text: '' });
     const batch = tags.batch ? this.outBatchLines.get(tags.batch) : undefined;
-    if (batch) batch.lines++;
+    if (batch) {
+      batch.lines++;
+      item.before = batch.text;
+      batch.text += params[1] ?? '';
+    }
     if (command === 'PONG') item.first = true;
     if (item.first) {
       // After the lines already let ahead, so they keep their order.

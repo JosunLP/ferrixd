@@ -56,6 +56,18 @@ describe('settings: nick', () => {
     dispose();
   });
 
+  it('keeps a repeated request pending after the first one is refused', () => {
+    const { feed, rename, sent, status, dispose } = profile();
+    rename('bob');
+    rename('bob');
+    expect(sent.filter((l) => l === 'NICK bob')).toHaveLength(2);
+    feed(':srv 433 me bob :Nickname is already in use');
+    // Freed meanwhile: the second one goes through.
+    feed(':me!u@h NICK bob');
+    expect(status()).toContain(t('settings.nickChanged', { nick: 'bob' }));
+    dispose();
+  });
+
   it("does not take someone else's rename to the chosen nick for ours", () => {
     const { feed, rename, status, dispose } = profile();
     rename('bob');

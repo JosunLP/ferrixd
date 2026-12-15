@@ -808,3 +808,63 @@ describe('turning push off without the server confirming', () => {
     expect(present()).toBe(false);
   });
 });
+
+describe('logout while a subscription is being made', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    Reflect.deleteProperty(navigator, 'serviceWorker');
+    localStorage.removeItem('ferrix.push');
+    forgetUnconfirmedPush();
+  });
+
+  it('does not count a subscription still being made as cleaned up', async () => {
+    const key = new Uint8Array(65).fill(4);
+    let finish!: (sub: unknown) => void;
+    const made = {
+      endpoint: 'https://push.example/new',
+      options: { applicationServerKey: key.buffer },
+      getKey: () => key.buffer,
+      unsubscribe: async () => true,
+    };
+    let current: unknown = null;
+    const reg = {
+      pushManager: {
+        getSubscription: async () => current,
+        // The push service takes its time.
+        subscribe: () =>
+          new Promise((resolve) => {
+            finish = (sub) => {
+              current = sub;
+              resolve(sub);
+            };
+          }),
+      },
+    };
+    Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: { getRegistration: async () => reg, ready: Promise.resolve(reg) } });
+    vi.stubGlobal('Notification', { permission: 'granted' });
+    vi.stubGlobal('PushManager', function PushManager() {});
+    const client = {
+      available: new Map([['draft/webpush', '']]),
+      isupport: new Map([['VAPID', toB64(key)]]),
+      account: { peek: () => 'alice' },
+      onMessage: () => () => undefined,
+      send: vi.fn(),
+      has: () => false,
+      onClose: () => () => undefined,
+      sendFirst: () => Promise.resolve(true),
+    } as unknown as IrcClient;
+    localStorage.setItem('ferrix.push', 'alice');
+    vi.useFakeTimers();
+    const renewal = syncPush(client);
+    await vi.advanceTimersByTimeAsync(0);
+    const loggedOut = logoutPush(client, 1_000);
+    await vi.advanceTimersByTimeAsync(1_000);
+    // No subscription yet when the logout looked, but one is on its way.
+    expect(await loggedOut).toBe(false);
+    expect(pushRevokePending()).toBe(true);
+    finish(made);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await renewal;
+  });
+});

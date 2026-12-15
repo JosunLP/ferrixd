@@ -540,6 +540,24 @@ describe('chat model', () => {
         expectFits(sent.slice(before), mask);
         for (const ref of batches.keys()) expect('draft/multiline-concat' in privmsgs(sent).find((m) => m.tags.batch === ref)!.tags).toBe(false);
       });
+
+      it('starts the new batch with the formatting in effect where it was cut', () => {
+        const fake = inChannel(true);
+        fake.chat.client.available.set('draft/multiline', 'max-bytes=40000,max-lines=30');
+        const text = `\x02\x0304${words(2600)}`;
+        fake.chat.say(fake.c, text);
+        const before = fake.sent.length;
+        fake.feed(`:me!u@h CHGHOST ident ${host}`);
+        vi.advanceTimersByTime(60_000);
+        const lines = privmsgs(fake.sent);
+        const refs = [...new Set(lines.map((m) => m.tags.batch!))];
+        expect(refs.length).toBeGreaterThan(1);
+        // Every batch, a message of its own, is bold and red from its start.
+        for (const ref of refs) expect(lines.find((m) => m.tags.batch === ref)!.params[1]!.startsWith('\x02\x0304')).toBe(true);
+        const restored = lines.map((m, i) => (i && m.tags.batch !== lines[i - 1]!.tags.batch ? m.params[1]!.slice(4) : m.params[1]!));
+        expect(restored.join('')).toBe(text);
+        expectFits(fake.sent.slice(before), mask);
+      });
     });
   });
 

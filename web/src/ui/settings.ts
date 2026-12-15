@@ -132,26 +132,29 @@ function accountSection(scope: Scope, options: SettingsOptions): HTMLElement {
   const awayStatus = h('p', { class: 'muted small', role: 'status' });
   // The server's answers: 305/306 for away, a NICK echo or an error for
   // the nick (errors also show as toasts).
-  let pendingNick: string | null = null;
+  // Renames sent and not yet answered, oldest first (the same nick may be
+  // asked for twice), and the nick the next echo comes from.
+  const pendingNicks: string[] = [];
   let pendingFrom = '';
+  // A rename answered (echoed or refused) answers those sent before it,
+  // which the server handled first.
+  const answer = (nick: string | undefined): boolean => {
+    const at = nick === undefined ? 0 : pendingNicks.indexOf(nick);
+    if (at >= 0) pendingNicks.splice(0, at + 1);
+    return at >= 0;
+  };
   const off = client.onMessage((msg) => {
     if (msg.command === '306') awayStatus.textContent = t('settings.awayOn');
     else if (msg.command === '305') awayStatus.textContent = t('settings.awayOff');
     // Our own rename: from the nick we had, not someone else taking it.
-    // One to an earlier choice (submitted before this one) is a step on
-    // the way: the next rename comes from there.
-    else if (pendingNick && msg.command === 'NICK' && msg.source && client.fold(msg.source.name) === client.fold(pendingFrom)) {
+    // Exact: `bob` then `Bob` are two renames. Only the latest is reported.
+    else if (pendingNicks.length && msg.command === 'NICK' && msg.source && client.fold(msg.source.name) === client.fold(pendingFrom)) {
       const to = msg.params[0] ?? '';
       pendingFrom = to;
-      // Exact: `bob` then `Bob` are two renames, the second still pending.
-      if (to !== pendingNick) return;
-      nickStatus.textContent = t('settings.nickChanged', { nick: to });
-      pendingNick = null;
-    } else if (pendingNick && /^4(3[1-7]|84)$/.test(msg.command)) {
+      if (answer(to) && !pendingNicks.length) nickStatus.textContent = t('settings.nickChanged', { nick: to });
+    } else if (pendingNicks.length && /^4(3[1-7]|84)$/.test(msg.command)) {
       nickStatus.textContent = msg.params.at(-1) ?? '';
-      // An error naming an earlier choice leaves the latest one pending.
-      const named = msg.params.length > 2 ? msg.params[1] : undefined;
-      if (named === undefined || named === pendingNick) pendingNick = null;
+      answer(msg.params.length > 2 ? msg.params[1] : undefined);
     }
   });
   scope.onCleanup(off);
@@ -168,8 +171,8 @@ function accountSection(scope: Scope, options: SettingsOptions): HTMLElement {
           nickStatus.textContent = t('login.nickHint');
           return;
         }
-        pendingNick = value;
-        pendingFrom = client.nick.peek();
+        if (!pendingNicks.length) pendingFrom = client.nick.peek();
+        pendingNicks.push(value);
         nickStatus.textContent = '';
         client.send('NICK', [value]);
       },

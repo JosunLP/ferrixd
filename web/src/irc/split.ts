@@ -113,10 +113,13 @@ export function multilinePieces(lines: readonly string[], maxBytes: number): Mul
   const pieces: MultilinePiece[] = [];
   for (const line of lines) {
     const text = line || ' ';
-    // Formatting carried in, or cut inside this line.
-    const restoring = formattingPrefix(state, '') !== '' || (utf8Bytes(text) > maxBytes && FORMATTING.test(text));
+    // Formatting carried in, or cut inside this line; not where the room
+    // left would be too small to cut into (a very long target): its
+    // pieces then go without it.
+    const restoring =
+      maxBytes - MAX_FORMATTING_PREFIX >= MIN_SPLIT_BYTES && (formattingPrefix(state, '') !== '' || (utf8Bytes(text) > maxBytes && FORMATTING.test(text)));
     splitText(text, restoring ? maxBytes - MAX_FORMATTING_PREFIX : maxBytes).forEach((piece, i) => {
-      const restore = formattingPrefix(state, piece);
+      const restore = restoring ? formattingPrefix(state, piece) : '';
       advance(state, piece);
       pieces.push(restore ? { text: piece, concat: i > 0, restore } : { text: piece, concat: i > 0 });
     });
@@ -192,6 +195,13 @@ function formattingPrefix(state: FormattingState, next: string): string {
   // A comma right after a colour code would be read as its background.
   if (colour && next.startsWith(',')) prefix += '\x02\x02';
   return prefix;
+}
+
+/** The codes that carry the formatting at the end of `before` (text sent
+ * earlier as part of the same message) over to `next`, which starts a
+ * message of its own. */
+export function restoreFormatting(before: string, next: string): string {
+  return formattingPrefix(formattingAt(before), next);
 }
 
 /**
