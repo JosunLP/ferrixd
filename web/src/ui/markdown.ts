@@ -444,17 +444,32 @@ function endsPara(lines: string[], i: number): boolean {
 function continuation(lines: string[], j: number, body: string[], stops: (line: string) => boolean = () => false): number {
   const start = j;
   // Inside a fence a line is code: it stops nothing. Fences are read as
-  // the body will be, without the indent its lines share (so far).
+  // the body will be, without the indent its lines share; when a line
+  // shares less, the lines before it are read again.
   let fence: OpenFence | null = null;
   let shared = Infinity;
-  for (let line = lines[j] ?? ''; j < lines.length && leading(line) >= 2 && line.trim() && (fence || !stops(line)); line = lines[++j] ?? '') {
-    shared = Math.min(shared, leading(line));
+  for (; j < lines.length; j++) {
+    const line = lines[j] ?? '';
+    const lead = leading(line);
+    if (lead < 2 || !line.trim()) break;
+    if (lead < shared) {
+      shared = lead;
+      fence = fenceAt(lines, start, j, shared);
+    }
+    if (!fence && stops(line)) break;
     fence = fenceAfter(line.slice(shared), fence);
   }
   const taken = lines.slice(start, j);
   const indent = Math.min(...taken.map(leading));
   for (const line of taken) body.push(line.slice(indent).trimEnd());
   return j;
+}
+
+/** The fence open after `lines[from..to]`, read without `indent`. */
+function fenceAt(lines: string[], from: number, to: number, indent: number): OpenFence | null {
+  let fence: OpenFence | null = null;
+  for (let k = from; k < to; k++) fence = fenceAfter((lines[k] ?? '').slice(indent), fence);
+  return fence;
 }
 
 /** Blocks for a definition's or a footnote's text. */

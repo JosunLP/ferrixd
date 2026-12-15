@@ -535,6 +535,12 @@ describe('fence container review regressions', () => {
     expect(el.querySelector('dd pre code')?.textContent).toBe(': literal');
   });
 
+  it('reads a definition again when a later line shares less indent', () => {
+    const el = md('Term\n: code\n      ```\n  prose\n  : second');
+    expect(el.querySelector('dl')?.querySelectorAll(':scope > dd')).toHaveLength(2);
+    expect(el.querySelectorAll('dl')).toHaveLength(1);
+  });
+
   it('ends an unclosed fence of a list item with the item', () => {
     const blocks = parseMarkdown('- ```\n  code\n\nref[^a]\n[^a]: note');
     expect(blocks.at(-1)).toMatchObject({ t: 'footnotes', items: [{ n: 1 }] });

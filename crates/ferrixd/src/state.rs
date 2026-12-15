@@ -251,11 +251,20 @@ pub struct RemoteBatch {
     overflowed: bool,
     /// Redacted while still being collected: the message is dropped.
     redacted: bool,
+    /// The (folded) names its destination had before a rename: frames sent
+    /// before the peer learned of it still name it so.
+    earlier: Vec<String>,
 }
 
 impl RemoteBatch {
     fn expired(&self) -> bool {
         self.opened.elapsed() > crate::session::CLIENT_BATCH_TIMEOUT
+    }
+
+    /// Whether a frame for the (folded) target `folded` is for this batch's
+    /// destination, under its name or one it had.
+    fn names(&self, server: &Server, folded: &str) -> bool {
+        server.fold(&self.target) == folded || self.earlier.iter().any(|name| name == folded)
     }
 }
 
@@ -264,6 +273,21 @@ impl RemoteBatch {
 /// [`crate::history::MIN_PIECE`]).
 const MAX_REMOTE_BATCH_LINES: usize = crate::cap::MULTILINE_MAX_LINES
     + crate::cap::MULTILINE_MAX_BYTES.div_ceil(crate::history::MIN_PIECE);
+
+/// Whether a receiver takes `pieces` as one collected multiline message:
+/// within the limits [`Server::remote_batch_line`] holds a peer to.
+pub(crate) fn fits_remote_batch<'a>(pieces: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut bytes = 0;
+    for (lines, text) in pieces.into_iter().enumerate() {
+        if lines >= MAX_REMOTE_BATCH_LINES
+            || bytes + text.len() > 2 * crate::cap::MULTILINE_MAX_BYTES
+        {
+            return false;
+        }
+        bytes += text.len() + 1;
+    }
+    true
+}
 
 fn message_kind(notice: bool) -> crate::history::MessageKind {
     if notice {
@@ -4671,6 +4695,7 @@ impl Server {
                 opened: std::time::Instant::now(),
                 overflowed: false,
                 redacted: false,
+                earlier: Vec::new(),
             },
         );
     }
@@ -4700,7 +4725,7 @@ impl Server {
             b.origin_sid == origin_sid
                 && b.source == source
                 && b.notice == notice
-                && self.fold(&b.target) == folded
+                && b.names(self, &folded)
         }) else {
             return false;
         };
@@ -4736,7 +4761,7 @@ impl Server {
                 Some(b)
                     if b.origin_sid == origin_sid
                         && b.source == source
-                        && self.fold(&b.target) == folded =>
+                        && b.names(self, &folded) =>
                 {
                     open.remove(msgid)
                 }
@@ -4758,6 +4783,8 @@ impl Server {
                 _ => ("", batch.target.as_str()),
             };
             if self.fold(base) == old_folded {
+                let earlier = self.fold(&batch.target);
+                batch.earlier.push(earlier);
                 batch.target = format!("{sigil}{new_name}");
             }
         }
@@ -4772,21 +4799,31 @@ impl Server {
             .map_or(0, |batch| batch.lines.len() + 2)
     }
 
-    /// The link lines the multiline messages from `origin_sid` whose end
-    /// never came fan out into (see [`Self::flush_expired_remote_batches`]).
-    pub fn expired_remote_batch_frames(&self, origin_sid: &str) -> usize {
+    /// A multiline message from `origin_sid` whose end never came, and the
+    /// link lines it fans out into (see
+    /// [`Self::flush_expired_remote_batch`]): one at a time, so the room
+    /// waited for is the room it takes.
+    pub fn next_expired_remote_batch(&self, origin_sid: &str) -> Option<(String, usize)> {
         self.remote_batches
             .lock()
-            .values()
-            .filter(|b| b.origin_sid == origin_sid && b.expired())
-            .map(|b| b.lines.len() + 2)
-            .sum()
+            .iter()
+            .find(|(_, b)| b.origin_sid == origin_sid && b.expired())
+            .map(|(id, b)| (id.clone(), b.lines.len() + 2))
     }
 
-    /// Deliver, with what they have, the multiline messages from
-    /// `origin_sid` whose end never came; each is delivered once.
-    pub fn flush_expired_remote_batches(&self, origin_sid: &str) {
-        self.flush_remote_batches(|b| b.origin_sid == origin_sid && b.expired());
+    /// Deliver, with what it has, the multiline message `msgid` from
+    /// `origin_sid` whose end never came; it is delivered once.
+    pub fn flush_expired_remote_batch(&self, origin_sid: &str, msgid: &str) {
+        let batch = {
+            let mut open = self.remote_batches.lock();
+            match open.get(msgid) {
+                Some(b) if b.origin_sid == origin_sid && b.expired() => open.remove(msgid),
+                _ => None,
+            }
+        };
+        if let Some(batch) = batch {
+            self.deliver_remote_batch(msgid.to_owned(), batch);
+        }
     }
 
     /// Deliver (and drop) the collected multiline messages `which` selects.
@@ -11283,6 +11320,18 @@ mod tests {
     }
 
     #[test]
+    fn a_batch_fits_a_receiver_within_the_limits_it_holds_a_peer_to() {
+        let short = vec!["x"; MAX_REMOTE_BATCH_LINES];
+        assert!(fits_remote_batch(short.iter().copied()));
+        let more = vec!["x"; MAX_REMOTE_BATCH_LINES + 1];
+        assert!(!fits_remote_batch(more.iter().copied()));
+        // A plugin's 400-byte rewrite of 21 one-byte lines is too big.
+        let long = "y".repeat(400);
+        assert!(!fits_remote_batch(std::iter::repeat_n(long.as_str(), 21)));
+        assert!(fits_remote_batch(std::iter::repeat_n(long.as_str(), 20)));
+    }
+
+    #[test]
     fn a_collected_batch_follows_its_renamed_destination() {
         let server = test_server();
         let open = |msgid: &str, target: &str| {
@@ -11301,18 +11350,23 @@ mod tests {
         open("D", "Bob");
         assert!(server.remote_batch_line("2BB", "2BBaaa", "#old", false, Some("B"), "one"));
         assert_eq!(server.remote_batch_frames("B"), 3);
-        assert_eq!(server.expired_remote_batch_frames("2BB"), 0);
+        assert_eq!(server.next_expired_remote_batch("2BB"), None);
         server.retarget_remote_batches("#old", "#new");
         server.retarget_remote_batches("bob", "robert");
-        // Lines and the end now name the new destination, not the old.
-        assert!(!server.remote_batch_line("2BB", "2BBaaa", "#old", false, Some("B/1"), "x"));
-        assert!(server.remote_batch_line("2BB", "2BBaaa", "#NEW", false, Some("B/1"), "two"));
+        // Lines and the end may name the new destination, or still the old
+        // one (sent before the peer learned of the rename).
+        assert!(server.remote_batch_line("2BB", "2BBaaa", "#old", false, Some("B/1"), "x"));
+        assert!(!server.remote_batch_line("2BB", "2BBaaa", "#other", false, Some("B/2"), "y"));
+        assert!(server.remote_batch_line("2BB", "2BBaaa", "#NEW", false, Some("B/2"), "two"));
         assert!(server.remote_batch_line("2BB", "2BBaaa", "@#new", false, Some("S"), "ops"));
         assert!(server.remote_batch_line("2BB", "2BBaaa", "robert", false, Some("D"), "hi"));
+        assert!(server.remote_batch_line("2BB", "2BBaaa", "Bob", false, Some("D/1"), "there"));
+        server.remote_batch_close("2BB", "B", "2BBaaa", "#other");
+        assert_eq!(server.remote_batch_frames("B"), 5);
         server.remote_batch_close("2BB", "B", "2BBaaa", "#old");
-        assert_eq!(server.remote_batch_frames("B"), 4);
-        server.remote_batch_close("2BB", "B", "2BBaaa", "#new");
         assert_eq!(server.remote_batch_frames("B"), 0);
+        server.remote_batch_close("2BB", "D", "2BBaaa", "bob");
+        assert_eq!(server.remote_batch_frames("D"), 0);
     }
 
     #[test]

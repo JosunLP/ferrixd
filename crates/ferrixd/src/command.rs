@@ -2185,7 +2185,6 @@ impl Session {
         self.multiline_send = Some(send.clone());
         self.multiline_history = None;
         self.multiline_frame(&batch.target, &send, true);
-        self.relay_multiline_frame(&batch.target, &send, batch.is_notice, true);
         for (line, concat) in &batch.lines {
             // The concat marker (a spec tag, not a client-only one) rides in
             // the line's tag string, so batch recipients and other servers
@@ -2209,8 +2208,7 @@ impl Session {
             self.store_history(&pending.folded, pending.destination, pending.message);
         }
         self.multiline_frame(&batch.target, &send, false);
-        self.relay_batch_lines(&send, batch.is_notice);
-        self.relay_multiline_frame(&batch.target, &send, batch.is_notice, false);
+        self.relay_batch(&batch.target, &send, batch.is_notice);
         // Web Push for a channel batch: once, on the whole text.
         if let Some(push) = self.multiline_send.take().and_then(|ml| ml.channel_push)
             && let Some(channel) = self.server.find_channel(&push.channel)
@@ -2262,16 +2260,23 @@ impl Session {
     /// msgids then follow from the history record alone, so a `REDACT`
     /// names every line a server older than 1.9.1 stored, also after a
     /// restart. The first line carries the batch msgid itself.
-    fn relay_batch_lines(&mut self, send: &crate::session::MultilineSend, notice: bool) {
+    ///
+    /// The lines go between `SMULTI` frames, so receivers collect them into
+    /// one message, when they fit the limits a receiver holds a batch to. A
+    /// plugin may have grown them past those: they then go on their own, as
+    /// to a server older than 1.9.1, rather than be dropped there.
+    fn relay_batch(&mut self, target: &str, send: &crate::session::MultilineSend, notice: bool) {
         let Some(relay) = self.multiline_send.as_mut().and_then(|ml| ml.relay.take()) else {
             return;
         };
         let command = if notice { "NOTICE" } else { "PRIVMSG" };
         let max = crate::history::line_text_max(relay.source.len(), command, relay.target.len());
-        for (index, (text, concat)) in crate::history::text_pieces(&relay.text, max)
-            .into_iter()
-            .enumerate()
-        {
+        let pieces = crate::history::text_pieces(&relay.text, max);
+        let framed = state::fits_remote_batch(pieces.iter().map(|(text, _)| *text));
+        if framed {
+            self.relay_multiline_frame(target, send, notice, true);
+        }
+        for (index, (text, concat)) in pieces.into_iter().enumerate() {
             let msgid = crate::s2s::batch_line_msgid(&send.msgid, index, concat);
             // Remembered too: a plugin may have rewritten a line.
             self.server.note_relayed_line(&send.msgid, &msgid);
@@ -2301,6 +2306,9 @@ impl Session {
                     self.server.send_towards(sid, line.to_line());
                 }
             }
+        }
+        if framed {
+            self.relay_multiline_frame(target, send, notice, false);
         }
     }
 
@@ -3405,7 +3413,7 @@ impl Session {
         // its msgid is on the batch start (fallback recipients see it on the
         // first non-blank line), and blank lines reach only batch recipients.
         // Linked servers get the batch's lines when it ends (see
-        // `relay_batch_lines`).
+        // `relay_batch`).
         let (now_ms, shown_msgid, fallback_tags, blank_batch_line) =
             match (batch_ref, self.multiline_send.as_mut()) {
                 (Some(_), Some(ml)) => {

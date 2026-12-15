@@ -376,10 +376,11 @@ where
                 return Ok(());
             }
             _ = batch_expiry.tick() => {
-                let frames = server.expired_remote_batch_frames(peer_sid);
-                if frames > 0 {
+                // One batch at a time: no frame of this peer is read
+                // meanwhile, so each fans out into what was waited for.
+                while let Some((msgid, frames)) = server.next_expired_remote_batch(peer_sid) {
                     server.room_on_other_links_for(peer_sid, frames).await;
-                    server.flush_expired_remote_batches(peer_sid);
+                    server.flush_expired_remote_batch(peer_sid, &msgid);
                 }
                 continue;
             }
