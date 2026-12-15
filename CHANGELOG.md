@@ -29,10 +29,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   as several batches instead of being refused.
 - **Logging out revokes for real.** The login token, upload tokens and the
   push subscription count as revoked only once the server confirms it;
-  anything unconfirmed is reported, and login tokens are revoked again at
-  the next login to that account (for up to 30 days, as long as a token
-  lives). Account revocations count as confirmed only from a labelled
-  answer, the one way to tell which request it answers.
+  anything unconfirmed is reported. No login token stays in the browser
+  after a logout, not even one whose revocation went unconfirmed, nor one
+  issued while logging out. Account revocations count as confirmed only from
+  a labelled answer, the one way to tell which request it answers.
 - **The message list follows new messages again.** After joining a channel
   with history, switching channels, or when messages arrived quickly, the
   view could stay mid-way or at the top. Reconnecting rejoins channels in

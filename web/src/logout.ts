@@ -202,6 +202,12 @@ export function rememberRevocation(url: string, account: string, token: string):
   savePending([...list, { url, account, token, at: Date.now() }].slice(-20));
 }
 
+/** Forget the revocations remembered for `account` on `url` (at logout:
+ * no login token stays in this browser afterwards). */
+export function forgetRevocations(url: string, account: string): void {
+  savePending(pendingRevocations().filter((p) => !sameAccount(p, url, account)));
+}
+
 /** Revoke, one at a time, the tokens a logout from `account` on `url` could
  * not; those the server confirms are forgotten. `inUse` (the token this
  * session logged in with) is never revoked here. */

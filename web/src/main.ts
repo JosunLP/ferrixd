@@ -13,7 +13,7 @@ import { i18n, t } from './i18n';
 import { CallManager } from './calls/manager';
 import { IrcClient } from './irc/client';
 import { assertPasskey } from './passkey';
-import { rememberRevocation, retryRevocations, revokeLoginToken, revokeUploadTokens } from './logout';
+import { forgetRevocations, rememberRevocation, retryRevocations, revokeLoginToken, revokeUploadTokens } from './logout';
 import { logoutPush, syncPush } from './webpush';
 import { Chat } from './state';
 import { appView, applyTheme, markdownEnabled, theme } from './ui/app';
@@ -189,8 +189,11 @@ async function main(): Promise<void> {
     // The login token this session holds (logged in with, or issued to it),
     // whether or not storage kept it: a logout revokes it in any case.
     let sessionToken: string | null = usingToken && login.password ? login.password : null;
+    // Set once logout starts: no new login token is asked for, and one still
+    // on its way is revoked with the others instead of being saved.
+    let loggingOut = false;
     const requestLoginToken = () => {
-      if (!login.remember || tokenRequested || !client.account.peek()) return;
+      if (loggingOut || !login.remember || tokenRequested || !client.account.peek()) return;
       // Issuing a token may evict the oldest one, which can be the token
       // saved here: with a storage that refuses writes, the replacement
       // could not be saved and the saved one would be gone. Keep it then.
@@ -213,6 +216,7 @@ async function main(): Promise<void> {
     };
 
     const logout = async () => {
+      loggingOut = true;
       calls.hangup();
       // Push belongs to the account: unregister it while still logged in,
       // so a shared browser stops showing this account's messages.
@@ -230,11 +234,11 @@ async function main(): Promise<void> {
         const tokens = new Set([sessionToken, savedTokenFor(login.url, account)]);
         for (const token of tokens) {
           if (!token) continue;
-          const revoked = await revokeLoginToken(client, token);
-          // Unconfirmed: tried again at the next login to this account.
-          if (!revoked) rememberRevocation(login.url, account, token);
-          results.push(revoked);
+          // Unconfirmed: reported, but not kept: after a logout no login
+          // token stays in this browser (it ends on its own in 30 days).
+          results.push(await revokeLoginToken(client, token));
         }
+        forgetRevocations(login.url, account);
       }
       if (!results.every(Boolean)) {
         try {
@@ -276,9 +280,11 @@ async function main(): Promise<void> {
     // late answer to an abandoned attempt finishes that attempt with its
     // own password, never a newer attempt's.
     const registers = new RegisterQueue();
-    // Only a request that went out waits for an answer.
-    const sendRegister = (op: RegisterOp, email: string): boolean => {
-      if (!client.send('REGISTER', [op.account, email || '*', op.password])) return false;
+    // Only a request that went out waits for an answer: true once it did,
+    // false when it could not (not connected, or closed before it went
+    // out). Ahead of queued lines, and recorded before any answer can come.
+    const sendRegister = async (op: RegisterOp, email: string): Promise<boolean> => {
+      if (!(await client.sendFirst('REGISTER', [op.account, email || '*', op.password]))) return false;
       registers.sent(op);
       return true;
     };
@@ -286,15 +292,10 @@ async function main(): Promise<void> {
       if (registering) return Promise.resolve(t('upgrade.pending'));
       const account = client.nick.peek();
       const op: RegisterOp = { account, password, upgrade: true };
-      // Not connected: nothing was sent, so nothing is pending.
-      if (!sendRegister(op, email)) return Promise.resolve(t('upgrade.offline'));
-      // The REGISTER handlers below finish the login with these (an answer
-      // comes in a later task, so they are in place by then).
-      login.account = account;
-      login.password = password;
-      login.remember = remember;
       registering = new Promise((resolve) => {
         let answered = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let giveUp: ReturnType<typeof setTimeout> | undefined;
         const answer = (error: string | null) => {
           if (answered) return;
           answered = true;
@@ -320,12 +321,22 @@ async function main(): Promise<void> {
           if (msg.command === 'REGISTER' && (msg.params[0] === 'SUCCESS' || msg.params[0] === 'VERIFICATION_REQUIRED')) settle(null);
           else if (msg.command === 'FAIL' && msg.params[0] === 'REGISTER') settle(msg.params.at(-1) ?? t('upgrade.failed'));
         });
-        // A slow answer is no refusal: the server may still create the
-        // account. The form hears "no answer yet"; the credentials stay so
-        // a late SUCCESS or VERIFICATION_REQUIRED still finishes the login.
-        const timer = setTimeout(() => answer(t('upgrade.noAnswer')), 20_000);
-        // Without any answer for much longer, the attempt is over.
-        const giveUp = setTimeout(() => settle(t('upgrade.noAnswer')), 180_000);
+        void sendRegister(op, email).then((sent) => {
+          // Never sent: nothing is pending, and a new try can go ahead.
+          if (!sent) return settle(t('upgrade.offline'));
+          // The REGISTER handlers below finish the login with these (the
+          // answer comes in a later task, so they are in place by then).
+          login.account = account;
+          login.password = password;
+          login.remember = remember;
+          // Counted from when it went out. A slow answer is no refusal: the
+          // server may still create the account. The form hears "no answer
+          // yet"; the credentials stay so a late SUCCESS or
+          // VERIFICATION_REQUIRED still finishes the login.
+          timer = setTimeout(() => answer(t('upgrade.noAnswer')), 20_000);
+          // Without any answer for much longer, the attempt is over.
+          giveUp = setTimeout(() => settle(t('upgrade.noAnswer')), 180_000);
+        });
       });
       return registering;
     };
@@ -379,6 +390,51 @@ async function main(): Promise<void> {
         if (!revoked) rememberRevocation(login.url, account, token);
       });
 
+    /** Save a login token the server issued for "Remember me" and end the
+     * one it replaces. */
+    const keepLoginToken = (token: string, account: string) => {
+      const previous = savedTokenFor(login.url, account);
+      // The new token is stored first; only then does the old one end,
+      // so a failed write leaves the working token in place.
+      sessionToken = token;
+      if (saveLogin({ url: login.url, nick: login.nick, account, token, ...passkey })) {
+        // Done only once it is saved: a failed write asks again after
+        // the next welcome.
+        tokenReceived = true;
+        // Reconnects use the new token from now on.
+        if (usingToken) client.setCredentials({ account, password: token, token: true });
+        if (previous && previous !== token) endToken(account, previous);
+      } else if (usingToken) {
+        // Issuing it may have evicted the token this session logs in
+        // with: keep the new one for reconnects (in memory only) rather
+        // than revoke the one credential known to work.
+        tokenReceived = true;
+        client.setCredentials({ account, password: token, token: true });
+        chat.toast(t('login.tokenNotSaved'));
+      } else {
+        sessionToken = null;
+        endToken(account, token);
+        chat.toast(t('login.tokenNotSaved'));
+      }
+    };
+
+    /** A login token the server issued (`NOTE ACCOUNT LOGINTOKEN`). */
+    const receiveLoginToken = (token: string, account = login.account ?? '') => {
+      if (loggingOut) {
+        // Issued while logging out (asked for just before): never saved,
+        // and revoked with the others (the server answers in order, so
+        // before the logout's revocations are confirmed).
+        sessionToken = token;
+        void revokeLoginToken(client, token);
+      } else if (login.remember) {
+        keepLoginToken(token, account);
+      } else {
+        // Asked for by hand (`/quote`) without "Remember me": the user's to
+        // keep, neither stored nor used here.
+        tokenReceived = true;
+      }
+    };
+
     client.onMessage((msg) => {
       // The burst (ISUPPORT, account) is complete: renew the push subscription.
       if (msg.command === '376' || msg.command === '422') {
@@ -386,37 +442,7 @@ async function main(): Promise<void> {
         requestLoginToken();
       }
       if (msg.command === 'NOTE' && msg.params[0] === 'ACCOUNT' && msg.params[1] === 'LOGINTOKEN' && msg.params[3]) {
-        const token = msg.params[3];
-        // A token asked for by hand (`/quote`) without "Remember me" is the
-        // user's to keep: it is neither stored nor used here.
-        if (login.remember) {
-          const account = msg.params[2] ?? login.account ?? '';
-          const previous = savedTokenFor(login.url, account);
-          // The new token is stored first; only then does the old one end,
-          // so a failed write leaves the working token in place.
-          sessionToken = token;
-          if (saveLogin({ url: login.url, nick: login.nick, account, token, ...passkey })) {
-            // Done only once it is saved: a failed write asks again after
-            // the next welcome.
-            tokenReceived = true;
-            // Reconnects use the new token from now on.
-            if (usingToken) client.setCredentials({ account, password: token, token: true });
-            if (previous && previous !== token) endToken(account, previous);
-          } else if (usingToken) {
-            // Issuing it may have evicted the token this session logs in
-            // with: keep the new one for reconnects (in memory only) rather
-            // than revoke the one credential known to work.
-            tokenReceived = true;
-            client.setCredentials({ account, password: token, token: true });
-            chat.toast(t('login.tokenNotSaved'));
-          } else {
-            sessionToken = null;
-            endToken(account, token);
-            chat.toast(t('login.tokenNotSaved'));
-          }
-        } else {
-          tokenReceived = true;
-        }
+        receiveLoginToken(msg.params[3], msg.params[2]);
       }
       if (msg.command === '001') {
         welcomed = true;
@@ -426,7 +452,7 @@ async function main(): Promise<void> {
         const account = client.account.peek();
         if (account) void retryRevocations(client, login.url, account, sessionToken);
         if (pendingRegister && login.account && login.password) {
-          sendRegister({ account: login.account, password: login.password, upgrade: false }, pendingRegister.email);
+          void sendRegister({ account: login.account, password: login.password, upgrade: false }, pendingRegister.email);
         }
       }
       const answered = registers.take(msg);

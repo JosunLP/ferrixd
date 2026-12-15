@@ -671,6 +671,22 @@ describe('turning push off without the server confirming', () => {
     expect(pushRevokePending()).toBe(false);
   });
 
+  it('counts a subscription the browser kept as not turned off', async () => {
+    const { client, present, answerFromNowOn } = setup(async () => false);
+    answerFromNowOn();
+    await expect(disablePush(client)).rejects.toThrow();
+    expect(present()).toBe(true);
+    expect(pushRevokePending()).toBe(true);
+  });
+
+  it('counts a turn-off the server could not be told of (no push offer) as unconfirmed', async () => {
+    const { client, sent } = setup(async () => true);
+    (client.isupport as Map<string, string>).delete('VAPID');
+    expect(await disablePush(client)).toBe(false);
+    expect(sent).toEqual([]);
+    expect(pushRevokePending()).toBe(true);
+  });
+
   it('still drops the browser subscription at logout when unsubscribing failed once', async () => {
     let tries = 0;
     const { client, present, answerFromNowOn } = setup(async () => {

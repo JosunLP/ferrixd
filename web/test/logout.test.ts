@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { rememberRevocation, retryRevocations, revokeLoginToken, revokeUploadTokens, unregisterPush } from '../src/logout';
+import { forgetRevocations, rememberRevocation, retryRevocations, revokeLoginToken, revokeUploadTokens, unregisterPush } from '../src/logout';
 import { fakeChat } from './helpers';
 
 /** A real client on a fake socket, its send bucket used up by joins. */
@@ -203,6 +203,15 @@ describe('revocations left over from a logout', () => {
     expect(sent.filter((l) => l.includes('LOGINTOKEN'))).toHaveLength(1);
     const left = JSON.parse(localStorage.getItem('ferrix.revoke') ?? '[]') as { token: string }[];
     expect(left.map((p) => p.token).sort()).toEqual(['current', 'other-account', 'other-server']);
+  });
+
+  it('forgets those of an account that logs out, and only those', () => {
+    rememberRevocation('wss://a/irc', 'Alice', 'one');
+    rememberRevocation('wss://a/irc', 'bob', 'two');
+    rememberRevocation('wss://b/irc', 'alice', 'three');
+    forgetRevocations('wss://a/irc', 'alice');
+    const left = JSON.parse(localStorage.getItem('ferrix.revoke') ?? '[]') as { token: string }[];
+    expect(left.map((p) => p.token).sort()).toEqual(['three', 'two']);
   });
 
   it('forgets one older than a login token lives', async () => {
