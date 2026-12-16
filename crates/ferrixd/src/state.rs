@@ -7771,12 +7771,18 @@ impl Server {
                 && let Some((renamed, now)) = &moved
             {
                 removed = self.history.redact_all(now, msgid);
-                if removed.is_empty() {
-                    // In neither in memory (it may still be on disk, where
-                    // both deletes reach it): either channel may hold it.
-                    channels.push(renamed.clone());
-                } else {
+                if !removed.is_empty() || channels.is_empty() {
+                    // Found there, or no other channel has the name.
                     channels = vec![renamed.clone()];
+                } else {
+                    // In neither in memory (it may still be on disk, where
+                    // both deletes reach it), and either channel may have
+                    // held it: neither is told, as the REDACT carries its
+                    // source and reason, not for the other channel to see.
+                    // Its remembered lines are looked for in both.
+                    channels.push(renamed.clone());
+                    self.name_own_batch_lines(target, &channels, msgid, reason, &removed);
+                    return;
                 }
             }
             self.name_own_batch_lines(target, &channels, msgid, reason, &removed);
@@ -12123,7 +12129,7 @@ mod tests {
         relay_batch_from_peer(&server, "B", "#old", &["one", "two"]);
         assert!(server.rename_channel("#old", "#new").is_ok());
         // A new channel takes the old name, with a message of its own.
-        let (_carol, mut carol_rx) = local_in_channel(&server, 2, "carol", "#old", false);
+        let (carol, mut carol_rx) = local_in_channel(&server, 2, "carol", "#old", false);
         relay_batch_from_peer(&server, "C", "#old", &["mine"]);
         drain_mailbox(&mut bob_rx);
         drain_mailbox(&mut carol_rx);
@@ -12139,10 +12145,19 @@ mod tests {
         assert!(server.history.find("#old", "C").is_none());
         drain_mailbox(&mut bob_rx);
         drain_mailbox(&mut carol_rx);
-        // A message in neither ring (left memory, maybe still on disk): the
-        // renamed channel is told too, under its name now.
-        server.remote_redact("2BBaaa", "#old", "Z", "");
-        assert!(drain_mailbox(&mut bob_rx).contains("REDACT #new Z"));
+        // A message in neither ring (left memory, maybe still on disk) while
+        // another channel has the old name: no telling whose it was, so
+        // neither channel sees the redaction (its source and reason).
+        carol.set_caps(caps_of(&[crate::cap::Cap::MessageRedaction]));
+        server.remote_redact("2BBaaa", "#old", "Z", "private reason");
+        assert!(drain_mailbox(&mut bob_rx).is_empty());
+        assert!(drain_mailbox(&mut carol_rx).is_empty());
+        // With the old name free, it is the renamed channel's.
+        let reused = server.find_channel("#old").expect("#old");
+        reused.data.lock().members.clear();
+        server.reap_channel("#old");
+        server.remote_redact("2BBaaa", "#old", "Y", "private reason");
+        assert!(drain_mailbox(&mut bob_rx).contains("REDACT #new Y :private reason"));
     }
 
     #[test]
