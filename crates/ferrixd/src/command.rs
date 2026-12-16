@@ -2351,7 +2351,8 @@ impl Session {
         if let Some(client) = self.server.find_client(&folded) {
             crate::session::DmRecipient::Local(client.id)
         } else if let Some(user) = self.server.find_remote_user(&folded) {
-            crate::session::DmRecipient::Remote(user.uid)
+            let (uid, epoch) = self.server.remote_identity(&user);
+            crate::session::DmRecipient::Remote(uid, epoch)
         } else {
             crate::session::DmRecipient::Nobody
         }
@@ -2385,8 +2386,8 @@ impl Session {
         match user {
             crate::session::DmRecipient::Nobody => None,
             crate::session::DmRecipient::Local(id) => self.bound_local(*id).map(|c| c.nick()),
-            crate::session::DmRecipient::Remote(uid) => {
-                self.server.remote_user_by_uid(uid).map(|u| u.nick)
+            crate::session::DmRecipient::Remote(uid, epoch) => {
+                self.server.remote_user_in_epoch(uid, epoch).map(|u| u.nick)
             }
         }
     }
@@ -2407,8 +2408,8 @@ impl Session {
             .and_then(|ml| ml.recipient.as_ref());
         match bound {
             Some(crate::session::DmRecipient::Local(id)) => (self.bound_local(*id), None),
-            Some(crate::session::DmRecipient::Remote(uid)) => {
-                (None, self.server.remote_user_by_uid(uid))
+            Some(crate::session::DmRecipient::Remote(uid, epoch)) => {
+                (None, self.server.remote_user_in_epoch(uid, epoch))
             }
             Some(crate::session::DmRecipient::Nobody) => (None, None),
             None => match self.server.find_client(folded) {
@@ -8745,6 +8746,69 @@ mod batch_recipient_tests {
     fn end_batch(session: &mut Session) {
         let end = ferrix_protocol::Message::parse(b"BATCH -m").expect("parses");
         dispatch(session, &end);
+    }
+
+    /// A user on a linked server, `uid`, called `nick`.
+    fn remote_user(uid: &str, nick: &str) -> crate::state::RemoteUser {
+        crate::state::RemoteUser {
+            server_sid: uid[..3].to_owned(),
+            uid: uid.to_owned(),
+            nick: nick.to_owned(),
+            user: "u".to_owned(),
+            host: "h".to_owned(),
+            account: None,
+            realname: "r".to_owned(),
+            away: None,
+            oper: false,
+            invisible: false,
+            bot: false,
+        }
+    }
+
+    /// A private batch for a user on another server goes to that user, not
+    /// to another one under the same uid after that server restarted.
+    #[test]
+    fn a_private_batch_skips_a_remote_uid_reused_meanwhile() {
+        let server = server();
+        let (tx, mut link_rx) = tokio::sync::mpsc::channel(256);
+        server.register_link(crate::state::LinkHandle::new(
+            "3CC".to_owned(),
+            "irc.c".to_owned(),
+            "d".to_owned(),
+            tx,
+        ));
+        assert!(server.route_authorize("3CC", "3CC"));
+        assert!(
+            server
+                .accept_remote_user(remote_user("3CCcarol", "carol"))
+                .is_none()
+        );
+        let (alice, _alice_rx) = client(&server, 1, "alice");
+        let mut session = session_for(&server, alice);
+        open_batch(&mut session, "carol", &["one", "two"]);
+        // irc.c restarts: its uid comes back, for another user.
+        server.remote_quit("3CCcarol", "restart");
+        assert!(
+            server
+                .accept_remote_user(remote_user("3CCcarol", "carol"))
+                .is_none()
+        );
+        while link_rx.try_recv().is_ok() {}
+        end_batch(&mut session);
+        let mut got = String::new();
+        while let Ok(line) = link_rx.try_recv() {
+            got.push_str(&String::from_utf8_lossy(&line));
+        }
+        assert!(!got.contains("one"), "{got}");
+        // A nick change keeps it the same user.
+        open_batch(&mut session, "carol", &["three"]);
+        let _ = server.remote_nick_change("3CCcarol", "caro");
+        end_batch(&mut session);
+        let mut got = String::new();
+        while let Ok(line) = link_rx.try_recv() {
+            got.push_str(&String::from_utf8_lossy(&line));
+        }
+        assert!(got.contains("three"), "{got}");
     }
 
     /// A private batch goes to the user it was opened for, under the nick

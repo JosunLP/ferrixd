@@ -282,8 +282,10 @@ pub enum DmRecipient {
     Nobody,
     /// A local client, by its id.
     Local(u64),
-    /// A user on a linked server, by its UID.
-    Remote(String),
+    /// A user on a linked server, by its UID and the epoch it has here
+    /// (see [`crate::state::Server::remote_identity`]): the uid of a
+    /// server that restarted names another user.
+    Remote(String, String),
 }
 
 /// The lines of a multiline batch for linked servers, collected as they are

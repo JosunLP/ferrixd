@@ -261,8 +261,12 @@ pub struct RemoteBatch {
     /// For a channel message, the channel it was for when it opened: a
     /// channel created under that name meanwhile is another one (its
     /// history starts afresh, see [`Server::begin_join`]) and gets nothing.
-    /// A registered channel's name keeps its messages across empty periods.
+    /// It goes to that channel, under the name it has by then.
     channel: Option<Weak<ChannelEntry>>,
+    /// The registration of that channel when it opened: a registered
+    /// channel keeps its messages across empty periods, under the same
+    /// registration (not another one under its name since).
+    registration: Option<u64>,
 }
 
 /// The user a private multiline message from a peer is for.
@@ -270,8 +274,10 @@ pub struct RemoteBatch {
 enum BatchRecipient {
     /// A local user, by its client id.
     Local(u64),
-    /// A user on another server, by its UID.
-    Remote(String),
+    /// A user on another server, by its UID and the epoch it has here (see
+    /// [`Server::remote_identity`]): the uid of a server that restarted
+    /// names another user.
+    Remote(String, String),
 }
 
 impl RemoteBatch {
@@ -1491,6 +1497,12 @@ pub struct Server {
     remote_channels: DashMap<String, HashSet<String>>,
     /// Registered channels, keyed by folded name.
     registered_channels: DashMap<String, RegisteredChannel>,
+    /// Each registration's identity here (by folded name, following a
+    /// rename): a channel registered anew under a dropped one's name is
+    /// another registration.
+    registration_ids: DashMap<String, u64>,
+    /// The last identity handed out in `registration_ids`.
+    last_registration: AtomicU64,
     /// Persistent store for channel registrations (attached if configured).
     chanreg: OnceLock<ChanRegStore>,
     /// Serializes account saves with each other and with `drop_account`: a
@@ -1655,6 +1667,8 @@ impl Server {
             remote_epochs: DashMap::new(),
             remote_channels: DashMap::new(),
             registered_channels: DashMap::new(),
+            registration_ids: DashMap::new(),
+            last_registration: AtomicU64::new(0),
             chanreg: OnceLock::new(),
             account_io: parking_lot::Mutex::new(()),
             pending_account_deletes: DashMap::new(),
@@ -5133,15 +5147,20 @@ impl Server {
             .then(|| self.find_channel(&self.fold(base)))
             .flatten()
             .map(|c| Arc::downgrade(&c));
+        let registration = channel
+            .is_some()
+            .then(|| self.registration_id(&self.fold(base)))
+            .flatten();
         let recipient = if self.is_channel(base) {
             None
         } else {
             let folded = self.fold(&target);
             match self.find_client(&folded) {
                 Some(client) => Some(BatchRecipient::Local(client.id)),
-                None => self
-                    .find_remote_user(&folded)
-                    .map(|user| BatchRecipient::Remote(user.uid)),
+                None => self.find_remote_user(&folded).map(|user| {
+                    let (uid, epoch) = self.remote_identity(&user);
+                    BatchRecipient::Remote(uid, epoch)
+                }),
             }
         };
         let mut open = self.remote_batches.lock();
@@ -5167,6 +5186,7 @@ impl Server {
                 earlier: Vec::new(),
                 recipient,
                 channel,
+                registration,
             },
         );
     }
@@ -5305,15 +5325,10 @@ impl Server {
     }
 
     pub fn remote_batch_links(&self, origin_sid: &str, msgid: &str) -> Vec<String> {
-        let Some(target) = self
-            .remote_batches
-            .lock()
-            .get(msgid)
-            .map(|b| b.target.clone())
-        else {
+        let Some(batch) = self.remote_batches.lock().get(msgid).cloned() else {
             return Vec::new();
         };
-        let mut links = self.links_towards(&target);
+        let mut links = self.links_towards(&self.remote_batch_target(&batch));
         links.retain(|sid| sid != origin_sid);
         links
     }
@@ -5506,42 +5521,107 @@ impl Server {
         msgid: &str,
         key_of: impl Fn(&RemoteBatch) -> String,
     ) -> Option<(parking_lot::MutexGuard<'_, ()>, RemoteBatch)> {
+        // `key_of` looks up channels and users: not under the lock of the
+        // open batches.
+        let snapshot = || self.remote_batches.lock().get(msgid).cloned();
         loop {
-            let key = self.remote_batches.lock().get(msgid).map(&key_of)?;
+            let key = key_of(&snapshot()?);
             let order = self.history_order(&key);
-            let mut open = self.remote_batches.lock();
-            if key_of(open.get(msgid)?) != key {
+            if key_of(&snapshot()?) != key {
                 continue;
             }
-            let batch = open.remove(msgid)?;
+            let batch = self.remote_batches.lock().remove(msgid)?;
             return (!batch.redacted).then_some((order, batch));
         }
     }
 
-    /// The channel `folded` names now, if it is the one `batch` was for
-    /// when it opened (a rename meanwhile keeps it so), or a registered
-    /// channel's next one under the name.
-    fn remote_batch_channel(&self, batch: &RemoteBatch, folded: &str) -> Option<Arc<ChannelEntry>> {
-        let channel = self.find_channel(folded)?;
-        // One reaped while something still holds it is gone all the same.
-        let same = batch
-            .channel
-            .as_ref()
-            .and_then(Weak::upgrade)
-            .is_some_and(|opened| Arc::ptr_eq(&opened, &channel));
-        (same || self.is_channel_registered(folded)).then_some(channel)
+    /// The channel `batch` goes to: the one it was for when it opened,
+    /// under whatever name it has now, while it is listed (one reaped while
+    /// something still holds it is gone all the same); or, of a registered
+    /// one, the next under the same registration.
+    fn remote_batch_channel(&self, batch: &RemoteBatch) -> Option<Arc<ChannelEntry>> {
+        if let Some(opened) = batch.channel.as_ref().and_then(Weak::upgrade) {
+            let name = self.fold(&opened.data.lock().name);
+            if self
+                .find_channel(&name)
+                .is_some_and(|listed| Arc::ptr_eq(&listed, &opened))
+            {
+                return Some(opened);
+            }
+        }
+        let folded = self.fold(batch.target.trim_start_matches(['@', '+']));
+        let channel = self.find_channel(&folded)?;
+        (batch.registration.is_some() && self.registration_id(&folded) == batch.registration)
+            .then_some(channel)
+    }
+
+    /// The user a private `batch` goes to: the one it was for when it
+    /// opened, while it is still that user (by its id, or its uid in the
+    /// same epoch), whatever nick it has now.
+    fn remote_batch_user(
+        &self,
+        batch: &RemoteBatch,
+    ) -> (Option<Arc<ClientEntry>>, Option<RemoteUser>) {
+        match &batch.recipient {
+            Some(BatchRecipient::Local(id)) => (
+                self.client_by_id(*id).filter(|client| {
+                    self.find_client(&self.fold(&client.nick()))
+                        .is_some_and(|listed| Arc::ptr_eq(&listed, client))
+                }),
+                None,
+            ),
+            Some(BatchRecipient::Remote(uid, epoch)) => {
+                (None, self.remote_user_in_epoch(uid, epoch))
+            }
+            None => (None, None),
+        }
+    }
+
+    /// Where `batch` goes now, as a message target: its channel (with any
+    /// STATUSMSG prefix) or user under the name it has now; the name it
+    /// was sent to when that is gone.
+    fn remote_batch_target(&self, batch: &RemoteBatch) -> String {
+        let (sigil, base) = match batch.target.split_at_checked(1) {
+            Some((s @ ("@" | "+"), rest)) if self.is_channel(rest) => (s, rest),
+            _ => ("", batch.target.as_str()),
+        };
+        if self.is_channel(base) {
+            return match self.remote_batch_channel(batch) {
+                Some(channel) => format!("{sigil}{}", channel.data.lock().name),
+                None => batch.target.clone(),
+            };
+        }
+        match self.remote_batch_user(batch) {
+            (Some(client), _) => client.nick(),
+            (None, Some(user)) => user.nick,
+            (None, None) => batch.target.clone(),
+        }
+    }
+
+    /// A remote user's identity across nick changes: its uid, and the
+    /// epoch it has here (see `remote_epochs`).
+    pub(crate) fn remote_identity(&self, user: &RemoteUser) -> (String, String) {
+        let epoch = self
+            .remote_epochs
+            .get(&user.uid)
+            .map(|e| e.clone())
+            .unwrap_or_default();
+        (user.uid.clone(), epoch)
+    }
+
+    /// The remote user `uid` names, while it is the one of `epoch`.
+    pub(crate) fn remote_user_in_epoch(&self, uid: &str, epoch: &str) -> Option<RemoteUser> {
+        let user = self.remote_user_by_uid(uid)?;
+        (self.remote_identity(&user).1 == epoch).then_some(user)
     }
 
     fn deliver_remote_channel_batch(&self, msgid: &str, snapshot: RemoteBatch) {
         let base_of = |target: &str| target.trim_start_matches(['@', '+']).to_owned();
-        let base_name = base_of(&snapshot.target);
-        if self
-            .remote_batch_channel(&snapshot, &self.fold(&base_name))
-            .is_none()
-        {
+        let Some(bound) = self.remote_batch_channel(&snapshot) else {
             self.remote_batches.lock().remove(msgid);
             return;
-        }
+        };
+        let base_name = bound.data.lock().name.clone();
         let source_nick = snapshot
             .source
             .split('!')
@@ -5567,23 +5647,23 @@ impl Server {
             lines.push((text, *concat));
             ids.push(id.clone());
         }
-        // Committed in the history order (see `deliver_remote_batch`); the
-        // plugins ran before it. The batch taken out names the channel as it
-        // is now.
+        // Committed in the history order (see `deliver_remote_batch`) of
+        // the channel it goes to, under the name it has now; the plugins
+        // ran before it.
         let Some((_order, batch)) =
-            self.take_remote_batch(msgid, |b| self.fold(&base_of(&b.target)))
+            self.take_remote_batch(msgid, |b| self.fold(&base_of(&self.remote_batch_target(b))))
         else {
             return;
         };
-        let (status, base_name) = match batch.target.split_at_checked(1) {
-            Some(("@", rest)) => (Some(true), rest),
-            Some(("+", rest)) => (Some(false), rest),
-            _ => (None, batch.target.as_str()),
+        let status = match batch.target.split_at_checked(1) {
+            Some(("@", rest)) if self.is_channel(rest) => Some(true),
+            Some(("+", rest)) if self.is_channel(rest) => Some(false),
+            _ => None,
         };
-        let folded = self.fold(base_name);
-        let Some(channel) = self.remote_batch_channel(&batch, &folded) else {
+        let Some(channel) = self.remote_batch_channel(&batch) else {
             return;
         };
+        let folded = self.fold(&channel.data.lock().name.clone());
         let wire_target_len = batch.target.len();
         // A plugin's rewrite fits the frame (`:<source> <COMMAND> <target> :`).
         let max = crate::history::line_text_max(
@@ -5679,9 +5759,7 @@ impl Server {
             return;
         };
         let policed = matches!(recipient, BatchRecipient::Local(_)).then(|| {
-            let target_nick = self
-                .find_client(&self.fold(&snapshot.target))
-                .map_or_else(|| snapshot.target.clone(), |client| client.nick());
+            let target_nick = self.remote_batch_target(snapshot);
             snapshot
                 .lines
                 .iter()
@@ -5700,7 +5778,7 @@ impl Server {
         // the recipient as it is named now.
         let key_of = |b: &RemoteBatch| {
             let source_nick = b.source.split('!').next().unwrap_or(&b.source);
-            self.dm_key(source_nick, &self.fold(&b.target))
+            self.dm_key(source_nick, &self.fold(&self.remote_batch_target(b)))
         };
         let Some((_order, mut batch)) = self.take_remote_batch(msgid, key_of) else {
             return;
@@ -5709,16 +5787,10 @@ impl Server {
             return;
         }
         let key = key_of(&batch);
-        let folded_target = self.fold(&batch.target);
         let (account, bot, oper) = self.remote_source_meta(&batch.source);
         // Only the user it was for when it opened gets it, under the name
         // it has now: not one that took that name since it left.
-        let client = self
-            .find_client(&folded_target)
-            .filter(|client| recipient == BatchRecipient::Local(client.id));
-        let remote = self
-            .find_remote_user(&folded_target)
-            .filter(|user| recipient == BatchRecipient::Remote(user.uid.clone()));
+        let (client, remote) = self.remote_batch_user(&batch);
         if let Some(client) = client {
             let Some(lines) = policed else {
                 return;
@@ -7347,6 +7419,9 @@ impl Server {
                     slot.insert(channel.clone());
                 }
             }
+            if let Some((_, id)) = self.registration_ids.remove(old_folded) {
+                self.registration_ids.insert(new_folded.clone(), id);
+            }
             if let Some((_, mut record)) = self.registered_channels.remove(old_folded) {
                 record.folded = new_folded.clone();
                 record.name = new_name.to_owned();
@@ -7630,6 +7705,7 @@ impl Server {
             }
         }
         for record in records {
+            self.note_registration(&record.folded);
             self.registered_channels
                 .insert(record.folded.clone(), record);
         }
@@ -7687,8 +7763,20 @@ impl Server {
         if let Some(store) = self.chanreg.get() {
             store.upsert(&record);
         }
+        self.note_registration(folded);
         self.registered_channels.insert(folded.to_owned(), record);
         true
+    }
+
+    /// A channel is registered under `folded`: a new registration.
+    fn note_registration(&self, folded: &str) {
+        let id = self.last_registration.fetch_add(1, Ordering::SeqCst) + 1;
+        self.registration_ids.insert(folded.to_owned(), id);
+    }
+
+    /// The identity of the registration under `folded`, if it is registered.
+    fn registration_id(&self, folded: &str) -> Option<u64> {
+        self.registration_ids.get(folded).map(|id| *id)
     }
 
     /// [`Server::register_channel`] for the account `founder` (its name and
@@ -7711,6 +7799,7 @@ impl Server {
 
     /// Drop a channel registration entirely.
     pub fn drop_channel_registration(&self, folded: &str) {
+        self.registration_ids.remove(folded);
         if self.registered_channels.remove(folded).is_some()
             && let Some(store) = self.chanreg.get()
         {
@@ -13202,6 +13291,48 @@ mod tests {
         }
     }
 
+    /// A registered channel keeps its messages across an empty period only
+    /// under the same registration: one registered anew under its name
+    /// meanwhile is another channel.
+    #[test]
+    fn a_batch_for_a_registered_channel_skips_a_registration_made_since() {
+        let server = Arc::new(test_server());
+        for (name, again) in [("#again", true), ("#kept", false)] {
+            assert!(server.register_channel(name, "founder"));
+            let (_first, created, joining) = server.begin_join(name, name);
+            assert!(created);
+            server.remote_batch_open(
+                "2BB",
+                "B".to_owned(),
+                "n!u@h".to_owned(),
+                name.to_owned(),
+                false,
+                1,
+                None,
+            );
+            assert!(server.remote_batch_line("2BB", "n!u@h", name, false, Some("B"), "one"));
+            drop(joining);
+            server.reap_channel(name);
+            if again {
+                server.drop_channel_registration(name);
+                assert!(server.register_channel(name, "other"));
+            }
+            let (channel, _, _guard) = server.begin_join(name, name);
+            let (bob, mut rx) = local_client(&server, 7, "bob");
+            channel.data.lock().members.insert(
+                bob.id,
+                Member {
+                    entry: bob.clone(),
+                    prefix: MemberPrefix::default(),
+                },
+            );
+            server.remote_batch_close("2BB", "B", "n!u@h", name);
+            assert_eq!(drain_mailbox(&mut rx).contains("one"), !again, "{name}");
+            assert_eq!(server.history.find(name, "B").is_some(), !again, "{name}");
+            server.release_nick("bob");
+        }
+    }
+
     /// Relay the multiline message `msgid` of `lines` from `n!u@h` on peer
     /// `2BB` to `target`, start to end.
     fn relay_batch_from_peer(server: &Server, msgid: &str, target: &str, lines: &[&str]) {
@@ -13771,6 +13902,113 @@ mod tests {
                 .latest(&key, &crate::history::Selector::Latest, 10, false)
                 .is_empty()
         );
+    }
+
+    /// A remote recipient's uid comes back with its server restarted: the
+    /// user under it is another one, and gets nothing. A nick change keeps
+    /// it the same user.
+    #[test]
+    fn a_peer_s_private_batch_skips_a_reused_uid() {
+        let server = test_server();
+        assert!(server.route_authorize("2BB", "2BB"));
+        let (link_c, mut rx_c) = link_handle("3CC", "irc.c");
+        server.register_link(link_c);
+        assert!(server.route_authorize("3CC", "3CC"));
+        for (restarted, msgid) in [(true, "R"), (false, "N")] {
+            assert!(
+                server
+                    .accept_remote_user(remote("3CC", "3CCcarol", "carol"))
+                    .is_none()
+            );
+            server.remote_batch_open(
+                "2BB",
+                msgid.to_owned(),
+                "n!u@h".to_owned(),
+                "carol".to_owned(),
+                false,
+                1,
+                None,
+            );
+            assert!(server.remote_batch_line(
+                "2BB",
+                "n!u@h",
+                "carol",
+                false,
+                Some(msgid),
+                "private"
+            ));
+            if restarted {
+                server.remote_quit("3CCcarol", "restart");
+                assert!(
+                    server
+                        .accept_remote_user(remote("3CC", "3CCcarol", "carol"))
+                        .is_none()
+                );
+            } else {
+                let _ = server.remote_nick_change("3CCcarol", "caro");
+                // Under the name it had, as from a peer before the change.
+                let mut open = server.remote_batches.lock();
+                let batch = open.get_mut(msgid).unwrap();
+                batch.target = "carol".to_owned();
+                batch.earlier.clear();
+            }
+            while rx_c.try_recv().is_ok() {}
+            server.remote_batch_close("2BB", msgid, "n!u@h", "carol");
+            let mut got = String::new();
+            while let Ok(line) = rx_c.try_recv() {
+                got.push_str(&String::from_utf8_lossy(&line));
+            }
+            assert_eq!(
+                got.contains("private"),
+                !restarted,
+                "restarted: {restarted}: {got}"
+            );
+            server.remote_quit("3CCcarol", "bye");
+        }
+    }
+
+    /// A rename that is done before the batch for its destination is
+    /// listed leaves the batch under the old name: it goes to the user or
+    /// channel it was opened for all the same, under the name it has now.
+    #[test]
+    fn a_peer_s_batch_follows_a_rename_it_was_listed_after() {
+        let server = test_server();
+        assert!(server.route_authorize("2BB", "2BB"));
+        let (bob, mut bob_rx) = local_client(&server, 1, "bob");
+        let (_carol, mut carol_rx) = local_in_channel(&server, 2, "carol", "#old", true);
+        for (msgid, target) in [("U", "bob"), ("C", "#old"), ("S", "+#old")] {
+            server.remote_batch_open(
+                "2BB",
+                msgid.to_owned(),
+                "n!u@h".to_owned(),
+                target.to_owned(),
+                false,
+                1,
+                None,
+            );
+            assert!(server.remote_batch_line("2BB", "n!u@h", target, false, Some(msgid), "hi"));
+        }
+        bob.data.lock().nick = "robert".to_owned();
+        server.release_nick("bob");
+        server.claim_nick("robert", &bob);
+        assert!(server.rename_channel("#old", "#new").is_ok());
+        // The batches were listed after the rename moved those listed.
+        for (msgid, target) in [("U", "bob"), ("C", "#old"), ("S", "+#old")] {
+            let mut open = server.remote_batches.lock();
+            let batch = open.get_mut(msgid).unwrap();
+            batch.target = target.to_owned();
+            batch.earlier.clear();
+        }
+        let _ = drain_mailbox(&mut carol_rx);
+        for (msgid, target) in [("U", "bob"), ("C", "#old"), ("S", "+#old")] {
+            server.remote_batch_close("2BB", msgid, "n!u@h", target);
+        }
+        assert!(drain_mailbox(&mut bob_rx).contains("PRIVMSG robert :hi"));
+        let got = drain_mailbox(&mut carol_rx);
+        assert!(got.contains("PRIVMSG #new :hi"), "{got}");
+        assert!(got.contains("PRIVMSG +#new :hi"), "{got}");
+        assert!(server.history.find("#new", "C").is_some());
+        assert!(server.remote_batches.lock().is_empty());
     }
 
     #[test]
