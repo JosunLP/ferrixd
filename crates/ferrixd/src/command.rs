@@ -8892,6 +8892,150 @@ mod batch_recipient_tests {
         assert!(session.multiline_send.as_ref().unwrap().relay.is_none());
     }
 
+    /// irc.c, with a queue of `room` lines, `filled` of them taken.
+    fn link_c(
+        server: &Arc<Server>,
+        room: usize,
+        filled: usize,
+    ) -> tokio::sync::mpsc::Receiver<bytes::Bytes> {
+        let (tx, rx) = tokio::sync::mpsc::channel(room);
+        for _ in 0..filled {
+            tx.try_send(bytes::Bytes::from_static(b"filler")).unwrap();
+        }
+        server.register_link(crate::state::LinkHandle::new(
+            "3CC".to_owned(),
+            "irc.c".to_owned(),
+            "d".to_owned(),
+            tx,
+        ));
+        assert!(server.route_authorize("3CC", "3CC"));
+        rx
+    }
+
+    /// The room an ending batch waits for is on the links towards where it
+    /// goes: its channel under its new name, its user under its new nick,
+    /// not whatever has the name it was opened for.
+    #[test]
+    fn an_ending_batch_waits_for_room_towards_where_it_goes() {
+        let server = server();
+        let _rx = link_c(&server, 64, 0);
+        let (alice, _alice_rx) = client(&server, 1, "alice");
+        assert!(
+            server
+                .accept_remote_user(remote_user("3CCcarol", "carol"))
+                .is_none()
+        );
+        let (channel, _) = server.get_or_create_channel("#old", "#old");
+        channel.data.lock().members.insert(
+            alice.id,
+            crate::state::Member {
+                entry: alice.clone(),
+                prefix: crate::state::MemberPrefix::default(),
+            },
+        );
+        server.remote_join("#old", "3CCcarol", crate::state::MemberPrefix::default(), 0);
+        let mut session = session_for(&server, alice);
+        let end = ferrix_protocol::Message::parse(b"BATCH -m").expect("parses");
+        open_batch(&mut session, "#old", &["one"]);
+        assert!(server.rename_channel("#old", "#new").is_ok());
+        let room = session.multiline_end_room(&end);
+        assert_eq!(room.map(|(links, _)| links), Some(vec!["3CC".to_owned()]));
+        // A user's: carol becomes caro, and a local eve takes "carol".
+        open_batch(&mut session, "carol", &["two"]);
+        let _ = server.remote_nick_change("3CCcarol", "caro");
+        let (_eve, _eve_rx) = client(&server, 3, "carol");
+        let room = session.multiline_end_room(&end);
+        assert_eq!(room.map(|(links, _)| links), Some(vec!["3CC".to_owned()]));
+    }
+
+    /// A KILL while an ending batch waits for room ends the wait: the batch
+    /// is not sent, and the kill's reason stays for the teardown.
+    #[tokio::test]
+    async fn a_kill_ends_an_ending_batch_s_wait_for_room() {
+        let server = server();
+        let _rx = link_c(&server, 1, 1);
+        assert!(
+            server
+                .accept_remote_user(remote_user("3CCcarol", "carol"))
+                .is_none()
+        );
+        let (alice, _alice_rx) = client(&server, 1, "alice");
+        let mut session = session_for(&server, alice.clone());
+        open_batch(&mut session, "carol", &["one"]);
+        let end = ferrix_protocol::Message::parse(b"BATCH -m").expect("parses");
+        let (links, lines) = session.multiline_end_room(&end).expect("room wanted");
+        alice.request_kill("Killed (oper (bye))");
+        let room = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            crate::connection::room_for_multiline_end(&mut session, &alice, links, lines),
+        )
+        .await
+        .expect("the kill ends the wait");
+        assert!(room.is_none());
+        assert_eq!(
+            alice.take_kill_reason().as_deref(),
+            Some("Killed (oper (bye))")
+        );
+    }
+
+    /// The links an ending batch goes out on can change while it waits for
+    /// room: the room it gets is for the links it goes out on then.
+    #[tokio::test]
+    async fn an_ending_batch_gets_room_on_a_link_that_joined_while_it_waited() {
+        let server = server();
+        let mut rx_c = link_c(&server, 8, 8);
+        assert!(
+            server
+                .accept_remote_user(remote_user("3CCcarol", "carol"))
+                .is_none()
+        );
+        let (alice, _alice_rx) = client(&server, 1, "alice");
+        let (channel, _) = server.get_or_create_channel("#a", "#a");
+        channel.data.lock().members.insert(
+            alice.id,
+            crate::state::Member {
+                entry: alice.clone(),
+                prefix: crate::state::MemberPrefix::default(),
+            },
+        );
+        server.remote_join("#a", "3CCcarol", crate::state::MemberPrefix::default(), 0);
+        let mut session = session_for(&server, alice.clone());
+        open_batch(&mut session, "#a", &["one"]);
+        let end = ferrix_protocol::Message::parse(b"BATCH -m").expect("parses");
+        let (links, lines) = session.multiline_end_room(&end).expect("room wanted");
+        let (tx_d, _rx_d) = tokio::sync::mpsc::channel(8);
+        let joining = {
+            let server = server.clone();
+            let tx_d = tx_d.clone();
+            async move {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                // While it waits, a member behind irc.d joins.
+                server.register_link(crate::state::LinkHandle::new(
+                    "4DD".to_owned(),
+                    "irc.d".to_owned(),
+                    "d".to_owned(),
+                    tx_d,
+                ));
+                assert!(server.route_authorize("4DD", "4DD"));
+                assert!(
+                    server
+                        .accept_remote_user(remote_user("4DDdave", "dave"))
+                        .is_none()
+                );
+                server.remote_join("#a", "4DDdave", crate::state::MemberPrefix::default(), 0);
+                for _ in 0..8 {
+                    rx_c.recv().await.expect("filler");
+                }
+            }
+        };
+        let (room, ()) = tokio::join!(
+            crate::connection::room_for_multiline_end(&mut session, &alice, links, lines),
+            joining
+        );
+        assert!(room.is_some());
+        assert_eq!(tx_d.capacity(), 8 - lines, "room held on irc.d too");
+    }
+
     /// A user on a linked server, `uid`, called `nick`.
     fn remote_user(uid: &str, nick: &str) -> crate::state::RemoteUser {
         crate::state::RemoteUser {

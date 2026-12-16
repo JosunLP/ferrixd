@@ -463,7 +463,6 @@ impl Session {
             return None;
         }
         batch.closed_at = Some(now);
-        let links = self.server.links_towards(&batch.target);
         // At most: each line in pieces of at least `MIN_PIECE` bytes (less
         // the 3 a cut between UTF-8 characters may leave out), and the two
         // frames. A plugin may rewrite a line to its longest text first: the
@@ -477,7 +476,50 @@ impl Session {
             .iter()
             .map(|(text, _)| text.len().max(grown) / (crate::history::MIN_PIECE - 3) + 1)
             .sum::<usize>();
+        let links = self.multiline_links();
         (!links.is_empty()).then_some((links, lines))
+    }
+
+    /// The links the open multiline batch goes out on now: those towards
+    /// the channel or user it is bound to (see [`BoundTarget`]), under the
+    /// name it has now; none once that is gone.
+    #[must_use]
+    pub fn multiline_links(&self) -> Vec<String> {
+        let Some(batch) = self.multiline.as_ref() else {
+            return Vec::new();
+        };
+        let target = match &batch.bound {
+            None => Some(batch.target.clone()),
+            Some(BoundTarget::Channel(opened)) => opened
+                .upgrade()
+                .filter(|channel| {
+                    let folded = self.server.fold(&channel.data.lock().name);
+                    self.server
+                        .find_channel(&folded)
+                        .is_some_and(|listed| std::sync::Arc::ptr_eq(&listed, channel))
+                })
+                .map(|channel| {
+                    let name = channel.data.lock().name.clone();
+                    // With the STATUSMSG prefix it was sent with.
+                    match batch.target.split_at_checked(1) {
+                        Some((sigil @ ("@" | "+"), rest)) if self.server.is_channel(rest) => {
+                            format!("{sigil}{name}")
+                        }
+                        _ => name,
+                    }
+                }),
+            Some(BoundTarget::User(DmRecipient::Remote(uid, epoch))) => self
+                .server
+                .remote_user_in_epoch(uid, epoch)
+                .map(|user| user.nick),
+            // A local user, or nobody: no link.
+            Some(BoundTarget::User(_)) => None,
+        };
+        target.map_or_else(Vec::new, |target| {
+            let mut links = self.server.links_towards(&target);
+            links.sort();
+            links
+        })
     }
 
     /// Whether `msg` is a line the open multiline batch will still take: a

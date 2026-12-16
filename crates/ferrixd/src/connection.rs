@@ -27,7 +27,46 @@ use crate::codec::IrcCodec;
 use crate::command;
 use crate::metrics::Metrics;
 use crate::session::Session;
-use crate::state::{ClientEntry, MailboxRx, Outbound, Server};
+use crate::state::{ClientEntry, LinkRoom, MailboxRx, Outbound, Server};
+
+/// How often an ending multiline batch waits for room again when the links
+/// it goes out on changed while it waited (see [`room_for_multiline_end`]).
+const MULTILINE_ROOM_TRIES: usize = 3;
+
+/// Room for the end of `session`'s multiline batch (its `lines`) on the
+/// links it goes out on, `links` when it ended (see
+/// [`Session::multiline_links`]). Those can change while it waits (its
+/// channel renamed, a member joining from another peer): then the room is
+/// for the links it goes out on now, waited for again (a few times at
+/// most). `None` when the connection is killed meanwhile: the batch is not
+/// sent then, and the kill's reason stays for the teardown.
+/// (`&mut`: a `Session` is not `Sync`, and the wait is held across awaits.)
+pub(crate) async fn room_for_multiline_end(
+    session: &mut Session,
+    entry: &ClientEntry,
+    links: Vec<String>,
+    lines: usize,
+) -> Option<LinkRoom> {
+    let server = session.server.clone();
+    let wait = async move {
+        let mut links = links;
+        for _ in 0..MULTILINE_ROOM_TRIES {
+            let room = server.room_on_links_for(&links, lines).await;
+            let now = session.multiline_links();
+            if now == links {
+                return room;
+            }
+            drop(room);
+            links = now;
+        }
+        server.room_on_links_for(&links, lines).await
+    };
+    tokio::select! {
+        biased;
+        () = entry.kill.notified() => None,
+        room = wait => Some(room),
+    }
+}
 use crate::wire::Line;
 
 /// How long a streamed reply (see `Session::finish_snapshot`) may take to
@@ -294,7 +333,15 @@ pub async fn serve<S>(
                         // kept until it is relayed (see `LinkRoom`).
                         let room = match session.multiline_end_room(&message) {
                             Some((links, lines)) => {
-                                Some(ctx.server.room_on_links_for(&links, lines).await)
+                                match room_for_multiline_end(&mut session, &entry, links, lines).await {
+                                    Some(room) => Some(room),
+                                    // Killed meanwhile: the batch goes nowhere.
+                                    None => {
+                                        break entry
+                                            .take_kill_reason()
+                                            .unwrap_or_else(|| "Killed".to_owned());
+                                    }
+                                }
                             }
                             None => None,
                         };
