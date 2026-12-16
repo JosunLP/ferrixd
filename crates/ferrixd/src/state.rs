@@ -258,6 +258,11 @@ pub struct RemoteBatch {
     /// to that user alone, whatever name it has by its end. One that left
     /// meanwhile gets nothing, nor does whoever took its nick.
     recipient: Option<BatchRecipient>,
+    /// For a channel message, the channel it was for when it opened: a
+    /// channel created under that name meanwhile is another one (its
+    /// history starts afresh, see [`Server::begin_join`]) and gets nothing.
+    /// A registered channel's name keeps its messages across empty periods.
+    channel: Option<Weak<ChannelEntry>>,
 }
 
 /// The user a private multiline message from a peer is for.
@@ -747,6 +752,11 @@ pub struct LinkHandle {
     /// it stops counting in `tentative`: a send that found the queue full
     /// tells from it that room may have come free since.
     given_back: Arc<AtomicU64>,
+    /// Held by whoever queues a block on this link, from the look at its
+    /// room until the block is queued (see [`LinkRoom`]) or its slots are
+    /// held (see [`Self::hold`], [`hold_on_all`]): two blocks that each
+    /// found room for themselves cannot both fill it.
+    gate: Arc<tokio::sync::Mutex<()>>,
     /// Test checkpoint: how often a send found the queue full while a
     /// reservation was tentative, and waited.
     #[cfg(test)]
@@ -847,6 +857,7 @@ impl LinkHandle {
             overflowed: Arc::new(AtomicBool::new(false)),
             tentative: Arc::new(AtomicUsize::new(0)),
             given_back: Arc::new(AtomicU64::new(0)),
+            gate: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
             tentative_waits: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
@@ -936,6 +947,8 @@ impl LinkHandle {
         if lines == 0 {
             return None;
         }
+        // Not while a block that found room is still being queued.
+        let _gate = self.gate.lock().await;
         let deadline = tokio::time::Instant::now() + LINK_ROOM_WAIT;
         loop {
             match self.tx.try_reserve_many(lines) {
@@ -1005,6 +1018,31 @@ impl LinkHandle {
     }
 }
 
+/// The gates of `links` (see [`LinkHandle`]'s `gate`), each once, taken in
+/// the order of their SIDs, as everyone takes them: two takers of
+/// overlapping sets cannot each hold one the other waits for.
+async fn lock_gates(links: &[LinkHandle]) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
+    let mut gates: Vec<(&str, &Arc<tokio::sync::Mutex<()>>)> =
+        links.iter().map(|l| (l.sid.as_str(), &l.gate)).collect();
+    gates.sort_by(|a, b| a.0.cmp(b.0));
+    gates.dedup_by(|a, b| a.0 == b.0);
+    let mut held = Vec::with_capacity(gates.len());
+    for (_, gate) in gates {
+        held.push(gate.clone().lock_owned().await);
+    }
+    held
+}
+
+/// Room for a block of lines on some links, found by
+/// [`Server::room_on_links_for`]: it stays theirs while this is held. Keep
+/// it until the block is queued; nothing that takes a link's gate (a
+/// reservation, another wait for room) may run meanwhile.
+#[must_use = "the room is only kept while this is held"]
+#[derive(Debug)]
+pub struct LinkRoom {
+    _gates: Vec<tokio::sync::OwnedMutexGuard<()>>,
+}
+
 /// Hold `lines` queue slots on every link in `links` at once (fewer on a
 /// queue smaller than that). It waits, holding nothing, until all of them
 /// have room together, then takes the slots on each without a pause in
@@ -1018,6 +1056,8 @@ async fn hold_on_all(
     lines: usize,
 ) -> Vec<Option<mpsc::PermitIterator<'_, Bytes>>> {
     let want = |l: &LinkHandle| lines.min(l.tx.max_capacity());
+    // Not while a block that found room is still being queued.
+    let _gates = lock_gates(links).await;
     let deadline = tokio::time::Instant::now() + LINK_ROOM_WAIT;
     loop {
         let timed_out = tokio::time::Instant::now() >= deadline;
@@ -4916,7 +4956,13 @@ impl Server {
         time_ms: u64,
         tags: Option<String>,
     ) {
-        let recipient = if self.is_channel(target.trim_start_matches(['@', '+'])) {
+        let base = target.trim_start_matches(['@', '+']);
+        let channel = self
+            .is_channel(base)
+            .then(|| self.find_channel(&self.fold(base)))
+            .flatten()
+            .map(|c| Arc::downgrade(&c));
+        let recipient = if self.is_channel(base) {
             None
         } else {
             let folded = self.fold(&target);
@@ -4949,6 +4995,7 @@ impl Server {
                 redacted: false,
                 earlier: Vec::new(),
                 recipient,
+                channel,
             },
         );
     }
@@ -5093,15 +5140,20 @@ impl Server {
     }
 
     /// Wait (up to [`LINK_ROOM_WAIT`] each) until each of the links `sids`
-    /// has room for `lines` more lines.
-    pub async fn room_on_links_for(&self, sids: &[String], lines: usize) {
-        let waiting: Vec<LinkHandle> = self
+    /// has room for `lines` more lines, and keep it for the caller: no
+    /// other block is queued on those links, nor room held there, until
+    /// the [`LinkRoom`] returned is dropped. Queue the block first.
+    pub async fn room_on_links_for(&self, sids: &[String], lines: usize) -> LinkRoom {
+        let links: Vec<LinkHandle> = self
             .links
             .iter()
-            .filter(|l| sids.contains(&l.sid) && l.tx.capacity() < lines)
+            .filter(|l| sids.contains(&l.sid))
             .map(|l| l.clone())
             .collect();
-        for link in waiting {
+        // Looked at and filled under the links' gates: another block that
+        // also found the room free cannot take it meanwhile.
+        let gates = lock_gates(&links).await;
+        for link in links.iter().filter(|l| l.tx.capacity() < lines) {
             if tokio::time::timeout(LINK_ROOM_WAIT, link.room_for(lines))
                 .await
                 .is_err()
@@ -5109,6 +5161,7 @@ impl Server {
                 tracing::warn!(event = "link.backpressure_timeout", peer = %link.name, "a link is not draining its send queue");
             }
         }
+        LinkRoom { _gates: gates }
     }
 
     /// Deliver, with what it has, the multiline message `msgid` from
@@ -5145,10 +5198,12 @@ impl Server {
             };
             let links = self.remote_batch_links(origin_sid, &msgid);
             let room = self.room_on_links_for(&links, frames);
-            if tokio::time::timeout_at(deadline, room).await.is_err() {
+            let room = tokio::time::timeout_at(deadline, room).await;
+            if room.is_err() {
                 tracing::warn!(peer = %origin_sid, "flushing a dropped link's multiline messages without room");
             }
             self.deliver_remote_batch(&msgid);
+            drop(room);
             // Delivered (or dropped) once, whatever became of it.
             self.remote_batches.lock().remove(&msgid);
         }
@@ -5214,10 +5269,24 @@ impl Server {
         }
     }
 
+    /// The channel `folded` names now, if it is the one `batch` was for
+    /// when it opened (a rename meanwhile keeps it so), or a registered
+    /// channel's next one under the name.
+    fn remote_batch_channel(&self, batch: &RemoteBatch, folded: &str) -> Option<Arc<ChannelEntry>> {
+        let channel = self.find_channel(folded)?;
+        match batch.channel.as_ref().and_then(Weak::upgrade) {
+            Some(opened) => Arc::ptr_eq(&opened, &channel).then_some(channel),
+            None => self.is_channel_registered(folded).then_some(channel),
+        }
+    }
+
     fn deliver_remote_channel_batch(&self, msgid: &str, snapshot: RemoteBatch) {
         let base_of = |target: &str| target.trim_start_matches(['@', '+']).to_owned();
         let base_name = base_of(&snapshot.target);
-        if self.find_channel(&self.fold(&base_name)).is_none() {
+        if self
+            .remote_batch_channel(&snapshot, &self.fold(&base_name))
+            .is_none()
+        {
             self.remote_batches.lock().remove(msgid);
             return;
         }
@@ -5260,7 +5329,7 @@ impl Server {
             _ => (None, batch.target.as_str()),
         };
         let folded = self.fold(base_name);
-        let Some(channel) = self.find_channel(&folded) else {
+        let Some(channel) = self.remote_batch_channel(&batch, &folded) else {
             return;
         };
         let wire_target_len = batch.target.len();
@@ -10906,6 +10975,59 @@ mod tests {
         std::future::poll_fn(|cx| std::task::Poll::Ready(fut.as_mut().poll(cx).is_pending())).await
     }
 
+    /// Two blocks end at once on the same link, each finding room for
+    /// itself but not for both: the second looks at the room only once the
+    /// first is queued, waits for it to drain, and the link stays up with
+    /// every line delivered.
+    #[tokio::test]
+    async fn blocks_ending_together_on_a_link_do_not_both_take_its_room() {
+        let server = Arc::new(test_server());
+        let (tx, mut rx) = mpsc::channel(10);
+        let link = LinkHandle::new("3CC".to_owned(), "irc.c".to_owned(), "d".to_owned(), tx);
+        let shutdown = link.shutdown_signal();
+        server.register_link(link.clone());
+        // Each, once it has room, waits a moment for the other to have it
+        // too before it queues its six lines: in that moment the other
+        // block must not find the room free.
+        let both = Arc::new(tokio::sync::Barrier::new(2));
+        let block = |name: &'static str| {
+            let server = server.clone();
+            let link = link.clone();
+            let both = both.clone();
+            tokio::spawn(async move {
+                let room = server.room_on_links_for(&["3CC".to_owned()], 6).await;
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_millis(200), both.wait()).await;
+                for n in 0..6 {
+                    link.send(Bytes::from(format!("{name}{n}\r\n")));
+                }
+                drop(room);
+            })
+        };
+        let first = block("A");
+        let second = block("B");
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let mut got = Vec::new();
+        while got.len() < 12 {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await {
+                Ok(Some(line)) => got.push(String::from_utf8_lossy(&line).into_owned()),
+                _ => break,
+            }
+        }
+        first.await.unwrap();
+        second.await.unwrap();
+        assert_eq!(got.len(), 12, "every line arrives: {got:?}");
+        // Each block arrives whole, one after the other.
+        let firsts: String = got.iter().map(|l| &l[..1]).collect();
+        assert!(
+            firsts == "AAAAAABBBBBB" || firsts == "BBBBBBAAAAAA",
+            "{firsts}"
+        );
+        let closed =
+            tokio::time::timeout(std::time::Duration::from_millis(1), shutdown.notified()).await;
+        assert!(closed.is_err(), "the link is not closed as full");
+    }
+
     /// A block for a full queue waits for room for all of it, then arrives
     /// whole and in order behind the queued lines. It holds no slot while
     /// it waits, so another producer's line still fits, and the link stays
@@ -12608,6 +12730,54 @@ mod tests {
         assert_eq!(stored, ["K"]);
     }
 
+    /// A channel that went while a peer's batch for it was collected, and
+    /// was created anew under its name, is another channel: the batch is
+    /// neither shown there nor stored in its history. A registered
+    /// channel's name keeps its messages across such a gap.
+    #[test]
+    fn a_batch_for_a_channel_that_went_meanwhile_skips_its_successor() {
+        let server = Arc::new(test_server());
+        assert!(server.register_channel("#kept", "founder"));
+        for (name, delivered) in [("#gone", false), ("#kept", true)] {
+            drop(server.begin_join(name, name));
+            server.remote_batch_open(
+                "2BB",
+                "B".to_owned(),
+                "n!u@h".to_owned(),
+                name.to_owned(),
+                false,
+                1,
+                None,
+            );
+            assert!(server.remote_batch_line("2BB", "n!u@h", name, false, Some("B"), "one"));
+            // Nobody was in it: it goes, and someone creates it again.
+            server.reap_channel(name);
+            assert!(server.find_channel(name).is_none());
+            let (channel, created, _guard) = server.begin_join(name, name);
+            assert!(created);
+            let (bob, mut rx) = local_client(&server, 7, "bob");
+            channel.data.lock().members.insert(
+                bob.id,
+                Member {
+                    entry: bob.clone(),
+                    prefix: MemberPrefix {
+                        op: false,
+                        voice: false,
+                    },
+                },
+            );
+            server.remote_batch_close("2BB", "B", "n!u@h", name);
+            let stored = server
+                .history
+                .latest(name, &crate::history::Selector::Latest, 10, true)
+                .len();
+            assert_eq!(stored, usize::from(delivered), "{name}");
+            let shown = drain_mailbox(&mut rx).contains("one");
+            assert_eq!(shown, delivered, "{name}");
+            server.channels.remove(name);
+        }
+    }
+
     /// Relay the multiline message `msgid` of `lines` from `n!u@h` on peer
     /// `2BB` to `target`, start to end.
     fn relay_batch_from_peer(server: &Server, msgid: &str, target: &str, lines: &[&str]) {
@@ -12704,10 +12874,13 @@ mod tests {
     fn a_redaction_under_the_old_name_cancels_a_batch_collected_across_a_rename() {
         let server = test_server();
         // An operator of the channel sees a STATUSMSG batch to `@#old` too.
-        let (_op, mut op_rx) = local_in_channel(&server, 1, "op", "#new", true);
+        let (_op, mut op_rx) = local_in_channel(&server, 1, "op", "#old", true);
         for target in ["#old", "@#old"] {
             // A control batch, not redacted, and one redacted under `#old`.
             for (msgid, text, redact) in [("C", "kept", false), ("B", "gone", true)] {
+                if server.find_channel("#old").is_none() {
+                    assert!(server.rename_channel("#new", "#old").is_ok());
+                }
                 server.remote_batch_open(
                     "2BB",
                     msgid.to_owned(),
@@ -12718,7 +12891,7 @@ mod tests {
                     None,
                 );
                 assert!(server.remote_batch_line("2BB", "n!u@h", target, false, Some(msgid), text));
-                server.retarget_remote_batches("#old", "#new");
+                assert!(server.rename_channel("#old", "#new").is_ok());
                 if redact {
                     // A peer that has not seen the rename yet redacts under
                     // `#old`.

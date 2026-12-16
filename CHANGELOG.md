@@ -85,6 +85,16 @@ older servers ignore.
   were all sent on at once when the link went down; each now waits for room
   on the links it goes out on, as one that timed out does. A local `SQUIT`
   ends a wait for room for a relayed batch's end at once.
+- **Multi-line messages ending together can't overflow a link.** Each
+  waited for room on its links for itself, so two that ended at once could
+  both find it free and together fill the queue past its end, which closes
+  the link. The room a message finds is now kept for it until its lines are
+  queued; another waits until then.
+- **A multi-line message from a linked server goes to the channel it was
+  for.** One whose channel emptied and was created anew while it was
+  collected is no longer shown or stored there: the new channel starts
+  afresh. A registered channel keeps its messages across such a gap, as it
+  keeps its history.
 - **A multi-line message ended in time is not timed out by the server.**
   The 30-second batch limit is judged when its `BATCH -` arrives, not after
   the server waited for room on its links.

@@ -390,15 +390,16 @@ where
                 // in between; a local SQUIT ends the wait.
                 if let Some((msgid, frames)) = server.next_expired_remote_batch(peer_sid) {
                     let links = server.remote_batch_links(peer_sid, &msgid);
-                    tokio::select! {
+                    let room = tokio::select! {
                         biased;
                         () = shutdown.notified() => {
                             info!(%peer_sid, "link closed by local SQUIT");
                             return Ok(());
                         }
-                        () = server.room_on_links_for(&links, frames) => {}
-                    }
+                        room = server.room_on_links_for(&links, frames) => room,
+                    };
                     server.flush_expired_remote_batch(peer_sid, &msgid);
+                    drop(room);
                     if server.next_expired_remote_batch(peer_sid).is_some() {
                         batch_expiry.reset_after(BATCH_EXPIRY_NEXT);
                     }
@@ -427,19 +428,22 @@ where
         }
         // The end of a multiline message fans out into all its lines at
         // once: room for every one of them first. A local SQUIT ends the
-        // wait, as it does the expiry's.
-        if let LinkMessage::MultilineEnd { msgid, .. } = &link_msg {
+        // wait, as it does the expiry's. The room is kept until the lines
+        // are queued (see `LinkRoom`).
+        let room = if let LinkMessage::MultilineEnd { msgid, .. } = &link_msg {
             let frames = server.remote_batch_frames(msgid);
             let links = server.remote_batch_links(peer_sid, msgid);
-            tokio::select! {
+            Some(tokio::select! {
                 biased;
                 () = shutdown.notified() => {
                     info!(%peer_sid, "link closed by local SQUIT");
                     return Ok(());
                 }
-                () = server.room_on_links_for(&links, frames) => {}
-            }
-        }
+                room = server.room_on_links_for(&links, frames) => room,
+            })
+        } else {
+            None
+        };
         // Serialized copy for multi-hop forwarding: state changes applied from
         // this link are re-announced down every OTHER link (loop-free on a
         // link tree), so servers more than one hop away stay in sync.
@@ -676,6 +680,7 @@ where
             } => {
                 // Delivers, records and passes on the whole message.
                 server.remote_batch_close(peer_sid, &msgid, &source, &target);
+                drop(room);
             }
             LinkMessage::TagMessage {
                 source,

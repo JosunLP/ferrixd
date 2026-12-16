@@ -290,10 +290,14 @@ pub async fn serve<S>(
                         Metrics::incr(&ctx.server.metrics.commands_total);
                         session.entry.data.lock().last_active = crate::state::now_unix();
                         command::settle(&ctx.server, &message).await;
-                        // A multiline batch ends: room for it on its links.
-                        if let Some((links, lines)) = session.multiline_end_room(&message) {
-                            ctx.server.room_on_links_for(&links, lines).await;
-                        }
+                        // A multiline batch ends: room for it on its links,
+                        // kept until it is relayed (see `LinkRoom`).
+                        let room = match session.multiline_end_room(&message) {
+                            Some((links, lines)) => {
+                                Some(ctx.server.room_on_links_for(&links, lines).await)
+                            }
+                            None => None,
+                        };
                         // A logout forced while the command waited (its
                         // account was dropped, say) applies before it runs.
                         if session.entry.take_forced_logout() {
@@ -303,6 +307,7 @@ pub async fn serve<S>(
                         let label = command::metric_label(&message);
                         let started = Instant::now();
                         command::dispatch(&mut session, &message);
+                        drop(room);
                         let micros = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
                         ctx.server.metrics.commands.observe(label, micros);
                         session.end_label();
