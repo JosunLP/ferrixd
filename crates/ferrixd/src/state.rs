@@ -7609,7 +7609,7 @@ impl Server {
     fn name_own_batch_lines(
         &self,
         target: &str,
-        channel: Option<&Arc<ChannelEntry>>,
+        channels: &[Arc<ChannelEntry>],
         msgid: &str,
         reason: &str,
         removed: &[Arc<crate::history::StoredMessage>],
@@ -7620,9 +7620,13 @@ impl Server {
         // Remembered while it went out (also when this server's record has
         // left its history), if it went to this channel; else from the
         // record removed here.
-        let mut lines = channel
-            .map(|channel| self.relayed_lines.lock().take_in(msgid, channel))
-            .unwrap_or_default();
+        // The channel it went to is one of `channels` (see `remote_redact`).
+        let mut lines = Vec::new();
+        for channel in channels {
+            if lines.is_empty() {
+                lines = self.relayed_lines.lock().take_in(msgid, channel);
+            }
+        }
         if lines.is_empty()
             && let Some(message) = removed
                 .iter()
@@ -7677,20 +7681,31 @@ impl Server {
         // A channel renamed away from the name (the peer has not seen the
         // rename yet): the message may be stored under its name now. Its
         // order is held too, so nothing is committed there meanwhile.
-        let renamed = if self.is_channel(target) {
-            self.renamed_channels.lock().get(&key)
-        } else {
-            None
+        let moved_from = |key: &str| {
+            if !self.is_channel(target) {
+                return None;
+            }
+            let renamed = self.renamed_channels.lock().get(key)?;
+            let now = self.fold(&renamed.data.lock().name);
+            (now != key).then_some((renamed, now))
         };
-        let moved = renamed
-            .map(|channel| {
-                let now = self.fold(&channel.data.lock().name);
-                (channel, now)
-            })
-            .filter(|(_, now)| *now != key);
-        let _order = match &moved {
-            Some((_, now)) => self.history_order_of_both(&key, now),
-            None => (self.history_order(&key), None),
+        // Checked again once the orders are held: a rename meanwhile (it
+        // holds the orders of both its names) may have moved it on.
+        let (moved, _order) = loop {
+            let moved = moved_from(&key);
+            let order = match &moved {
+                Some((_, now)) => self.history_order_of_both(&key, now),
+                None => (self.history_order(&key), None),
+            };
+            let still = moved_from(&key);
+            let same = match (&moved, &still) {
+                (None, None) => true,
+                (Some((a, x)), Some((b, y))) => Arc::ptr_eq(a, b) && x == y,
+                _ => false,
+            };
+            if same {
+                break (moved, order);
+            }
         };
         // A multiline message still being collected is redacted before it is
         // complete: its remaining lines are still taken in, and its end then
@@ -7744,25 +7759,29 @@ impl Server {
         if self.is_channel(target) {
             let folded = self.fold(target);
             let mut removed = self.history.redact_all(&folded, msgid);
-            let mut channel = self.find_channel(&folded);
+            let here = self.find_channel(&folded);
+            // The channels told: the one under this name, unless the
+            // message turns out to be in the channel renamed away from it.
+            let mut channels: Vec<Arc<ChannelEntry>> = here.iter().cloned().collect();
             // Not under this name: under the name a channel renamed away
-            // from it has now (still that name, as its order is held), if
-            // it is there. A msgid names one message, so a channel that
-            // took the name since keeps its own.
+            // from it has now (its order is held), if it is there. A msgid
+            // names one message, so a channel that took the name since
+            // keeps its own.
             if removed.is_empty()
                 && let Some((renamed, now)) = &moved
-                && self.fold(&renamed.data.lock().name) == *now
             {
                 removed = self.history.redact_all(now, msgid);
-                // Found there, or no channel has the name now: the renamed
-                // one is the channel meant.
-                if !removed.is_empty() || channel.is_none() {
-                    channel = Some(renamed.clone());
+                if removed.is_empty() {
+                    // In neither in memory (it may still be on disk, where
+                    // both deletes reach it): either channel may hold it.
+                    channels.push(renamed.clone());
+                } else {
+                    channels = vec![renamed.clone()];
                 }
             }
-            self.name_own_batch_lines(target, channel.as_ref(), msgid, reason, &removed);
+            self.name_own_batch_lines(target, &channels, msgid, reason, &removed);
             let ids = shown(removed);
-            if let Some(channel) = channel {
+            for channel in channels {
                 let display = channel.data.lock().name.clone();
                 for id in &ids {
                     crate::deliver::to_channel_capped(
@@ -12118,6 +12137,12 @@ mod tests {
         assert!(server.history.find("#old", "C").is_some());
         server.remote_redact("2BBaaa", "#old", "C", "");
         assert!(server.history.find("#old", "C").is_none());
+        drain_mailbox(&mut bob_rx);
+        drain_mailbox(&mut carol_rx);
+        // A message in neither ring (left memory, maybe still on disk): the
+        // renamed channel is told too, under its name now.
+        server.remote_redact("2BBaaa", "#old", "Z", "");
+        assert!(drain_mailbox(&mut bob_rx).contains("REDACT #new Z"));
     }
 
     #[test]
