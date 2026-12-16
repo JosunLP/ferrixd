@@ -35,7 +35,8 @@ use crate::state::{ClientEntry, LinkRoom, MailboxRx, Outbound, Server};
 /// channel renamed, a member joining from another peer): then the room is
 /// for the links it goes out on now, waited for again, each time looked at
 /// again once found, until they stay the same or [`LINK_ROOM_WAIT`] has
-/// passed (the room found then is kept). `None` when the connection is killed meanwhile: the batch is not
+/// passed (then what room the links it goes out on have free is held, at
+/// once). `None` when the connection is killed meanwhile: the batch is not
 /// sent then, and the kill's reason stays for the teardown.
 /// (`&mut`: a `Session` is not `Sync`, and the wait is held across awaits.)
 pub(crate) async fn room_for_multiline_end(
@@ -48,12 +49,16 @@ pub(crate) async fn room_for_multiline_end(
     let wait = async move {
         let deadline = Instant::now() + crate::state::LINK_ROOM_WAIT;
         let mut links = links;
+        let mut last = false;
         loop {
-            let room = server.room_on_links_for(&links, lines).await;
+            let room = server.room_on_links_until(&links, lines, deadline).await;
             let now = session.multiline_links();
-            if now == links || Instant::now() >= deadline {
+            if now == links || last {
                 return room;
             }
+            // Past the wait, the room is still for the links it goes out on
+            // now: what they have free is held once more, without a wait.
+            last = Instant::now() >= deadline;
             drop(room);
             links = now;
         }

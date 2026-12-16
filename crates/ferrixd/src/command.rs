@@ -9068,6 +9068,61 @@ mod batch_recipient_tests {
         assert_eq!(tx_d.capacity(), 8 - lines, "room held on irc.d too");
     }
 
+    /// A link joining during a wait for room that runs out: the room kept
+    /// then is still held on it, not only on the links waited for.
+    #[tokio::test]
+    async fn an_ending_batch_whose_wait_runs_out_holds_room_on_a_link_that_joined() {
+        let server = server();
+        // irc.c stays full throughout.
+        let _rx_c = link_c(&server, 8, 8);
+        assert!(
+            server
+                .accept_remote_user(remote_user("3CCcarol", "carol"))
+                .is_none()
+        );
+        let (alice, _alice_rx) = client(&server, 1, "alice");
+        let (channel, _) = server.get_or_create_channel("#a", "#a");
+        channel.data.lock().members.insert(
+            alice.id,
+            crate::state::Member {
+                entry: alice.clone(),
+                prefix: crate::state::MemberPrefix::default(),
+            },
+        );
+        server.remote_join("#a", "3CCcarol", crate::state::MemberPrefix::default(), 0);
+        let mut session = session_for(&server, alice.clone());
+        open_batch(&mut session, "#a", &["one"]);
+        let end = ferrix_protocol::Message::parse(b"BATCH -m").expect("parses");
+        let (links, lines) = session.multiline_end_room(&end).expect("room wanted");
+        let (tx_d, _rx_d) = tokio::sync::mpsc::channel(8);
+        let joining = {
+            let server = server.clone();
+            let tx_d = tx_d.clone();
+            async move {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                server.register_link(crate::state::LinkHandle::new(
+                    "4DD".to_owned(),
+                    "irc.d".to_owned(),
+                    "d".to_owned(),
+                    tx_d,
+                ));
+                assert!(server.route_authorize("4DD", "4DD"));
+                assert!(
+                    server
+                        .accept_remote_user(remote_user("4DDdave", "dave"))
+                        .is_none()
+                );
+                server.remote_join("#a", "4DDdave", crate::state::MemberPrefix::default(), 0);
+            }
+        };
+        let (room, ()) = tokio::join!(
+            crate::connection::room_for_multiline_end(&mut session, &alice, links, lines),
+            joining
+        );
+        assert!(room.is_some());
+        assert_eq!(tx_d.capacity(), 8 - lines, "room held on irc.d too");
+    }
+
     /// A channel batch's relay goes to the peers of the channel it is bound
     /// to: once that is reaped, to nobody, not to the peers of a channel
     /// that took its name since.

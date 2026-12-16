@@ -93,8 +93,9 @@ older servers ignore.
   relaying other lines meanwhile finds the room taken. A line another
   producer sends while the queue has no room besides (also while the room
   is being taken) waits behind the held room instead of closing the link; the room is for the links a message
-  goes out on as it is sent (they are looked at again after the wait); and
-  the wait, its turn included, lasts 10 seconds at most. A `KILL` ends the
+  goes out on as it is sent (they are looked at again after the wait, and
+  when the wait runs out, what room the links it goes out on then have is
+  held); and the wait, its turn included, lasts 10 seconds at most. A `KILL` ends the
   wait of a client's message, which is then not sent, and an operator's
   `SQUIT` takes a link down without waiting again for room for what it
   leaves unfinished.
@@ -111,7 +112,9 @@ older servers ignore.
   for.** One whose channel emptied and was created anew while it was
   collected is no longer shown or stored there: the new channel starts
   afresh. A registered channel keeps its messages across such a gap, as it
-  keeps its history, while it is the same registration. A message whose
+  keeps its history, while it is the same registration (the one of the
+  channel it is bound to, also when the channel is renamed and another
+  registered under its name as the message opens). A message whose
   channel or recipient was renamed just before it opened still goes there,
   under the new name, its lines cut to fit that name; a user's, only while
   it is the same user (a uid reused after a restart of its server is
