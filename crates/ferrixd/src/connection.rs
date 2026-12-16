@@ -29,16 +29,13 @@ use crate::metrics::Metrics;
 use crate::session::Session;
 use crate::state::{ClientEntry, LinkRoom, MailboxRx, Outbound, Server};
 
-/// How often an ending multiline batch waits for room again when the links
-/// it goes out on changed while it waited (see [`room_for_multiline_end`]).
-const MULTILINE_ROOM_TRIES: usize = 3;
-
 /// Room for the end of `session`'s multiline batch (its `lines`) on the
 /// links it goes out on, `links` when it ended (see
 /// [`Session::multiline_links`]). Those can change while it waits (its
 /// channel renamed, a member joining from another peer): then the room is
-/// for the links it goes out on now, waited for again (a few times at
-/// most). `None` when the connection is killed meanwhile: the batch is not
+/// for the links it goes out on now, waited for again, each time looked at
+/// again once found, until they stay the same or [`LINK_ROOM_WAIT`] has
+/// passed (the room found then is kept). `None` when the connection is killed meanwhile: the batch is not
 /// sent then, and the kill's reason stays for the teardown.
 /// (`&mut`: a `Session` is not `Sync`, and the wait is held across awaits.)
 pub(crate) async fn room_for_multiline_end(
@@ -49,17 +46,17 @@ pub(crate) async fn room_for_multiline_end(
 ) -> Option<LinkRoom> {
     let server = session.server.clone();
     let wait = async move {
+        let deadline = Instant::now() + crate::state::LINK_ROOM_WAIT;
         let mut links = links;
-        for _ in 0..MULTILINE_ROOM_TRIES {
+        loop {
             let room = server.room_on_links_for(&links, lines).await;
             let now = session.multiline_links();
-            if now == links {
+            if now == links || Instant::now() >= deadline {
                 return room;
             }
             drop(room);
             links = now;
         }
-        server.room_on_links_for(&links, lines).await
     };
     tokio::select! {
         biased;

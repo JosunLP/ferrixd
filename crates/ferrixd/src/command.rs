@@ -9118,6 +9118,85 @@ mod batch_recipient_tests {
         assert!(!got.contains("secret") && !got.contains("SMULTI"), "{got}");
     }
 
+    /// However often the links an ending batch goes out on change while it
+    /// waits, the room it gets is for the links it goes out on then: each
+    /// wait is looked at again.
+    #[tokio::test]
+    async fn an_ending_batch_s_room_follows_every_change_of_its_links() {
+        let server = server();
+        let first = link_c(&server, 8, 8);
+        assert!(
+            server
+                .accept_remote_user(remote_user("3CCcarol", "carol"))
+                .is_none()
+        );
+        let (alice, _alice_rx) = client(&server, 1, "alice");
+        let (channel, _) = server.get_or_create_channel("#a", "#a");
+        channel.data.lock().members.insert(
+            alice.id,
+            crate::state::Member {
+                entry: alice.clone(),
+                prefix: crate::state::MemberPrefix::default(),
+            },
+        );
+        server.remote_join("#a", "3CCcarol", crate::state::MemberPrefix::default(), 0);
+        let mut session = session_for(&server, alice.clone());
+        open_batch(&mut session, "#a", &["one"]);
+        let end = ferrix_protocol::Message::parse(b"BATCH -m").expect("parses");
+        let (links, lines) = session.multiline_end_room(&end).expect("room wanted");
+        let (last_tx, joining) = {
+            let server = server.clone();
+            let mut sids = vec!["4DD", "5EE", "6FF", "7GG"];
+            // Each joins (full) while the batch waits, then the one before drains.
+            let mut txs = Vec::new();
+            let mut rxs = Vec::new();
+            for sid in &sids {
+                let (tx, rx) = tokio::sync::mpsc::channel(8);
+                for _ in 0..8 {
+                    tx.try_send(bytes::Bytes::from_static(b"filler")).unwrap();
+                }
+                txs.push(tx);
+                rxs.push(rx);
+            }
+            let last_tx = txs.last().unwrap().clone();
+            let joining = async move {
+                let mut previous = first;
+                for (sid, (tx, rx)) in sids.drain(..).zip(txs.into_iter().zip(rxs)) {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    server.register_link(crate::state::LinkHandle::new(
+                        sid.to_owned(),
+                        format!("irc.{sid}"),
+                        "d".to_owned(),
+                        tx,
+                    ));
+                    assert!(server.route_authorize(sid, sid));
+                    let uid = format!("{sid}u");
+                    assert!(server.accept_remote_user(remote_user(&uid, &uid)).is_none());
+                    server.remote_join("#a", &uid, crate::state::MemberPrefix::default(), 0);
+                    for _ in 0..8 {
+                        previous.recv().await.expect("filler");
+                    }
+                    previous = rx;
+                }
+                for _ in 0..8 {
+                    previous.recv().await.expect("filler");
+                }
+                previous
+            };
+            (last_tx, joining)
+        };
+        let (room, _last_rx) = tokio::join!(
+            crate::connection::room_for_multiline_end(&mut session, &alice, links, lines),
+            joining
+        );
+        assert!(room.is_some());
+        assert_eq!(
+            last_tx.capacity(),
+            8 - lines,
+            "room held on the last link too"
+        );
+    }
+
     /// A user on a linked server, `uid`, called `nick`.
     fn remote_user(uid: &str, nick: &str) -> crate::state::RemoteUser {
         crate::state::RemoteUser {

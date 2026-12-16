@@ -734,12 +734,6 @@ pub const LINK_ROOM_LINES: usize = 64;
 /// treats that link as stalled.
 pub const LINK_ROOM_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// How often a peer's multiline message waits for room again when the
-/// links it goes out on changed while it waited (see
-/// [`Server::room_for_remote_batch`]): after that, it waits once more for
-/// the links of the moment and goes out.
-const REMOTE_BATCH_ROOM_TRIES: usize = 3;
-
 /// How often a producer waiting for room on a link's queue looks again. It
 /// polls rather than queueing for permits: a waiting `reserve_many` keeps
 /// each slot it is handed, so a block waiting for room would starve every
@@ -5333,7 +5327,9 @@ impl Server {
     /// Room for the `frames` of a peer's multiline message on the links it
     /// goes out on ([`Self::room_on_links_for`]). Those can change while it
     /// waits (a peer's member joins the channel): then the room is for the
-    /// links it goes out on now, waited for again (a few times at most).
+    /// links it goes out on now, waited for again, each time looked at again
+    /// once found, until they stay the same or [`LINK_ROOM_WAIT`] has passed
+    /// (the room found then is kept).
     pub async fn room_for_remote_batch(
         &self,
         origin_sid: &str,
@@ -5344,17 +5340,17 @@ impl Server {
             links.sort();
             links
         };
+        let deadline = tokio::time::Instant::now() + LINK_ROOM_WAIT;
         let mut links = sorted(self.remote_batch_links(origin_sid, msgid));
-        for _ in 0..REMOTE_BATCH_ROOM_TRIES {
+        loop {
             let room = self.room_on_links_for(&links, frames).await;
             let now = sorted(self.remote_batch_links(origin_sid, msgid));
-            if now == links {
+            if now == links || tokio::time::Instant::now() >= deadline {
                 return room;
             }
             drop(room);
             links = now;
         }
-        self.room_on_links_for(&links, frames).await
     }
 
     /// The links the multiline message `msgid` being collected from
@@ -13881,6 +13877,57 @@ mod tests {
 
     /// The links a peer's message goes out on can change while it waits for
     /// room: the room it gets is for the links it goes out on then.
+    /// However often the links a peer's message goes out on change while it
+    /// waits, the room it gets is for the links it goes out on then.
+    #[tokio::test]
+    async fn a_peer_s_batch_room_follows_every_change_of_its_links() {
+        let server = test_server();
+        let (link_b, _rx_b) = link_handle("2BB", "irc.b");
+        server.register_link(link_b);
+        assert!(server.route_authorize("2BB", "2BB"));
+        let (_link_c, first) = batch_towards_a_full_link(&server, "3CC", "3CCcarol", 8);
+        server.remote_batch_open(
+            "2BB",
+            "M".to_owned(),
+            "n!u@h".to_owned(),
+            "#g".to_owned(),
+            false,
+            1,
+            None,
+        );
+        assert!(server.remote_batch_line("2BB", "n!u@h", "#g", false, Some("M"), "line"));
+        let joining = {
+            let server = server.clone();
+            async move {
+                // Each joins (full) while the message waits, then the one
+                // before drains.
+                let mut previous = first;
+                let mut last = None;
+                for sid in ["4DD", "5EE", "6FF", "7GG"] {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    let (link, rx) = batch_towards_a_full_link(&server, sid, &format!("{sid}u"), 8);
+                    for _ in 0..8 {
+                        previous.recv().await.expect("filler");
+                    }
+                    previous = rx;
+                    last = Some(link);
+                }
+                for _ in 0..8 {
+                    previous.recv().await.expect("filler");
+                }
+                (last, previous)
+            }
+        };
+        let (room, (last, _rx)) =
+            tokio::join!(server.room_for_remote_batch("2BB", "M", 3), joining);
+        let last = last.expect("joined");
+        assert!(
+            last.reserved.lock().is_some(),
+            "room held on the last link too"
+        );
+        drop(room);
+    }
+
     #[tokio::test]
     async fn a_peer_s_batch_gets_room_on_a_link_that_joined_while_it_waited() {
         let server = test_server();
