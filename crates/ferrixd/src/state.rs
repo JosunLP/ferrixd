@@ -510,16 +510,17 @@ fn history_order_stripe(key: &str) -> usize {
 const MAX_RELAYED_BATCHES: usize = 4096;
 
 /// The line msgids of recently relayed local multiline messages, by batch
-/// msgid, oldest forgotten first.
+/// msgid, oldest forgotten first, each with the channel it went to (none
+/// for a DM): a REDACT names a batch's lines only in that channel.
 #[derive(Debug, Default)]
 struct RelayedLines {
-    lines: HashMap<String, Vec<String>>,
+    lines: HashMap<String, (Option<std::sync::Weak<ChannelEntry>>, Vec<String>)>,
     order: std::collections::VecDeque<String>,
 }
 
 impl RelayedLines {
-    fn note(&mut self, batch: &str, line: &str) {
-        if let Some(lines) = self.lines.get_mut(batch) {
+    fn note(&mut self, batch: &str, line: &str, channel: Option<&Arc<ChannelEntry>>) {
+        if let Some((_, lines)) = self.lines.get_mut(batch) {
             lines.push(line.to_owned());
             return;
         }
@@ -529,21 +530,72 @@ impl RelayedLines {
             }
         }
         self.order.push_back(batch.to_owned());
-        self.lines.insert(batch.to_owned(), vec![line.to_owned()]);
+        self.lines.insert(
+            batch.to_owned(),
+            (channel.map(Arc::downgrade), vec![line.to_owned()]),
+        );
     }
 
     fn knows(&self, batch: &str, line: &str) -> bool {
         self.lines
             .get(batch)
-            .is_some_and(|lines| lines.iter().any(|l| l == line))
+            .is_some_and(|(_, lines)| lines.iter().any(|l| l == line))
     }
 
     fn take(&mut self, batch: &str) -> Vec<String> {
-        let lines = self.lines.remove(batch).unwrap_or_default();
-        if !lines.is_empty() {
-            self.order.retain(|b| b != batch);
-        }
+        let Some((_, lines)) = self.lines.remove(batch) else {
+            return Vec::new();
+        };
+        self.order.retain(|b| b != batch);
         lines
+    }
+
+    /// The lines of `batch` if it went to `channel` (the same channel
+    /// whatever its name now; a new one under a reused name is another).
+    fn take_in(&mut self, batch: &str, channel: &Arc<ChannelEntry>) -> Vec<String> {
+        let sent_here = self.lines.get(batch).is_some_and(|(sent, _)| {
+            sent.as_ref()
+                .is_some_and(|sent| std::ptr::eq(sent.as_ptr(), Arc::as_ptr(channel)))
+        });
+        if sent_here {
+            self.take(batch)
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+/// How many renamed-away channel names [`RenamedChannels`] remembers.
+const MAX_RENAMED_CHANNELS: usize = 1024;
+
+/// The channels recently renamed away from a name, by that (folded) name,
+/// oldest forgotten first: a REDACT from a server that has not seen the
+/// rename yet still finds the message under the channel's name now.
+#[derive(Debug, Default)]
+struct RenamedChannels {
+    by_old: HashMap<String, std::sync::Weak<ChannelEntry>>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl RenamedChannels {
+    fn note(&mut self, old: &str, channel: &Arc<ChannelEntry>) {
+        if self
+            .by_old
+            .insert(old.to_owned(), Arc::downgrade(channel))
+            .is_some()
+        {
+            self.order.retain(|name| name != old);
+        }
+        while self.order.len() >= MAX_RENAMED_CHANNELS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.by_old.remove(&oldest);
+            }
+        }
+        self.order.push_back(old.to_owned());
+    }
+
+    fn get(&self, old: &str) -> Option<Arc<ChannelEntry>> {
+        self.by_old.get(old).and_then(std::sync::Weak::upgrade)
     }
 }
 
@@ -1155,6 +1207,9 @@ pub struct Server {
     /// by batch msgid: a REDACT of the batch also names them, for linked
     /// servers older than 1.9.1 that stored the lines one by one.
     relayed_lines: Mutex<RelayedLines>,
+    /// Channels recently renamed, by an earlier name (see
+    /// [`Server::remote_redact`]).
+    renamed_channels: Mutex<RenamedChannels>,
     /// Orders, per conversation, a message's commit against a redaction of
     /// it: see [`Server::history_order`].
     history_order: Box<[Mutex<()>]>,
@@ -1332,6 +1387,7 @@ impl Server {
             remote_users: DashMap::new(),
             remote_batches: Mutex::new(HashMap::new()),
             relayed_lines: Mutex::new(RelayedLines::default()),
+            renamed_channels: Mutex::new(RenamedChannels::default()),
             history_order: (0..HISTORY_ORDER_STRIPES).map(|_| Mutex::new(())).collect(),
             remote_by_uid: DashMap::new(),
             remote_epochs: DashMap::new(),
@@ -4809,7 +4865,7 @@ impl Server {
             // A REDACT made here names the line too, for servers older than
             // 1.9.1 that stored it on its own (see `propagate_redact`).
             if msgid != batch {
-                self.relayed_lines.lock().note(batch, msgid);
+                self.relayed_lines.lock().note(batch, msgid, None);
             }
         }
         true
@@ -6700,6 +6756,20 @@ impl Server {
         old_folded: &str,
         new_name: &str,
     ) -> Result<Arc<ChannelEntry>, RenameError> {
+        self.rename_channel_then(old_folded, new_name, |_| {})
+    }
+
+    /// [`Self::rename_channel`], then `announce` the rename (to members and
+    /// links) before the history order of either name is released: a
+    /// multiline message that closes under the new name meanwhile goes out
+    /// only after the rename did, so no client or server gets it for a
+    /// name it does not know yet.
+    pub fn rename_channel_then(
+        &self,
+        old_folded: &str,
+        new_name: &str,
+        announce: impl FnOnce(&Arc<ChannelEntry>),
+    ) -> Result<Arc<ChannelEntry>, RenameError> {
         let new_folded = self.fold(new_name);
         let Some(channel) = self.find_channel(old_folded) else {
             return Err(RenameError::NoSuchChannel);
@@ -6754,6 +6824,7 @@ impl Server {
             }
             self.channels.remove(old_folded);
             self.retarget_remote_batches(old_folded, new_name);
+            self.renamed_channels.lock().note(old_folded, &channel);
         }
         drop(moving);
         let (local_ids, remote_uids) = {
@@ -6802,6 +6873,7 @@ impl Server {
                     .insert(format!("{owner}\0{new_folded}"), value);
             }
         }
+        announce(&channel);
         Ok(channel)
     }
 
@@ -6927,18 +6999,32 @@ impl Server {
     /// Apply a channel rename arriving over a link: move the local state and
     /// resync local members.
     ///
-    /// Returns whether the frame goes on to the other links. A rename this
-    /// server must refuse (the new name is registered or taken here) is not
-    /// passed on: the network is told to undo it instead (an `SRENAME` back
+    /// The frame goes on to the other links through `forward`. A rename
+    /// this server must refuse (the new name is registered or taken here)
+    /// is not passed on: the network is told to undo it instead (an `SRENAME` back
     /// from this server), so every server keeps the same name. An undo that
     /// is itself refused is not answered again.
-    pub fn remote_rename(&self, source: &str, old: &str, new: &str, reason: &str) -> bool {
+    ///
+    /// `forward` passes the frame on, in the history order of both names
+    /// like the local announcement (see [`Self::rename_channel_then`]).
+    pub fn remote_rename(
+        &self,
+        source: &str,
+        old: &str,
+        new: &str,
+        reason: &str,
+        forward: impl FnOnce(),
+    ) {
         let old_folded = self.fold(old);
-        match self.rename_channel(&old_folded, new) {
-            Ok(channel) => {
-                self.broadcast_rename(&channel, old, &self.remote_source_mask(source), reason);
-                true
+        let mut forward = Some(forward);
+        let mut announce = |channel: &Arc<ChannelEntry>| {
+            self.broadcast_rename(channel, old, &self.remote_source_mask(source), reason);
+            if let Some(forward) = forward.take() {
+                forward();
             }
+        };
+        match self.rename_channel_then(&old_folded, new, &mut announce) {
+            Ok(_) => {}
             Err(RenameError::NameInUse) => {
                 // A server as the source is an undo (only servers send
                 // those; a user's rename names the user's uid).
@@ -6954,9 +7040,12 @@ impl Server {
                 } else {
                     tracing::warn!(%old, %new, %source, "channel rename undo refused");
                 }
-                false
             }
-            Err(RenameError::NoSuchChannel) => true,
+            Err(RenameError::NoSuchChannel) => {
+                if let Some(forward) = forward.take() {
+                    forward();
+                }
+            }
         }
     }
 
@@ -7497,6 +7586,7 @@ impl Server {
     fn name_own_batch_lines(
         &self,
         target: &str,
+        channel: Option<&Arc<ChannelEntry>>,
         msgid: &str,
         reason: &str,
         removed: &[Arc<crate::history::StoredMessage>],
@@ -7504,14 +7594,17 @@ impl Server {
         if self.links.is_empty() || !self.history.is_own_msgid(msgid) {
             return;
         }
-        let Some(message) = removed
-            .iter()
-            .find(|m| m.msgid == msgid && m.kind.is_message())
-        else {
-            return;
-        };
-        let mut lines = self.relayed_lines.lock().take(msgid);
-        if lines.is_empty() {
+        // Remembered while it went out (also when this server's record has
+        // left its history), if it went to this channel; else from the
+        // record removed here.
+        let mut lines = channel
+            .map(|channel| self.relayed_lines.lock().take_in(msgid, channel))
+            .unwrap_or_default();
+        if lines.is_empty()
+            && let Some(message) = removed
+                .iter()
+                .find(|m| m.msgid == msgid && m.kind.is_message())
+        {
             lines = crate::history::message_pieces(message)
                 .into_iter()
                 .enumerate()
@@ -7532,10 +7625,13 @@ impl Server {
 
     /// Remember that a line of the local multiline message `batch` was
     /// relayed under `line` (see [`Server::propagate_redact`]).
-    pub fn note_relayed_line(&self, batch: &str, line: &str) {
+    pub fn note_relayed_line(&self, batch: &str, line: &str, target: &str) {
         // The first line is the batch msgid itself, named anyway.
         if !self.links.is_empty() && line != batch {
-            self.relayed_lines.lock().note(batch, line);
+            let channel = self.find_channel(&self.fold(target.trim_start_matches(['@', '+'])));
+            self.relayed_lines
+                .lock()
+                .note(batch, line, channel.as_ref());
         }
     }
 
@@ -7555,7 +7651,24 @@ impl Server {
         } else {
             self.dm_key(mask.split('!').next().unwrap_or(&mask), target)
         };
-        let _order = self.history_order(&key);
+        // A channel renamed away from the name (the peer has not seen the
+        // rename yet): the message may be stored under its name now. Its
+        // order is held too, so nothing is committed there meanwhile.
+        let renamed = if self.is_channel(target) {
+            self.renamed_channels.lock().get(&key)
+        } else {
+            None
+        };
+        let moved = renamed
+            .map(|channel| {
+                let now = self.fold(&channel.data.lock().name);
+                (channel, now)
+            })
+            .filter(|(_, now)| *now != key);
+        let _order = match &moved {
+            Some((_, now)) => self.history_order_of_both(&key, now),
+            None => (self.history_order(&key), None),
+        };
         // A multiline message still being collected is redacted before it is
         // complete: its remaining lines are still taken in, and its end then
         // delivers and stores nothing.
@@ -7607,10 +7720,26 @@ impl Server {
         };
         if self.is_channel(target) {
             let folded = self.fold(target);
-            let removed = self.history.redact_all(&folded, msgid);
-            self.name_own_batch_lines(target, msgid, reason, &removed);
+            let mut removed = self.history.redact_all(&folded, msgid);
+            let mut channel = self.find_channel(&folded);
+            // Not under this name: under the name a channel renamed away
+            // from it has now (still that name, as its order is held), if
+            // it is there. A msgid names one message, so a channel that
+            // took the name since keeps its own.
+            if removed.is_empty()
+                && let Some((renamed, now)) = &moved
+                && self.fold(&renamed.data.lock().name) == *now
+            {
+                removed = self.history.redact_all(now, msgid);
+                // Found there, or no channel has the name now: the renamed
+                // one is the channel meant.
+                if !removed.is_empty() || channel.is_none() {
+                    channel = Some(renamed.clone());
+                }
+            }
+            self.name_own_batch_lines(target, channel.as_ref(), msgid, reason, &removed);
             let ids = shown(removed);
-            if let Some(channel) = self.find_channel(&folded) {
+            if let Some(channel) = channel {
                 let display = channel.data.lock().name.clone();
                 for id in &ids {
                     crate::deliver::to_channel_capped(
@@ -8828,11 +8957,30 @@ pub struct ClientEntry {
     pub nudge: Notify,
     forced_nick: Mutex<Option<ForcedNick>>,
     forced_logout: AtomicBool,
+    /// Orders the user's identity against its multiline messages: held by
+    /// a nick change and by a batch from its first line to its relay, so
+    /// linked servers get the batch under the source they still know.
+    identity_order: Mutex<()>,
     /// Mutable client state; lock briefly, never across an `.await`.
     pub data: Mutex<ClientData>,
 }
 
 impl ClientEntry {
+    /// Hold the user's identity (its nick) still: a nick change waits until
+    /// a multiline message being sent has gone to linked servers, all of it
+    /// under the source it started with, before the change goes to them.
+    /// Taken before [`Server::history_order`], never after it.
+    pub fn identity_order(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.identity_order.lock()
+    }
+
+    /// Whether [`Self::identity_order`] is held (for tests).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn identity_order_is_held(&self) -> bool {
+        self.identity_order.is_locked()
+    }
+
     /// Create a client entry and its paired mailbox receiver, with a SendQ of
     /// `sendq` queued lines.
     pub fn new(id: u64, host: String, sendq: usize) -> (Arc<Self>, MailboxRx) {
@@ -8845,6 +8993,7 @@ impl ClientEntry {
             cap_notify: AtomicBool::new(false),
             attached: Mutex::new(Vec::new()),
             has_attached: AtomicBool::new(false),
+            identity_order: Mutex::new(()),
             primary_alive: AtomicBool::new(true),
             detached_at: AtomicU64::new(0),
             auto_away: AtomicBool::new(false),
@@ -11557,15 +11706,37 @@ mod tests {
     }
 
     #[test]
+    fn the_origin_names_remembered_lines_only_in_the_batch_s_channel() {
+        let server = test_server();
+        server.history.set_msgid_prefix("1AA");
+        let (link, mut rx) = link_handle("2BB", "irc.b");
+        server.register_link(link);
+        server.get_or_create_channel("#a", "#a");
+        server.get_or_create_channel("#b", "#b");
+        // Relayed to #a (a plugin rewrote its lines): no record here, it
+        // left the history, yet the lines are remembered.
+        for line in ["1AA-5/1c", "1AA-5/2"] {
+            server.note_relayed_line("1AA-5", line, "#a");
+        }
+        // A REDACT naming it in another channel names none of them.
+        server.remote_redact("2BBaaa", "#b", "1AA-5", "");
+        assert!(sredact_ids(&mut rx).is_empty());
+        // In its own channel, under its new name too, it names them.
+        assert!(server.rename_channel("#a", "#c").is_ok());
+        server.remote_redact("2BBaaa", "#c", "1AA-5", "");
+        assert_eq!(sredact_ids(&mut rx), ["1AA-5/1c", "1AA-5/2"]);
+    }
+
+    #[test]
     fn redacting_a_relayed_multiline_message_names_its_lines_too() {
         let server = test_server();
         let (link, mut rx) = link_handle("2BB", "irc.b");
         server.register_link(link);
         // The first line is the batch msgid itself, named anyway.
         for line in ["B", "B/1c", "B/2"] {
-            server.note_relayed_line("B", line);
+            server.note_relayed_line("B", line, "#a");
         }
-        server.note_relayed_line("C", "C/1");
+        server.note_relayed_line("C", "C/1", "#a");
         server.propagate_redact(7, "#a", "B", "oops", &[]);
         let mut sent = Vec::new();
         while let Ok(line) = rx.try_recv() {
@@ -11870,25 +12041,60 @@ mod tests {
     #[test]
     fn a_redaction_under_the_old_name_cancels_a_batch_collected_across_a_rename() {
         let server = test_server();
-        let (_channel, _created, _guard) = server.begin_join("#new", "#new");
+        // An operator of the channel sees a STATUSMSG batch to `@#old` too.
+        let (_op, mut op_rx) = local_in_channel(&server, 1, "op", "#new", true);
         for target in ["#old", "@#old"] {
-            server.remote_batch_open(
-                "2BB",
-                "B".to_owned(),
-                "n!u@h".to_owned(),
-                target.to_owned(),
-                false,
-                1,
-                None,
-            );
-            assert!(server.remote_batch_line("2BB", "n!u@h", target, false, Some("B"), "one"));
-            server.retarget_remote_batches("#old", "#new");
-            // A peer that has not seen the rename yet redacts under `#old`.
-            server.remote_redact("2BBaaa", "#OLD", "B", "");
-            server.remote_batch_close("2BB", "B", "n!u@h", target);
-            assert_eq!(server.remote_batch_frames("B"), 0);
+            // A control batch, not redacted, and one redacted under `#old`.
+            for (msgid, text, redact) in [("C", "kept", false), ("B", "gone", true)] {
+                server.remote_batch_open(
+                    "2BB",
+                    msgid.to_owned(),
+                    "n!u@h".to_owned(),
+                    target.to_owned(),
+                    false,
+                    1,
+                    None,
+                );
+                assert!(server.remote_batch_line("2BB", "n!u@h", target, false, Some(msgid), text));
+                server.retarget_remote_batches("#old", "#new");
+                if redact {
+                    // A peer that has not seen the rename yet redacts under
+                    // `#old`.
+                    server.remote_redact("2BBaaa", "#OLD", msgid, "");
+                }
+                server.remote_batch_close("2BB", msgid, "n!u@h", target);
+                assert_eq!(server.remote_batch_frames(msgid), 0);
+            }
             assert!(server.history.find("#new", "B").is_none(), "{target}");
+            let got = drain_mailbox(&mut op_rx);
+            assert!(got.contains(" :kept\r\n"), "{target}: {got}");
+            assert!(!got.contains("gone"), "{target}: {got}");
+            server.history.redact_all("#new", "C");
         }
+    }
+
+    #[test]
+    fn a_redaction_under_the_old_name_finds_a_batch_committed_before_a_rename() {
+        let server = test_server();
+        let (bob, mut bob_rx) = local_in_channel(&server, 1, "bob", "#old", false);
+        bob.set_caps(caps_of(&[crate::cap::Cap::MessageRedaction]));
+        relay_batch_from_peer(&server, "B", "#old", &["one", "two"]);
+        assert!(server.rename_channel("#old", "#new").is_ok());
+        // A new channel takes the old name, with a message of its own.
+        let (_carol, mut carol_rx) = local_in_channel(&server, 2, "carol", "#old", false);
+        relay_batch_from_peer(&server, "C", "#old", &["mine"]);
+        drain_mailbox(&mut bob_rx);
+        drain_mailbox(&mut carol_rx);
+        // A peer that has not seen the rename redacts under `#old`.
+        server.remote_redact("2BBaaa", "#old", "B", "");
+        assert!(server.history.find("#new", "B").is_none());
+        let got = drain_mailbox(&mut bob_rx);
+        assert!(got.contains("REDACT #new B"), "{got}");
+        assert!(drain_mailbox(&mut carol_rx).is_empty());
+        // The channel under the name now keeps its own message.
+        assert!(server.history.find("#old", "C").is_some());
+        server.remote_redact("2BBaaa", "#old", "C", "");
+        assert!(server.history.find("#old", "C").is_none());
     }
 
     #[test]
@@ -12024,10 +12230,27 @@ mod tests {
     }
 
     #[test]
+    fn a_rename_is_announced_before_its_names_are_released() {
+        let server = test_server();
+        server.get_or_create_channel("#a", "#a");
+        let mut held = (false, false);
+        let renamed = server.rename_channel_then("#a", "#b", |channel| {
+            held = (
+                server.history_order_is_held("#a"),
+                server.history_order_is_held("#b"),
+            );
+            assert_eq!(channel.data.lock().name, "#b");
+        });
+        assert!(renamed.is_ok());
+        assert_eq!(held, (true, true));
+        assert!(!server.history_order_is_held("#b"));
+    }
+
+    #[test]
     fn the_relayed_lines_of_old_batches_are_forgotten() {
         let mut relayed = RelayedLines::default();
         for i in 0..=MAX_RELAYED_BATCHES {
-            relayed.note(&format!("b{i}"), &format!("b{i}/0"));
+            relayed.note(&format!("b{i}"), &format!("b{i}/0"), None);
         }
         assert!(relayed.take("b0").is_empty());
         assert_eq!(relayed.take("b1"), ["b1/0"]);

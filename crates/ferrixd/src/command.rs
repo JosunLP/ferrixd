@@ -2158,6 +2158,11 @@ impl Session {
         if let Some(label) = batch.label.clone() {
             self.resume_label(label);
         }
+        // One source from the first line to the relay: a nick change on
+        // another connection of the user waits (see
+        // `ClientEntry::identity_order`).
+        let entry = self.entry.clone();
+        let _identity = entry.identity_order();
         // A sender who may not speak in the channel gets one refusal, and
         // nobody sees an (empty) batch from them.
         let (status, channel_name) = split_status(&self.server, &batch.target);
@@ -2327,7 +2332,8 @@ impl Session {
         for (index, (text, concat)) in pieces.into_iter().enumerate() {
             let msgid = crate::s2s::batch_line_msgid(&send.msgid, index, concat);
             // Remembered too: a plugin may have rewritten a line.
-            self.server.note_relayed_line(&send.msgid, &msgid);
+            self.server
+                .note_relayed_line(&send.msgid, &msgid, &relay_target);
             // The batch's client tags; a continuation is marked by its msgid.
             let tags = send.client_tags.clone();
             match &relay.dm_sid {
@@ -2500,13 +2506,18 @@ impl Session {
                 );
             }
         } else if let Some(dest) = self.server.find_client(&self.server.fold(target)) {
-            // Of a multiclient recipient, only the devices with the cap.
-            deliver::to_client_capped(&dest, &event, Cap::Multiline);
-            // A batch to oneself reached every device as its recipient: a
-            // second copy would open the same batch twice.
             if dest.id == self.entry.id {
+                // A batch to oneself reaches every device once, as its
+                // recipient (unless it silenced itself), this one through
+                // its own replies (a labeled batch keeps its label): as the
+                // lines do.
+                let mask = format!("{nick}!{user}@{host}");
+                let echo = self.caps().has(Cap::EchoMessage) || !dest.silences(&mask);
+                self.deliver_own_capped(&event, echo, Cap::Multiline);
                 return;
             }
+            // Of a multiclient recipient, only the devices with the cap.
+            deliver::to_client_capped(&dest, &event, Cap::Multiline);
         }
         // The sender sees its own batch frames only with echo-message; its
         // other devices see them as they see its lines, each if it reads
@@ -2690,6 +2701,10 @@ impl Session {
     /// nick holds and account reservation — and is off for server-forced
     /// renames. Returns whether the nick changed (or was already this one).
     fn change_nick(&mut self, nick: &str, enforce: bool) -> bool {
+        // Not while another connection of the user relays a multiline
+        // message (see `ClientEntry::identity_order`).
+        let entry = self.entry.clone();
+        let _identity = entry.identity_order();
         let folded = self.server.fold(nick);
         let current = self.entry.nick();
         let current_folded = if current == "*" {
@@ -3829,7 +3844,12 @@ impl Session {
             }
             // A SILENCE'd sender is dropped without telling either side (the
             // point of a server-side ignore).
-            if !dest.silences(&source_mask) {
+            let silenced = dest.silences(&source_mask);
+            // A line of a batch to oneself goes to every device once, as its
+            // recipient, by the sender's own path below (this connection's
+            // copy keeps the batch's label).
+            let batch_to_self = batch_ref.is_some() && dest.id == self.entry.id;
+            if !silenced && !batch_to_self {
                 // A blank batch line exists only inside the batch: it goes
                 // to the recipient's devices with the cap alone.
                 if blank_batch_line {
@@ -3853,18 +3873,16 @@ impl Session {
                         .push_to(&dest, &event, self.account().as_deref());
                 }
             }
-            // A line of a batch to oneself reached every device as its
-            // recipient, inside the batch: no second copy there.
-            let batch_to_self = batch_ref.is_some() && dest.id == self.entry.id;
-            if batch_to_self {
-                // Delivered above.
-            } else if blank_batch_line {
+            // The sender's copy: with echo-message, or as the recipient of
+            // its own batch (one it did not silence).
+            let echo = echo || (batch_to_self && !silenced);
+            if blank_batch_line {
                 // A blank batch line does not exist outside the batch: only
                 // the connections that read batches get it.
                 self.deliver_own_capped(&event, echo, Cap::Multiline);
             } else if echo {
                 self.deliver_self(&event);
-            } else if dest.id != self.entry.id {
+            } else if dest.id != self.entry.id || batch_to_self {
                 self.deliver_siblings(&event);
             }
             if !is_notice && let Some(away) = dest.data.lock().away.clone() {
@@ -7785,18 +7803,21 @@ impl Session {
             );
             return;
         }
-        match self.server.rename_channel(&old_folded, new_name) {
-            Ok(channel) => {
-                let (nick, user, host) = self.identity();
-                self.server.broadcast_rename(
-                    &channel,
-                    &old_display,
-                    &format!("{nick}!{user}@{host}"),
-                    reason,
-                );
-                self.server
-                    .propagate_rename(self.entry.id, &old_display, new_name, reason);
-            }
+        let (nick, user, host) = self.identity();
+        let mask = format!("{nick}!{user}@{host}");
+        let server = &self.server;
+        let id = self.entry.id;
+        // Announced before a multiline message can close under the new name
+        // (see `Server::rename_channel_then`).
+        let announce = |channel: &Arc<state::ChannelEntry>| {
+            server.broadcast_rename(channel, &old_display, &mask, reason);
+            server.propagate_rename(id, &old_display, new_name, reason);
+        };
+        match self
+            .server
+            .rename_channel_then(&old_folded, new_name, announce)
+        {
+            Ok(_) => {}
             Err(state::RenameError::NameInUse) => {
                 self.fail(
                     "RENAME",

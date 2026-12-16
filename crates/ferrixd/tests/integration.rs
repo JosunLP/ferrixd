@@ -1450,15 +1450,22 @@ async fn a_multiline_batch_ends_under_its_channel_s_new_name() {
     let held = ctx.server.history_order(&after);
     op.send(&format!("RENAME {before} {after}")).await;
     // The rename holds the old name's order, waiting for the new one's.
-    while !ctx.server.history_order_is_held(before) {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_for("the rename to hold the old name", || {
+        ctx.server.history_order_is_held(before)
+    })
+    .await;
+    let alice = ctx.server.find_client("alice").expect("alice");
     a.send(&format!("BATCH +ml draft/multiline {before}")).await;
     a.send(&format!("@batch=ml PRIVMSG {before} :line one"))
         .await;
     a.send("BATCH -ml").await;
-    // Its lines are taken in; its commit waits for the old name's order.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The batch is being sent (it holds its sender's identity from its
+    // first line to its relay): its line goes out at once, with no await
+    // in between, and its commit then waits for the old name's order. No
+    // recipient can tell: a batch reaches them only once it is closed, and
+    // a task woken by the blocked one may wait on its worker thread.
+    wait_for("the batch to be sent", || alice.identity_order_is_held()).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
     drop(held);
 
     // The batch is closed (its commit found the channel under its new
@@ -1526,7 +1533,12 @@ async fn a_plugin_rewrite_is_cut_to_fit_the_line() {
         conn.send(&format!("JOIN {channel}")).await;
         conn.expect("End of /NAMES").await;
     }
+    // A single message first, read on its own.
     a.send(&format!("PRIVMSG {channel} :short")).await;
+    let single = plain.expect(&format!("PRIVMSG {channel} :")).await;
+    let single = single + &plain.sync().await;
+    b.expect(&format!("PRIVMSG {channel} :")).await;
+    b.sync().await;
     a.send(&format!("BATCH +m draft/multiline {channel}")).await;
     a.send(&format!("@batch=m PRIVMSG {channel} :one")).await;
     a.send(&format!("@batch=m PRIVMSG {channel} :two")).await;
@@ -1537,12 +1549,13 @@ async fn a_plugin_rewrite_is_cut_to_fit_the_line() {
     b.send(&format!("CHATHISTORY LATEST {channel} * 10")).await;
     let replay = b.expect("BATCH -").await;
     let replay = replay + &b.sync().await;
-    for got in [&live, &fallback, &replay] {
+    // The batch's two lines, each at least one piece.
+    for (got, least) in [(&single, 1), (&live, 2), (&fallback, 2), (&replay, 2)] {
         let lines: Vec<&str> = got
             .split("\r\n")
             .filter(|l| l.contains(&format!("PRIVMSG {channel} :aaa")))
             .collect();
-        assert!(!lines.is_empty(), "{got}");
+        assert!(lines.len() >= least, "{got}");
         for line in lines {
             // The line without its tags, and its CRLF.
             let body = if line.starts_with('@') {
@@ -3970,7 +3983,7 @@ async fn a_batch_to_oneself_reaches_each_device_once() {
         &mut phone,
         "alice",
         "pw",
-        "batch draft/multiline echo-message",
+        "batch draft/multiline echo-message labeled-response",
     )
     .await;
     let mut laptop = Conn::spawn(ctx.clone(), 12361);
@@ -3992,6 +4005,33 @@ async fn a_batch_to_oneself_reaches_each_device_once() {
         assert_eq!(got.matches("PRIVMSG alice :end").count(), 1, "{got}");
         assert_eq!(got.matches("PRIVMSG alice :\r\n").count(), 1, "{got:?}");
     }
+
+    // Labeled: the sending device gets its copy as the labeled response,
+    // not a bare ACK next to an unlabeled batch.
+    phone
+        .send("@label=L1 BATCH +lb draft/multiline alice")
+        .await;
+    phone.send("@batch=lb PRIVMSG alice :labeled").await;
+    phone.send("BATCH -lb").await;
+    let got = phone.expect("PRIVMSG alice :labeled").await;
+    let got = got + &phone.sync().await;
+    assert!(got.contains("label=L1"), "{got}");
+    assert!(!got.contains(" ACK"), "{got}");
+    assert_eq!(got.matches("PRIVMSG alice :labeled").count(), 1, "{got}");
+    laptop.expect("PRIVMSG alice :labeled").await;
+    laptop.expect("BATCH -").await;
+
+    // Silenced: no copy as the recipient, the echo all the same.
+    phone.send("SILENCE +*!*@*").await;
+    phone.sync().await;
+    phone.send("BATCH +sb draft/multiline alice").await;
+    phone.send("@batch=sb PRIVMSG alice :silenced").await;
+    phone.send("BATCH -sb").await;
+    let got = phone.expect("BATCH -").await;
+    let got = got + &phone.sync().await;
+    assert_eq!(got.matches("PRIVMSG alice :silenced").count(), 1, "{got}");
+    let got = laptop.expect("BATCH -").await;
+    assert_eq!(got.matches("PRIVMSG alice :silenced").count(), 1, "{got}");
 }
 
 #[tokio::test]
@@ -9034,6 +9074,61 @@ async fn a_dm_to_another_server_reaches_the_sender_s_other_devices() {
         "a blank batch line without batch: {plain:?}"
     );
     bob.expect("last").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[expect(
+    clippy::await_holding_lock,
+    reason = "the test holds a history order while the server works around it"
+)]
+async fn a_nick_change_on_another_device_waits_for_a_batch_s_relay() {
+    // One device sends a batch, another changes the shared nick before the
+    // batch goes to linked servers: they still get it under the nick it
+    // was sent with, then the change.
+    let (hub, _leaf, hub_ctx, leaf_ctx) = linked_call_servers("ml-nick").await;
+    hub.server
+        .set_multiclient_policy(ferrixd::config::MulticlientConfig {
+            enabled: true,
+            ..Default::default()
+        });
+    let mut bob = Conn::spawn(leaf_ctx.clone(), 12390);
+    bob.send("CAP REQ :batch draft/multiline message-tags")
+        .await;
+    bob.expect("ACK").await;
+    sasl_register(&mut bob, "bob", "pw", "bob").await;
+    let mut phone = Conn::spawn(hub_ctx.clone(), 12391);
+    sasl_register_caps(&mut phone, "alice", "pw", "batch draft/multiline").await;
+    let mut laptop = Conn::spawn(hub_ctx.clone(), 12392);
+    sasl_register_caps(&mut laptop, "alice", "pw", "batch draft/multiline").await;
+    for conn in [&mut bob, &mut phone] {
+        conn.send("JOIN #d").await;
+        conn.expect("End of /NAMES").await;
+    }
+    phone.send("PRIVMSG #d :hello").await;
+    bob.expect(":hello").await;
+
+    // The batch's commit waits for the channel's order, held here.
+    let held = hub.server.history_order(&hub.server.fold("#d"));
+    phone.send("BATCH +ml draft/multiline #d").await;
+    phone.send("@batch=ml PRIVMSG #d :line one").await;
+    phone.send("@batch=ml PRIVMSG #d :line two").await;
+    phone.send("BATCH -ml").await;
+    let alice = hub.server.find_client("alice").expect("alice");
+    wait_for("the batch to hold alice's identity", || {
+        alice.identity_order_is_held()
+    })
+    .await;
+    laptop.send("NICK alicia").await;
+    // Time for the nick change to go out, if it were not held back.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(held);
+
+    let got = bob.expect("BATCH -").await;
+    assert!(
+        got.contains(":alice!") && got.contains(":line one") && got.contains(":line two"),
+        "{got}"
+    );
+    bob.expect(" NICK ").await;
 }
 
 #[tokio::test]

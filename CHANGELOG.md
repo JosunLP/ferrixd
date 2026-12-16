@@ -79,11 +79,14 @@ older servers ignore.
   than the author's named the lines as that server's stored copy cut them,
   which a plugin there or on the way could have changed. The author's
   server now names the lines it sent itself when such a deletion reaches
-  it, after a restart too. A multi-line message to a channel renamed just
-  before it ended is also stored under the new name.
+  it (only for the channel the message went to), after a restart too, and
+  also once the message left its own history. A multi-line message to a
+  channel renamed just before it ended is also stored under the new name.
 - **A message to oneself is delivered once per device.** A multi-line
   message a user sent themselves reached their other devices (and, with
-  `echo-message`, the sending one) twice inside the same batch.
+  `echo-message`, the sending one) twice inside the same batch. The sending
+  device's copy now carries the batch's `label`, and comes with
+  `echo-message` even when the user silenced themselves.
 - **`draft/multiline-concat` without `message-tags`.** A client reading
   batches without `message-tags` got the pieces of a long line live as
   separate lines; it now gets the marker, as on replay.
@@ -94,7 +97,13 @@ older servers ignore.
 - **A multi-line message survives a channel rename at its end.** A rename
   between the delivery of a batch's lines and its end dropped the closing
   `BATCH` and the relay to linked servers; both now go out under the
-  channel's new name.
+  channel's new name.  Linked servers get the rename before any message under the new name,
+  and a deletion made under the old name on a server that has not seen the
+  rename yet removes the message under the new one.
+- **A nick change can't strand a multi-line message on linked servers.**
+  A nick change on another device of the user while a batch was on its way
+  to linked servers made them reject its lines (sent under the old nick);
+  the change now waits until the batch has gone out.
 
 ### Added
 
