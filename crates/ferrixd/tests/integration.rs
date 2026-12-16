@@ -9246,6 +9246,7 @@ async fn relayed_multiline_line_msgids_follow_from_the_stored_message() {
         oper: false,
         invisible: false,
         bot: false,
+        epoch: String::new(),
     });
     ctx.server
         .remote_join("#rc", "9OLAAAAAA", Default::default(), 0);

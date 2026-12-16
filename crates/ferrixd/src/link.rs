@@ -476,6 +476,7 @@ where
                     oper: false,
                     invisible: false,
                     bot: false,
+                    epoch: String::new(),
                 }) {
                     Some(kill) => {
                         // The incoming user lost a collision: reject it at its
@@ -1383,6 +1384,7 @@ where
                     oper: false,
                     invisible: false,
                     bot: false,
+                    epoch: String::new(),
                 }) {
                     Some(kill) => {
                         server.send_to_link(peer_sid, kill.to_line());
@@ -1866,6 +1868,7 @@ mod tests {
                     oper: false,
                     invisible: false,
                     bot: false,
+                    epoch: String::new(),
                 })
                 .is_none()
         );
@@ -2191,6 +2194,7 @@ mod tests {
             oper: false,
             invisible: false,
             bot: false,
+            epoch: String::new(),
         });
         let _ = server.get_or_create_channel("#g", "#g");
         server.remote_join("#g", "3DDcarol", MemberPrefix::default(), 0);
@@ -2349,6 +2353,7 @@ mod tests {
                         oper: false,
                         invisible: false,
                         bot: false,
+                        epoch: String::new(),
                     })
                     .is_none()
             );
@@ -2434,6 +2439,7 @@ mod tests {
                     oper: false,
                     invisible: false,
                     bot: false,
+                    epoch: String::new(),
                 })
                 .is_none()
         );
@@ -2533,6 +2539,7 @@ mod tests {
                         oper: false,
                         invisible: false,
                         bot: false,
+                        epoch: String::new(),
                     })
                     .is_none()
             );

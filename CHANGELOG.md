@@ -91,8 +91,8 @@ older servers ignore.
   the link. The room a message finds is now held for it, as queue slots,
   until its lines are queued; another message waits until then, and a link
   relaying other lines meanwhile finds the room taken. A line another
-  producer sends while the queue has no room besides waits behind the held
-  room instead of closing the link; the room is for the links a message
+  producer sends while the queue has no room besides (also while the room
+  is being taken) waits behind the held room instead of closing the link; the room is for the links a message
   goes out on as it is sent (they are looked at again after the wait); and
   the wait, its turn included, lasts 10 seconds at most. A `KILL` ends the
   wait of a client's message, which is then not sent, and an operator's
@@ -113,8 +113,11 @@ older servers ignore.
   afresh. A registered channel keeps its messages across such a gap, as it
   keeps its history, while it is the same registration. A message whose
   channel or recipient was renamed just before it opened still goes there,
-  under the new name; a user's, only while it is the same user (a uid
-  reused after a restart of its server is someone else).
+  under the new name, its lines cut to fit that name; a user's, only while
+  it is the same user (a uid reused after a restart of its server is
+  someone else). A multi-line message to a channel that empties and goes
+  while it is relayed is not passed on to the linked members of a channel
+  created under its name since.
 - **A multi-line message ended in time is not timed out by the server.**
   The 30-second batch limit is judged when its `BATCH -` arrives, not after
   the server waited for room on its links.

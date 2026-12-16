@@ -2535,12 +2535,33 @@ impl Session {
         } else {
             target
         };
+        // A channel's peers, found once for the frames and lines alike: of
+        // the channel the batch is bound to while it is listed (one reaped
+        // since reaches nobody, not the channel that took its name).
+        let peers = match (&dm_sid, &send.channel) {
+            (Some(_), _) => None,
+            (None, Some(channel)) => match self.server.bound_channel_link_peers(channel) {
+                Some(peers) => Some(peers),
+                None => return,
+            },
+            (None, None) => match self.server.channel_link_peers(target) {
+                Some(peers) => Some(peers),
+                None => return,
+            },
+        };
         let command = if notice { "NOTICE" } else { "PRIVMSG" };
         let max = crate::history::line_text_max(relay.source.len(), command, relay_target.len());
         let pieces = crate::history::text_pieces(&relay.text, max);
         let framed = state::fits_remote_batch(pieces.iter().map(|(text, _)| *text));
         if framed {
-            self.relay_multiline_frame(frame_target, dm_sid.as_deref(), send, notice, true);
+            self.relay_multiline_frame(
+                frame_target,
+                dm_sid.as_deref(),
+                peers.as_ref(),
+                send,
+                notice,
+                true,
+            );
         }
         for (index, (text, concat)) in pieces.into_iter().enumerate() {
             let msgid = crate::s2s::batch_line_msgid(&send.msgid, index, concat);
@@ -2549,8 +2570,10 @@ impl Session {
                 .note_relayed_line(&send.msgid, &msgid, &relay_target);
             // The batch's client tags; a continuation is marked by its msgid.
             let tags = send.client_tags.clone();
-            match &dm_sid {
-                None => self.server.relay_channel_message(
+            match (&dm_sid, &peers) {
+                (None, None) => {}
+                (None, Some(peers)) => self.server.relay_channel_message_to(
+                    peers,
                     &relay.source,
                     &relay_target,
                     notice,
@@ -2560,7 +2583,7 @@ impl Session {
                     text,
                     None,
                 ),
-                Some(sid) => {
+                (Some(sid), _) => {
                     let line = crate::s2s::LinkMessage::UserMessage {
                         source: relay.source.clone(),
                         target: relay_target.clone(),
@@ -2575,7 +2598,14 @@ impl Session {
             }
         }
         if framed {
-            self.relay_multiline_frame(frame_target, dm_sid.as_deref(), send, notice, false);
+            self.relay_multiline_frame(
+                frame_target,
+                dm_sid.as_deref(),
+                peers.as_ref(),
+                send,
+                notice,
+                false,
+            );
         }
     }
 
@@ -2587,6 +2617,7 @@ impl Session {
         &self,
         target: &str,
         dm_sid: Option<&str>,
+        channel_peers: Option<&HashSet<String>>,
         send: &crate::session::MultilineSend,
         notice: bool,
         open: bool,
@@ -2595,8 +2626,8 @@ impl Session {
         let (_, channel_name) = split_status(&self.server, target);
         let channel = self.server.is_channel(channel_name);
         let peers: Vec<String> = if channel {
-            match self.server.channel_link_peers(target) {
-                Some(peers) => peers.into_iter().collect(),
+            match channel_peers {
+                Some(peers) => peers.iter().cloned().collect(),
                 None => return,
             }
         } else {
@@ -2607,9 +2638,10 @@ impl Session {
         };
         // The source the lines carry: `+a` channels relay them anonymously.
         let anonymous = channel
-            && self
-                .server
-                .find_channel(&self.server.fold(channel_name))
+            && send
+                .channel
+                .clone()
+                .or_else(|| self.server.find_channel(&self.server.fold(channel_name)))
                 .is_some_and(|c| c.data.lock().modes.anonymous);
         let source = if anonymous {
             let (n, u, h) = state::ANONYMOUS;
@@ -9036,6 +9068,56 @@ mod batch_recipient_tests {
         assert_eq!(tx_d.capacity(), 8 - lines, "room held on irc.d too");
     }
 
+    /// A channel batch's relay goes to the peers of the channel it is bound
+    /// to: once that is reaped, to nobody, not to the peers of a channel
+    /// that took its name since.
+    #[test]
+    fn a_channel_batch_s_relay_skips_a_channel_that_took_its_name() {
+        let server = server();
+        let mut rx_c = link_c(&server, 64, 0);
+        assert!(
+            server
+                .accept_remote_user(remote_user("3CCcarol", "carol"))
+                .is_none()
+        );
+        let (alice, _alice_rx) = client(&server, 1, "alice");
+        let (old, _) = server.get_or_create_channel("#a", "#a");
+        // It went, and another #a has carol.
+        server.reap_channel("#a");
+        assert!(server.find_channel("#a").is_none());
+        let (_new, _) = server.get_or_create_channel("#a", "#a");
+        server.remote_join("#a", "3CCcarol", crate::state::MemberPrefix::default(), 0);
+        while rx_c.try_recv().is_ok() {}
+        let mut session = session_for(&server, alice);
+        let send = crate::session::MultilineSend {
+            reference: "r".to_owned(),
+            msgid: "m".to_owned(),
+            time_ms: 0,
+            msgid_pending: false,
+            client_tags: None,
+            pushed: std::collections::HashSet::new(),
+            concat: false,
+            relay: Some(crate::session::BatchRelay {
+                source: "alice!alice@h".to_owned(),
+                target: "#a".to_owned(),
+                dm_uid: None,
+                dm_sid: None,
+                text: "secret".to_owned(),
+                started: true,
+            }),
+            channel_push: None,
+            recipient: None,
+            channel: Some(old),
+        };
+        session.multiline_send = Some(send.clone());
+        session.relay_batch("#a", &send, false);
+        let mut got = String::new();
+        while let Ok(line) = rx_c.try_recv() {
+            got.push_str(&String::from_utf8_lossy(&line));
+        }
+        assert!(!got.contains("secret") && !got.contains("SMULTI"), "{got}");
+    }
+
     /// A user on a linked server, `uid`, called `nick`.
     fn remote_user(uid: &str, nick: &str) -> crate::state::RemoteUser {
         crate::state::RemoteUser {
@@ -9050,6 +9132,7 @@ mod batch_recipient_tests {
             oper: false,
             invisible: false,
             bot: false,
+            epoch: String::new(),
         }
     }
 

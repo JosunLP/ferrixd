@@ -698,6 +698,10 @@ pub struct RemoteUser {
     pub invisible: bool,
     /// Umode `+B` (bot-mode), synced over S2S — remote WHOIS shows `RPL_WHOISBOT`.
     pub bot: bool,
+    /// The epoch the user has here (see `Server::remote_epochs`), set when
+    /// it is listed: whoever has its uid after its server restarted has
+    /// another. Leave it empty when announcing a user.
+    pub epoch: String,
 }
 
 impl RemoteUser {
@@ -786,6 +790,11 @@ pub struct LinkHandle {
     /// full (`"full"`) and before it looks again (`"retry"`).
     #[cfg(test)]
     send_hook: SendHook,
+    /// Test checkpoint: called in [`Server::room_on_links_for`] before it
+    /// takes a room's slots (`"room"`) and before it holds them as the
+    /// room (`"reserved"`).
+    #[cfg(test)]
+    room_hook: SendHook,
 }
 
 /// `text` in pieces of at most `max` bytes, cut between characters.
@@ -885,6 +894,8 @@ impl LinkHandle {
             tentative_waits: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
             send_hook: SendHook::default(),
+            #[cfg(test)]
+            room_hook: SendHook::default(),
         }
     }
 
@@ -929,17 +940,26 @@ impl LinkHandle {
                         #[cfg(test)]
                         self.tentative_waits.fetch_add(1, Ordering::SeqCst);
                         std::thread::yield_now();
+                        bytes = back;
                     } else {
+                        // None pending now: slots taken for a room are held
+                        // as it by now (it stops being pending only then),
+                        // and the line waits behind it (see
+                        // `queue_by_room`); or given back, and counted.
+                        let back = match self.queue_by_room(back) {
+                            Ok(queued) => return queued,
+                            Err(back) => back,
+                        };
                         let now = self.given_back.load(Ordering::SeqCst);
                         if now == seen {
                             self.overflow();
                             return false;
                         }
                         seen = now;
+                        bytes = back;
                     }
                     #[cfg(test)]
                     self.send_hook.call("retry");
-                    bytes = back;
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => return false,
                 Ok(()) => return true,
@@ -3994,9 +4014,12 @@ impl Server {
             self.remote_by_uid.remove(&old);
             self.remote_epochs.remove(&old);
         }
-        self.remote_epochs
+        let mut user = user;
+        user.epoch = self
+            .remote_epochs
             .entry(user.uid.clone())
-            .or_insert_with(boot_id);
+            .or_insert_with(boot_id)
+            .clone();
         self.remote_by_uid.insert(user.uid.clone(), folded.clone());
         self.remote_users.insert(folded, user);
     }
@@ -4322,10 +4345,10 @@ impl Server {
             Some(account) => format!("a:{}", self.fold(account)),
             // Remote uids restart with their server: the epoch keeps this
             // guest's conversations from the next one's.
-            None => match self.remote_epochs.get(&user.uid) {
-                Some(epoch) => format!("g:{}.{}", user.uid, epoch.as_str()),
-                None => format!("g:{}", user.uid),
-            },
+            // The epoch of the record found (not looked up by its uid
+            // again: that may be another user's by now).
+            None if user.epoch.is_empty() => format!("g:{}", user.uid),
+            None => format!("g:{}.{}", user.uid, user.epoch),
         }
     }
 
@@ -5393,7 +5416,7 @@ impl Server {
             };
         };
         let want = |l: &LinkHandle| lines.min(l.tx.max_capacity());
-        let held = loop {
+        loop {
             let timed_out = tokio::time::Instant::now() >= deadline;
             let waiting: Vec<&LinkHandle> = links
                 .iter()
@@ -5402,11 +5425,18 @@ impl Server {
             if waiting.is_empty() || timed_out {
                 #[cfg(test)]
                 for link in &links {
-                    link.send_hook.call("room");
+                    link.room_hook.call("room");
                 }
                 // Held at once. A line another producer queued since the
                 // look can leave a link short: then let all go and wait
-                // again, until the wait is over.
+                // again, until the wait is over. From taking the slots to
+                // holding them as the room (or giving them back), they are
+                // pending (`tentative`): a send that finds the queue full
+                // of them meanwhile waits and looks again (see
+                // [`LinkHandle::queue`]), rather than close the link.
+                for link in &links {
+                    link.tentative.fetch_add(1, Ordering::SeqCst);
+                }
                 let held: Vec<Vec<mpsc::OwnedPermit<Bytes>>> = links
                     .iter()
                     .map(|link| {
@@ -5415,29 +5445,43 @@ impl Server {
                             .collect()
                     })
                     .collect();
+                #[cfg(test)]
+                for link in &links {
+                    link.room_hook.call("reserved");
+                }
                 let short = links
                     .iter()
                     .zip(&held)
                     .any(|(l, h)| !l.tx.is_closed() && h.len() < want(l));
-                if !short || timed_out {
+                let done = !short || timed_out;
+                if done {
+                    let holder = Holder::current();
+                    for (link, permits) in links.iter().zip(held) {
+                        *link.reserved.lock() = Some(Reserved {
+                            holder,
+                            permits,
+                            behind: std::collections::VecDeque::new(),
+                        });
+                    }
+                } else {
+                    drop(held);
+                    for link in &links {
+                        link.given_back.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                for link in &links {
+                    link.tentative.fetch_sub(1, Ordering::SeqCst);
+                }
+                if done {
                     if timed_out {
                         for link in waiting {
                             tracing::warn!(event = "link.backpressure_timeout", peer = %link.name, "a link is not draining its send queue");
                         }
                     }
-                    break held;
+                    break;
                 }
-                drop(held);
             }
             tokio::time::sleep(LINK_ROOM_POLL).await;
-        };
-        let holder = Holder::current();
-        for (link, permits) in links.iter().zip(held) {
-            *link.reserved.lock() = Some(Reserved {
-                holder,
-                permits,
-                behind: std::collections::VecDeque::new(),
-            });
         }
         LinkRoom {
             links,
@@ -5617,12 +5661,7 @@ impl Server {
     /// A remote user's identity across nick changes: its uid, and the
     /// epoch it has here (see `remote_epochs`).
     pub(crate) fn remote_identity(&self, user: &RemoteUser) -> (String, String) {
-        let epoch = self
-            .remote_epochs
-            .get(&user.uid)
-            .map(|e| e.clone())
-            .unwrap_or_default();
-        (user.uid.clone(), epoch)
+        (user.uid.clone(), user.epoch.clone())
     }
 
     /// The remote user `uid` names, while it is the one of `epoch`.
@@ -5679,8 +5718,11 @@ impl Server {
         let Some(channel) = self.remote_batch_channel(&batch) else {
             return;
         };
-        let folded = self.fold(&channel.data.lock().name.clone());
-        let wire_target_len = batch.target.len();
+        // Under the name the channel has now (with any STATUSMSG prefix):
+        // the lines are cut to fit it.
+        let display = channel.data.lock().name.clone();
+        let folded = self.fold(&display);
+        let wire_target_len = display.len() + usize::from(status.is_some());
         // A plugin's rewrite fits the frame (`:<source> <COMMAND> <target> :`).
         let max = crate::history::line_text_max(
             batch.source.len(),
@@ -5694,7 +5736,6 @@ impl Server {
         if lines.iter().all(|(text, _)| text.is_empty()) {
             return;
         }
-        let display = channel.data.lock().name.clone();
         let (account, bot, oper) = self.remote_source_meta(&batch.source);
         let joined = join_batch_lines(&lines);
         if status.is_none() {
@@ -5881,6 +5922,29 @@ impl Server {
         }
         let folded = self.fold(channel_name.trim_start_matches(['@', '+']));
         let channel = self.find_channel(&folded)?;
+        self.peers_of_channel(&channel)
+    }
+
+    /// [`Self::channel_link_peers`] of `channel` itself, while it is listed
+    /// under the name it has: one reaped meanwhile reaches nobody (not the
+    /// channel that took its name since).
+    #[must_use]
+    pub fn bound_channel_link_peers(&self, channel: &Arc<ChannelEntry>) -> Option<HashSet<String>> {
+        if self.links.is_empty() {
+            return None;
+        }
+        let folded = self.fold(&channel.data.lock().name);
+        if !self
+            .find_channel(&folded)
+            .is_some_and(|listed| Arc::ptr_eq(&listed, channel))
+        {
+            return None;
+        }
+        self.peers_of_channel(channel)
+    }
+
+    /// The directly-linked peers routing the remote members of `channel`.
+    fn peers_of_channel(&self, channel: &Arc<ChannelEntry>) -> Option<HashSet<String>> {
         let sids: HashSet<String> = channel
             .data
             .lock()
@@ -9500,6 +9564,33 @@ impl Server {
         let Some(peers) = self.channel_link_peers(channel_name) else {
             return;
         };
+        self.relay_channel_message_to(
+            &peers,
+            source,
+            channel_name,
+            notice,
+            msgid,
+            time_ms,
+            tags,
+            text,
+            origin_sid,
+        );
+    }
+
+    /// [`Self::relay_channel_message`] to the peers `peers` found already.
+    #[allow(clippy::too_many_arguments)]
+    pub fn relay_channel_message_to(
+        &self,
+        peers: &HashSet<String>,
+        source: &str,
+        channel_name: &str,
+        notice: bool,
+        msgid: Option<String>,
+        time_ms: Option<u64>,
+        tags: Option<String>,
+        text: &str,
+        origin_sid: Option<&str>,
+    ) {
         let bytes = crate::s2s::LinkMessage::ChanMessage {
             source: source.to_owned(),
             channel: channel_name.to_owned(),
@@ -9514,7 +9605,7 @@ impl Server {
             if Some(peer.as_str()) == origin_sid {
                 continue;
             }
-            self.send_to_link(&peer, bytes.clone());
+            self.send_to_link(peer, bytes.clone());
         }
     }
 
@@ -10882,6 +10973,7 @@ mod tests {
             oper: false,
             invisible: false,
             bot: false,
+            epoch: String::new(),
         }
     }
 
@@ -11477,6 +11569,49 @@ mod tests {
         assert!(closed.is_err(), "the link is not closed as full");
     }
 
+    /// A line sent while a block takes its room, before the room is held
+    /// as such, waits for it: it does not find the queue full of slots no
+    /// line fills, and close the link.
+    #[tokio::test]
+    async fn a_line_sent_while_a_room_is_being_taken_waits_for_it() {
+        let server = Arc::new(test_server());
+        let (tx, mut rx) = mpsc::channel(2);
+        let link = LinkHandle::new("3CC".to_owned(), "irc.c".to_owned(), "d".to_owned(), tx);
+        let shutdown = link.shutdown_signal();
+        server.register_link(link.clone());
+        let sender = Arc::new(std::sync::Mutex::new(None));
+        {
+            let (other, sender) = (link.clone(), sender.clone());
+            let mut once = true;
+            *link.room_hook.0.lock() = Some(Box::new(move |point| {
+                if point == "reserved" && std::mem::take(&mut once) {
+                    let other = other.clone();
+                    *sender.lock().unwrap() = Some(std::thread::spawn(move || {
+                        other.send(Bytes::from_static(b"X\r\n"));
+                    }));
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }));
+        }
+        let room = server.room_on_links_for(&["3CC".to_owned()], 2).await;
+        let sending = sender.lock().unwrap().take().expect("sent meanwhile");
+        sending.join().unwrap();
+        link.send(Bytes::from_static(b"B0\r\n"));
+        link.send(Bytes::from_static(b"B1\r\n"));
+        let mut got = Vec::new();
+        while let Ok(line) = rx.try_recv() {
+            got.push(String::from_utf8_lossy(&line).into_owned());
+        }
+        drop(room);
+        while let Ok(line) = rx.try_recv() {
+            got.push(String::from_utf8_lossy(&line).into_owned());
+        }
+        assert_eq!(got, ["B0\r\n", "B1\r\n", "X\r\n"]);
+        let closed =
+            tokio::time::timeout(std::time::Duration::from_millis(1), shutdown.notified()).await;
+        assert!(closed.is_err(), "the link is not closed as full");
+    }
+
     /// The wait for a link's gate counts against the bound of the wait for
     /// its room: a block behind another that holds the gate long does not
     /// wait for the gate and then a full bound on top.
@@ -11516,7 +11651,7 @@ mod tests {
         let shutdown = link.shutdown_signal();
         server.register_link(link.clone());
         let mut once = true;
-        *link.send_hook.0.lock() = Some(Box::new(move |point| {
+        *link.room_hook.0.lock() = Some(Box::new(move |point| {
             if point == "room" && std::mem::take(&mut once) {
                 sneak.try_send(Bytes::from_static(b"X\r\n")).unwrap();
             }
@@ -13942,6 +14077,75 @@ mod tests {
         );
         assert_eq!(server.dm_key_with_remote("alice", &carol), key);
         assert_ne!(server.dm_key("alice", "carol"), key);
+    }
+
+    /// A remote user's record carries its own epoch: one found before its
+    /// uid went to another user (its server restarted) is not that user.
+    #[test]
+    fn a_remote_user_s_identity_is_the_one_of_its_record() {
+        let server = test_server();
+        assert!(server.route_authorize("3CC", "3CC"));
+        assert!(
+            server
+                .accept_remote_user(remote("3CC", "3CCcarol", "carol"))
+                .is_none()
+        );
+        let old = server.find_remote_user("carol").unwrap();
+        server.remote_quit("3CCcarol", "restart");
+        assert!(
+            server
+                .accept_remote_user(remote("3CC", "3CCcarol", "carol"))
+                .is_none()
+        );
+        let new = server.find_remote_user("carol").unwrap();
+        assert_ne!(server.remote_identity(&old), server.remote_identity(&new));
+        assert_ne!(server.remote_dm_identity(&old), server.dm_identity("carol"));
+        assert!(server.remote_user_in_epoch(&old.uid, &old.epoch).is_none());
+        // A nick change keeps it.
+        let _ = server.remote_nick_change("3CCcarol", "caro");
+        let renamed = server.find_remote_user("caro").unwrap();
+        assert_eq!(
+            server.remote_identity(&renamed),
+            server.remote_identity(&new)
+        );
+    }
+
+    /// A peer's message whose channel was renamed to a longer name is cut
+    /// to fit the lines it goes out in under that name.
+    #[test]
+    fn a_peer_s_batch_is_cut_for_its_channel_s_name_now() {
+        let server = test_server();
+        assert!(server.route_authorize("2BB", "2BB"));
+        let (_carol, mut carol_rx) = local_in_channel(&server, 2, "carol", "#a", false);
+        let long = format!("#{}", "x".repeat(49));
+        let max = crate::history::line_text_max("n!u@h".len(), "PRIVMSG", "#a".len());
+        let text = "y".repeat(max);
+        server.remote_batch_open(
+            "2BB",
+            "C".to_owned(),
+            "n!u@h".to_owned(),
+            "#a".to_owned(),
+            false,
+            1,
+            None,
+        );
+        assert!(server.remote_batch_line("2BB", "n!u@h", "#a", false, Some("C"), &text));
+        assert!(server.rename_channel("#a", &long).is_ok());
+        // Listed after the rename moved those listed (see
+        // `a_peer_s_batch_follows_a_rename_it_was_listed_after`).
+        {
+            let mut open = server.remote_batches.lock();
+            let batch = open.get_mut("C").unwrap();
+            batch.target = "#a".to_owned();
+            batch.earlier.clear();
+        }
+        let _ = drain_mailbox(&mut carol_rx);
+        server.remote_batch_close("2BB", "C", "n!u@h", "#a");
+        let got = drain_mailbox(&mut carol_rx);
+        assert!(got.contains(&format!("PRIVMSG {long} :")), "{got}");
+        for line in got.split_inclusive("\r\n") {
+            assert!(line.len() <= 512, "{} bytes: {line}", line.len());
+        }
     }
 
     /// A remote recipient's uid comes back with its server restarted: the
