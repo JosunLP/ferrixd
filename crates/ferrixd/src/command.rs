@@ -2194,6 +2194,8 @@ impl Session {
             concat: false,
             relay: None,
             channel_push: None,
+            recipient: (!self.server.is_channel(channel_name))
+                .then(|| self.dm_recipient(&batch.target)),
         };
         self.multiline_send = Some(send.clone());
         self.multiline_history = None;
@@ -2278,6 +2280,31 @@ impl Session {
         if batch.label.is_some() {
             self.end_label();
         }
+    }
+
+    /// Who the nick `target` names now (see [`crate::session::DmRecipient`]).
+    fn dm_recipient(&self, target: &str) -> crate::session::DmRecipient {
+        let folded = self.server.fold(target);
+        if let Some(client) = self.server.find_client(&folded) {
+            crate::session::DmRecipient::Local(client.id)
+        } else if let Some(user) = self.server.find_remote_user(&folded) {
+            crate::session::DmRecipient::Remote(user.uid)
+        } else {
+            crate::session::DmRecipient::Nobody
+        }
+    }
+
+    /// Whether a line of the private batch being delivered, for `target`,
+    /// still names the user the batch went to with its first line: one that
+    /// changed its nick (or left) meanwhile, its nick now someone else's,
+    /// gets no more of it, and neither does that someone.
+    fn batch_recipient_holds(&self, batch_ref: Option<&str>, target: &str) -> bool {
+        let bound = self
+            .multiline_send
+            .as_ref()
+            .filter(|_| batch_ref.is_some())
+            .and_then(|ml| ml.recipient.as_ref());
+        bound.is_none_or(|bound| *bound == self.dm_recipient(target))
     }
 
     /// Keep a line of the multiline batch being sent for linked servers, to
@@ -3744,6 +3771,9 @@ impl Session {
                 );
             }
         } else {
+            if !self.batch_recipient_holds(batch_ref, target) {
+                return;
+            }
             // Private messages reach plugins only when the operator opted in
             // via `expose_private_messages` (a privacy decision the plugin
             // author never makes); then they may veto or rewrite like any
@@ -8495,5 +8525,104 @@ mod stored_lines_tests {
         assert_eq!(joined, text);
         let max = 510 - (1 + 5 + 1 + 7 + 1 + 2 + 2);
         assert!(lines.iter().all(|(t, _)| t.len() <= max));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod batch_recipient_tests {
+    use super::*;
+    use crate::state::{ClientEntry, Server, ServerInfo};
+
+    fn server() -> Arc<Server> {
+        Server::new(ServerInfo {
+            name: "irc.a".to_owned(),
+            sid: "1AA".to_owned(),
+            network: "n".to_owned(),
+            description: "test server".into(),
+            icon: None,
+            version: "v".to_owned(),
+            created: "c".to_owned(),
+            casemapping: crate::casemap::CaseMapping::Ascii,
+            chantypes: "#&+".to_owned(),
+            motd: Vec::new(),
+            history_len: 10,
+            history_max_targets: 1000,
+            max_channels: 50,
+            cloak_key: None,
+            sts: None,
+        })
+    }
+
+    fn client(
+        server: &Arc<Server>,
+        id: u64,
+        nick: &str,
+    ) -> (Arc<ClientEntry>, crate::state::MailboxRx) {
+        let (entry, rx) = ClientEntry::new(id, "127.0.0.1".to_owned(), 64);
+        {
+            let mut d = entry.data.lock();
+            d.nick = nick.to_owned();
+            d.user = nick.to_owned();
+            d.host = "h".to_owned();
+            d.registered = true;
+        }
+        assert!(server.claim_nick(&server.fold(nick), &entry));
+        (entry, rx)
+    }
+
+    fn received(rx: &mut crate::state::MailboxRx) -> String {
+        let mut out = String::new();
+        while let Ok(item) = rx.try_recv() {
+            out.push_str(&format!("{item:?}"));
+        }
+        out
+    }
+
+    /// A private batch's lines are delivered one by one as it ends: a
+    /// recipient who changes its nick in between, and whoever takes the
+    /// old nick, do not split it between them. Its lines go to the user
+    /// the first went to, under the nick the batch names, or to nobody.
+    #[test]
+    fn a_private_batch_is_not_split_by_a_nick_taken_over_during_its_delivery() {
+        let server = server();
+        let (alice, _alice_rx) = client(&server, 1, "alice");
+        let (bob, mut bob_rx) = client(&server, 2, "bob");
+        let (_eve, mut eve_rx) = client(&server, 3, "eve");
+        let mut session = Session::new(
+            server.clone(),
+            alice,
+            std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            None,
+        );
+        session.registered = true;
+        session.multiline_send = Some(crate::session::MultilineSend {
+            reference: "r".to_owned(),
+            msgid: "B".to_owned(),
+            time_ms: 1,
+            msgid_pending: true,
+            client_tags: None,
+            pushed: std::collections::HashSet::new(),
+            concat: false,
+            relay: None,
+            channel_push: None,
+            recipient: Some(session.dm_recipient("bob")),
+        });
+        session.cmd_message_inner(&["bob", "first"], false, None, Some("r"));
+        assert!(received(&mut bob_rx).contains("first"));
+        // Bob becomes robert; eve takes "bob".
+        server.release_nick("bob");
+        assert!(server.claim_nick("robert", &bob));
+        bob.data.lock().nick = "robert".to_owned();
+        server.release_nick("eve");
+        let eve = server.client_by_id(3).expect("eve");
+        assert!(server.claim_nick("bob", &eve));
+        eve.data.lock().nick = "bob".to_owned();
+        session.cmd_message_inner(&["bob", "second"], false, None, Some("r"));
+        assert!(
+            !received(&mut eve_rx).contains("second"),
+            "eve got bob's batch"
+        );
+        assert!(!received(&mut bob_rx).contains("second"));
     }
 }

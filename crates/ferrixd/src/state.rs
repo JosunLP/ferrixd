@@ -760,6 +760,9 @@ pub struct LinkHandle {
     /// held (see [`Self::hold`], [`hold_on_all`]): two blocks that each
     /// found room for themselves cannot both fill it.
     gate: Arc<tokio::sync::Mutex<()>>,
+    /// Slots a [`LinkRoom`] holds here, for the lines the task holding it
+    /// queues (see [`Self::queue`]): other producers find them taken.
+    reserved: Arc<Mutex<Option<Reserved>>>,
     /// Test checkpoint: how often a send found the queue full while a
     /// reservation was tentative, and waited.
     #[cfg(test)]
@@ -861,6 +864,7 @@ impl LinkHandle {
             tentative: Arc::new(AtomicUsize::new(0)),
             given_back: Arc::new(AtomicU64::new(0)),
             gate: Arc::new(tokio::sync::Mutex::new(())),
+            reserved: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             tentative_waits: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
@@ -884,6 +888,11 @@ impl LinkHandle {
     pub fn queue(&self, bytes: Bytes) -> bool {
         if !self.sendable(&bytes) {
             return false;
+        }
+        // A block whose room is held here goes into that room.
+        if let Some(permit) = self.take_reserved() {
+            permit.send(bytes);
+            return true;
         }
         let mut bytes = bytes;
         // Slots a multi-link reservation holds for a moment may be given
@@ -919,6 +928,16 @@ impl LinkHandle {
                 Ok(()) => return true,
             }
         }
+    }
+
+    /// One of the slots a [`LinkRoom`] holds here, if the caller is the
+    /// one holding it.
+    fn take_reserved(&self) -> Option<mpsc::OwnedPermit<Bytes>> {
+        let mut reserved = self.reserved.lock();
+        reserved
+            .as_mut()
+            .filter(|r| r.holder == Holder::current())
+            .and_then(|r| r.permits.pop())
     }
 
     /// The queue is full: close the link (once).
@@ -1040,10 +1059,51 @@ async fn lock_gates(links: &[LinkHandle]) -> Vec<tokio::sync::OwnedMutexGuard<()
 /// [`Server::room_on_links_for`]: it stays theirs while this is held. Keep
 /// it until the block is queued; nothing that takes a link's gate (a
 /// reservation, another wait for room) may run meanwhile.
+///
+/// The room is held as queue slots, which only the lines its holder queues
+/// fill: a producer that only looks at the room first (a link's reader,
+/// see [`Server::room_on_other_links`]) finds it taken. The holder is the
+/// task (and thread) that found it; it queues the block without awaiting
+/// anything in between.
 #[must_use = "the room is only kept while this is held"]
 #[derive(Debug)]
 pub struct LinkRoom {
+    links: Vec<LinkHandle>,
     _gates: Vec<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for LinkRoom {
+    fn drop(&mut self) {
+        // Slots left over go back before the gates open.
+        for link in &self.links {
+            link.reserved.lock().take();
+        }
+    }
+}
+
+/// Queue slots a [`LinkRoom`] holds on one link, and who may fill them.
+#[derive(Debug)]
+struct Reserved {
+    holder: Holder,
+    permits: Vec<mpsc::OwnedPermit<Bytes>>,
+}
+
+/// The task and thread running now: the code that found a [`LinkRoom`]
+/// queues its block before it awaits anything, so on the same thread, in
+/// the same task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Holder {
+    thread: std::thread::ThreadId,
+    task: Option<tokio::task::Id>,
+}
+
+impl Holder {
+    fn current() -> Self {
+        Self {
+            thread: std::thread::current().id(),
+            task: tokio::task::try_id(),
+        }
+    }
 }
 
 /// Hold `lines` queue slots on every link in `links` at once (fewer on a
@@ -5154,17 +5214,40 @@ impl Server {
             .map(|l| l.clone())
             .collect();
         // Looked at and filled under the links' gates: another block that
-        // also found the room free cannot take it meanwhile.
+        // also found the room free cannot take it meanwhile. Once all have
+        // room together (or the wait is over), it is held as slots at once:
+        // nothing is held while waiting, so a slow link does not keep a
+        // fast one's queue from draining.
         let gates = lock_gates(&links).await;
-        for link in links.iter().filter(|l| l.tx.capacity() < lines) {
-            if tokio::time::timeout(LINK_ROOM_WAIT, link.room_for(lines))
-                .await
-                .is_err()
-            {
-                tracing::warn!(event = "link.backpressure_timeout", peer = %link.name, "a link is not draining its send queue");
+        let want = |l: &LinkHandle| lines.min(l.tx.max_capacity());
+        let deadline = tokio::time::Instant::now() + LINK_ROOM_WAIT;
+        loop {
+            let waiting: Vec<&LinkHandle> = links
+                .iter()
+                .filter(|l| !l.tx.is_closed() && l.tx.capacity() < want(l))
+                .collect();
+            if waiting.is_empty() {
+                break;
             }
+            if tokio::time::Instant::now() >= deadline {
+                for link in waiting {
+                    tracing::warn!(event = "link.backpressure_timeout", peer = %link.name, "a link is not draining its send queue");
+                }
+                break;
+            }
+            tokio::time::sleep(LINK_ROOM_POLL).await;
         }
-        LinkRoom { _gates: gates }
+        let holder = Holder::current();
+        for link in &links {
+            let permits: Vec<_> = (0..want(link))
+                .map_while(|_| link.tx.clone().try_reserve_owned().ok())
+                .collect();
+            *link.reserved.lock() = Some(Reserved { holder, permits });
+        }
+        LinkRoom {
+            links,
+            _gates: gates,
+        }
     }
 
     /// Deliver, with what it has, the multiline message `msgid` from
@@ -11038,6 +11121,62 @@ mod tests {
         assert!(closed.is_err(), "the link is not closed as full");
     }
 
+    /// The room a block found is held as queue slots until the block is
+    /// queued: a link's reader that looks for room for the lines it relays
+    /// meanwhile finds it taken and waits, instead of filling it so that
+    /// the block overflows the queue and closes the link.
+    #[tokio::test]
+    async fn a_block_s_room_is_not_taken_by_a_producer_that_only_looks_for_room() {
+        let server = Arc::new(test_server());
+        let (tx, mut rx) = mpsc::channel(10);
+        let link = LinkHandle::new("3CC".to_owned(), "irc.c".to_owned(), "d".to_owned(), tx);
+        let shutdown = link.shutdown_signal();
+        server.register_link(link.clone());
+        let (found, room_found) = tokio::sync::oneshot::channel();
+        let block = {
+            let server = server.clone();
+            let link = link.clone();
+            tokio::spawn(async move {
+                let room = server.room_on_links_for(&["3CC".to_owned()], 6).await;
+                let _ = found.send(());
+                // The other producer runs before the block is queued.
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                for n in 0..6 {
+                    link.send(Bytes::from(format!("B{n}\r\n")));
+                }
+                drop(room);
+            })
+        };
+        room_found.await.unwrap();
+        // A link's reader relaying five lines from another peer.
+        let reader = {
+            let server = server.clone();
+            let link = link.clone();
+            tokio::spawn(async move {
+                server.room_on_other_links_for("2BB", 5).await;
+                for n in 0..5 {
+                    link.send(Bytes::from(format!("R{n}\r\n")));
+                }
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let mut got = Vec::new();
+        while got.len() < 11 {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await {
+                Ok(Some(line)) => got.push(String::from_utf8_lossy(&line).into_owned()),
+                _ => break,
+            }
+        }
+        block.await.unwrap();
+        reader.await.unwrap();
+        assert_eq!(got.len(), 11, "every line arrives: {got:?}");
+        let firsts: String = got.iter().map(|l| &l[..1]).collect();
+        assert_eq!(firsts, "BBBBBBRRRRR");
+        let closed =
+            tokio::time::timeout(std::time::Duration::from_millis(1), shutdown.notified()).await;
+        assert!(closed.is_err(), "the link is not closed as full");
+    }
+
     /// A block for a full queue waits for room for all of it, then arrives
     /// whole and in order behind the queued lines. It holds no slot while
     /// it waits, so another producer's line still fits, and the link stays
@@ -12080,6 +12219,7 @@ mod tests {
                 started: true,
             }),
             channel_push: None,
+            recipient: None,
         };
         let pending = crate::session::PendingHistory {
             folded: server.dm_key("alice", "bob"),

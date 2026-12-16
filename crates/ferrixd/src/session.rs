@@ -251,6 +251,22 @@ pub struct MultilineSend {
     /// the reassembled text (a nick split over concatenated lines still
     /// counts).
     pub channel_push: Option<ChannelPush>,
+    /// A private batch's recipient, found once as the batch is delivered:
+    /// every line goes to that user, or (gone, or its nick taken over
+    /// meanwhile) to nobody, never part of it to another user.
+    pub recipient: Option<DmRecipient>,
+}
+
+/// Who a nick names, for a private multiline batch (see
+/// [`MultilineSend::recipient`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DmRecipient {
+    /// Nobody has the nick.
+    Nobody,
+    /// A local client, by its id.
+    Local(u64),
+    /// A user on a linked server, by its UID.
+    Remote(String),
 }
 
 /// The lines of a multiline batch for linked servers, collected as they are
