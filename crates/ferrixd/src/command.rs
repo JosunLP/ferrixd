@@ -2244,6 +2244,7 @@ impl Session {
             ),
         };
         server.note_commit_waiting(false);
+        self.resolve_dm_relay();
         if let Some(mut pending) = self.multiline_history.take() {
             // A channel's record names the channel as it is now, as the
             // relay does: the line msgids a REDACT names after a restart
@@ -2292,6 +2293,7 @@ impl Session {
             source: source.to_owned(),
             target: target.to_owned(),
             dm_uid: dm_uid.map(str::to_owned),
+            dm_sid: None,
             text: String::new(),
             started: false,
         });
@@ -2301,6 +2303,33 @@ impl Session {
         relay.started = true;
         relay.text.push_str(text);
         true
+    }
+
+    /// Find the remote recipient of the private multiline message being sent
+    /// by its UID, under the nick it has now, for both its record and its
+    /// relay: a nick change since its lines went out (and another user
+    /// taking the old nick) does not hand it to someone else. The line
+    /// msgids a `REDACT` names after a restart are cut from the record with
+    /// its target's length, so the record names the recipient as the relay
+    /// does. One that left meanwhile gets no relay.
+    pub(crate) fn resolve_dm_relay(&mut self) {
+        let Some(ml) = self.multiline_send.as_mut() else {
+            return;
+        };
+        let Some(uid) = ml.relay.as_ref().and_then(|r| r.dm_uid.clone()) else {
+            return;
+        };
+        let Some(user) = self.server.remote_user_by_uid(&uid) else {
+            ml.relay = None;
+            return;
+        };
+        if let Some(pending) = self.multiline_history.as_mut() {
+            pending.message.target.clone_from(&user.nick);
+        }
+        if let Some(relay) = ml.relay.as_mut() {
+            relay.target = user.nick;
+            relay.dm_sid = Some(user.server_sid);
+        }
     }
 
     /// Relay the lines of a multiline batch to linked servers, in the pieces
@@ -2324,18 +2353,11 @@ impl Session {
         };
         // A channel message goes under `target`, the channel's name as it is
         // now (see `flush_multiline`); a DM to the user it was sent to, as
-        // named now: a nick change meanwhile (and another user taking the
-        // old nick) does not hand it to someone else. Gone, it goes nowhere.
-        let dm = match &relay.dm_uid {
-            None => None,
-            Some(uid) => match self.server.remote_user_by_uid(uid) {
-                Some(user) => Some((user.nick, user.server_sid)),
-                None => return,
-            },
-        };
-        let (relay_target, dm_sid) = match dm {
-            None => (target.to_owned(), None),
-            Some((nick, sid)) => (nick, Some(sid)),
+        // `resolve_dm_relay` found it: under the nick its record names.
+        let (relay_target, dm_sid) = match (&relay.dm_uid, &relay.dm_sid) {
+            (None, _) => (target.to_owned(), None),
+            (Some(_), Some(sid)) => (relay.target.clone(), Some(sid.clone())),
+            (Some(_), None) => return,
         };
         let frame_target = if dm_sid.is_some() {
             relay_target.as_str()

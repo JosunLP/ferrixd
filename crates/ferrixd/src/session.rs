@@ -199,7 +199,7 @@ pub fn valid_batch_reference(reference: &str) -> bool {
 }
 
 /// Where a multiline batch's history record goes once the batch is complete.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum HistoryDestination {
     /// A channel's history (recorded only while that channel still lives,
     /// see `ServerState::record_channel_history`).
@@ -209,7 +209,7 @@ pub enum HistoryDestination {
 }
 
 /// A multiline batch's history record, collected line by line.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PendingHistory {
     /// The folded history key (channel name or private conversation key).
     pub folded: String,
@@ -262,8 +262,10 @@ pub struct BatchRelay {
     pub target: String,
     /// For a private message, the recipient's UID: the relay goes to that
     /// user under the nick it has then, not to whoever holds `target` by
-    /// then (see `Session::relay_batch`).
+    /// then (see `Session::resolve_dm_relay`).
     pub dm_uid: Option<String>,
+    /// The SID of that user's server, once found for the relay.
+    pub dm_sid: Option<String>,
     /// The text so far, lines joined as the history record joins them.
     pub text: String,
     /// Whether a line was added yet.

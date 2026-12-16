@@ -76,7 +76,14 @@ older servers ignore.
   servers once the batch ends, under the nick the recipient had when the
   lines were sent: a nick change in between, with another user taking the
   old nick, could hand them to that user. The relay now finds the recipient
-  by its UID, under its nick then; one who left gets nothing.
+  by its UID, under its nick then; one who left gets nothing. The history
+  record names it so too, so a `REDACT` after a restart names the line
+  msgids it went out under. A multi-line DM from a linked server is bound to
+  its recipient when it starts: if that user leaves before its end, nobody
+  gets it, not whoever took the nick.
+- **A dropped link's unfinished multi-line messages wait for room.** They
+  were all sent on at once when the link went down; each now waits for room
+  on the links it goes out on, as one that timed out does.
 - **A multi-line message from a linked server can't overflow a SendQ.** It
   reached each device as one queue entry, rendered for that device, so a
   message of more lines than a client's SendQ (`sendq_lines`) no longer

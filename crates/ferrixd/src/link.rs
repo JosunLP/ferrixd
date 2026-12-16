@@ -344,6 +344,9 @@ where
     let writing = tokio::spawn(link_writer(writer, burst, rx));
 
     let result = read_loop(&mut reader, &sid, server, &shutdown).await;
+    // Its unfinished multiline messages first, with room for each (TS6
+    // peers never open one).
+    server.flush_remote_batches_of(&sid).await;
     server.drop_link(&sid);
     drop(handle);
     finish_writer(writing, WRITER_GRACE).await;
@@ -1830,6 +1833,77 @@ mod tests {
             cloak_key: None,
             sts: None,
         })
+    }
+
+    /// A TS6 peer knows no `SMULTI`: the frames are dropped at the bridge,
+    /// and a multiline message reaches it as the ordinary lines between
+    /// them, as a server older than 1.9.1 gets it.
+    #[test]
+    fn a_ts6_peer_gets_a_multiline_message_as_single_lines() {
+        let server = test_server();
+        assert!(server.route_authorize("42X", "42X"));
+        assert!(
+            server
+                .accept_remote_user(crate::state::RemoteUser {
+                    server_sid: "42X".to_owned(),
+                    uid: "42XAAAAAB".to_owned(),
+                    nick: "nina".to_owned(),
+                    user: "u".to_owned(),
+                    host: "h".to_owned(),
+                    account: None,
+                    realname: "r".to_owned(),
+                    away: None,
+                    oper: false,
+                    invisible: false,
+                    bot: false,
+                })
+                .is_none()
+        );
+        let source = "nina!u@h".to_owned();
+        let line = |msgid: &str, text: &str| LinkMessage::ChanMessage {
+            source: source.clone(),
+            channel: "#g".to_owned(),
+            notice: false,
+            msgid: Some(msgid.to_owned()),
+            time_ms: Some(1),
+            tags: None,
+            text: text.to_owned(),
+        };
+        let frames = [
+            LinkMessage::MultilineStart {
+                msgid: "B".to_owned(),
+                source: source.clone(),
+                target: "#g".to_owned(),
+                notice: false,
+                time_ms: 1,
+                tags: None,
+            },
+            line("B", "one"),
+            line("B/1c", "two"),
+            LinkMessage::MultilineEnd {
+                msgid: "B".to_owned(),
+                source: source.clone(),
+                target: "#g".to_owned(),
+            },
+        ];
+        let mut mapper = UidMapper::default();
+        let out: Vec<Vec<Bytes>> = frames
+            .iter()
+            .map(|frame| ts6::encode_outbound(frame, &server, &mut mapper, &HashSet::new()))
+            .collect();
+        assert!(out[0].is_empty() && out[3].is_empty(), "{out:?}");
+        let lines: Vec<String> = out[1..3]
+            .iter()
+            .flatten()
+            .map(|l| String::from_utf8_lossy(l).into_owned())
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                ":42XAAAAAB PRIVMSG #g :one\r\n",
+                ":42XAAAAAB PRIVMSG #g :two\r\n"
+            ]
+        );
     }
 
     fn uid(sid: &str, uid: &str, nick: &str) -> LinkMessage {

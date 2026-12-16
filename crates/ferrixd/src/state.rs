@@ -254,6 +254,19 @@ pub struct RemoteBatch {
     /// The (folded) names its destination had before a rename: frames sent
     /// before the peer learned of it still name it so.
     earlier: Vec<String>,
+    /// For a private message, the user it was for when it opened: it goes
+    /// to that user alone, whatever name it has by its end. One that left
+    /// meanwhile gets nothing, nor does whoever took its nick.
+    recipient: Option<BatchRecipient>,
+}
+
+/// The user a private multiline message from a peer is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BatchRecipient {
+    /// A local user, by its client id.
+    Local(u64),
+    /// A user on another server, by its UID.
+    Remote(String),
 }
 
 impl RemoteBatch {
@@ -3557,7 +3570,9 @@ impl Server {
     pub fn drop_link(&self, sid: &str) {
         self.links.remove(sid);
         // Multiline messages the peer had not finished are delivered with
-        // the lines that arrived (before their senders split off).
+        // the lines that arrived (before their senders split off); the
+        // link's task did so already, with room for each (see
+        // `flush_remote_batches_of`), so any left are ones since.
         self.flush_remote_batches(|batch| batch.origin_sid == sid);
         // Forget every SID that was reachable through this peer, and quit all
         // users behind those SIDs (a whole subtree splits with the peer).
@@ -4842,6 +4857,17 @@ impl Server {
         time_ms: u64,
         tags: Option<String>,
     ) {
+        let recipient = if self.is_channel(target.trim_start_matches(['@', '+'])) {
+            None
+        } else {
+            let folded = self.fold(&target);
+            match self.find_client(&folded) {
+                Some(client) => Some(BatchRecipient::Local(client.id)),
+                None => self
+                    .find_remote_user(&folded)
+                    .map(|user| BatchRecipient::Remote(user.uid)),
+            }
+        };
         let mut open = self.remote_batches.lock();
         if open.len() >= MAX_REMOTE_BATCHES || open.contains_key(&msgid) {
             // Its lines are then delivered one by one, as from an older peer.
@@ -4863,6 +4889,7 @@ impl Server {
                 overflowed: false,
                 redacted: false,
                 earlier: Vec::new(),
+                recipient,
             },
         );
     }
@@ -5035,6 +5062,36 @@ impl Server {
             .is_some_and(|b| b.origin_sid == origin_sid && b.expired());
         if expired {
             self.deliver_remote_batch(msgid);
+        }
+    }
+
+    /// Deliver the multiline messages a peer whose link went down had not
+    /// finished, with the lines that arrived, one at a time: each waits for
+    /// room on the links it goes out on, as one whose end never came does
+    /// (see [`Self::next_expired_remote_batch`]), so several of them can't
+    /// overflow a queue downstream. The waits share one bound,
+    /// [`LINK_ROOM_WAIT`]: past it, the rest go out at once, as
+    /// [`Self::drop_link`] would send them.
+    pub async fn flush_remote_batches_of(&self, origin_sid: &str) {
+        let deadline = tokio::time::Instant::now() + LINK_ROOM_WAIT;
+        loop {
+            let next = self
+                .remote_batches
+                .lock()
+                .iter()
+                .find(|(_, b)| b.origin_sid == origin_sid)
+                .map(|(id, b)| (id.clone(), b.lines.len() + 2));
+            let Some((msgid, frames)) = next else {
+                return;
+            };
+            let links = self.remote_batch_links(origin_sid, &msgid);
+            let room = self.room_on_links_for(&links, frames);
+            if tokio::time::timeout_at(deadline, room).await.is_err() {
+                tracing::warn!(peer = %origin_sid, "flushing a dropped link's multiline messages without room");
+            }
+            self.deliver_remote_batch(&msgid);
+            // Delivered (or dropped) once, whatever became of it.
+            self.remote_batches.lock().remove(&msgid);
         }
     }
 
@@ -5232,14 +5289,18 @@ impl Server {
     }
 
     fn deliver_remote_user_batch(&self, msgid: &str, snapshot: &RemoteBatch) {
-        // The plugin policy, line by line as for a local batch, unless the
-        // message only passes through towards a remote recipient (see
+        // The plugin policy, line by line as for a local batch, for a local
+        // recipient (one it only passes through towards stays out, see
         // `relayed_private_policy`). Run before the commit, as for a
         // channel's.
-        let folded = self.fold(&snapshot.target);
-        let policed = self.find_remote_user(&folded).is_none().then(|| {
+        let Some(recipient) = snapshot.recipient.clone() else {
+            // For nobody here when it opened: nobody gets it.
+            self.remote_batches.lock().remove(msgid);
+            return;
+        };
+        let policed = matches!(recipient, BatchRecipient::Local(_)).then(|| {
             let target_nick = self
-                .find_client(&folded)
+                .find_client(&self.fold(&snapshot.target))
                 .map_or_else(|| snapshot.target.clone(), |client| client.nick());
             snapshot
                 .lines
@@ -5270,9 +5331,15 @@ impl Server {
         let key = key_of(&batch);
         let folded_target = self.fold(&batch.target);
         let (account, bot, oper) = self.remote_source_meta(&batch.source);
-        if let Some(client) = self.find_client(&folded_target) {
-            // One that was a remote user's nick a moment ago (not the user
-            // it was for) gets nothing the policy did not see.
+        // Only the user it was for when it opened gets it, under the name
+        // it has now: not one that took that name since it left.
+        let client = self
+            .find_client(&folded_target)
+            .filter(|client| recipient == BatchRecipient::Local(client.id));
+        let remote = self
+            .find_remote_user(&folded_target)
+            .filter(|user| recipient == BatchRecipient::Remote(user.uid.clone()));
+        if let Some(client) = client {
             let Some(lines) = policed else {
                 return;
             };
@@ -5319,7 +5386,7 @@ impl Server {
             {
                 self.push_to(&client, &event, account.as_deref());
             }
-        } else if let Some(remote) = self.find_remote_user(&folded_target) {
+        } else if let Some(remote) = remote {
             // Multi-hop: on towards the target's server, still one message.
             let message = RemoteMultiline {
                 msgid,
@@ -11760,6 +11827,11 @@ mod tests {
             std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
             None,
         );
+        let source = "alice!alice@h";
+        // A first line that fills a piece addressed to `bob`, so it cuts
+        // into two addressed to `robert`.
+        let first = "x".repeat(crate::history::line_text_max(source.len(), "PRIVMSG", 3));
+        let text = format!("{first}\ntwo");
         let send = crate::session::MultilineSend {
             reference: "r".to_owned(),
             msgid: "B1".to_owned(),
@@ -11769,16 +11841,31 @@ mod tests {
             pushed: std::collections::HashSet::new(),
             concat: false,
             relay: Some(crate::session::BatchRelay {
-                source: "alice!alice@h".to_owned(),
+                source: source.to_owned(),
                 target: "bob".to_owned(),
                 dm_uid: Some("2BBbob".to_owned()),
-                text: "one\ntwo".to_owned(),
+                dm_sid: None,
+                text: text.clone(),
                 started: true,
             }),
             channel_push: None,
         };
+        let pending = crate::session::PendingHistory {
+            folded: server.dm_key("alice", "bob"),
+            destination: crate::session::HistoryDestination::Private,
+            message: crate::history::StoredMessage {
+                msgid: "B1".to_owned(),
+                time_ms: 1,
+                source: source.to_owned(),
+                account: None,
+                kind: crate::history::MessageKind::PrivMsg,
+                target: "bob".to_owned(),
+                text,
+            },
+        };
         session.multiline_send = Some(send.clone());
-        // Between its lines and their relay: bob is renamed, and another
+        session.multiline_history = Some(pending.clone());
+        // Between its lines and their commit: bob is renamed, and another
         // user, on another server, takes the nick.
         let _ = server.remote_nick_change("2BBbob", "robert");
         assert!(
@@ -11786,24 +11873,43 @@ mod tests {
                 .accept_remote_user(remote("3CC", "3CCbob", "bob"))
                 .is_none()
         );
+        session.resolve_dm_relay();
+        // The record names the recipient as the relay does.
+        let record = session
+            .multiline_history
+            .as_ref()
+            .map(|p| p.message.clone())
+            .expect("kept");
+        assert_eq!(record.target, "robert");
         session.relay_batch("bob", &send, false);
         let mut to_b = String::new();
         while let Ok(line) = rx_b.try_recv() {
             to_b.push_str(&String::from_utf8_lossy(&line));
         }
         assert!(rx_c.try_recv().is_err(), "the new bob's server got it");
-        assert_eq!(
-            to_b.matches("SMSG alice!alice@h robert ").count(),
-            2,
-            "{to_b}"
-        );
         assert!(to_b.contains("SMULTI +B1 alice!alice@h robert "), "{to_b}");
         assert!(to_b.contains("SMULTI -B1 alice!alice@h robert"), "{to_b}");
         assert!(!to_b.contains(" bob "), "{to_b}");
+        // Its line msgids are the ones the record cuts into (what a REDACT
+        // names after a restart).
+        let relayed: Vec<&str> = to_b
+            .split("\r\n")
+            .filter(|l| l.starts_with("SMSG alice!alice@h robert "))
+            .filter_map(|l| l.split(' ').nth(4))
+            .collect();
+        let stored: Vec<String> = crate::history::message_pieces(&record)
+            .iter()
+            .enumerate()
+            .map(|(i, (_, concat))| crate::s2s::batch_line_msgid("B1", i, *concat))
+            .collect();
+        assert_eq!(relayed.len(), 3, "{to_b}");
+        assert_eq!(relayed, stored);
         // A recipient gone meanwhile gets nothing, and nobody in its place.
         session.multiline_send = Some(send.clone());
+        session.multiline_history = Some(pending);
         server.remote_quit("2BBbob", "bye");
         let _ = server.remote_nick_change("3CCbob", "robert");
+        session.resolve_dm_relay();
         session.relay_batch("bob", &send, false);
         assert!(rx_b.try_recv().is_err());
         assert!(rx_c.try_recv().is_err());
@@ -12593,8 +12699,8 @@ mod tests {
     fn a_batch_completing_across_a_nick_change_reaches_the_renamed_user() {
         let server = test_server();
         let (robert, mut robert_rx) = ClientEntry::new(1, "127.0.0.1".to_owned(), 64);
-        robert.data.lock().nick = "robert".to_owned();
-        server.claim_nick("robert", &robert);
+        robert.data.lock().nick = "bob".to_owned();
+        server.claim_nick("bob", &robert);
         server.remote_batch_open(
             "2BB",
             "D".to_owned(),
@@ -12613,6 +12719,9 @@ mod tests {
         };
         std::thread::sleep(std::time::Duration::from_millis(50));
         // ... while bob becomes robert, and someone else takes `bob`.
+        robert.data.lock().nick = "robert".to_owned();
+        server.release_nick("bob");
+        server.claim_nick("robert", &robert);
         server.retarget_remote_batches("bob", "robert");
         let (other, mut other_rx) = ClientEntry::new(2, "127.0.0.1".to_owned(), 64);
         other.data.lock().nick = "bob".to_owned();
@@ -12621,6 +12730,136 @@ mod tests {
         closing.join().expect("the end of the batch");
         assert!(drain_mailbox(&mut robert_rx).contains("PRIVMSG robert :hi"));
         assert_eq!(drain_mailbox(&mut other_rx), "");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_link_s_unfinished_batches_wait_for_room_downstream() {
+        let server = test_server();
+        let (link_b, _rx_b) = link_handle("2BB", "irc.b");
+        server.register_link(link_b);
+        assert!(server.route_authorize("2BB", "2BB"));
+        // A small queue towards irc.c, with a member of #g behind it.
+        let (tx_c, mut rx_c) = mpsc::channel(8);
+        server.register_link(LinkHandle::new(
+            "3CC".to_owned(),
+            "irc.c".to_owned(),
+            "d".to_owned(),
+            tx_c.clone(),
+        ));
+        assert!(server.route_authorize("3CC", "3CC"));
+        assert!(
+            server
+                .accept_remote_user(remote("3CC", "3CCcarol", "carol"))
+                .is_none()
+        );
+        let _ = local_in_channel(&server, 1, "alice", "#g", false);
+        server.remote_join("#g", "3CCcarol", MemberPrefix::default(), 0);
+        // Two messages from irc.b, three lines each, neither finished.
+        for msgid in ["M1", "M2"] {
+            server.remote_batch_open(
+                "2BB",
+                msgid.to_owned(),
+                "n!u@h".to_owned(),
+                "#g".to_owned(),
+                false,
+                1,
+                None,
+            );
+            for i in 0..3 {
+                let id = if i == 0 {
+                    msgid.to_owned()
+                } else {
+                    format!("{msgid}/{i}")
+                };
+                assert!(server.remote_batch_line("2BB", "n!u@h", "#g", false, Some(&id), "line"));
+            }
+        }
+        // irc.c's queue holds 2 more lines; each message takes 5.
+        for _ in 0..6 {
+            tx_c.try_send(Bytes::from_static(b"filler")).expect("room");
+        }
+        let flushing = {
+            let server = server.clone();
+            tokio::spawn(async move { server.flush_remote_batches_of("2BB").await })
+        };
+        let pending = || server.remote_batches.lock().len();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(pending(), 2, "sent without room");
+        let mut got = Vec::new();
+        for _ in 0..6 {
+            got.push(rx_c.recv().await.expect("filler"));
+        }
+        // One message goes out; the other waits for its own room.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(pending(), 1, "one at a time");
+        while let Ok(line) = rx_c.try_recv() {
+            got.push(line);
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(2), flushing)
+            .await
+            .expect("finishes")
+            .expect("joins");
+        while let Ok(line) = rx_c.try_recv() {
+            got.push(line);
+        }
+        assert_eq!(pending(), 0);
+        let lines = got
+            .iter()
+            .filter(|l| String::from_utf8_lossy(l).contains(":line"))
+            .count();
+        assert_eq!(lines, 6, "every line, none dropped");
+    }
+
+    #[test]
+    fn a_private_batch_goes_to_nobody_once_its_recipient_left() {
+        let server = test_server();
+        assert!(server.route_authorize("2BB", "2BB"));
+        let (link_c, mut rx_c) = link_handle("3CC", "irc.c");
+        server.register_link(link_c);
+        assert!(server.route_authorize("3CC", "3CC"));
+        // A local recipient, and a remote one, each leaving while a message
+        // to it is collected; a new user takes the nick each time.
+        let (bob, _bob_rx) = local_client(&server, 1, "bob");
+        assert!(
+            server
+                .accept_remote_user(remote("3CC", "3CCcarol", "carol"))
+                .is_none()
+        );
+        for (msgid, nick) in [("L", "bob"), ("R", "carol")] {
+            server.remote_batch_open(
+                "2BB",
+                msgid.to_owned(),
+                "n!u@h".to_owned(),
+                nick.to_owned(),
+                false,
+                1,
+                None,
+            );
+            assert!(server.remote_batch_line("2BB", "n!u@h", nick, false, Some(msgid), "private"));
+        }
+        server.release_nick("bob");
+        drop(bob);
+        let (_new_bob, mut new_bob_rx) = local_client(&server, 2, "bob");
+        server.remote_quit("3CCcarol", "bye");
+        assert!(
+            server
+                .accept_remote_user(remote("3CC", "3CCcarl", "carol"))
+                .is_none()
+        );
+        let _ = drain_mailbox(&mut new_bob_rx);
+        while rx_c.try_recv().is_ok() {}
+        server.remote_batch_close("2BB", "L", "n!u@h", "bob");
+        server.remote_batch_close("2BB", "R", "n!u@h", "carol");
+        assert_eq!(drain_mailbox(&mut new_bob_rx), "");
+        assert!(rx_c.try_recv().is_err(), "the new carol's server got it");
+        assert!(server.remote_batches.lock().is_empty());
+        let key = server.dm_key("n", "bob");
+        assert!(
+            server
+                .history
+                .latest(&key, &crate::history::Selector::Latest, 10, false)
+                .is_empty()
+        );
     }
 
     #[test]
