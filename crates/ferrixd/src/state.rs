@@ -5364,11 +5364,23 @@ impl Server {
         msgid: &str,
         frames: usize,
     ) -> LinkRoom {
+        let deadline = tokio::time::Instant::now() + LINK_ROOM_WAIT;
+        self.room_for_remote_batch_until(origin_sid, msgid, frames, deadline)
+            .await
+    }
+
+    /// [`Self::room_for_remote_batch`], waiting until `deadline` at most.
+    async fn room_for_remote_batch_until(
+        &self,
+        origin_sid: &str,
+        msgid: &str,
+        frames: usize,
+        deadline: tokio::time::Instant,
+    ) -> LinkRoom {
         let sorted = |mut links: Vec<String>| {
             links.sort();
             links
         };
-        let deadline = tokio::time::Instant::now() + LINK_ROOM_WAIT;
         let mut links = sorted(self.remote_batch_links(origin_sid, msgid));
         let mut last = false;
         loop {
@@ -5546,8 +5558,8 @@ impl Server {
     /// room on the links it goes out on, as one whose end never came does
     /// (see [`Self::next_expired_remote_batch`]), so several of them can't
     /// overflow a queue downstream. The waits share one bound,
-    /// [`LINK_ROOM_WAIT`]: past it, the rest go out at once, as
-    /// [`Self::drop_link`] would send them.
+    /// [`LINK_ROOM_WAIT`]: past it, the rest go out at once, in what room
+    /// their links have free then.
     pub async fn flush_remote_batches_of(&self, origin_sid: &str) {
         let deadline = tokio::time::Instant::now() + LINK_ROOM_WAIT;
         loop {
@@ -5560,10 +5572,14 @@ impl Server {
             let Some((msgid, frames)) = next else {
                 return;
             };
-            let room = self.room_for_remote_batch(origin_sid, &msgid, frames);
-            let room = tokio::time::timeout_at(deadline, room).await;
-            if room.is_err() {
-                tracing::warn!(peer = %origin_sid, "flushing a dropped link's multiline messages without room");
+            // Past the bound, each holds what room its links have free, at
+            // once: on the links it goes out on then, also one that joined
+            // during the wait.
+            let room = self
+                .room_for_remote_batch_until(origin_sid, &msgid, frames, deadline)
+                .await;
+            if tokio::time::Instant::now() >= deadline {
+                tracing::warn!(peer = %origin_sid, "flushing a dropped link's multiline messages without waiting for room");
             }
             self.deliver_remote_batch(&msgid);
             drop(room);
@@ -14030,6 +14046,70 @@ mod tests {
             "room held on the last link too"
         );
         drop(room);
+    }
+
+    /// A dropped link's unfinished message whose wait for room runs out
+    /// (the flush's bound, shared with one before it) still takes room on a
+    /// link that joined during the wait, before it goes out.
+    #[tokio::test]
+    async fn a_dropped_link_s_batch_whose_wait_runs_out_takes_room_on_a_link_that_joined() {
+        let server = Arc::new(test_server());
+        let (link_b, _rx_b) = link_handle("2BB", "irc.b");
+        server.register_link(link_b);
+        assert!(server.route_authorize("2BB", "2BB"));
+        let (_link_c, mut rx_c) = batch_towards_a_full_link(&server, "3CC", "3CCcarol", 8);
+        // Two messages of one line (three frames each), unfinished.
+        for msgid in ["M", "N"] {
+            server.remote_batch_open(
+                "2BB",
+                msgid.to_owned(),
+                "n!u@h".to_owned(),
+                "#g".to_owned(),
+                false,
+                1,
+                None,
+            );
+            assert!(server.remote_batch_line("2BB", "n!u@h", "#g", false, Some(msgid), "line"));
+        }
+        let flushing = {
+            let server = server.clone();
+            tokio::spawn(async move { server.flush_remote_batches_of("2BB").await })
+        };
+        // After two seconds irc.c has room for the first, which fills it
+        // again; the second waits until the flush's bound.
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        for _ in 0..3 {
+            rx_c.recv().await.expect("filler");
+        }
+        while server.remote_batches.lock().len() > 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // While the second waits, a member behind irc.d joins.
+        let (tx_d, _rx_d) = mpsc::channel(8);
+        let link_d = LinkHandle::new("4DD".to_owned(), "irc.d".to_owned(), "d".to_owned(), tx_d);
+        let held = Arc::new(AtomicBool::new(false));
+        {
+            let held = held.clone();
+            *link_d.room_hook.0.lock() = Some(Box::new(move |point| {
+                if point == "reserved" {
+                    held.store(true, Ordering::SeqCst);
+                }
+            }));
+        }
+        server.register_link(link_d.clone());
+        assert!(server.route_authorize("4DD", "4DD"));
+        assert!(
+            server
+                .accept_remote_user(remote("4DD", "4DDdave", "dave"))
+                .is_none()
+        );
+        server.remote_join("#g", "4DDdave", MemberPrefix::default(), 0);
+        tokio::time::timeout(LINK_ROOM_WAIT + std::time::Duration::from_secs(3), flushing)
+            .await
+            .expect("the flush ends")
+            .expect("joins");
+        assert!(held.load(Ordering::SeqCst), "room taken on irc.d too");
+        assert!(server.remote_batches.lock().is_empty());
     }
 
     /// A link joining during a wait for room that runs out: the room kept
