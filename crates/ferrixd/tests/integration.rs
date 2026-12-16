@@ -8808,6 +8808,59 @@ async fn multiline_messages_span_linked_servers() {
 }
 
 #[tokio::test]
+async fn a_dm_to_another_server_reaches_the_sender_s_other_devices() {
+    // The sending device has no echo-message: its other devices still see
+    // what it sent to a user on another server, each as it negotiated.
+    let (hub, _leaf, hub_ctx, leaf_ctx) = linked_call_servers("ml-devices").await;
+    hub.server
+        .set_multiclient_policy(ferrixd::config::MulticlientConfig {
+            enabled: true,
+            ..Default::default()
+        });
+    let mut bob = Conn::spawn(leaf_ctx.clone(), 12350);
+    tagged_login(&mut bob, "bob").await;
+    let mut phone = Conn::spawn(hub_ctx.clone(), 12351);
+    sasl_register_caps(&mut phone, "alice", "pw", "batch draft/multiline").await;
+    let mut laptop = Conn::spawn(hub_ctx.clone(), 12352);
+    sasl_register_caps(&mut laptop, "alice", "pw", "batch draft/multiline").await;
+    let mut old = Conn::spawn(hub_ctx.clone(), 12353);
+    sasl_register_caps(&mut old, "alice", "pw", "draft/multiline").await;
+    wait_for("bob to be known on the hub", || {
+        hub.server.find_remote_user("bob").is_some()
+    })
+    .await;
+
+    phone.send("PRIVMSG bob :single").await;
+    laptop.expect("PRIVMSG bob :single").await;
+    old.expect("PRIVMSG bob :single").await;
+
+    phone.send("BATCH +dm draft/multiline bob").await;
+    for text in ["first", "", "last"] {
+        phone.send(&format!("@batch=dm PRIVMSG bob :{text}")).await;
+    }
+    phone.send("BATCH -dm").await;
+    let framed = laptop.expect("BATCH -").await;
+    assert!(
+        framed.contains("draft/multiline bob")
+            && framed.contains("PRIVMSG bob :first")
+            && framed.contains("PRIVMSG bob :last"),
+        "{framed}"
+    );
+    let plain = old.expect("PRIVMSG bob :last").await;
+    let plain = plain + &old.sync().await;
+    assert!(plain.contains("PRIVMSG bob :first"), "{plain}");
+    assert!(
+        !plain.contains("BATCH"),
+        "batch frames without batch: {plain}"
+    );
+    assert!(
+        !plain.contains("PRIVMSG bob :\n"),
+        "a blank batch line without batch: {plain:?}"
+    );
+    bob.expect("last").await;
+}
+
+#[tokio::test]
 async fn a_history_page_of_multiline_messages_larger_than_the_sendq_is_streamed() {
     // A small SendQ: two 40-line messages expand past it on replay.
     let mut ctx = test_context();

@@ -58,6 +58,9 @@ older servers ignore.
   line meant only for some capability reaches only the devices that have it,
   also for a batch the user sends from another device (whose `BATCH` frames
   that device's siblings got only with `echo-message` on the sending one).
+  A private message to a user on a linked server now also reaches the
+  sender's other devices when the sending one has no `echo-message`, as one
+  to a local user does.
 - **A multi-line message from a linked server can't overflow a SendQ.** It
   reached each device as one queue entry, rendered for that device, so a
   message of more lines than a client's SendQ (`sendq_lines`) no longer

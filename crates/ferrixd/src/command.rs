@@ -3739,7 +3739,9 @@ impl Session {
                     }
                     // The sender's copy carries the batch identity, as for a
                     // local recipient: the batch msgid is the one REDACT knows.
-                    if echo {
+                    // Its other devices see it whatever this one negotiated,
+                    // as for a local recipient.
+                    {
                         let body = Line::user(&nick, &user, &host)
                             .command(command)
                             .param(&remote.nick)
@@ -3761,9 +3763,11 @@ impl Session {
                             event = event.with_batch(Cap::Multiline, reference.to_owned());
                         }
                         if blank_batch_line {
-                            self.deliver_own_capped(&event, true, Cap::Multiline);
-                        } else {
+                            self.deliver_own_capped(&event, echo, Cap::Multiline);
+                        } else if echo {
                             self.deliver_self(&event);
+                        } else {
+                            self.deliver_siblings(&event);
                         }
                     }
                     if !is_notice && let Some(away) = &remote.away {
