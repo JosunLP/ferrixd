@@ -27,7 +27,48 @@ use crate::codec::IrcCodec;
 use crate::command;
 use crate::metrics::Metrics;
 use crate::session::Session;
-use crate::state::{ClientEntry, MailboxRx, Outbound, Server};
+use crate::state::{ClientEntry, LinkRoom, MailboxRx, Outbound, Server};
+
+/// Room for the end of `session`'s multiline batch (its `lines`) on the
+/// links it goes out on, `links` when it ended (see
+/// [`Session::multiline_links`]). Those can change while it waits (its
+/// channel renamed, a member joining from another peer): then the room is
+/// for the links it goes out on now, waited for again, each time looked at
+/// again once found, until they stay the same or [`LINK_ROOM_WAIT`] has
+/// passed (then what room the links it goes out on have free is held, at
+/// once). `None` when the connection is killed meanwhile: the batch is not
+/// sent then, and the kill's reason stays for the teardown.
+/// (`&mut`: a `Session` is not `Sync`, and the wait is held across awaits.)
+pub(crate) async fn room_for_multiline_end(
+    session: &mut Session,
+    entry: &ClientEntry,
+    links: Vec<String>,
+    lines: usize,
+) -> Option<LinkRoom> {
+    let server = session.server.clone();
+    let wait = async move {
+        let deadline = Instant::now() + crate::state::LINK_ROOM_WAIT;
+        let mut links = links;
+        let mut last = false;
+        loop {
+            let room = server.room_on_links_until(&links, lines, deadline).await;
+            let now = session.multiline_links();
+            if now == links || last {
+                return room;
+            }
+            // Past the wait, the room is still for the links it goes out on
+            // now: what they have free is held once more, without a wait.
+            last = Instant::now() >= deadline;
+            drop(room);
+            links = now;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = entry.kill.notified() => None,
+        room = wait => Some(room),
+    }
+}
 use crate::wire::Line;
 
 /// How long a streamed reply (see `Session::finish_snapshot`) may take to
@@ -290,6 +331,22 @@ pub async fn serve<S>(
                         Metrics::incr(&ctx.server.metrics.commands_total);
                         session.entry.data.lock().last_active = crate::state::now_unix();
                         command::settle(&ctx.server, &message).await;
+                        // A multiline batch ends: room for it on its links,
+                        // kept until it is relayed (see `LinkRoom`).
+                        let room = match session.multiline_end_room(&message) {
+                            Some((links, lines)) => {
+                                match room_for_multiline_end(&mut session, &entry, links, lines).await {
+                                    Some(room) => Some(room),
+                                    // Killed meanwhile: the batch goes nowhere.
+                                    None => {
+                                        break entry
+                                            .take_kill_reason()
+                                            .unwrap_or_else(|| "Killed".to_owned());
+                                    }
+                                }
+                            }
+                            None => None,
+                        };
                         // A logout forced while the command waited (its
                         // account was dropped, say) applies before it runs.
                         if session.entry.take_forced_logout() {
@@ -299,6 +356,7 @@ pub async fn serve<S>(
                         let label = command::metric_label(&message);
                         let started = Instant::now();
                         command::dispatch(&mut session, &message);
+                        drop(room);
                         let micros = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
                         ctx.server.metrics.commands.observe(label, micros);
                         session.end_label();

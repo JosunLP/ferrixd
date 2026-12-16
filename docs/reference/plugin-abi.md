@@ -54,7 +54,7 @@ value is ignored).
 | --- | --- | --- |
 | `ferrix_on_message` | raw message text (v1) | `FAIL PRIVMSG MSG_BLOCKED` |
 | `ferrix_on_message_v2` | `{"source","target","text"}` | `FAIL PRIVMSG MSG_BLOCKED` |
-| `ferrix_on_private_message` | `{"source","target","text"}` | `FAIL PRIVMSG MSG_BLOCKED` |
+| `ferrix_on_private_message` | `{"source","target","text"}` | `FAIL PRIVMSG MSG_BLOCKED` (on the sender's server; on a recipient's server it is dropped silently, see below) |
 | `ferrix_on_join` | `{"nick","channel"}` | `FAIL JOIN JOIN_BLOCKED` |
 | `ferrix_on_nick` | `{"old","new"}` | `432 ERR_ERRONEUSNICKNAME` |
 | `ferrix_on_topic` | `{"nick","channel","topic"}` | `FAIL TOPIC TOPIC_BLOCKED` |
@@ -84,7 +84,9 @@ Rules:
   node delivers — locally originated **and** relayed over S2S.
 - `ferrix_on_private_message` fires **only** when the operator set
   `[plugins].expose_private_messages = true`; by default plugins never see
-  DMs.
+  DMs. It fires on the server of the sender and on the server of a
+  recipient relayed over S2S (single lines and multi-line messages alike);
+  a server that only passes a DM on towards its recipient does not run it.
 - `ferrix_on_nick` fires for a **registered** client's nick change (not
   for the nick chosen during the initial handshake); `ferrix_on_topic`,
   `ferrix_on_kick`, `ferrix_on_mode` (channel modes only, after the op
@@ -93,7 +95,12 @@ Rules:
 - Plugins are consulted in load order; the **first block short-circuits**
   (later plugins don't see the event).
 - A blocked message is not delivered, not echoed, and not recorded in
-  history.
+  history — on the server whose plugin blocked it. A message from another
+  server that a plugin here blocks (a relayed channel message, or a DM to
+  a local user) is dropped here without a `FAIL`: the sender's server has
+  already echoed and recorded it, and the servers it reached before keep
+  it. A rewrite here applies here (and, for a channel message, on the
+  servers it is passed on to).
 - `ferrix_on_timer` only runs when the operator set `[plugins].tick_secs`
   to a non-zero value **and** at least one plugin exports the hook; there
   is no event context, so `set_text` does nothing and only actions apply.

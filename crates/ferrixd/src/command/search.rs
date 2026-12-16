@@ -114,30 +114,6 @@ impl Session {
             }
         };
 
-        let caps = self.caps();
-        let use_batch = caps.has(Cap::Batch);
-        let reference = self.server.history.next_msgid();
-        if use_batch {
-            self.send(
-                Line::server(self.server_name())
-                    .command("BATCH")
-                    .param(&format!("+{reference}"))
-                    .param("soju.im/search"),
-            );
-        }
-        for message in &results {
-            self.send_bytes(render_stored(
-                message,
-                caps,
-                use_batch.then_some(reference.as_str()),
-            ));
-        }
-        if use_batch {
-            self.send(
-                Line::server(self.server_name())
-                    .command("BATCH")
-                    .param(&format!("-{reference}")),
-            );
-        }
+        self.send_stored_batch("soju.im/search", None, false, &results);
     }
 }

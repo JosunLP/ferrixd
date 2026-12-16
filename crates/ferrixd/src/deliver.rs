@@ -274,7 +274,8 @@ impl Event {
             mask |= cap.bit();
         }
         if let Some((cap, _)) = &self.batch {
-            mask |= cap.bit();
+            // `admits` reads `batch` alongside `draft/multiline`.
+            mask |= cap.bit() | Cap::Batch.bit();
         }
         mask
     }
@@ -291,7 +292,10 @@ impl Event {
         // A line of a batch: recipients with the batch's capability see the
         // batch tag and the line's own tags (the msgid is on the batch start);
         // the others get it as a plain message with the fallback tags.
-        let in_batch = self.batch.as_ref().is_some_and(|(cap, _)| caps.has(*cap));
+        let in_batch = self
+            .batch
+            .as_ref()
+            .is_some_and(|(cap, _)| caps.admits(*cap));
         if let Some((_, reference)) = &self.batch
             && in_batch
         {
@@ -304,11 +308,16 @@ impl Event {
         } else {
             &self.client_tags
         };
-        if let Some(tags) = client_tags
-            && caps.has(Cap::MessageTags)
-        {
-            sep(&mut out, &mut wrote_tag);
-            out.push_str(tags);
+        if let Some(tags) = client_tags {
+            if caps.has(Cap::MessageTags) {
+                sep(&mut out, &mut wrote_tag);
+                out.push_str(tags);
+            } else if in_batch && tags.split(';').any(|tag| tag == "draft/multiline-concat") {
+                // Part of the multiline framing, not a client tag: a batch
+                // reader gets it without message-tags too, as on replay.
+                sep(&mut out, &mut wrote_tag);
+                out.push_str("draft/multiline-concat");
+            }
         }
         if let Some(time) = &self.time
             && caps.has(Cap::ServerTime)
@@ -356,7 +365,45 @@ impl Event {
 
 /// Deliver an event to a single client, tailored to its capabilities.
 pub fn to_client(entry: &ClientEntry, event: &Event) {
-    entry.send(event.render_for(entry.caps()));
+    if entry.has_attached() {
+        to_connections(entry, event, None);
+    } else {
+        entry.send(event.render_for(entry.caps()));
+    }
+}
+
+/// [`to_client`], only to the user's connections that negotiated `required`
+/// themselves: of a multiclient user, a device without it gets nothing,
+/// even when another one has it.
+pub fn to_client_capped(entry: &ClientEntry, event: &Event, required: Cap) {
+    to_connections(entry, event, Some(required));
+}
+
+/// Render `event` for each of the user's connections with the capabilities
+/// that connection negotiated, and queue it there (if it has `required`).
+/// A multiclient user's line is not rendered once for the union of its
+/// devices' caps: what a cap decides beyond a tag (a `batch` reference, the
+/// multiline fallback tags, an `extended-join` suffix, whether the line is
+/// sent at all) must follow each device's own caps.
+fn to_connections(entry: &ClientEntry, event: &Event, required: Option<Cap>) {
+    let mask = event.variant_mask() | required.map_or(0, |cap| cap.bit() | Cap::Batch.bit());
+    let mut cache: SmallVec<[(u64, Bytes); 2]> = SmallVec::new();
+    entry.for_each_connection(|conn| {
+        let caps = conn.own_caps();
+        if required.is_some_and(|cap| !caps.admits(cap)) {
+            return;
+        }
+        let key = caps.masked(mask).bits();
+        let bytes = match cache.iter().find(|(k, _)| *k == key) {
+            Some((_, bytes)) => bytes.clone(),
+            None => {
+                let bytes = event.render_for(caps);
+                cache.push((key, bytes.clone()));
+                bytes
+            }
+        };
+        conn.send_direct(bytes);
+    });
 }
 
 /// Deliver an event to every member of a channel, optionally skipping one
@@ -387,6 +434,19 @@ pub fn to_channel_status(
     to_channel_filtered(channel, event, except, None, Some(op_only));
 }
 
+/// [`to_channel_capped`] limited to a STATUSMSG audience (`status`, see
+/// [`to_channel_status`]) when there is one: the frames and blank lines of a
+/// `draft/multiline` batch to `@#chan` reach only the members its lines do.
+pub fn to_channel_capped_status(
+    channel: &ChannelEntry,
+    event: &Event,
+    required: Cap,
+    status: Option<bool>,
+    except: Option<u64>,
+) {
+    to_channel_filtered(channel, event, except, Some(required), status);
+}
+
 fn to_channel_filtered(
     channel: &ChannelEntry,
     event: &Event,
@@ -406,13 +466,18 @@ fn to_channel_filtered(
             continue;
         }
         let caps = member.entry.caps();
-        if required.is_some_and(|cap| !caps.has(cap)) {
+        if required.is_some_and(|cap| !caps.admits(cap)) {
             continue;
         }
         if let Some(op_only) = status
             && !member.prefix.op
             && (op_only || !member.prefix.voice)
         {
+            continue;
+        }
+        // A multiclient member: each device as it negotiated.
+        if member.entry.has_attached() {
+            to_connections(&member.entry, event, required);
             continue;
         }
         let key = caps.masked(mask).bits();
@@ -488,6 +553,31 @@ mod filter_tests {
         assert_eq!(
             filter_tags(&line, tags_only),
             Bytes::from_static(b"@msgid=1 :n!u@h PRIVMSG #c :hi\r\n")
+        );
+    }
+
+    #[test]
+    fn a_batch_reader_gets_the_concat_marker_without_message_tags() {
+        let event = Event::new(":n!u@h PRIVMSG #c :piece".to_owned())
+            .with_batch(Cap::Multiline, "r".to_owned())
+            .with_client_tags("+x=1;draft/multiline-concat".to_owned());
+        let mut reader = CapSet::empty();
+        reader.insert(Cap::Batch);
+        reader.insert(Cap::Multiline);
+        assert_eq!(
+            &event.render_for(reader)[..],
+            b"@batch=r;draft/multiline-concat :n!u@h PRIVMSG #c :piece\r\n"
+        );
+        let mut tagged = reader;
+        tagged.insert(Cap::MessageTags);
+        assert_eq!(
+            &event.render_for(tagged)[..],
+            b"@batch=r;+x=1;draft/multiline-concat :n!u@h PRIVMSG #c :piece\r\n"
+        );
+        // Outside the batch the piece is a line of its own: no marker.
+        assert_eq!(
+            &event.render_for(CapSet::empty())[..],
+            b":n!u@h PRIVMSG #c :piece\r\n"
         );
     }
 

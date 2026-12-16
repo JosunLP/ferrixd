@@ -225,6 +225,453 @@ pub struct ServerInfo {
     pub sts: Option<crate::config::StsConfig>,
 }
 
+/// At most this many multiline messages are collected from peers at once
+/// (beyond it, a message's lines are delivered one by one).
+const MAX_REMOTE_BATCHES: usize = 256;
+
+/// A multiline message a peer relays (`SMULTI`), collected line by line.
+#[derive(Debug, Clone)]
+pub struct RemoteBatch {
+    /// The peer it arrives from.
+    origin_sid: String,
+    source: String,
+    target: String,
+    notice: bool,
+    time_ms: u64,
+    /// The batch's client-only tags.
+    tags: Option<String>,
+    /// The lines and whether each continues the one before it.
+    lines: Vec<(String, bool)>,
+    /// The msgid each line arrived under: forwarded unchanged, so a server
+    /// older than 1.9.1 further on stores what the origin's `REDACT` names.
+    ids: Vec<String>,
+    bytes: usize,
+    opened: std::time::Instant,
+    /// More arrived than a valid sender relays: the message is dropped.
+    overflowed: bool,
+    /// Redacted while still being collected: the message is dropped.
+    redacted: bool,
+    /// The (folded) names its destination had before a rename: frames sent
+    /// before the peer learned of it still name it so.
+    earlier: Vec<String>,
+    /// For a private message, the user it was for when it opened: it goes
+    /// to that user alone, whatever name it has by its end. One that left
+    /// meanwhile gets nothing, nor does whoever took its nick.
+    recipient: Option<BatchRecipient>,
+    /// For a channel message, the channel it was for when it opened: a
+    /// channel created under that name meanwhile is another one (its
+    /// history starts afresh, see [`Server::begin_join`]) and gets nothing.
+    /// It goes to that channel, under the name it has by then.
+    channel: Option<Weak<ChannelEntry>>,
+    /// The registration of that channel when it opened: a registered
+    /// channel keeps its messages across empty periods, under the same
+    /// registration (not another one under its name since).
+    registration: Option<u64>,
+}
+
+/// The user a private multiline message from a peer is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BatchRecipient {
+    /// A local user, by its client id.
+    Local(u64),
+    /// A user on another server, by its UID and the epoch it has here (see
+    /// [`Server::remote_identity`]): the uid of a server that restarted
+    /// names another user.
+    Remote(String, String),
+}
+
+impl RemoteBatch {
+    fn expired(&self) -> bool {
+        self.opened.elapsed() > crate::session::CLIENT_BATCH_TIMEOUT
+    }
+
+    /// Whether a frame for the (folded) target `folded` is for this batch's
+    /// destination, under its name or one it had.
+    fn names(&self, server: &Server, folded: &str) -> bool {
+        server.fold(&self.target) == folded || self.earlier.iter().any(|name| name == folded)
+    }
+}
+
+/// The most lines a collected multiline message from a peer may have: a
+/// valid sender's lines re-cut to the wire (see
+/// [`crate::history::MIN_PIECE`]).
+const MAX_REMOTE_BATCH_LINES: usize = crate::cap::MULTILINE_MAX_LINES
+    + crate::cap::MULTILINE_MAX_BYTES.div_ceil(crate::history::MIN_PIECE);
+
+/// Whether a receiver takes `pieces` as one collected multiline message:
+/// within the limits [`Server::remote_batch_line`] holds a peer to.
+pub(crate) fn fits_remote_batch<'a>(pieces: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut bytes = 0;
+    for (lines, text) in pieces.into_iter().enumerate() {
+        if lines >= MAX_REMOTE_BATCH_LINES
+            || bytes + text.len() > 2 * crate::cap::MULTILINE_MAX_BYTES
+        {
+            return false;
+        }
+        bytes += text.len() + 1;
+    }
+    true
+}
+
+fn message_kind(notice: bool) -> crate::history::MessageKind {
+    if notice {
+        crate::history::MessageKind::Notice
+    } else {
+        crate::history::MessageKind::PrivMsg
+    }
+}
+
+/// A multiline message's text: lines joined by line feeds, a continued
+/// line without one.
+fn join_batch_lines(lines: &[(String, bool)]) -> String {
+    let mut text = String::new();
+    for (i, (line, concat)) in lines.iter().enumerate() {
+        if i > 0 && !concat {
+            text.push('\n');
+        }
+        text.push_str(line);
+    }
+    text
+}
+
+/// A multiline message relayed from a peer, as it is delivered and passed on.
+struct RemoteMultiline<'a> {
+    msgid: &'a str,
+    source: &'a str,
+    /// The target as recipients see it (a channel, with its STATUSMSG
+    /// sigil, or the recipient's nick).
+    target: &'a str,
+    notice: bool,
+    time_ms: u64,
+    tags: Option<&'a str>,
+    account: Option<String>,
+    bot: bool,
+    oper: bool,
+}
+
+impl RemoteMultiline<'_> {
+    fn command(&self) -> &'static str {
+        if self.notice { "NOTICE" } else { "PRIVMSG" }
+    }
+
+    /// The message as recipients get it: a `draft/multiline` batch to those
+    /// with that cap, each non-blank line as a message of its own to the
+    /// others (a blank line only exists inside the batch). Each part says
+    /// whether only batch recipients get it.
+    fn parts(&self, history: &History, lines: &[(String, bool)]) -> RemoteParts {
+        use crate::cap::Cap;
+        let time = format_server_time(self.time_ms);
+        let reference = history.next_msgid();
+        let mut start = crate::deliver::Event::new(format!(
+            ":{} BATCH +{reference} draft/multiline {}",
+            self.source, self.target
+        ))
+        .with_msgid(self.msgid.to_owned())
+        .with_time(time.clone())
+        .with_account(self.account.clone())
+        .with_oper(self.oper);
+        if let Some(tags) = self.tags {
+            start = start.with_client_tags(tags.to_owned());
+        }
+        let mut parts = Vec::with_capacity(lines.len() + 2);
+        parts.push((start, true));
+        let mut first = None;
+        for (text, concat) in lines {
+            let mut event = crate::deliver::Event::new(format!(
+                ":{} {} {} :{text}",
+                self.source,
+                self.command(),
+                self.target
+            ))
+            .with_time(time.clone())
+            .with_account(self.account.clone())
+            .with_bot(self.bot)
+            .with_oper(self.oper)
+            .with_batch(Cap::Multiline, reference.clone())
+            .with_fallback_tags(self.tags.map(str::to_owned));
+            if *concat {
+                event = event.with_client_tags("draft/multiline-concat".to_owned());
+            }
+            // Recipients outside the batch see the msgid on the first line
+            // they get.
+            if first.is_none() && !text.is_empty() {
+                event = event.with_msgid(self.msgid.to_owned());
+                first = Some(event.clone());
+            }
+            parts.push((event, text.is_empty()));
+        }
+        parts.push((
+            crate::deliver::Event::new(format!(":{} BATCH -{reference}", self.source)),
+            true,
+        ));
+        RemoteParts {
+            parts,
+            first,
+            rendered: Vec::new(),
+        }
+    }
+
+    /// The link frames that pass the message on: `SMULTI +`, its lines (as
+    /// channel or user messages), `SMULTI -`. When a plugin here grew the
+    /// lines past what the next receiver collects ([`fits_remote_batch`]),
+    /// they go without `SMULTI`, one by one under their own msgids, as the
+    /// origin does in the same case.
+    fn frames(&self, lines: &[(String, bool)], ids: &[String], channel: bool) -> Vec<Bytes> {
+        use crate::s2s::LinkMessage;
+        let framed = fits_remote_batch(lines.iter().map(|(text, _)| text.as_str()));
+        let mut frames = Vec::with_capacity(lines.len() + 2);
+        if framed {
+            frames.push(
+                LinkMessage::MultilineStart {
+                    msgid: self.msgid.to_owned(),
+                    source: self.source.to_owned(),
+                    target: self.target.to_owned(),
+                    notice: self.notice,
+                    time_ms: self.time_ms,
+                    tags: self.tags.map(str::to_owned),
+                }
+                .to_line(),
+            );
+        }
+        for (index, (text, concat)) in lines.iter().enumerate() {
+            let msgid = Some(
+                ids.get(index)
+                    .cloned()
+                    .unwrap_or_else(|| crate::s2s::batch_line_msgid(self.msgid, index, *concat)),
+            );
+            let line = if channel {
+                LinkMessage::ChanMessage {
+                    source: self.source.to_owned(),
+                    channel: self.target.to_owned(),
+                    notice: self.notice,
+                    msgid,
+                    time_ms: Some(self.time_ms),
+                    tags: self.tags.map(str::to_owned),
+                    text: text.clone(),
+                }
+            } else {
+                LinkMessage::UserMessage {
+                    source: self.source.to_owned(),
+                    target: self.target.to_owned(),
+                    notice: self.notice,
+                    msgid,
+                    time_ms: Some(self.time_ms),
+                    tags: self.tags.map(str::to_owned),
+                    text: text.clone(),
+                }
+            };
+            frames.push(line.to_line());
+        }
+        if framed {
+            frames.push(
+                LinkMessage::MultilineEnd {
+                    msgid: self.msgid.to_owned(),
+                    source: self.source.to_owned(),
+                    target: self.target.to_owned(),
+                }
+                .to_line(),
+            );
+        }
+        frames
+    }
+}
+
+/// A relayed multiline message rendered for local recipients (see
+/// [`RemoteMultiline::parts`]).
+struct RemoteParts {
+    /// Each line or batch frame, and whether only batch recipients get it.
+    parts: Vec<(crate::deliver::Event, bool)>,
+    /// The first non-blank line, which carries the msgid (for Web Push).
+    first: Option<crate::deliver::Event>,
+    /// The whole message as rendered so far, by the recipient's caps.
+    rendered: Vec<(u64, Bytes)>,
+}
+
+impl RemoteParts {
+    /// Every line a connection with `caps` gets, in one piece.
+    fn bytes_for(&mut self, caps: crate::cap::CapSet) -> Bytes {
+        if let Some((_, bytes)) = self.rendered.iter().find(|(k, _)| *k == caps.bits()) {
+            return bytes.clone();
+        }
+        let batch = caps.admits(crate::cap::Cap::Multiline);
+        let mut out = Vec::new();
+        for (event, batch_only) in &self.parts {
+            if batch || !batch_only {
+                out.extend_from_slice(&event.render_for(caps));
+            }
+        }
+        let bytes = Bytes::from(out);
+        self.rendered.push((caps.bits(), bytes.clone()));
+        bytes
+    }
+
+    /// Queue the message on each of `entry`'s connections, rendered for
+    /// the caps that connection negotiated, as one queue entry: a message of
+    /// more lines than the connection's SendQ holds does not overflow it,
+    /// and its lines reach the socket in order, with nothing in between.
+    fn send_to(&mut self, entry: &ClientEntry) {
+        entry.for_each_connection(|conn| {
+            let bytes = self.bytes_for(conn.own_caps());
+            if !bytes.is_empty() {
+                conn.send_direct(bytes);
+            }
+        });
+    }
+}
+
+/// How many locks [`Server::history_order`] spreads conversations over.
+const HISTORY_ORDER_STRIPES: usize = 64;
+
+/// The [`Server::history_order`] lock `key` uses.
+fn history_order_stripe(key: &str) -> usize {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hasher);
+    usize::try_from(hasher.finish() % HISTORY_ORDER_STRIPES as u64).unwrap_or(0)
+}
+
+/// How many local multiline messages [`RelayedLines`] remembers.
+const MAX_RELAYED_BATCHES: usize = 4096;
+
+/// The line msgids of recently relayed local multiline messages, by batch
+/// msgid, oldest forgotten first, each with the channel it went to (none
+/// for a DM): a REDACT names a batch's lines only in that channel.
+#[derive(Debug, Default)]
+struct RelayedLines {
+    lines: HashMap<String, (Option<std::sync::Weak<ChannelEntry>>, Vec<String>)>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl RelayedLines {
+    fn note(&mut self, batch: &str, line: &str, channel: Option<&Arc<ChannelEntry>>) {
+        if let Some((_, lines)) = self.lines.get_mut(batch) {
+            lines.push(line.to_owned());
+            return;
+        }
+        while self.order.len() >= MAX_RELAYED_BATCHES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.lines.remove(&oldest);
+            }
+        }
+        self.order.push_back(batch.to_owned());
+        self.lines.insert(
+            batch.to_owned(),
+            (channel.map(Arc::downgrade), vec![line.to_owned()]),
+        );
+    }
+
+    fn knows(&self, batch: &str, line: &str) -> bool {
+        self.lines
+            .get(batch)
+            .is_some_and(|(_, lines)| lines.iter().any(|l| l == line))
+    }
+
+    fn take(&mut self, batch: &str) -> Vec<String> {
+        let Some((_, lines)) = self.lines.remove(batch) else {
+            return Vec::new();
+        };
+        self.order.retain(|b| b != batch);
+        lines
+    }
+
+    /// The lines of `batch` if it went to `channel` (the same channel
+    /// whatever its name now; a new one under a reused name is another).
+    fn take_in(&mut self, batch: &str, channel: &Arc<ChannelEntry>) -> Vec<String> {
+        let sent_here = self.lines.get(batch).is_some_and(|(sent, _)| {
+            sent.as_ref()
+                .is_some_and(|sent| std::ptr::eq(sent.as_ptr(), Arc::as_ptr(channel)))
+        });
+        if sent_here {
+            self.take(batch)
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+/// How many renamed-away channel names [`RenamedChannels`] remembers.
+const MAX_RENAMED_CHANNELS: usize = 1024;
+
+/// How many channels [`RenamedChannels`] remembers renamed away from one
+/// name (a name reused and renamed away again), oldest forgotten first.
+const MAX_RENAMES_PER_NAME: usize = 8;
+
+/// The channels recently renamed away from a name, by that (folded) name,
+/// oldest forgotten first: a REDACT from a server that has not seen the
+/// rename yet still finds the message under the channel's name now.
+///
+/// Each channel renamed away from a name has its own route there (a name
+/// reused and renamed away again does not overwrite the first), and a
+/// route keeps the name its channel had last: a registered channel reaped
+/// meanwhile keeps its history under that name.
+#[derive(Debug, Default)]
+struct RenamedChannels {
+    by_old: HashMap<String, Vec<RenameRoute>>,
+    order: std::collections::VecDeque<String>,
+}
+
+/// A channel renamed away from a name, and the (folded) name it had last.
+#[derive(Debug)]
+struct RenameRoute {
+    channel: std::sync::Weak<ChannelEntry>,
+    name: String,
+}
+
+impl RenameRoute {
+    fn is(&self, channel: &Arc<ChannelEntry>) -> bool {
+        // A route's weak reference keeps its channel's allocation, so no
+        // other channel can share the address.
+        std::ptr::eq(self.channel.as_ptr(), Arc::as_ptr(channel))
+    }
+}
+
+impl RenamedChannels {
+    fn note(&mut self, old: &str, new: &str, channel: &Arc<ChannelEntry>) {
+        // The routes to it from names it had before follow it, as do the
+        // routes to a channel gone from `old` since (a registered channel
+        // reaped and joined again is a new entry): the history under `old`
+        // moves with this rename, and a route follows its history. A route
+        // to a listed channel names it as it is now, so one that names
+        // `old` and is not `channel` is gone from the list, whether or not
+        // something still holds its entry.
+        for route in self.by_old.values_mut().flatten() {
+            if route.is(channel) || route.name == old {
+                new.clone_into(&mut route.name);
+            }
+        }
+        let routes = self.by_old.entry(old.to_owned()).or_default();
+        let known = !routes.is_empty();
+        routes.retain(|route| !route.is(channel));
+        routes.push(RenameRoute {
+            channel: Arc::downgrade(channel),
+            name: new.to_owned(),
+        });
+        if routes.len() > MAX_RENAMES_PER_NAME {
+            routes.remove(0);
+        }
+        if known {
+            self.order.retain(|name| name != old);
+        }
+        while self.order.len() >= MAX_RENAMED_CHANNELS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.by_old.remove(&oldest);
+            }
+        }
+        self.order.push_back(old.to_owned());
+    }
+
+    /// The channels renamed away from `old`: each live one, or the name it
+    /// had last if it is gone.
+    fn get(&self, old: &str) -> Vec<(Option<Arc<ChannelEntry>>, String)> {
+        self.by_old.get(old).map_or_else(Vec::new, |routes| {
+            routes
+                .iter()
+                .map(|route| (route.channel.upgrade(), route.name.clone()))
+                .collect()
+        })
+    }
+}
+
 /// A user on a linked (remote) server, learned over S2S.
 #[derive(Debug, Clone)]
 pub struct RemoteUser {
@@ -251,6 +698,10 @@ pub struct RemoteUser {
     pub invisible: bool,
     /// Umode `+B` (bot-mode), synced over S2S — remote WHOIS shows `RPL_WHOISBOT`.
     pub bot: bool,
+    /// The epoch the user has here (see `Server::remote_epochs`), set when
+    /// it is listed: whoever has its uid after its server restarted has
+    /// another. Leave it empty when announcing a user.
+    pub epoch: String,
 }
 
 impl RemoteUser {
@@ -307,6 +758,9 @@ pub struct LinkHandle {
     pub ts6: bool,
     /// The send queue overflowed: the link is closing.
     overflowed: Arc<AtomicBool>,
+    /// An operator closed the link (`SQUIT`): it goes at once, without
+    /// waiting for room for what it leaves behind.
+    squit: Arc<AtomicBool>,
     /// Multi-link reservations in progress on this queue (see
     /// [`hold_on_all`]): slots they take may be given back at once.
     tentative: Arc<AtomicUsize>,
@@ -314,6 +768,14 @@ pub struct LinkHandle {
     /// it stops counting in `tentative`: a send that found the queue full
     /// tells from it that room may have come free since.
     given_back: Arc<AtomicU64>,
+    /// Held by whoever queues a block on this link, from the look at its
+    /// room until the block is queued (see [`LinkRoom`]) or its slots are
+    /// held (see [`Self::hold`], [`hold_on_all`]): two blocks that each
+    /// found room for themselves cannot both fill it.
+    gate: Arc<tokio::sync::Mutex<()>>,
+    /// Slots a [`LinkRoom`] holds here, for the lines the task holding it
+    /// queues (see [`Self::queue`]): other producers find them taken.
+    reserved: Arc<Mutex<Option<Reserved>>>,
     /// Test checkpoint: how often a send found the queue full while a
     /// reservation was tentative, and waited.
     #[cfg(test)]
@@ -322,6 +784,11 @@ pub struct LinkHandle {
     /// full (`"full"`) and before it looks again (`"retry"`).
     #[cfg(test)]
     send_hook: SendHook,
+    /// Test checkpoint: called in [`Server::room_on_links_for`] before it
+    /// takes a room's slots (`"room"`) and before it holds them as the
+    /// room (`"reserved"`).
+    #[cfg(test)]
+    room_hook: SendHook,
 }
 
 /// `text` in pieces of at most `max` bytes, cut between characters.
@@ -412,12 +879,17 @@ impl LinkHandle {
             shutdown: Arc::new(Notify::new()),
             ts6: false,
             overflowed: Arc::new(AtomicBool::new(false)),
+            squit: Arc::new(AtomicBool::new(false)),
             tentative: Arc::new(AtomicUsize::new(0)),
             given_back: Arc::new(AtomicU64::new(0)),
+            gate: Arc::new(tokio::sync::Mutex::new(())),
+            reserved: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             tentative_waits: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
             send_hook: SendHook::default(),
+            #[cfg(test)]
+            room_hook: SendHook::default(),
         }
     }
 
@@ -438,6 +910,12 @@ impl LinkHandle {
         if !self.sendable(&bytes) {
             return false;
         }
+        // A block whose room is held here goes into that room; while
+        // another's room is held, a line that does not fit waits for it.
+        let bytes = match self.queue_by_room(bytes) {
+            Ok(queued) => return queued,
+            Err(bytes) => bytes,
+        };
         let mut bytes = bytes;
         // Slots a multi-link reservation holds for a moment may be given
         // back: while one is pending, wait for it to finish (it does not
@@ -456,20 +934,90 @@ impl LinkHandle {
                         #[cfg(test)]
                         self.tentative_waits.fetch_add(1, Ordering::SeqCst);
                         std::thread::yield_now();
+                        bytes = back;
                     } else {
+                        // None pending now: slots taken for a room are held
+                        // as it by now (it stops being pending only then),
+                        // and the line waits behind it (see
+                        // `queue_by_room`); or given back, and counted.
+                        let back = match self.queue_by_room(back) {
+                            Ok(queued) => return queued,
+                            Err(back) => back,
+                        };
                         let now = self.given_back.load(Ordering::SeqCst);
                         if now == seen {
                             self.overflow();
                             return false;
                         }
                         seen = now;
+                        bytes = back;
                     }
                     #[cfg(test)]
                     self.send_hook.call("retry");
-                    bytes = back;
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => return false,
                 Ok(()) => return true,
+            }
+        }
+    }
+
+    /// Queue `bytes` by way of a [`LinkRoom`] held here: into one of its
+    /// slots if the caller holds it; if another does, behind it when the
+    /// queue has no room besides (or lines already wait there, to keep
+    /// their order): the slots it holds may yet come back unused, so a
+    /// queue full of them is not a queue that stopped draining. `Err` when
+    /// no room is held, or the line can go in as usual.
+    fn queue_by_room(&self, bytes: Bytes) -> Result<bool, Bytes> {
+        let mut reserved = self.reserved.lock();
+        let Some(room) = reserved.as_mut() else {
+            return Err(bytes);
+        };
+        if room.holder == Holder::current() {
+            return match room.permits.pop() {
+                Some(permit) => {
+                    permit.send(bytes);
+                    Ok(true)
+                }
+                None => Err(bytes),
+            };
+        }
+        let bytes = if room.behind.is_empty() {
+            match self.tx.try_send(bytes) {
+                Ok(()) => return Ok(true),
+                Err(mpsc::error::TrySendError::Closed(_)) => return Ok(false),
+                Err(mpsc::error::TrySendError::Full(back)) => back,
+            }
+        } else {
+            bytes
+        };
+        if room.behind.len() >= self.tx.max_capacity() {
+            // As many waiting as the queue holds: it is not draining.
+            drop(reserved);
+            self.overflow();
+            return Ok(false);
+        }
+        room.behind.push_back(bytes);
+        Ok(true)
+    }
+
+    /// Give back the slots a [`LinkRoom`] held here, then queue the lines
+    /// that waited behind it.
+    fn release_room(&self) {
+        let mut reserved = self.reserved.lock();
+        let Some(room) = reserved.take() else {
+            return;
+        };
+        drop(room.permits);
+        self.given_back.fetch_add(1, Ordering::SeqCst);
+        for line in room.behind {
+            match self.tx.try_send(line) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Closed(_)) => return,
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    drop(reserved);
+                    self.overflow();
+                    return;
+                }
             }
         }
     }
@@ -503,7 +1051,13 @@ impl LinkHandle {
         if lines == 0 {
             return None;
         }
+        // Not while a block that found room is still being queued; that
+        // wait counts against the bound of the whole wait.
         let deadline = tokio::time::Instant::now() + LINK_ROOM_WAIT;
+        let Ok(_gate) = tokio::time::timeout_at(deadline, self.gate.lock()).await else {
+            tracing::warn!(event = "link.backpressure_timeout", peer = %self.name, "a link is not draining its send queue");
+            return None;
+        };
         loop {
             match self.tx.try_reserve_many(lines) {
                 Ok(permits) => return Some(permits),
@@ -565,10 +1119,103 @@ impl LinkHandle {
         self.shutdown.notify_one();
     }
 
+    /// An operator closes the link: [`Self::request_close`], and what it
+    /// leaves behind goes out without waiting for room (see
+    /// [`Server::end_link`]).
+    pub fn squit(&self) {
+        self.squit.store(true, Ordering::SeqCst);
+        self.request_close();
+    }
+
     /// The shutdown signal to select on inside the read loop.
     #[must_use]
     pub fn shutdown_signal(&self) -> Arc<Notify> {
         self.shutdown.clone()
+    }
+}
+
+/// The gates of `links` (see [`LinkHandle`]'s `gate`), each once, taken in
+/// the order of their SIDs, as everyone takes them: two takers of
+/// overlapping sets cannot each hold one the other waits for.
+///
+/// The wait for them counts against `deadline`, the bound of the whole wait
+/// for room: past it, `None`, and the gates taken so far are let go.
+async fn lock_gates(
+    links: &[LinkHandle],
+    deadline: tokio::time::Instant,
+) -> Option<Vec<tokio::sync::OwnedMutexGuard<()>>> {
+    let mut gates: Vec<(&str, &Arc<tokio::sync::Mutex<()>>)> =
+        links.iter().map(|l| (l.sid.as_str(), &l.gate)).collect();
+    gates.sort_by(|a, b| a.0.cmp(b.0));
+    gates.dedup_by(|a, b| a.0 == b.0);
+    let mut held = Vec::with_capacity(gates.len());
+    for (_, gate) in gates {
+        match tokio::time::timeout_at(deadline, gate.clone().lock_owned()).await {
+            Ok(guard) => held.push(guard),
+            Err(_) => {
+                tracing::warn!(
+                    event = "link.backpressure_timeout",
+                    "a block's wait for a link's room is over"
+                );
+                return None;
+            }
+        }
+    }
+    Some(held)
+}
+
+/// Room for a block of lines on some links, found by
+/// [`Server::room_on_links_for`]: it stays theirs while this is held. Keep
+/// it until the block is queued; nothing that takes a link's gate (a
+/// reservation, another wait for room) may run meanwhile.
+///
+/// The room is held as queue slots, which only the lines its holder queues
+/// fill: a producer that only looks at the room first (a link's reader,
+/// see [`Server::room_on_other_links`]) finds it taken. The holder is the
+/// task (and thread) that found it; it queues the block without awaiting
+/// anything in between.
+#[must_use = "the room is only kept while this is held"]
+#[derive(Debug)]
+pub struct LinkRoom {
+    links: Vec<LinkHandle>,
+    _gates: Vec<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for LinkRoom {
+    fn drop(&mut self) {
+        // Slots left over go back before the gates open, and the lines that
+        // waited behind them go out.
+        for link in &self.links {
+            link.release_room();
+        }
+    }
+}
+
+/// Queue slots a [`LinkRoom`] holds on one link, and who may fill them.
+#[derive(Debug)]
+struct Reserved {
+    holder: Holder,
+    permits: Vec<mpsc::OwnedPermit<Bytes>>,
+    /// Lines other producers sent while the slots were held and the queue
+    /// had no room besides: queued once they are given back.
+    behind: std::collections::VecDeque<Bytes>,
+}
+
+/// The task and thread running now: the code that found a [`LinkRoom`]
+/// queues its block before it awaits anything, so on the same thread, in
+/// the same task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Holder {
+    thread: std::thread::ThreadId,
+    task: Option<tokio::task::Id>,
+}
+
+impl Holder {
+    fn current() -> Self {
+        Self {
+            thread: std::thread::current().id(),
+            task: tokio::task::try_id(),
+        }
     }
 }
 
@@ -585,7 +1232,12 @@ async fn hold_on_all(
     lines: usize,
 ) -> Vec<Option<mpsc::PermitIterator<'_, Bytes>>> {
     let want = |l: &LinkHandle| lines.min(l.tx.max_capacity());
+    // Not while a block that found room is still being queued; that wait
+    // counts against the bound of the whole wait. Past it, nothing is held.
     let deadline = tokio::time::Instant::now() + LINK_ROOM_WAIT;
+    let Some(_gates) = lock_gates(links, deadline).await else {
+        return links.iter().map(|_| None).collect();
+    };
     loop {
         let timed_out = tokio::time::Instant::now() >= deadline;
         let ready = links
@@ -807,10 +1459,18 @@ pub struct Server {
     /// Held while a change that other links must see in order is applied
     /// and queued for relay (see [`Server::relay_ordered`]).
     relay_order: parking_lot::Mutex<()>,
+    /// Multiline messages whose lines went out, waiting for their
+    /// history order to commit (see [`Server::multiline_commits_waiting`]).
+    commits_waiting: AtomicUsize,
     /// Test checkpoint: how often a step found [`Self::relay_ordered`]
     /// taken and waited for it.
     #[cfg(test)]
     pub(crate) relay_waits: AtomicUsize,
+    /// Test hook into [`Self::remote_batch_open`]: `"found"` once it has
+    /// found the channel, before it reads its registration;
+    /// `"registration"` once it has read it.
+    #[cfg(test)]
+    open_hook: SendHook,
     /// Which directly-connected peer each network SID is reachable through
     /// (`sid` → `peer_sid`). Populated as servers announce themselves; used to
     /// reject a peer that tries to speak for a SID it does not route (S2S
@@ -826,6 +1486,19 @@ pub struct Server {
     remote_servers: DashMap<String, RemoteServer>,
     /// Users on linked servers, keyed by folded nickname (S2S).
     remote_users: DashMap<String, RemoteUser>,
+    /// Multiline messages relayed from peers (`SMULTI`), by msgid, collected
+    /// until they are complete.
+    remote_batches: Mutex<HashMap<String, RemoteBatch>>,
+    /// The line msgids recent local multiline messages were relayed under,
+    /// by batch msgid: a REDACT of the batch also names them, for linked
+    /// servers older than 1.9.1 that stored the lines one by one.
+    relayed_lines: Mutex<RelayedLines>,
+    /// Channels recently renamed, by an earlier name (see
+    /// [`Server::remote_redact`]).
+    renamed_channels: Mutex<RenamedChannels>,
+    /// Orders, per conversation, a message's commit against a redaction of
+    /// it: see [`Server::history_order`].
+    history_order: Box<[Mutex<()>]>,
     /// Secondary index of remote users by UID → folded nick, so uid lookups are
     /// O(1). Kept consistent via [`Server::remote_insert`] /
     /// [`Server::remote_remove_by_uid`].
@@ -843,6 +1516,12 @@ pub struct Server {
     remote_channels: DashMap<String, HashSet<String>>,
     /// Registered channels, keyed by folded name.
     registered_channels: DashMap<String, RegisteredChannel>,
+    /// Each registration's identity here (by folded name, following a
+    /// rename): a channel registered anew under a dropped one's name is
+    /// another registration.
+    registration_ids: DashMap<String, u64>,
+    /// The last identity handed out in `registration_ids`.
+    last_registration: AtomicU64,
     /// Persistent store for channel registrations (attached if configured).
     chanreg: OnceLock<ChanRegStore>,
     /// Serializes account saves with each other and with `drop_account`: a
@@ -992,16 +1671,25 @@ impl Server {
             persistence_path: OnceLock::new(),
             links: DashMap::new(),
             relay_order: parking_lot::Mutex::new(()),
+            commits_waiting: AtomicUsize::new(0),
             #[cfg(test)]
             relay_waits: AtomicUsize::new(0),
+            #[cfg(test)]
+            open_hook: SendHook::default(),
             remote_routes: DashMap::new(),
             net_joins: DashMap::new(),
             remote_servers: DashMap::new(),
             remote_users: DashMap::new(),
+            remote_batches: Mutex::new(HashMap::new()),
+            relayed_lines: Mutex::new(RelayedLines::default()),
+            renamed_channels: Mutex::new(RenamedChannels::default()),
+            history_order: (0..HISTORY_ORDER_STRIPES).map(|_| Mutex::new(())).collect(),
             remote_by_uid: DashMap::new(),
             remote_epochs: DashMap::new(),
             remote_channels: DashMap::new(),
             registered_channels: DashMap::new(),
+            registration_ids: DashMap::new(),
+            last_registration: AtomicU64::new(0),
             chanreg: OnceLock::new(),
             account_io: parking_lot::Mutex::new(()),
             pending_account_deletes: DashMap::new(),
@@ -1957,16 +2645,67 @@ impl Server {
         // Before the registry: a rename takes them in the same order.
         let _moving = self.history_move.read();
         let live = self.channels.get(folded);
-        let current = match (&live, channel) {
-            (Some(live), Some(expected)) => Arc::ptr_eq(live.value(), expected),
-            (Some(_), None) => true,
-            // Gone: only a registered channel keeps history between lives.
-            (None, _) => self.is_channel_registered(folded),
+        let Some(live) = live else {
+            // Gone (and not renamed: a rename holds `history_move`).
+            self.record_gone_channel_history(folded, channel, message);
+            return;
         };
-        if current {
+        // The registry guard is held through the write, so the channel
+        // cannot be reaped and created anew under this name in between.
+        if channel.is_none_or(|expected| Arc::ptr_eq(live.value(), expected)) {
             self.history.record(folded, message);
+            drop(live);
+            return;
         }
         drop(live);
+        // Another channel holds the name now: the message's own channel was
+        // renamed since it was accepted (a multiline batch is recorded when
+        // it closes), and the record follows it to its new name, written
+        // while that entry is held. Bound first: the scan's other guards
+        // end with this statement.
+        let renamed = channel.and_then(|expected| {
+            self.channels
+                .iter()
+                .find(|entry| Arc::ptr_eq(entry.value(), expected))
+        });
+        if let Some(entry) = renamed {
+            self.history.record(entry.key(), message);
+            drop(entry);
+        }
+    }
+
+    /// [`Server::record_channel_history`] for a name no live channel holds.
+    /// A message of a known channel (`channel`) follows it if it was renamed;
+    /// if it is gone, the record is dropped: a channel under the name now,
+    /// or a registration found for it, may be a later channel's, and the
+    /// entry cannot tell. (Its sender being a member keeps a channel alive
+    /// while it speaks, so this needs an outside sender that left nobody.)
+    /// Without a known channel, only a registered name keeps history between
+    /// lives, checked and written while the name's slot is held, so no JOIN
+    /// creates a channel under it in between.
+    fn record_gone_channel_history(
+        &self,
+        folded: &str,
+        channel: Option<&Arc<ChannelEntry>>,
+        message: Arc<crate::history::StoredMessage>,
+    ) {
+        if let Some(expected) = channel {
+            let renamed = self
+                .channels
+                .iter()
+                .find(|entry| Arc::ptr_eq(entry.value(), expected));
+            if let Some(entry) = renamed {
+                self.history.record(entry.key(), message);
+                drop(entry);
+            }
+            return;
+        }
+        if let Entry::Vacant(slot) = self.channels.entry(folded.to_owned()) {
+            if self.is_channel_registered(folded) {
+                self.history.record(folded, message);
+            }
+            drop(slot);
+        }
     }
 
     /// The most recent `WHOWAS` entries for a (folded) nick, newest first.
@@ -2866,7 +3605,7 @@ impl Server {
             reason: reason.to_owned(),
         };
         handle.send(squit.to_line());
-        handle.request_close();
+        handle.squit();
         // Keep the link down: the config-driven reconnect loop consults this
         // and exits instead of re-dialing 30 seconds later.
         self.links_admin_down.lock().insert(handle.name.clone());
@@ -3106,10 +3845,27 @@ impl Server {
         self.net_joins.get(&peer).map(|b| b.clone())
     }
 
+    /// A link's read loop ended: its unfinished multiline messages go out,
+    /// each with room on the links it goes out on (see
+    /// [`Self::flush_remote_batches_of`]), then the netsplit. A link an
+    /// operator closed goes at once: its messages go out as
+    /// [`Self::drop_link`] sends them, without another wait for room.
+    pub async fn end_link(&self, handle: &LinkHandle) {
+        if !handle.squit.load(Ordering::SeqCst) {
+            self.flush_remote_batches_of(&handle.sid).await;
+        }
+        self.drop_link(&handle.sid);
+    }
+
     /// Drop a peer link: netsplit — quit all of its users from every channel
     /// and tell the rest of the network the subtree is gone.
     pub fn drop_link(&self, sid: &str) {
         self.links.remove(sid);
+        // Multiline messages the peer had not finished are delivered with
+        // the lines that arrived (before their senders split off); the
+        // link's task did so already, with room for each (see
+        // `flush_remote_batches_of`), so any left are ones since.
+        self.flush_remote_batches(|batch| batch.origin_sid == sid);
         // Forget every SID that was reachable through this peer, and quit all
         // users behind those SIDs (a whole subtree splits with the peer).
         let split_sids: Vec<String> = self
@@ -3259,9 +4015,12 @@ impl Server {
             self.remote_by_uid.remove(&old);
             self.remote_epochs.remove(&old);
         }
-        self.remote_epochs
+        let mut user = user;
+        user.epoch = self
+            .remote_epochs
             .entry(user.uid.clone())
-            .or_insert_with(boot_id);
+            .or_insert_with(boot_id)
+            .clone();
         self.remote_by_uid.insert(user.uid.clone(), folded.clone());
         self.remote_users.insert(folded, user);
     }
@@ -3381,6 +4140,7 @@ impl Server {
         updated.nick = new_nick.to_owned();
         // Same uid, new nick key: `remote_insert` re-points the uid index.
         self.remote_insert(new_folded.clone(), updated);
+        self.retarget_remote_batches(&old_folded, new_nick);
         // 1:1 calls with this user match its frames by nick.
         let key = crate::calls::party_key(self, old.account.as_deref(), new_nick);
         self.calls
@@ -3570,27 +4330,41 @@ impl Server {
     pub fn dm_identity(&self, nick: &str) -> String {
         let folded = self.fold(nick);
         if let Some(client) = self.find_client(&folded) {
-            let account = client.data.lock().account.clone();
-            return match account {
-                Some(account) => format!("a:{}", self.fold(&account)),
-                // Client ids restart at 1 with the process, so the UID alone
-                // would hand a persisted guest conversation to whoever gets
-                // the same id after a restart: the run's id makes it unique.
-                None => format!("g:{}.{}", self.local_uid(client.id), self.boot_id),
-            };
+            return self.client_dm_identity(&client);
         }
         if let Some(user) = self.find_remote_user(&folded) {
-            return match user.account {
-                Some(account) => format!("a:{}", self.fold(&account)),
-                // Remote uids restart with their server: the epoch keeps
-                // this guest's conversations from the next one's.
-                None => match self.remote_epochs.get(&user.uid) {
-                    Some(epoch) => format!("g:{}.{}", user.uid, epoch.as_str()),
-                    None => format!("g:{}", user.uid),
-                },
-            };
+            return self.remote_dm_identity(&user);
         }
         folded
+    }
+
+    /// [`Server::dm_identity`] of a remote user found already (not looked
+    /// up by its nick again).
+    #[must_use]
+    pub fn remote_dm_identity(&self, user: &RemoteUser) -> String {
+        match &user.account {
+            Some(account) => format!("a:{}", self.fold(account)),
+            // Remote uids restart with their server: the epoch keeps this
+            // guest's conversations from the next one's.
+            // The epoch of the record found (not looked up by its uid
+            // again: that may be another user's by now).
+            None if user.epoch.is_empty() => format!("g:{}", user.uid),
+            None => format!("g:{}.{}", user.uid, user.epoch),
+        }
+    }
+
+    /// [`Server::dm_identity`] of the local user `client`, whatever nick it
+    /// (or anyone else) holds now.
+    #[must_use]
+    pub fn client_dm_identity(&self, client: &ClientEntry) -> String {
+        let account = client.data.lock().account.clone();
+        match account {
+            Some(account) => format!("a:{}", self.fold(&account)),
+            // Client ids restart at 1 with the process, so the UID alone
+            // would hand a persisted guest conversation to whoever gets the
+            // same id after a restart: the run's id makes it unique.
+            None => format!("g:{}.{}", self.local_uid(client.id), self.boot_id),
+        }
     }
 
     /// [`Server::dm_identity`] for a history *query* about `nick`: an offline
@@ -3612,6 +4386,14 @@ impl Server {
     #[must_use]
     pub fn dm_key(&self, a: &str, b: &str) -> String {
         crate::history::pair_key(&self.dm_identity(a), &self.dm_identity(b))
+    }
+
+    /// [`Server::dm_key`] of the conversation between the user `a` and the
+    /// remote user `b` found already: `b` as it was found, whoever has its
+    /// nick by now.
+    #[must_use]
+    pub fn dm_key_with_remote(&self, a: &str, b: &RemoteUser) -> String {
+        crate::history::pair_key(&self.dm_identity(a), &self.remote_dm_identity(b))
     }
 
     /// Display name for a party of a direct-message key: the current nick of
@@ -3736,14 +4518,21 @@ impl Server {
     /// [`LINK_ROOM_WAIT`] is stalled: the reader goes on, and that link
     /// closes once its queue is full.
     pub async fn room_on_other_links(&self, origin_sid: &str) {
+        self.room_on_other_links_for(origin_sid, LINK_ROOM_LINES)
+            .await;
+    }
+
+    /// [`Self::room_on_other_links`] for an inbound frame that fans out into
+    /// up to `lines` lines (the end of a relayed multiline message).
+    pub async fn room_on_other_links_for(&self, origin_sid: &str, lines: usize) {
         let others: Vec<LinkHandle> = self
             .links
             .iter()
-            .filter(|l| l.sid != origin_sid && l.tx.capacity() < LINK_ROOM_LINES)
+            .filter(|l| l.sid != origin_sid && l.tx.capacity() < lines)
             .map(|l| l.clone())
             .collect();
         for link in others {
-            if tokio::time::timeout(LINK_ROOM_WAIT, link.room_for(LINK_ROOM_LINES))
+            if tokio::time::timeout(LINK_ROOM_WAIT, link.room_for(lines))
                 .await
                 .is_err()
             {
@@ -4271,15 +5060,25 @@ impl Server {
         let folded_target = self.fold(target);
         let source_nick = source.split('!').next().unwrap_or(source);
         if let Some(client) = self.find_client(&folded_target) {
+            let target_nick = client.nick();
+            let Some(text) = self.relayed_private_policy(source, &target_nick, notice, text) else {
+                return;
+            };
+            let text = text.as_str();
             let (account, bot, oper) = self.remote_source_meta(source);
             let push_account = account.clone();
             // Keep the origin's msgid/time when the wire carried them, so the
             // message is identical on every server (cross-server msgid refs).
             let msgid = msgid.unwrap_or_else(|| self.history.next_msgid());
             let now_ms = time_ms.unwrap_or_else(now_millis);
-            let target_nick = client.nick();
+            // The conversation of the user it is delivered to, not of
+            // whoever holds its nick once the plugins ran.
+            let key = crate::history::pair_key(
+                &self.dm_identity(source_nick),
+                &self.client_dm_identity(&client),
+            );
             self.history.record(
-                &self.dm_key(source_nick, &folded_target),
+                &key,
                 Arc::new(crate::history::StoredMessage {
                     msgid: msgid.clone(),
                     time_ms: now_ms,
@@ -4327,6 +5126,897 @@ impl Server {
             };
             self.send_towards(&remote.server_sid, msg.to_line());
         }
+    }
+
+    /// The plugin policy on a private message relayed to the local user
+    /// `target`, as on a local one: only where the operator exposes private
+    /// messages to plugins, and never on server-originated output (see
+    /// `deliver_channel_message`). `None` when a plugin blocks it, else its
+    /// text, a rewrite cut to fit the frame. Applied where the recipient
+    /// is: a server that only passes the message on keeps out of it.
+    fn relayed_private_policy(
+        &self,
+        source: &str,
+        target: &str,
+        notice: bool,
+        text: &str,
+    ) -> Option<String> {
+        let Some(host) = self
+            .plugins()
+            .filter(|_| self.server_source_sid(source).is_none())
+        else {
+            return Some(text.to_owned());
+        };
+        let source_nick = source.split('!').next().unwrap_or(source);
+        let outcome = host.on_private_message(source_nick, target, text);
+        self.apply_plugin_actions(outcome.actions);
+        if outcome.verdict == crate::plugin::Verdict::Block {
+            return None;
+        }
+        Some(match outcome.replacement {
+            Some(replacement) => crate::command::truncate_to(
+                &replacement,
+                crate::history::line_text_max(
+                    source.len(),
+                    if notice { "NOTICE" } else { "PRIVMSG" },
+                    target.len(),
+                ),
+            )
+            .to_owned(),
+            None => text.to_owned(),
+        })
+    }
+
+    /// A peer starts relaying a multiline message (`SMULTI +`): collect its
+    /// lines until [`Server::remote_batch_close`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn remote_batch_open(
+        &self,
+        origin_sid: &str,
+        msgid: String,
+        source: String,
+        target: String,
+        notice: bool,
+        time_ms: u64,
+        tags: Option<String>,
+    ) {
+        let base = target.trim_start_matches(['@', '+']);
+        let (channel, registration) = if self.is_channel(base) {
+            self.channel_and_registration(&self.fold(base))
+        } else {
+            (None, None)
+        };
+        let recipient = if self.is_channel(base) {
+            None
+        } else {
+            let folded = self.fold(&target);
+            match self.find_client(&folded) {
+                Some(client) => Some(BatchRecipient::Local(client.id)),
+                None => self.find_remote_user(&folded).map(|user| {
+                    let (uid, epoch) = self.remote_identity(&user);
+                    BatchRecipient::Remote(uid, epoch)
+                }),
+            }
+        };
+        let mut open = self.remote_batches.lock();
+        if open.len() >= MAX_REMOTE_BATCHES || open.contains_key(&msgid) {
+            // Its lines are then delivered one by one, as from an older peer.
+            return;
+        }
+        open.insert(
+            msgid,
+            RemoteBatch {
+                origin_sid: origin_sid.to_owned(),
+                source,
+                target,
+                notice,
+                time_ms,
+                tags,
+                lines: Vec::new(),
+                ids: Vec::new(),
+                bytes: 0,
+                opened: std::time::Instant::now(),
+                overflowed: false,
+                redacted: false,
+                earlier: Vec::new(),
+                recipient,
+                channel,
+                registration,
+            },
+        );
+    }
+
+    /// The channel under `folded`, and its registration: read together, so
+    /// the registration is the one of that channel, not of another that
+    /// took the name meanwhile. No rename runs while they are read (a
+    /// rename moves names under `history_move`), so the channel can't move
+    /// away and back between the two; one reaped and replaced meanwhile is
+    /// seen as another channel, and looked at again. If the name keeps
+    /// changing hands, the channel alone (its batch then goes to it while
+    /// it is listed, see [`Self::remote_batch_channel`]).
+    fn channel_and_registration(&self, folded: &str) -> (Option<Weak<ChannelEntry>>, Option<u64>) {
+        let _renames = self.history_move.read();
+        let mut found = self.find_channel(folded);
+        for _ in 0..3 {
+            let Some(channel) = found else {
+                return (None, None);
+            };
+            #[cfg(test)]
+            self.open_hook.call("found");
+            let registration = self.registration_id(folded);
+            #[cfg(test)]
+            self.open_hook.call("registration");
+            found = self.find_channel(folded);
+            if found
+                .as_ref()
+                .is_some_and(|again| Arc::ptr_eq(again, &channel))
+            {
+                return (Some(Arc::downgrade(&channel)), registration);
+            }
+        }
+        (found.as_ref().map(Arc::downgrade), None)
+    }
+
+    /// Whether a relayed line belongs to a multiline message being collected
+    /// from the same peer and source: it is kept for the whole message then,
+    /// not delivered on its own.
+    pub fn remote_batch_line(
+        &self,
+        origin_sid: &str,
+        source: &str,
+        target: &str,
+        notice: bool,
+        msgid: Option<&str>,
+        text: &str,
+    ) -> bool {
+        let Some(msgid) = msgid else {
+            return false;
+        };
+        // The first line carries the batch msgid itself.
+        let (batch, concat) = crate::s2s::parse_batch_line_msgid(msgid).unwrap_or((msgid, false));
+        let folded = self.fold(target);
+        let mut open = self.remote_batches.lock();
+        // Only a line for the same destination, of the same kind, belongs
+        // to it; any other is delivered on its own.
+        let Some(collecting) = open.get_mut(batch).filter(|b| {
+            b.origin_sid == origin_sid
+                && b.source == source
+                && b.notice == notice
+                && b.names(self, &folded)
+        }) else {
+            return false;
+        };
+        // The sender's limits hold for what it relays: its lines re-cut to
+        // fit the wire are at most its lines plus its bytes over the
+        // smallest piece. Past them (a misbehaving peer) the message is
+        // dropped whole, not delivered in part.
+        if collecting.lines.len() >= MAX_REMOTE_BATCH_LINES
+            || collecting.bytes + text.len() > 2 * crate::cap::MULTILINE_MAX_BYTES
+        {
+            collecting.overflowed = true;
+        } else {
+            collecting.bytes += text.len() + 1;
+            collecting.lines.push((text.to_owned(), concat));
+            collecting.ids.push(msgid.to_owned());
+            drop(open);
+            // A REDACT made here names the line too, for servers older than
+            // 1.9.1 that stored it on its own (see `propagate_redact`).
+            if msgid != batch {
+                self.relayed_lines.lock().note(batch, msgid, None);
+            }
+        }
+        true
+    }
+
+    /// A peer finished relaying the multiline message `msgid` (`SMULTI -`):
+    /// deliver it to local recipients, record it, and pass it on.
+    pub fn remote_batch_close(&self, origin_sid: &str, msgid: &str, source: &str, target: &str) {
+        let folded = self.fold(target);
+        let ours = self.remote_batches.lock().get(msgid).is_some_and(|b| {
+            b.origin_sid == origin_sid && b.source == source && b.names(self, &folded)
+        });
+        if ours {
+            self.deliver_remote_batch(msgid);
+        }
+    }
+
+    /// A destination was renamed (a channel, or a user's nick) while
+    /// multiline messages to it are still being collected: they follow it,
+    /// rather than going to whatever takes the old name meanwhile.
+    pub fn retarget_remote_batches(&self, old_folded: &str, new_name: &str) {
+        for batch in self.remote_batches.lock().values_mut() {
+            let (sigil, base) = match batch.target.split_at_checked(1) {
+                Some((s @ ("@" | "+"), rest)) if self.is_channel(rest) => (s, rest),
+                _ => ("", batch.target.as_str()),
+            };
+            if self.fold(base) == old_folded {
+                let earlier = self.fold(&batch.target);
+                batch.earlier.push(earlier);
+                batch.target = format!("{sigil}{new_name}");
+            }
+        }
+    }
+
+    /// The link lines the multiline message `msgid` being collected fans out
+    /// into when it ends (its lines and frames), for backpressure.
+    pub fn remote_batch_frames(&self, msgid: &str) -> usize {
+        self.remote_batches
+            .lock()
+            .get(msgid)
+            .map_or(0, |batch| batch.lines.len() + 2)
+    }
+
+    /// A multiline message from `origin_sid` whose end never came, and the
+    /// link lines it fans out into (see
+    /// [`Self::flush_expired_remote_batch`]): one at a time, so the room
+    /// waited for is the room it takes.
+    pub fn next_expired_remote_batch(&self, origin_sid: &str) -> Option<(String, usize)> {
+        self.remote_batches
+            .lock()
+            .iter()
+            .find(|(_, b)| b.origin_sid == origin_sid && b.expired())
+            .map(|(id, b)| (id.clone(), b.lines.len() + 2))
+    }
+
+    /// Room for the `frames` of a peer's multiline message on the links it
+    /// goes out on ([`Self::room_on_links_for`]). Those can change while it
+    /// waits (a peer's member joins the channel): then the room is for the
+    /// links it goes out on now, waited for again, each time looked at again
+    /// once found, until they stay the same or [`LINK_ROOM_WAIT`] has passed
+    /// (then what room the links it goes out on have free is held, at once).
+    pub async fn room_for_remote_batch(
+        &self,
+        origin_sid: &str,
+        msgid: &str,
+        frames: usize,
+    ) -> LinkRoom {
+        let deadline = tokio::time::Instant::now() + LINK_ROOM_WAIT;
+        self.room_for_remote_batch_until(origin_sid, msgid, frames, deadline)
+            .await
+    }
+
+    /// [`Self::room_for_remote_batch`], waiting until `deadline` at most.
+    async fn room_for_remote_batch_until(
+        &self,
+        origin_sid: &str,
+        msgid: &str,
+        frames: usize,
+        deadline: tokio::time::Instant,
+    ) -> LinkRoom {
+        let sorted = |mut links: Vec<String>| {
+            links.sort();
+            links
+        };
+        let mut links = sorted(self.remote_batch_links(origin_sid, msgid));
+        let mut last = false;
+        loop {
+            let room = self.room_on_links_until(&links, frames, deadline).await;
+            let now = sorted(self.remote_batch_links(origin_sid, msgid));
+            if now == links || last {
+                return room;
+            }
+            // Past the wait, the room is still for the links it goes out on
+            // now: what they have free is held once more, without a wait.
+            last = tokio::time::Instant::now() >= deadline;
+            drop(room);
+            links = now;
+        }
+    }
+
+    /// The links the multiline message `msgid` being collected from
+    /// `origin_sid` goes out on when it is delivered: the other peers with
+    /// members of its channel, or the one towards its recipient, as they
+    /// are now. Room is waited for on these alone; a link it never reaches
+    /// can't hold it up.
+    #[must_use]
+    pub fn remote_batch_links(&self, origin_sid: &str, msgid: &str) -> Vec<String> {
+        let Some(batch) = self.remote_batches.lock().get(msgid).cloned() else {
+            return Vec::new();
+        };
+        let mut links = self.links_towards(&self.remote_batch_target(&batch));
+        links.retain(|sid| sid != origin_sid);
+        links
+    }
+
+    /// The links a message to `target` goes out on: the peers with members
+    /// of the channel (with any STATUSMSG prefix), or the one towards a
+    /// remote recipient; none for a local one.
+    #[must_use]
+    pub fn links_towards(&self, target: &str) -> Vec<String> {
+        if self.is_channel(target.trim_start_matches(['@', '+'])) {
+            self.channel_link_peers(target)
+                .map(|peers| peers.into_iter().collect())
+                .unwrap_or_default()
+        } else if self.find_client(&self.fold(target)).is_some() {
+            Vec::new()
+        } else {
+            self.find_remote_user(&self.fold(target))
+                .and_then(|user| self.route_for(&user.server_sid))
+                .into_iter()
+                .collect()
+        }
+    }
+
+    /// Wait (up to [`LINK_ROOM_WAIT`] each) until each of the links `sids`
+    /// has room for `lines` more lines, and keep it for the caller: no
+    /// other block is queued on those links, nor room held there, until
+    /// the [`LinkRoom`] returned is dropped. Queue the block first.
+    pub async fn room_on_links_for(&self, sids: &[String], lines: usize) -> LinkRoom {
+        self.room_on_links_until(sids, lines, tokio::time::Instant::now() + LINK_ROOM_WAIT)
+            .await
+    }
+
+    /// [`Server::room_on_links_for`], waiting until `deadline` at most:
+    /// past it, what room the links have now is held, without a wait.
+    pub(crate) async fn room_on_links_until(
+        &self,
+        sids: &[String],
+        lines: usize,
+        deadline: tokio::time::Instant,
+    ) -> LinkRoom {
+        let links: Vec<LinkHandle> = self
+            .links
+            .iter()
+            .filter(|l| sids.contains(&l.sid))
+            .map(|l| l.clone())
+            .collect();
+        // Looked at and filled under the links' gates: another block that
+        // also found the room free cannot take it meanwhile. Once all have
+        // room together (or the wait is over), it is held as slots at once:
+        // nothing is held while waiting, so a slow link does not keep a
+        // fast one's queue from draining.
+        let Some(gates) = lock_gates(&links, deadline).await else {
+            // No room held: the lines go out as they come.
+            return LinkRoom {
+                links: Vec::new(),
+                _gates: Vec::new(),
+            };
+        };
+        let want = |l: &LinkHandle| lines.min(l.tx.max_capacity());
+        loop {
+            let timed_out = tokio::time::Instant::now() >= deadline;
+            let waiting: Vec<&LinkHandle> = links
+                .iter()
+                .filter(|l| !l.tx.is_closed() && l.tx.capacity() < want(l))
+                .collect();
+            if waiting.is_empty() || timed_out {
+                #[cfg(test)]
+                for link in &links {
+                    link.room_hook.call("room");
+                }
+                // Held at once. A line another producer queued since the
+                // look can leave a link short: then let all go and wait
+                // again, until the wait is over. From taking the slots to
+                // holding them as the room (or giving them back), they are
+                // pending (`tentative`): a send that finds the queue full
+                // of them meanwhile waits and looks again (see
+                // [`LinkHandle::queue`]), rather than close the link.
+                for link in &links {
+                    link.tentative.fetch_add(1, Ordering::SeqCst);
+                }
+                let held: Vec<Vec<mpsc::OwnedPermit<Bytes>>> = links
+                    .iter()
+                    .map(|link| {
+                        (0..want(link))
+                            .map_while(|_| link.tx.clone().try_reserve_owned().ok())
+                            .collect()
+                    })
+                    .collect();
+                #[cfg(test)]
+                for link in &links {
+                    link.room_hook.call("reserved");
+                }
+                let short = links
+                    .iter()
+                    .zip(&held)
+                    .any(|(l, h)| !l.tx.is_closed() && h.len() < want(l));
+                let done = !short || timed_out;
+                if done {
+                    let holder = Holder::current();
+                    for (link, permits) in links.iter().zip(held) {
+                        *link.reserved.lock() = Some(Reserved {
+                            holder,
+                            permits,
+                            behind: std::collections::VecDeque::new(),
+                        });
+                    }
+                } else {
+                    drop(held);
+                    for link in &links {
+                        link.given_back.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                for link in &links {
+                    link.tentative.fetch_sub(1, Ordering::SeqCst);
+                }
+                if done {
+                    if timed_out {
+                        for link in waiting {
+                            tracing::warn!(event = "link.backpressure_timeout", peer = %link.name, "a link is not draining its send queue");
+                        }
+                    }
+                    break;
+                }
+            }
+            tokio::time::sleep(LINK_ROOM_POLL).await;
+        }
+        LinkRoom {
+            links,
+            _gates: gates,
+        }
+    }
+
+    /// Deliver, with what it has, the multiline message `msgid` from
+    /// `origin_sid` whose end never came; it is delivered once.
+    pub fn flush_expired_remote_batch(&self, origin_sid: &str, msgid: &str) {
+        let expired = self
+            .remote_batches
+            .lock()
+            .get(msgid)
+            .is_some_and(|b| b.origin_sid == origin_sid && b.expired());
+        if expired {
+            self.deliver_remote_batch(msgid);
+        }
+    }
+
+    /// Deliver the multiline messages a peer whose link went down had not
+    /// finished, with the lines that arrived, one at a time: each waits for
+    /// room on the links it goes out on, as one whose end never came does
+    /// (see [`Self::next_expired_remote_batch`]), so several of them can't
+    /// overflow a queue downstream. The waits share one bound,
+    /// [`LINK_ROOM_WAIT`]: past it, the rest go out at once, in what room
+    /// their links have free then.
+    pub async fn flush_remote_batches_of(&self, origin_sid: &str) {
+        let deadline = tokio::time::Instant::now() + LINK_ROOM_WAIT;
+        loop {
+            let next = self
+                .remote_batches
+                .lock()
+                .iter()
+                .find(|(_, b)| b.origin_sid == origin_sid)
+                .map(|(id, b)| (id.clone(), b.lines.len() + 2));
+            let Some((msgid, frames)) = next else {
+                return;
+            };
+            // Past the bound, each holds what room its links have free, at
+            // once: on the links it goes out on then, also one that joined
+            // during the wait.
+            let room = self
+                .room_for_remote_batch_until(origin_sid, &msgid, frames, deadline)
+                .await;
+            if tokio::time::Instant::now() >= deadline {
+                tracing::warn!(peer = %origin_sid, "flushing a dropped link's multiline messages without waiting for room");
+            }
+            self.deliver_remote_batch(&msgid);
+            drop(room);
+            // Delivered (or dropped) once, whatever became of it.
+            self.remote_batches.lock().remove(&msgid);
+        }
+    }
+
+    /// Deliver (and drop) the collected multiline messages `which` selects.
+    fn flush_remote_batches(&self, which: impl Fn(&RemoteBatch) -> bool) {
+        let ids: Vec<String> = self
+            .remote_batches
+            .lock()
+            .iter()
+            .filter(|(_, b)| which(b))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for msgid in ids {
+            self.deliver_remote_batch(&msgid);
+        }
+    }
+
+    /// A complete multiline message from a peer: to a channel or a user, as
+    /// one message, the way a local one is delivered. It stays among the
+    /// open ones, where a redaction marks it, until it is committed under
+    /// [`Self::history_order`]: a redaction either comes first and it is
+    /// dropped, or comes after it is stored, shown and passed on.
+    fn deliver_remote_batch(&self, msgid: &str) {
+        let Some(batch) = self.remote_batches.lock().get(msgid).cloned() else {
+            return;
+        };
+        if batch.overflowed {
+            self.remote_batches.lock().remove(msgid);
+            tracing::warn!(peer = %batch.origin_sid, %msgid, "dropping a relayed multiline message over the limits");
+            return;
+        }
+        if self.is_channel(batch.target.trim_start_matches(['@', '+'])) {
+            self.deliver_remote_channel_batch(msgid, batch);
+        } else {
+            self.deliver_remote_user_batch(msgid, &batch);
+        }
+    }
+
+    /// Take the open multiline message `msgid` out to commit it, holding
+    /// the history order (see [`Self::deliver_remote_batch`]): `None` when
+    /// it was redacted meanwhile (or is gone).
+    ///
+    /// `key_of` names the history the message goes to. A rename meanwhile
+    /// moves it (`retarget_remote_batches`; a channel's, under the order of
+    /// both names), so the key is checked again once its order is held, and
+    /// the batch taken out names its destination as it is now.
+    fn take_remote_batch(
+        &self,
+        msgid: &str,
+        key_of: impl Fn(&RemoteBatch) -> String,
+    ) -> Option<(parking_lot::MutexGuard<'_, ()>, RemoteBatch)> {
+        // `key_of` looks up channels and users: not under the lock of the
+        // open batches.
+        let snapshot = || self.remote_batches.lock().get(msgid).cloned();
+        loop {
+            let key = key_of(&snapshot()?);
+            let order = self.history_order(&key);
+            if key_of(&snapshot()?) != key {
+                continue;
+            }
+            let batch = self.remote_batches.lock().remove(msgid)?;
+            return (!batch.redacted).then_some((order, batch));
+        }
+    }
+
+    /// The channel `batch` goes to: the one it was for when it opened,
+    /// under whatever name it has now, while it is listed (one reaped while
+    /// something still holds it is gone all the same); or, of a registered
+    /// one, the next under the same registration.
+    fn remote_batch_channel(&self, batch: &RemoteBatch) -> Option<Arc<ChannelEntry>> {
+        if let Some(opened) = batch.channel.as_ref().and_then(Weak::upgrade) {
+            let name = self.fold(&opened.data.lock().name);
+            if self
+                .find_channel(&name)
+                .is_some_and(|listed| Arc::ptr_eq(&listed, &opened))
+            {
+                return Some(opened);
+            }
+        }
+        let folded = self.fold(batch.target.trim_start_matches(['@', '+']));
+        let channel = self.find_channel(&folded)?;
+        (batch.registration.is_some() && self.registration_id(&folded) == batch.registration)
+            .then_some(channel)
+    }
+
+    /// The user a private `batch` goes to: the one it was for when it
+    /// opened, while it is still that user (by its id, or its uid in the
+    /// same epoch), whatever nick it has now.
+    fn remote_batch_user(
+        &self,
+        batch: &RemoteBatch,
+    ) -> (Option<Arc<ClientEntry>>, Option<RemoteUser>) {
+        match &batch.recipient {
+            Some(BatchRecipient::Local(id)) => (
+                self.client_by_id(*id).filter(|client| {
+                    self.find_client(&self.fold(&client.nick()))
+                        .is_some_and(|listed| Arc::ptr_eq(&listed, client))
+                }),
+                None,
+            ),
+            Some(BatchRecipient::Remote(uid, epoch)) => {
+                (None, self.remote_user_in_epoch(uid, epoch))
+            }
+            None => (None, None),
+        }
+    }
+
+    /// Where `batch` goes now, as a message target: its channel (with any
+    /// STATUSMSG prefix) or user under the name it has now; the name it
+    /// was sent to when that is gone.
+    fn remote_batch_target(&self, batch: &RemoteBatch) -> String {
+        let (sigil, base) = match batch.target.split_at_checked(1) {
+            Some((s @ ("@" | "+"), rest)) if self.is_channel(rest) => (s, rest),
+            _ => ("", batch.target.as_str()),
+        };
+        if self.is_channel(base) {
+            return match self.remote_batch_channel(batch) {
+                Some(channel) => format!("{sigil}{}", channel.data.lock().name),
+                None => batch.target.clone(),
+            };
+        }
+        match self.remote_batch_user(batch) {
+            (Some(client), _) => client.nick(),
+            (None, Some(user)) => user.nick,
+            (None, None) => batch.target.clone(),
+        }
+    }
+
+    /// A remote user's identity across nick changes: its uid, and the
+    /// epoch it has here (see `remote_epochs`).
+    pub(crate) fn remote_identity(&self, user: &RemoteUser) -> (String, String) {
+        (user.uid.clone(), user.epoch.clone())
+    }
+
+    /// The remote user `uid` names, while it is the one of `epoch`.
+    pub(crate) fn remote_user_in_epoch(&self, uid: &str, epoch: &str) -> Option<RemoteUser> {
+        let user = self.remote_user_by_uid(uid)?;
+        (self.remote_identity(&user).1 == epoch).then_some(user)
+    }
+
+    fn deliver_remote_channel_batch(&self, msgid: &str, snapshot: RemoteBatch) {
+        let base_of = |target: &str| target.trim_start_matches(['@', '+']).to_owned();
+        let Some(bound) = self.remote_batch_channel(&snapshot) else {
+            self.remote_batches.lock().remove(msgid);
+            return;
+        };
+        let base_name = bound.data.lock().name.clone();
+        let source_nick = snapshot
+            .source
+            .split('!')
+            .next()
+            .unwrap_or(&snapshot.source);
+        // The plugin policy, line by line as for a local batch (and never
+        // for server-originated output, see `deliver_channel_message`).
+        let from_server = self.server_source_sid(&snapshot.source).is_some();
+        let mut lines = Vec::with_capacity(snapshot.lines.len());
+        let mut ids = Vec::with_capacity(snapshot.lines.len());
+        for ((text, concat), id) in snapshot.lines.iter().zip(&snapshot.ids) {
+            let text = match self.plugins().filter(|_| !from_server) {
+                Some(host) => {
+                    let outcome = host.on_channel_message(source_nick, &base_name, text);
+                    self.apply_plugin_actions(outcome.actions);
+                    if outcome.verdict == crate::plugin::Verdict::Block {
+                        continue;
+                    }
+                    outcome.replacement.unwrap_or_else(|| text.clone())
+                }
+                None => text.clone(),
+            };
+            lines.push((text, *concat));
+            ids.push(id.clone());
+        }
+        // Committed in the history order (see `deliver_remote_batch`) of
+        // the channel it goes to, under the name it has now; the plugins
+        // ran before it.
+        let Some((_order, batch)) =
+            self.take_remote_batch(msgid, |b| self.fold(&base_of(&self.remote_batch_target(b))))
+        else {
+            return;
+        };
+        let status = match batch.target.split_at_checked(1) {
+            Some(("@", rest)) if self.is_channel(rest) => Some(true),
+            Some(("+", rest)) if self.is_channel(rest) => Some(false),
+            _ => None,
+        };
+        let Some(channel) = self.remote_batch_channel(&batch) else {
+            return;
+        };
+        // Under the name the channel has now (with any STATUSMSG prefix):
+        // the lines are cut to fit it.
+        let display = channel.data.lock().name.clone();
+        let folded = self.fold(&display);
+        let wire_target_len = display.len() + usize::from(status.is_some());
+        // A plugin's rewrite fits the frame (`:<source> <COMMAND> <target> :`).
+        let max = crate::history::line_text_max(
+            batch.source.len(),
+            if batch.notice { "NOTICE" } else { "PRIVMSG" },
+            wire_target_len,
+        );
+        for (text, _) in &mut lines {
+            let fitted = crate::command::truncate_to(text, max).len();
+            text.truncate(fitted);
+        }
+        if lines.iter().all(|(text, _)| text.is_empty()) {
+            return;
+        }
+        let (account, bot, oper) = self.remote_source_meta(&batch.source);
+        let joined = join_batch_lines(&lines);
+        if status.is_none() {
+            self.record_channel_history(
+                &folded,
+                Some(&channel),
+                Arc::new(crate::history::StoredMessage {
+                    msgid: msgid.to_owned(),
+                    time_ms: batch.time_ms,
+                    source: batch.source.clone(),
+                    account: account.clone(),
+                    kind: message_kind(batch.notice),
+                    target: display.clone(),
+                    text: joined.clone(),
+                }),
+            );
+        }
+        let wire_target = match status {
+            Some(true) => format!("@{display}"),
+            Some(false) => format!("+{display}"),
+            None => display.clone(),
+        };
+        let message = RemoteMultiline {
+            msgid,
+            source: &batch.source,
+            target: &wire_target,
+            notice: batch.notice,
+            time_ms: batch.time_ms,
+            tags: batch.tags.as_deref(),
+            account: account.clone(),
+            bot,
+            oper,
+        };
+        // The local members it reaches (a STATUSMSG batch: those holding the
+        // status), each as one message (see `RemoteParts::send_to`).
+        let members: Vec<Arc<ClientEntry>> = channel
+            .data
+            .lock()
+            .members
+            .values()
+            .filter(|m| status.is_none_or(|op_only| m.prefix.op || (!op_only && m.prefix.voice)))
+            .map(|m| m.entry.clone())
+            .collect();
+        let mut parts = message.parts(&self.history, &lines);
+        for member in &members {
+            parts.send_to(member);
+        }
+        let first = parts.first.take();
+        if status.is_none()
+            && !batch.notice
+            && crate::webpush::pushable(&joined)
+            && let Some(event) = first
+        {
+            self.push_mentions(&channel, &event, &joined, None, account.as_deref());
+        }
+        // On to the other peers with members, as one message again.
+        if let Some(peers) = self.channel_link_peers(&wire_target) {
+            let frames = message.frames(&lines, &ids, true);
+            for peer in peers {
+                if peer == batch.origin_sid {
+                    continue;
+                }
+                for frame in &frames {
+                    self.send_to_link(&peer, frame.clone());
+                }
+            }
+        }
+    }
+
+    fn deliver_remote_user_batch(&self, msgid: &str, snapshot: &RemoteBatch) {
+        // The plugin policy, line by line as for a local batch, for a local
+        // recipient (one it only passes through towards stays out, see
+        // `relayed_private_policy`). Run before the commit, as for a
+        // channel's.
+        let Some(recipient) = snapshot.recipient.clone() else {
+            // For nobody here when it opened: nobody gets it.
+            self.remote_batches.lock().remove(msgid);
+            return;
+        };
+        let policed = matches!(recipient, BatchRecipient::Local(_)).then(|| {
+            let target_nick = self.remote_batch_target(snapshot);
+            snapshot
+                .lines
+                .iter()
+                .filter_map(|(text, concat)| {
+                    self.relayed_private_policy(
+                        &snapshot.source,
+                        &target_nick,
+                        snapshot.notice,
+                        text,
+                    )
+                    .map(|text| (text, *concat))
+                })
+                .collect::<Vec<_>>()
+        });
+        // Committed in the history order (see `deliver_remote_batch`), to
+        // the recipient as it is named now.
+        let key_of = |b: &RemoteBatch| {
+            let source_nick = b.source.split('!').next().unwrap_or(&b.source);
+            self.dm_key(source_nick, &self.fold(&self.remote_batch_target(b)))
+        };
+        let Some((_order, mut batch)) = self.take_remote_batch(msgid, key_of) else {
+            return;
+        };
+        if batch.lines.iter().all(|(text, _)| text.is_empty()) {
+            return;
+        }
+        let key = key_of(&batch);
+        let (account, bot, oper) = self.remote_source_meta(&batch.source);
+        // Only the user it was for when it opened gets it, under the name
+        // it has now: not one that took that name since it left.
+        let (client, remote) = self.remote_batch_user(&batch);
+        if let Some(client) = client {
+            let Some(lines) = policed else {
+                return;
+            };
+            if lines.iter().all(|(text, _)| text.is_empty()) {
+                return;
+            }
+            batch.lines = lines;
+            let target_nick = client.nick();
+            let joined = join_batch_lines(&batch.lines);
+            self.history.record(
+                &key,
+                Arc::new(crate::history::StoredMessage {
+                    msgid: msgid.to_owned(),
+                    time_ms: batch.time_ms,
+                    source: batch.source.clone(),
+                    account: account.clone(),
+                    kind: message_kind(batch.notice),
+                    target: target_nick.clone(),
+                    text: joined.clone(),
+                }),
+            );
+            // The recipient's SILENCE list applies to remote senders too.
+            if client.silences(&batch.source) {
+                return;
+            }
+            let message = RemoteMultiline {
+                msgid,
+                source: &batch.source,
+                target: &target_nick,
+                notice: batch.notice,
+                time_ms: batch.time_ms,
+                tags: batch.tags.as_deref(),
+                account: account.clone(),
+                bot,
+                oper,
+            };
+            // Each device as it negotiated, the whole message at once.
+            let mut parts = message.parts(&self.history, &batch.lines);
+            parts.send_to(&client);
+            let first = parts.first.take();
+            if !batch.notice
+                && crate::webpush::pushable(&joined)
+                && let Some(event) = first
+            {
+                self.push_to(&client, &event, account.as_deref());
+            }
+        } else if let Some(remote) = remote {
+            // Multi-hop: on towards the target's server, still one message.
+            let message = RemoteMultiline {
+                msgid,
+                source: &batch.source,
+                target: &remote.nick,
+                notice: batch.notice,
+                time_ms: batch.time_ms,
+                tags: batch.tags.as_deref(),
+                account,
+                bot,
+                oper,
+            };
+            for frame in message.frames(&batch.lines, &batch.ids, false) {
+                self.send_towards(&remote.server_sid, frame);
+            }
+        }
+    }
+
+    /// The directly linked peers that route a member of `channel_name` (a
+    /// STATUSMSG sigil is ignored), or `None` when there are none.
+    pub fn channel_link_peers(&self, channel_name: &str) -> Option<HashSet<String>> {
+        if self.links.is_empty() {
+            return None;
+        }
+        let folded = self.fold(channel_name.trim_start_matches(['@', '+']));
+        let channel = self.find_channel(&folded)?;
+        self.peers_of_channel(&channel)
+    }
+
+    /// [`Self::channel_link_peers`] of `channel` itself, while it is listed
+    /// under the name it has: one reaped meanwhile reaches nobody (not the
+    /// channel that took its name since).
+    #[must_use]
+    pub fn bound_channel_link_peers(&self, channel: &Arc<ChannelEntry>) -> Option<HashSet<String>> {
+        if self.links.is_empty() {
+            return None;
+        }
+        let folded = self.fold(&channel.data.lock().name);
+        if !self
+            .find_channel(&folded)
+            .is_some_and(|listed| Arc::ptr_eq(&listed, channel))
+        {
+            return None;
+        }
+        self.peers_of_channel(channel)
+    }
+
+    /// The directly-linked peers routing the remote members of `channel`.
+    fn peers_of_channel(&self, channel: &Arc<ChannelEntry>) -> Option<HashSet<String>> {
+        let sids: HashSet<String> = channel
+            .data
+            .lock()
+            .remote_members
+            .values()
+            .map(|m| m.server_sid.clone())
+            .collect();
+        if sids.is_empty() {
+            return None;
+        }
+        Some(sids.iter().filter_map(|sid| self.route_for(sid)).collect())
     }
 
     /// The account and bot flag of a relayed message's remote source. Extracts
@@ -5813,11 +7503,28 @@ impl Server {
         old_folded: &str,
         new_name: &str,
     ) -> Result<Arc<ChannelEntry>, RenameError> {
+        self.rename_channel_then(old_folded, new_name, |_| {})
+    }
+
+    /// [`Self::rename_channel`], then `announce` the rename (to members and
+    /// links) before the history order of either name is released: a
+    /// multiline message that closes under the new name meanwhile goes out
+    /// only after the rename did, so no client or server gets it for a
+    /// name it does not know yet.
+    pub fn rename_channel_then(
+        &self,
+        old_folded: &str,
+        new_name: &str,
+        announce: impl FnOnce(&Arc<ChannelEntry>),
+    ) -> Result<Arc<ChannelEntry>, RenameError> {
         let new_folded = self.fold(new_name);
         let Some(channel) = self.find_channel(old_folded) else {
             return Err(RenameError::NoSuchChannel);
         };
         let mut moved_registration = false;
+        // No multiline message is committed, nor a message redacted, under
+        // either name meanwhile (see `Server::history_order`).
+        let _order = self.history_order_of_both(old_folded, &new_folded);
         // Until the old name is gone (below), no message is recorded under
         // it: its history is on the way to the new name.
         let moving = self.history_move.write();
@@ -5853,6 +7560,9 @@ impl Server {
                     slot.insert(channel.clone());
                 }
             }
+            if let Some((_, id)) = self.registration_ids.remove(old_folded) {
+                self.registration_ids.insert(new_folded.clone(), id);
+            }
             if let Some((_, mut record)) = self.registered_channels.remove(old_folded) {
                 record.folded = new_folded.clone();
                 record.name = new_name.to_owned();
@@ -5863,6 +7573,10 @@ impl Server {
                 moved_registration = true;
             }
             self.channels.remove(old_folded);
+            self.retarget_remote_batches(old_folded, new_name);
+            self.renamed_channels
+                .lock()
+                .note(old_folded, &new_folded, &channel);
         }
         drop(moving);
         let (local_ids, remote_uids) = {
@@ -5911,6 +7625,7 @@ impl Server {
                     .insert(format!("{owner}\0{new_folded}"), value);
             }
         }
+        announce(&channel);
         Ok(channel)
     }
 
@@ -6036,18 +7751,32 @@ impl Server {
     /// Apply a channel rename arriving over a link: move the local state and
     /// resync local members.
     ///
-    /// Returns whether the frame goes on to the other links. A rename this
-    /// server must refuse (the new name is registered or taken here) is not
-    /// passed on: the network is told to undo it instead (an `SRENAME` back
+    /// The frame goes on to the other links through `forward`. A rename
+    /// this server must refuse (the new name is registered or taken here)
+    /// is not passed on: the network is told to undo it instead (an `SRENAME` back
     /// from this server), so every server keeps the same name. An undo that
     /// is itself refused is not answered again.
-    pub fn remote_rename(&self, source: &str, old: &str, new: &str, reason: &str) -> bool {
+    ///
+    /// `forward` passes the frame on, in the history order of both names
+    /// like the local announcement (see [`Self::rename_channel_then`]).
+    pub fn remote_rename(
+        &self,
+        source: &str,
+        old: &str,
+        new: &str,
+        reason: &str,
+        forward: impl FnOnce(),
+    ) {
         let old_folded = self.fold(old);
-        match self.rename_channel(&old_folded, new) {
-            Ok(channel) => {
-                self.broadcast_rename(&channel, old, &self.remote_source_mask(source), reason);
-                true
+        let mut forward = Some(forward);
+        let mut announce = |channel: &Arc<ChannelEntry>| {
+            self.broadcast_rename(channel, old, &self.remote_source_mask(source), reason);
+            if let Some(forward) = forward.take() {
+                forward();
             }
+        };
+        match self.rename_channel_then(&old_folded, new, &mut announce) {
+            Ok(_) => {}
             Err(RenameError::NameInUse) => {
                 // A server as the source is an undo (only servers send
                 // those; a user's rename names the user's uid).
@@ -6063,9 +7792,12 @@ impl Server {
                 } else {
                     tracing::warn!(%old, %new, %source, "channel rename undo refused");
                 }
-                false
             }
-            Err(RenameError::NoSuchChannel) => true,
+            Err(RenameError::NoSuchChannel) => {
+                if let Some(forward) = forward.take() {
+                    forward();
+                }
+            }
         }
     }
 
@@ -6114,6 +7846,7 @@ impl Server {
             }
         }
         for record in records {
+            self.note_registration(&record.folded);
             self.registered_channels
                 .insert(record.folded.clone(), record);
         }
@@ -6171,8 +7904,20 @@ impl Server {
         if let Some(store) = self.chanreg.get() {
             store.upsert(&record);
         }
+        self.note_registration(folded);
         self.registered_channels.insert(folded.to_owned(), record);
         true
+    }
+
+    /// A channel is registered under `folded`: a new registration.
+    fn note_registration(&self, folded: &str) {
+        let id = self.last_registration.fetch_add(1, Ordering::SeqCst) + 1;
+        self.registration_ids.insert(folded.to_owned(), id);
+    }
+
+    /// The identity of the registration under `folded`, if it is registered.
+    fn registration_id(&self, folded: &str) -> Option<u64> {
+        self.registration_ids.get(folded).map(|id| *id)
     }
 
     /// [`Server::register_channel`] for the account `founder` (its name and
@@ -6195,6 +7940,7 @@ impl Server {
 
     /// Drop a channel registration entirely.
     pub fn drop_channel_registration(&self, folded: &str) {
+        self.registration_ids.remove(folded);
         if self.registered_channels.remove(folded).is_some()
             && let Some(store) = self.chanreg.get()
         {
@@ -6488,27 +8234,290 @@ impl Server {
         self.propagate_to_links(&msg.to_line());
     }
 
+    /// Hold this while committing a multiline message to the history `key`
+    /// (a channel's folded name, a conversation's pair key) — storing,
+    /// delivering and relaying it — or while redacting a message there,
+    /// from the lookup to the relay. A redaction then either finds the
+    /// message and goes out after its lines, on every link, or finds
+    /// nothing (an open batch it marks instead). Never held across plugin
+    /// calls or an `.await`, and never two at once.
+    pub fn history_order(&self, key: &str) -> parking_lot::MutexGuard<'_, ()> {
+        self.history_order[history_order_stripe(key)].lock()
+    }
+
+    /// Which of the [`Self::history_order`] locks `key` shares: a rename
+    /// takes the lower of its two names' first (for tests that order a
+    /// commit against a rename).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn history_order_stripe_of(key: &str) -> usize {
+        history_order_stripe(key)
+    }
+
+    /// How many multiline messages have delivered their lines and wait for
+    /// their history order to commit (for tests that order a commit
+    /// against a rename).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn multiline_commits_waiting(&self) -> usize {
+        self.commits_waiting.load(Ordering::SeqCst)
+    }
+
+    /// Note that a multiline message waits for its commit (`true`) or got
+    /// its order (`false`).
+    pub(crate) fn note_commit_waiting(&self, waiting: bool) {
+        if waiting {
+            self.commits_waiting.fetch_add(1, Ordering::SeqCst);
+        } else {
+            self.commits_waiting.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Whether the [`Self::history_order`] of `key` is held now (for
+    /// tests that order a commit against a rename).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn history_order_is_held(&self, key: &str) -> bool {
+        self.history_order[history_order_stripe(key)].is_locked()
+    }
+
+    /// [`Self::history_order`] of two keys at once, for a channel rename:
+    /// taken in stripe order, so two renames can't deadlock. While it is
+    /// held, nothing is committed or redacted under either name, so a
+    /// commit that holds the order of the name it found keeps it until it
+    /// is done.
+    fn history_order_of_both(
+        &self,
+        a: &str,
+        b: &str,
+    ) -> (
+        parking_lot::MutexGuard<'_, ()>,
+        Option<parking_lot::MutexGuard<'_, ()>>,
+    ) {
+        let (first, second) = {
+            let (x, y) = (history_order_stripe(a), history_order_stripe(b));
+            (x.min(y), (x != y).then_some(x.max(y)))
+        };
+        let first = self.history_order[first].lock();
+        (
+            first,
+            second.map(|stripe| self.history_order[stripe].lock()),
+        )
+    }
+
+    /// The [`Self::history_order`] locks of all of `keys`, taken in stripe
+    /// order (as [`Self::history_order_of_both`] takes two).
+    fn history_order_of_all(&self, keys: &[&str]) -> Vec<parking_lot::MutexGuard<'_, ()>> {
+        let mut stripes: Vec<usize> = keys.iter().map(|k| history_order_stripe(k)).collect();
+        stripes.sort_unstable();
+        stripes.dedup();
+        stripes
+            .into_iter()
+            .map(|stripe| self.history_order[stripe].lock())
+            .collect()
+    }
+
     /// Propagate a local message redaction to all peers (S2S). Flooded like
     /// WALLOPS: every server holding replayable history for the target must
     /// delete the message.
-    pub fn propagate_redact(&self, client_id: u64, target: &str, msgid: &str, reason: &str) {
+    pub fn propagate_redact(
+        &self,
+        client_id: u64,
+        target: &str,
+        msgid: &str,
+        reason: &str,
+        removed: &[Arc<crate::history::StoredMessage>],
+    ) {
+        let mut lines = self.relayed_lines.lock().take(msgid);
         if self.links.is_empty() {
             return;
         }
-        let msg = crate::s2s::LinkMessage::Sredact {
-            source: self.local_uid(client_id),
-            target: target.to_owned(),
-            msgid: msgid.to_owned(),
-            reason: reason.to_owned(),
-        };
-        self.propagate_to_links(&msg.to_line());
+        // Not remembered (relayed before a restart, or long ago): a
+        // multiline message was relayed in the pieces its stored text cuts
+        // into, so the line msgids follow from it. The first line is the
+        // batch msgid itself; a message of one piece has no others.
+        if lines.is_empty()
+            && let Some(message) = removed
+                .iter()
+                .find(|m| m.msgid == msgid && m.kind.is_message())
+        {
+            lines = crate::history::message_pieces(message)
+                .into_iter()
+                .enumerate()
+                .skip(1)
+                .map(|(index, (_, concat))| crate::s2s::batch_line_msgid(msgid, index, concat))
+                .collect();
+        }
+        // Lines this server stored one by one (the batch came through a
+        // server older than 1.9.1): every server on that path stored them
+        // under the same msgids.
+        for message in removed {
+            if message.msgid != msgid && !lines.contains(&message.msgid) {
+                lines.push(message.msgid.clone());
+            }
+        }
+        let source = self.local_uid(client_id);
+        // The batch msgid for 1.9.1 servers, then each line msgid for older
+        // ones, which stored a relayed multiline message line by line (a
+        // 1.9.1 server finds no such line and tells no client).
+        for msgid in std::iter::once(msgid.to_owned()).chain(lines) {
+            let msg = crate::s2s::LinkMessage::Sredact {
+                source: source.clone(),
+                target: target.to_owned(),
+                msgid,
+                reason: reason.to_owned(),
+            };
+            self.propagate_to_links(&msg.to_line());
+        }
+    }
+
+    /// A REDACT from elsewhere removed `msgid`, a multiline channel message
+    /// this server sent out: name its lines over every link too (with the
+    /// server as source, so each server takes them whichever side they come
+    /// from). Servers older than 1.9.1 stored the lines one by one, under the
+    /// line msgids given here: every server passes a batch's lines on under
+    /// them, while the server that made the REDACT names those its own
+    /// record gives, which a plugin there or on the way may have changed.
+    /// This server's record is the text and target it relayed, so the names
+    /// hold after a restart too.
+    fn name_own_batch_lines(
+        &self,
+        target: &str,
+        channels: &[Arc<ChannelEntry>],
+        msgid: &str,
+        reason: &str,
+        removed: &[Arc<crate::history::StoredMessage>],
+    ) {
+        if self.links.is_empty() || !self.history.is_own_msgid(msgid) {
+            return;
+        }
+        // Remembered while it went out (also when this server's record has
+        // left its history), if it went to this channel; else from the
+        // record removed here.
+        // The channel it went to is one of `channels` (see `remote_redact`).
+        let mut lines = Vec::new();
+        for channel in channels {
+            if lines.is_empty() {
+                lines = self.relayed_lines.lock().take_in(msgid, channel);
+            }
+        }
+        if lines.is_empty()
+            && let Some(message) = removed
+                .iter()
+                .find(|m| m.msgid == msgid && m.kind.is_message())
+        {
+            lines = crate::history::message_pieces(message)
+                .into_iter()
+                .enumerate()
+                .skip(1)
+                .map(|(index, (_, concat))| crate::s2s::batch_line_msgid(msgid, index, concat))
+                .collect();
+        }
+        for line in lines {
+            let msg = crate::s2s::LinkMessage::Sredact {
+                source: "*".to_owned(),
+                target: target.to_owned(),
+                msgid: line,
+                reason: reason.to_owned(),
+            };
+            self.propagate_to_links(&msg.to_line());
+        }
+    }
+
+    /// Remember that a line of the local multiline message `batch` was
+    /// relayed under `line` (see [`Server::propagate_redact`]).
+    pub fn note_relayed_line(&self, batch: &str, line: &str, target: &str) {
+        // The first line is the batch msgid itself, named anyway.
+        if !self.links.is_empty() && line != batch {
+            let channel = self.find_channel(&self.fold(target.trim_start_matches(['@', '+'])));
+            self.relayed_lines
+                .lock()
+                .note(batch, line, channel.as_ref());
+        }
     }
 
     /// Apply a message redaction arriving over a link: delete the message from
     /// local history and tell capable local clients (draft/message-redaction).
     pub fn remote_redact(&self, source: &str, target: &str, msgid: &str, reason: &str) {
         let mask = self.remote_source_mask(source);
-        let build = |display: &str| {
+        // In the history order of the conversation (see
+        // [`Self::history_order`]): a multiline message from a peer being
+        // completed meanwhile is either still open here, or already stored.
+        let (_, base) = match target.split_at_checked(1) {
+            Some((s @ ("@" | "+"), rest)) if self.is_channel(rest) => (s, rest),
+            _ => ("", target),
+        };
+        let key = if self.is_channel(base) {
+            self.fold(base)
+        } else {
+            self.dm_key(mask.split('!').next().unwrap_or(&mask), target)
+        };
+        // Channels renamed away from the name (the peer has not seen the
+        // rename yet): the message may be stored under the name one has
+        // now (or had last, if it is gone). Their orders are held too, so
+        // nothing is committed there meanwhile.
+        let moved_from = |key: &str| -> Vec<(Option<Arc<ChannelEntry>>, String)> {
+            if !self.is_channel(target) {
+                return Vec::new();
+            }
+            let routes = self.renamed_channels.lock().get(key);
+            routes
+                .into_iter()
+                .map(|(live, last)| {
+                    // Live only while listed under the name its route has:
+                    // an entry reaped while something still holds it is
+                    // gone, and its history is where its route says.
+                    let live = live
+                        .filter(|c| self.find_channel(&last).is_some_and(|f| Arc::ptr_eq(&f, c)));
+                    let now = live
+                        .as_ref()
+                        .map_or(last, |channel| self.fold(&channel.data.lock().name));
+                    (live, now)
+                })
+                .filter(|(_, now)| now != key)
+                .collect()
+        };
+        let same_routes = |a: &[(Option<Arc<ChannelEntry>>, String)],
+                           b: &[(Option<Arc<ChannelEntry>>, String)]| {
+            a.len() == b.len()
+                && a.iter().zip(b).all(|((x, m), (y, n))| {
+                    m == n
+                        && match (x, y) {
+                            (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+                            (None, None) => true,
+                            _ => false,
+                        }
+                })
+        };
+        // Checked again once the orders are held: a rename meanwhile (it
+        // holds the orders of both its names) may have moved one on.
+        let (moved, _order) = loop {
+            let moved = moved_from(&key);
+            let mut keys = vec![key.as_str()];
+            keys.extend(moved.iter().map(|(_, now)| now.as_str()));
+            let order = self.history_order_of_all(&keys);
+            if same_routes(&moved, &moved_from(&key)) {
+                break (moved, order);
+            }
+        };
+        // A multiline message still being collected is redacted before it is
+        // complete: its remaining lines are still taken in, and its end then
+        // delivers and stores nothing.
+        {
+            let folded = self.fold(base);
+            if let Some(batch) = self.remote_batches.lock().get_mut(msgid) {
+                // Under its destination's name, or one it had before a
+                // rename (a peer that has not seen the rename yet), as its
+                // lines are matched.
+                let base_of = |name: &str| name.trim_start_matches(['@', '+']).to_owned();
+                if self.fold(&base_of(&batch.target)) == folded
+                    || batch.earlier.iter().any(|name| base_of(name) == folded)
+                {
+                    batch.redacted = true;
+                }
+            }
+        }
+        let build = |display: &str, msgid: &str| {
             let mut line = Line::server(&mask)
                 .command("REDACT")
                 .param(display)
@@ -6518,28 +8527,93 @@ impl Server {
             }
             crate::deliver::Event::new(line.body()).with_time(format_server_time(now_millis()))
         };
+        // A multiline message that came through a server older than 1.9.1
+        // is stored, and was shown, line by line: each line is redacted
+        // under the msgid its clients saw.
+        let shown = |removed: Vec<Arc<crate::history::StoredMessage>>| -> Vec<String> {
+            if removed.is_empty() {
+                // A line msgid that names nothing here was sent for servers
+                // that stored the lines one by one: this one stored (and
+                // showed) the whole batch, which its own REDACT covers.
+                // Only when this server took the line into a batch it
+                // collected: a line it showed on its own (from a server
+                // older than 1.9.1) that left its history is still named.
+                let collected = crate::s2s::parse_batch_line_msgid(msgid)
+                    .is_some_and(|(batch, _)| self.relayed_lines.lock().knows(batch, msgid));
+                if collected {
+                    Vec::new()
+                } else {
+                    vec![msgid.to_owned()]
+                }
+            } else {
+                removed.iter().map(|m| m.msgid.clone()).collect()
+            }
+        };
         if self.is_channel(target) {
             let folded = self.fold(target);
-            self.history.redact(&folded, msgid);
-            if let Some(channel) = self.find_channel(&folded) {
+            let mut removed = self.history.redact_all(&folded, msgid);
+            let here = self.find_channel(&folded);
+            // The channels told: the one under this name, unless the
+            // message turns out to be in the channel renamed away from it.
+            let mut channels: Vec<Arc<ChannelEntry>> = here.iter().cloned().collect();
+            // Not under this name: under the name a channel renamed away
+            // from it has now, or had last (their orders are held), if it
+            // is there. A msgid names one message, so a channel that took
+            // the name since keeps its own, and only the channel it is
+            // found in is told.
+            if removed.is_empty() && !moved.is_empty() {
+                let mut found = None;
+                for (live, now) in &moved {
+                    // Every one is asked: the message may still be on disk.
+                    let gone = self.history.redact_all(now, msgid);
+                    if found.is_none() && !gone.is_empty() {
+                        removed = gone;
+                        found = Some(live.clone().or_else(|| self.find_channel(now)));
+                    }
+                }
+                match found {
+                    Some(channel) => channels = channel.into_iter().collect(),
+                    // In no history in memory, with one channel that may
+                    // have held it, and no other under the name: that one.
+                    None if channels.is_empty() && moved.len() == 1 && moved[0].0.is_some() => {
+                        channels = moved[0].0.iter().cloned().collect();
+                    }
+                    None => {
+                        // Several may have held it: none is told, as the
+                        // REDACT carries its source and reason, not for
+                        // another channel to see. Its remembered lines are
+                        // looked for in each.
+                        channels.extend(moved.iter().filter_map(|(live, _)| live.clone()));
+                        self.name_own_batch_lines(target, &channels, msgid, reason, &removed);
+                        return;
+                    }
+                }
+            }
+            self.name_own_batch_lines(target, &channels, msgid, reason, &removed);
+            let ids = shown(removed);
+            for channel in channels {
                 let display = channel.data.lock().name.clone();
-                crate::deliver::to_channel_capped(
-                    &channel,
-                    &build(&display),
-                    crate::cap::Cap::MessageRedaction,
-                    None,
-                );
+                for id in &ids {
+                    crate::deliver::to_channel_capped(
+                        &channel,
+                        &build(&display, id),
+                        crate::cap::Cap::MessageRedaction,
+                        None,
+                    );
+                }
             }
         } else {
             // A DM redaction: the pair key is symmetric between the author and
             // the local target.
             let source_nick = mask.split('!').next().unwrap_or(&mask);
             let pair = self.dm_key(source_nick, target);
-            self.history.redact(&pair, msgid);
+            let ids = shown(self.history.redact_all(&pair, msgid));
             if let Some(dest) = self.find_client(&self.fold(target))
                 && dest.caps().has(crate::cap::Cap::MessageRedaction)
             {
-                crate::deliver::to_client(&dest, &build(target));
+                for id in &ids {
+                    crate::deliver::to_client(&dest, &build(target, id));
+                }
             }
         }
     }
@@ -7455,7 +9529,18 @@ impl Server {
             }
             None => None,
         };
-        let text = plugin_replacement.as_deref().unwrap_or(text);
+        // A plugin's rewrite fits the frame (`:<source> <COMMAND> <target> :`).
+        let text = match plugin_replacement.as_deref() {
+            Some(replacement) => crate::command::truncate_to(
+                replacement,
+                crate::history::line_text_max(
+                    source.len(),
+                    if notice { "NOTICE" } else { "PRIVMSG" },
+                    channel_name.len(),
+                ),
+            ),
+            None => text,
+        };
         let display = channel.data.lock().name.clone();
         let (account, bot, oper) = self.remote_source_meta(source);
         let push_account = account.clone();
@@ -7534,31 +9619,39 @@ impl Server {
         text: &str,
         origin_sid: Option<&str>,
     ) {
-        // Common single-node case: no peers, so nothing to relay. Bail before
-        // taking the extra channel lock and scanning remote members.
-        if self.links.is_empty() {
-            return;
-        }
-        // A STATUSMSG target (`@#chan`/`+#chan`) travels with its sigil; the
-        // membership lookup uses the bare channel name.
-        let folded = self.fold(channel_name.trim_start_matches(['@', '+']));
-        let Some(channel) = self.find_channel(&folded) else {
-            return;
-        };
-        let sids: HashSet<String> = channel
-            .data
-            .lock()
-            .remote_members
-            .values()
-            .map(|m| m.server_sid.clone())
-            .collect();
-        if sids.is_empty() {
-            return;
-        }
         // Resolve each member's server to the directly-connected peer that
         // routes it (multi-hop), deduping so a peer fronting several servers
         // gets exactly one copy.
-        let peers: HashSet<String> = sids.iter().filter_map(|sid| self.route_for(sid)).collect();
+        let Some(peers) = self.channel_link_peers(channel_name) else {
+            return;
+        };
+        self.relay_channel_message_to(
+            &peers,
+            source,
+            channel_name,
+            notice,
+            msgid,
+            time_ms,
+            tags,
+            text,
+            origin_sid,
+        );
+    }
+
+    /// [`Self::relay_channel_message`] to the peers `peers` found already.
+    #[allow(clippy::too_many_arguments)]
+    pub fn relay_channel_message_to(
+        &self,
+        peers: &HashSet<String>,
+        source: &str,
+        channel_name: &str,
+        notice: bool,
+        msgid: Option<String>,
+        time_ms: Option<u64>,
+        tags: Option<String>,
+        text: &str,
+        origin_sid: Option<&str>,
+    ) {
         let bytes = crate::s2s::LinkMessage::ChanMessage {
             source: source.to_owned(),
             channel: channel_name.to_owned(),
@@ -7573,7 +9666,7 @@ impl Server {
             if Some(peer.as_str()) == origin_sid {
                 continue;
             }
-            self.send_to_link(&peer, bytes.clone());
+            self.send_to_link(peer, bytes.clone());
         }
     }
 
@@ -7743,11 +9836,30 @@ pub struct ClientEntry {
     pub nudge: Notify,
     forced_nick: Mutex<Option<ForcedNick>>,
     forced_logout: AtomicBool,
+    /// Orders the user's identity against its multiline messages: held by
+    /// a nick change and by a batch from its first line to its relay, so
+    /// linked servers get the batch under the source they still know.
+    identity_order: Mutex<()>,
     /// Mutable client state; lock briefly, never across an `.await`.
     pub data: Mutex<ClientData>,
 }
 
 impl ClientEntry {
+    /// Hold the user's identity (its nick) still: a nick change waits until
+    /// a multiline message being sent has gone to linked servers, all of it
+    /// under the source it started with, before the change goes to them.
+    /// Taken before [`Server::history_order`], never after it.
+    pub fn identity_order(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.identity_order.lock()
+    }
+
+    /// Whether [`Self::identity_order`] is held (for tests).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn identity_order_is_held(&self) -> bool {
+        self.identity_order.is_locked()
+    }
+
     /// Create a client entry and its paired mailbox receiver, with a SendQ of
     /// `sendq` queued lines.
     pub fn new(id: u64, host: String, sendq: usize) -> (Arc<Self>, MailboxRx) {
@@ -7760,6 +9872,7 @@ impl ClientEntry {
             cap_notify: AtomicBool::new(false),
             attached: Mutex::new(Vec::new()),
             has_attached: AtomicBool::new(false),
+            identity_order: Mutex::new(()),
             primary_alive: AtomicBool::new(true),
             detached_at: AtomicU64::new(0),
             auto_away: AtomicBool::new(false),
@@ -8019,6 +10132,27 @@ impl ClientEntry {
             } else {
                 self.send_direct(bytes);
             }
+        }
+    }
+
+    /// Whether other connections are attached to this user (multiclient).
+    #[must_use]
+    pub fn has_attached(&self) -> bool {
+        self.has_attached.load(Ordering::Relaxed)
+    }
+
+    /// Call `f` with every open connection serving this user: the attached
+    /// ones, then its own. Each is its own entry, so `f` sees the
+    /// capabilities that connection negotiated ([`Self::own_caps`]) and
+    /// queues on it alone ([`Self::send_direct`]).
+    pub fn for_each_connection(&self, mut f: impl FnMut(&ClientEntry)) {
+        if self.has_attached.load(Ordering::Relaxed) {
+            for conn in self.attached.lock().iter() {
+                f(conn);
+            }
+        }
+        if self.primary_alive.load(Ordering::Relaxed) {
+            f(self);
         }
     }
 
@@ -8900,6 +11034,7 @@ mod tests {
             oper: false,
             invisible: false,
             bot: false,
+            epoch: String::new(),
         }
     }
 
@@ -9352,6 +11487,275 @@ mod tests {
         let mut fut = fut;
         tokio::time::sleep(LINK_ROOM_POLL * 4).await;
         std::future::poll_fn(|cx| std::task::Poll::Ready(fut.as_mut().poll(cx).is_pending())).await
+    }
+
+    /// Two blocks end at once on the same link, each finding room for
+    /// itself but not for both: the second looks at the room only once the
+    /// first is queued, waits for it to drain, and the link stays up with
+    /// every line delivered.
+    #[tokio::test]
+    async fn blocks_ending_together_on_a_link_do_not_both_take_its_room() {
+        let server = Arc::new(test_server());
+        let (tx, mut rx) = mpsc::channel(10);
+        let link = LinkHandle::new("3CC".to_owned(), "irc.c".to_owned(), "d".to_owned(), tx);
+        let shutdown = link.shutdown_signal();
+        server.register_link(link.clone());
+        // Each, once it has room, waits a moment for the other to have it
+        // too before it queues its six lines: in that moment the other
+        // block must not find the room free.
+        let both = Arc::new(tokio::sync::Barrier::new(2));
+        let block = |name: &'static str| {
+            let server = server.clone();
+            let link = link.clone();
+            let both = both.clone();
+            tokio::spawn(async move {
+                let room = server.room_on_links_for(&["3CC".to_owned()], 6).await;
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_millis(200), both.wait()).await;
+                for n in 0..6 {
+                    link.send(Bytes::from(format!("{name}{n}\r\n")));
+                }
+                drop(room);
+            })
+        };
+        let first = block("A");
+        let second = block("B");
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let mut got = Vec::new();
+        while got.len() < 12 {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await {
+                Ok(Some(line)) => got.push(String::from_utf8_lossy(&line).into_owned()),
+                _ => break,
+            }
+        }
+        first.await.unwrap();
+        second.await.unwrap();
+        assert_eq!(got.len(), 12, "every line arrives: {got:?}");
+        // Each block arrives whole, one after the other.
+        let firsts: String = got.iter().map(|l| &l[..1]).collect();
+        assert!(
+            firsts == "AAAAAABBBBBB" || firsts == "BBBBBBAAAAAA",
+            "{firsts}"
+        );
+        let closed =
+            tokio::time::timeout(std::time::Duration::from_millis(1), shutdown.notified()).await;
+        assert!(closed.is_err(), "the link is not closed as full");
+    }
+
+    /// The room a block found is held as queue slots until the block is
+    /// queued: a link's reader that looks for room for the lines it relays
+    /// meanwhile finds it taken and waits, instead of filling it so that
+    /// the block overflows the queue and closes the link.
+    #[tokio::test]
+    async fn a_block_s_room_is_not_taken_by_a_producer_that_only_looks_for_room() {
+        let server = Arc::new(test_server());
+        let (tx, mut rx) = mpsc::channel(10);
+        let link = LinkHandle::new("3CC".to_owned(), "irc.c".to_owned(), "d".to_owned(), tx);
+        let shutdown = link.shutdown_signal();
+        server.register_link(link.clone());
+        let (found, room_found) = tokio::sync::oneshot::channel();
+        let block = {
+            let server = server.clone();
+            let link = link.clone();
+            tokio::spawn(async move {
+                let room = server.room_on_links_for(&["3CC".to_owned()], 6).await;
+                let _ = found.send(());
+                // The other producer runs before the block is queued.
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                for n in 0..6 {
+                    link.send(Bytes::from(format!("B{n}\r\n")));
+                }
+                drop(room);
+            })
+        };
+        room_found.await.unwrap();
+        // A link's reader relaying five lines from another peer.
+        let reader = {
+            let server = server.clone();
+            let link = link.clone();
+            tokio::spawn(async move {
+                server.room_on_other_links_for("2BB", 5).await;
+                for n in 0..5 {
+                    link.send(Bytes::from(format!("R{n}\r\n")));
+                }
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let mut got = Vec::new();
+        while got.len() < 11 {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await {
+                Ok(Some(line)) => got.push(String::from_utf8_lossy(&line).into_owned()),
+                _ => break,
+            }
+        }
+        block.await.unwrap();
+        reader.await.unwrap();
+        assert_eq!(got.len(), 11, "every line arrives: {got:?}");
+        let firsts: String = got.iter().map(|l| &l[..1]).collect();
+        assert_eq!(firsts, "BBBBBBRRRRR");
+        let closed =
+            tokio::time::timeout(std::time::Duration::from_millis(1), shutdown.notified()).await;
+        assert!(closed.is_err(), "the link is not closed as full");
+    }
+
+    /// Slots a block holds but leaves unused do not make the queue look
+    /// stalled: a line another producer sends meanwhile waits behind them,
+    /// and the link stays up.
+    #[tokio::test]
+    async fn a_line_sent_while_another_s_room_fills_the_queue_waits_behind_it() {
+        let server = Arc::new(test_server());
+        let (tx, mut rx) = mpsc::channel(4);
+        let link = LinkHandle::new("3CC".to_owned(), "irc.c".to_owned(), "d".to_owned(), tx);
+        let shutdown = link.shutdown_signal();
+        server.register_link(link.clone());
+        let room = server.room_on_links_for(&["3CC".to_owned()], 4).await;
+        // Another task's state update, while all four slots are held.
+        let other = link.clone();
+        tokio::spawn(async move {
+            other.send(Bytes::from_static(b"X0\r\n"));
+            other.send(Bytes::from_static(b"X1\r\n"));
+        })
+        .await
+        .unwrap();
+        // The block needed one line of its room.
+        link.send(Bytes::from_static(b"B0\r\n"));
+        drop(room);
+        let mut got = Vec::new();
+        while let Ok(line) = rx.try_recv() {
+            got.push(String::from_utf8_lossy(&line).into_owned());
+        }
+        assert_eq!(got, ["B0\r\n", "X0\r\n", "X1\r\n"]);
+        let closed =
+            tokio::time::timeout(std::time::Duration::from_millis(1), shutdown.notified()).await;
+        assert!(closed.is_err(), "the link is not closed as full");
+    }
+
+    /// A line sent while a block takes its room, before the room is held
+    /// as such, waits for it: it does not find the queue full of slots no
+    /// line fills, and close the link.
+    #[tokio::test]
+    async fn a_line_sent_while_a_room_is_being_taken_waits_for_it() {
+        let server = Arc::new(test_server());
+        let (tx, mut rx) = mpsc::channel(2);
+        let link = LinkHandle::new("3CC".to_owned(), "irc.c".to_owned(), "d".to_owned(), tx);
+        let shutdown = link.shutdown_signal();
+        server.register_link(link.clone());
+        let sender = Arc::new(std::sync::Mutex::new(None));
+        // The sender says when it finds the queue full; the reservation is
+        // published only after that, so the line meets it unpublished.
+        let (found_full, full) = std::sync::mpsc::channel();
+        {
+            let found_full = std::sync::Mutex::new(Some(found_full));
+            *link.send_hook.0.lock() = Some(Box::new(move |point| {
+                if point == "full"
+                    && let Some(found_full) = found_full.lock().unwrap().take()
+                {
+                    let _ = found_full.send(());
+                }
+            }));
+        }
+        {
+            let (other, sender) = (link.clone(), sender.clone());
+            let mut once = true;
+            let full = std::sync::Mutex::new(full);
+            *link.room_hook.0.lock() = Some(Box::new(move |point| {
+                if point == "reserved" && std::mem::take(&mut once) {
+                    let other = other.clone();
+                    *sender.lock().unwrap() = Some(std::thread::spawn(move || {
+                        other.send(Bytes::from_static(b"X\r\n"));
+                    }));
+                    full.lock()
+                        .unwrap()
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .expect("the line finds the queue full");
+                }
+            }));
+        }
+        let room = server.room_on_links_for(&["3CC".to_owned()], 2).await;
+        let sending = sender.lock().unwrap().take().expect("sent meanwhile");
+        sending.join().unwrap();
+        *link.send_hook.0.lock() = None;
+        link.send(Bytes::from_static(b"B0\r\n"));
+        link.send(Bytes::from_static(b"B1\r\n"));
+        let mut got = Vec::new();
+        while let Ok(line) = rx.try_recv() {
+            got.push(String::from_utf8_lossy(&line).into_owned());
+        }
+        drop(room);
+        while let Ok(line) = rx.try_recv() {
+            got.push(String::from_utf8_lossy(&line).into_owned());
+        }
+        assert_eq!(got, ["B0\r\n", "B1\r\n", "X\r\n"]);
+        let closed =
+            tokio::time::timeout(std::time::Duration::from_millis(1), shutdown.notified()).await;
+        assert!(closed.is_err(), "the link is not closed as full");
+    }
+
+    /// The wait for a link's gate counts against the bound of the wait for
+    /// its room: a block behind another that holds the gate long does not
+    /// wait for the gate and then a full bound on top.
+    #[tokio::test]
+    async fn the_wait_for_a_link_s_gate_counts_against_the_wait_for_its_room() {
+        let server = Arc::new(test_server());
+        let (tx, _rx) = mpsc::channel(2);
+        let link = LinkHandle::new("3CC".to_owned(), "irc.c".to_owned(), "d".to_owned(), tx);
+        server.register_link(link.clone());
+        let room = server.room_on_links_for(&["3CC".to_owned()], 2).await;
+        link.send(Bytes::from_static(b"A0\r\n"));
+        link.send(Bytes::from_static(b"A1\r\n"));
+        let holder = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+            drop(room);
+        });
+        let started = std::time::Instant::now();
+        let second = server.room_on_links_for(&["3CC".to_owned()], 1).await;
+        let waited = started.elapsed();
+        drop(second);
+        holder.await.unwrap();
+        assert!(
+            waited < LINK_ROOM_WAIT + std::time::Duration::from_secs(3),
+            "waited {waited:?}"
+        );
+    }
+
+    /// A line queued between the look at a link's room and the hold on it
+    /// leaves the hold short: the block lets it go and waits for its room
+    /// again, rather than overflow the queue with its last line.
+    #[tokio::test]
+    async fn a_block_whose_room_is_taken_before_it_holds_it_waits_again() {
+        let server = Arc::new(test_server());
+        let (tx, mut rx) = mpsc::channel(4);
+        let sneak = tx.clone();
+        let link = LinkHandle::new("3CC".to_owned(), "irc.c".to_owned(), "d".to_owned(), tx);
+        let shutdown = link.shutdown_signal();
+        server.register_link(link.clone());
+        let mut once = true;
+        *link.room_hook.0.lock() = Some(Box::new(move |point| {
+            if point == "room" && std::mem::take(&mut once) {
+                sneak.try_send(Bytes::from_static(b"X\r\n")).unwrap();
+            }
+        }));
+        let reader = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let mut got = Vec::new();
+            while got.len() < 5 {
+                match tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await {
+                    Ok(Some(line)) => got.push(String::from_utf8_lossy(&line).into_owned()),
+                    _ => break,
+                }
+            }
+            got
+        });
+        let room = server.room_on_links_for(&["3CC".to_owned()], 4).await;
+        for n in 0..4 {
+            link.send(Bytes::from(format!("B{n}\r\n")));
+        }
+        drop(room);
+        let got = reader.await.unwrap();
+        assert_eq!(got.len(), 5, "every line arrives: {got:?}");
+        let closed =
+            tokio::time::timeout(std::time::Duration::from_millis(1), shutdown.notified()).await;
+        assert!(closed.is_err(), "the link is not closed as full");
     }
 
     /// A block for a full queue waits for room for all of it, then arrives
@@ -10241,6 +12645,376 @@ mod tests {
         (entry, rx)
     }
 
+    /// A local registered client in no channel, and its mailbox.
+    fn local_client(server: &Arc<Server>, id: u64, nick: &str) -> (Arc<ClientEntry>, MailboxRx) {
+        let (entry, rx) = ClientEntry::new(id, "127.0.0.1".to_owned(), 64);
+        {
+            let mut d = entry.data.lock();
+            d.nick = nick.to_owned();
+            d.user = nick.to_owned();
+            d.host = "h".to_owned();
+            d.registered = true;
+        }
+        server.claim_nick(&server.fold(nick), &entry);
+        (entry, rx)
+    }
+
+    /// A plugin host whose private-message hook blocks every message, or
+    /// rewrites each to `[dm]`; private messages exposed to it.
+    fn private_message_plugin(block: bool) -> crate::plugin::PluginHost {
+        let body = if block {
+            "(i32.const 1)".to_owned()
+        } else {
+            "(call $set_text (i32.const 0) (i32.const 4)) (i32.const 0)".to_owned()
+        };
+        let wat_src = format!(
+            r#"(module
+              (import "ferrix" "set_text" (func $set_text (param i32 i32)))
+              (memory (export "memory") 1)
+              (data (i32.const 0) "[dm]")
+              (global $next (mut i32) (i32.const 4096))
+              (func (export "alloc") (param $size i32) (result i32)
+                (local $p i32)
+                (local.set $p (global.get $next))
+                (global.set $next (i32.add (global.get $next) (local.get $size)))
+                (local.get $p))
+              (func (export "ferrix_on_private_message") (param i32 i32) (result i32)
+                {body}))"#
+        );
+        let mut host = crate::plugin::PluginHost::new(crate::plugin::DEFAULT_FUEL);
+        host.load_bytes("dm", &wat::parse_str(&wat_src).expect("parses"))
+            .expect("loads");
+        host.set_expose_private_messages(true);
+        host
+    }
+
+    #[test]
+    fn relayed_private_messages_pass_the_private_message_policy() {
+        for block in [false, true] {
+            let server = test_server();
+            server.attach_plugins(private_message_plugin(block));
+            assert!(server.route_authorize("2BB", "2BB"));
+            assert!(
+                server
+                    .accept_remote_user(remote("2BB", "2BBalice", "alice"))
+                    .is_none()
+            );
+            let (_bob, mut bob_rx) = local_client(&server, 1, "bob");
+            let source = "alice!u@h";
+            // A single relayed DM.
+            server.deliver_remote_message(
+                source,
+                "bob",
+                false,
+                Some("M1".to_owned()),
+                Some(1),
+                None,
+                "single secret",
+            );
+            // A multiline one, as one message.
+            server.remote_batch_open(
+                "2BB",
+                "B1".to_owned(),
+                source.to_owned(),
+                "bob".to_owned(),
+                false,
+                2,
+                None,
+            );
+            assert!(server.remote_batch_line("2BB", source, "bob", false, Some("B1"), "batch one"));
+            assert!(server.remote_batch_line(
+                "2BB",
+                source,
+                "bob",
+                false,
+                Some("B1/1"),
+                "batch two"
+            ));
+            server.remote_batch_close("2BB", "B1", source, "bob");
+            let seen = drain_mailbox(&mut bob_rx);
+            assert!(
+                !seen.contains("secret") && !seen.contains("batch"),
+                "{seen}"
+            );
+            let stored: Vec<String> = server
+                .history
+                .latest(
+                    &server.dm_key("alice", "bob"),
+                    &crate::history::Selector::Latest,
+                    10,
+                    false,
+                )
+                .iter()
+                .map(|m| m.text.clone())
+                .collect();
+            if block {
+                assert!(!seen.contains("PRIVMSG"), "{seen}");
+                assert!(stored.is_empty(), "{stored:?}");
+            } else {
+                assert_eq!(seen.matches("PRIVMSG bob :[dm]").count(), 3, "{seen}");
+                assert_eq!(stored, ["[dm]", "[dm]\n[dm]"]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_private_batch_is_relayed_to_its_recipient_under_the_nick_it_has_then() {
+        let server = test_server();
+        let (link_b, mut rx_b) = link_handle("2BB", "irc.b");
+        let (link_c, mut rx_c) = link_handle("3CC", "irc.c");
+        server.register_link(link_b);
+        server.register_link(link_c);
+        assert!(server.route_authorize("2BB", "2BB"));
+        assert!(server.route_authorize("3CC", "3CC"));
+        assert!(
+            server
+                .accept_remote_user(remote("2BB", "2BBbob", "bob"))
+                .is_none()
+        );
+        let (alice, _alice_rx) = local_client(&server, 1, "alice");
+        let mut session = crate::session::Session::new(
+            server.clone(),
+            alice,
+            std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            None,
+        );
+        let source = "alice!alice@h";
+        // A first line that fills a piece addressed to `bob`, so it cuts
+        // into two addressed to `robert`.
+        let first = "x".repeat(crate::history::line_text_max(source.len(), "PRIVMSG", 3));
+        let text = format!("{first}\ntwo");
+        let send = crate::session::MultilineSend {
+            reference: "r".to_owned(),
+            msgid: "B1".to_owned(),
+            time_ms: 1,
+            msgid_pending: false,
+            client_tags: None,
+            pushed: std::collections::HashSet::new(),
+            concat: false,
+            relay: Some(crate::session::BatchRelay {
+                source: source.to_owned(),
+                target: "bob".to_owned(),
+                dm_uid: Some("2BBbob".to_owned()),
+                dm_sid: None,
+                text: text.clone(),
+                started: true,
+            }),
+            channel_push: None,
+            recipient: None,
+            channel: None,
+        };
+        let pending = crate::session::PendingHistory {
+            folded: server.dm_key("alice", "bob"),
+            destination: crate::session::HistoryDestination::Private,
+            message: crate::history::StoredMessage {
+                msgid: "B1".to_owned(),
+                time_ms: 1,
+                source: source.to_owned(),
+                account: None,
+                kind: crate::history::MessageKind::PrivMsg,
+                target: "bob".to_owned(),
+                text,
+            },
+        };
+        session.multiline_send = Some(send.clone());
+        session.multiline_history = Some(pending.clone());
+        // Between its lines and their commit: bob is renamed, and another
+        // user, on another server, takes the nick.
+        let _ = server.remote_nick_change("2BBbob", "robert");
+        assert!(
+            server
+                .accept_remote_user(remote("3CC", "3CCbob", "bob"))
+                .is_none()
+        );
+        session.resolve_dm_relay();
+        // The record names the recipient as the relay does.
+        let record = session
+            .multiline_history
+            .as_ref()
+            .map(|p| p.message.clone())
+            .expect("kept");
+        assert_eq!(record.target, "robert");
+        session.relay_batch("bob", &send, false);
+        let mut to_b = String::new();
+        while let Ok(line) = rx_b.try_recv() {
+            to_b.push_str(&String::from_utf8_lossy(&line));
+        }
+        assert!(rx_c.try_recv().is_err(), "the new bob's server got it");
+        assert!(to_b.contains("SMULTI +B1 alice!alice@h robert "), "{to_b}");
+        assert!(to_b.contains("SMULTI -B1 alice!alice@h robert"), "{to_b}");
+        assert!(!to_b.contains(" bob "), "{to_b}");
+        // Its line msgids are the ones the record cuts into (what a REDACT
+        // names after a restart).
+        let relayed: Vec<&str> = to_b
+            .split("\r\n")
+            .filter(|l| l.starts_with("SMSG alice!alice@h robert "))
+            .filter_map(|l| l.split(' ').nth(4))
+            .collect();
+        let stored: Vec<String> = crate::history::message_pieces(&record)
+            .iter()
+            .enumerate()
+            .map(|(i, (_, concat))| crate::s2s::batch_line_msgid("B1", i, *concat))
+            .collect();
+        assert_eq!(relayed.len(), 3, "{to_b}");
+        assert_eq!(relayed, stored);
+        // A recipient gone meanwhile gets nothing, and nobody in its place.
+        session.multiline_send = Some(send.clone());
+        session.multiline_history = Some(pending);
+        server.remote_quit("2BBbob", "bye");
+        let _ = server.remote_nick_change("3CCbob", "robert");
+        session.resolve_dm_relay();
+        session.relay_batch("bob", &send, false);
+        assert!(rx_b.try_recv().is_err());
+        assert!(rx_c.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_batch_end_in_time_is_not_timed_out_by_the_wait_for_link_room() {
+        let server = test_server();
+        let (alice, mut alice_rx) = local_in_channel(&server, 1, "alice", "#g", false);
+        let mut session = crate::session::Session::new(
+            server.clone(),
+            alice,
+            std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            None,
+        );
+        session.registered = true;
+        let opened = std::time::Instant::now()
+            .checked_sub(
+                crate::session::CLIENT_BATCH_TIMEOUT - std::time::Duration::from_millis(100),
+            )
+            .expect("clock");
+        let batch = |opened| crate::session::MultilineBatch {
+            reference: "m".to_owned(),
+            target: "#g".to_owned(),
+            is_notice: false,
+            lines: vec![("in time".to_owned(), false)],
+            bytes: 7,
+            failed: false,
+            label: None,
+            client_tags: None,
+            opened,
+            closed_at: None,
+            bound: None,
+        };
+        session.multiline = Some(batch(opened));
+        let end = ferrix_protocol::Message::parse(b"BATCH -m").expect("parses");
+        // Its end arrives in time; the wait for room (none here) takes the
+        // batch past the timeout before the command runs.
+        let _ = session.multiline_end_room(&end);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        crate::command::dispatch(&mut session, &end);
+        let seen = drain_mailbox(&mut alice_rx);
+        assert!(!seen.contains("TIMEOUT"), "{seen}");
+        let stored = server
+            .history
+            .latest("#g", &crate::history::Selector::Latest, 10, false);
+        assert_eq!(stored.len(), 1);
+        // An end that arrives too late still times out.
+        let late = opened
+            .checked_sub(std::time::Duration::from_secs(1))
+            .expect("clock");
+        session.multiline = Some(batch(late));
+        let _ = session.multiline_end_room(&end);
+        crate::command::dispatch(&mut session, &end);
+        assert!(drain_mailbox(&mut alice_rx).contains("FAIL BATCH TIMEOUT"));
+    }
+
+    #[test]
+    fn a_local_batch_end_makes_room_for_what_plugins_may_grow_it_to() {
+        let server = test_server();
+        let (link, _rx) = link_handle("2BB", "irc.b");
+        server.register_link(link);
+        assert!(server.route_authorize("2BB", "2BB"));
+        assert!(
+            server
+                .accept_remote_user(remote("2BB", "2BBbob", "bob"))
+                .is_none()
+        );
+        let (alice, _alice_rx) = local_in_channel(&server, 1, "alice", "#g", false);
+        server.remote_join("#g", "2BBbob", MemberPrefix::default(), 0);
+        let mut session = crate::session::Session::new(
+            server.clone(),
+            alice,
+            std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            None,
+        );
+        // Short lines, each of which a plugin may make its longest text.
+        let lines = crate::cap::MULTILINE_MAX_LINES;
+        session.multiline = Some(crate::session::MultilineBatch {
+            reference: "m".to_owned(),
+            target: "#g".to_owned(),
+            is_notice: false,
+            lines: vec![("x".to_owned(), false); lines],
+            bytes: lines * 2,
+            failed: false,
+            label: None,
+            client_tags: None,
+            opened: std::time::Instant::now(),
+            closed_at: None,
+            bound: None,
+        });
+        let end = ferrix_protocol::Message::parse(b"BATCH -m").expect("parses");
+        let grown = vec!["é".repeat(crate::plugin::MAX_TEXT_BYTES / 2); lines].join("\n");
+        let most = crate::history::text_pieces(&grown, 0).len() + 2;
+        let (_, room) = session.multiline_end_room(&end).expect("goes to irc.b");
+        assert!(room < most, "without plugins: {room}");
+        server.attach_plugins(private_message_plugin(false));
+        let (_, room) = session.multiline_end_room(&end).expect("goes to irc.b");
+        assert!(room >= most, "{room} < {most}");
+    }
+
+    #[test]
+    fn a_local_batch_end_waits_for_room_on_the_links_it_goes_out_on() {
+        let server = test_server();
+        let (link, _rx) = link_handle("2BB", "irc.b");
+        server.register_link(link);
+        assert!(server.route_authorize("2BB", "2BB"));
+        assert!(
+            server
+                .accept_remote_user(remote("2BB", "2BBbob", "bob"))
+                .is_none()
+        );
+        let (alice, _alice_rx) = local_in_channel(&server, 1, "alice", "#g", false);
+        server.remote_join("#g", "2BBbob", MemberPrefix::default(), 0);
+        let mut session = crate::session::Session::new(
+            server.clone(),
+            alice,
+            std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            None,
+        );
+        // The longest lines the batch may hold, for the longest source and
+        // target: every piece and both frames are counted.
+        let text = "x".repeat(400);
+        let lines = crate::cap::MULTILINE_MAX_BYTES / (text.len() + 1);
+        session.multiline = Some(crate::session::MultilineBatch {
+            reference: "m".to_owned(),
+            target: "#g".to_owned(),
+            is_notice: false,
+            lines: vec![(text.clone(), false); lines],
+            bytes: lines * (text.len() + 1),
+            failed: false,
+            label: None,
+            client_tags: None,
+            opened: std::time::Instant::now(),
+            closed_at: None,
+            bound: None,
+        });
+        let end = ferrix_protocol::Message::parse(b"BATCH -m").expect("parses");
+        let (links, room) = session.multiline_end_room(&end).expect("goes to irc.b");
+        assert_eq!(links, ["2BB"]);
+        let whole = vec![text.as_str(); lines].join("\n");
+        let pieces = crate::history::text_pieces(&whole, 0).len();
+        assert!(room >= pieces + 2, "{room} < {pieces} + 2");
+        // Another batch's end, or one to a local user only, waits for none.
+        let other = ferrix_protocol::Message::parse(b"BATCH -x").expect("parses");
+        assert!(session.multiline_end_room(&other).is_none());
+        if let Some(batch) = session.multiline.as_mut() {
+            batch.target = "alice".to_owned();
+        }
+        assert!(session.multiline_end_room(&end).is_none());
+    }
+
     #[test]
     fn remote_topic_mode_kick_are_applied_and_announced() {
         let server = test_server(); // our SID is "1AA"
@@ -10411,6 +13185,1519 @@ mod tests {
         assert!(parts.iter().all(|p| p.len() <= 101));
         assert_eq!(parts.concat(), text);
         assert_eq!(split_utf8("short", 10), ["short"]);
+    }
+
+    #[test]
+    fn the_origin_names_the_lines_of_its_batch_redacted_elsewhere() {
+        let server = test_server();
+        server.history.set_msgid_prefix("1AA");
+        let (link, mut rx) = link_handle("2BB", "irc.b");
+        server.register_link(link);
+        let stored = |msgid: &str| {
+            Arc::new(crate::history::StoredMessage {
+                msgid: msgid.to_owned(),
+                time_ms: 1,
+                source: "n!u@h".to_owned(),
+                account: None,
+                kind: crate::history::MessageKind::PrivMsg,
+                target: "#a".to_owned(),
+                text: "one\ntwo\nthree".to_owned(),
+            })
+        };
+        // Its own batch, stored (after a restart: nothing remembered), and
+        // one from another server.
+        server.history.record("#a", stored("1AA-5"));
+        server.history.record("#a", stored("2BB-9"));
+        server.remote_redact("2BBaaa", "#a", "1AA-5", "gone");
+        let sent: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|line| String::from_utf8_lossy(&line).trim_end().to_owned())
+            .collect();
+        let ids: Vec<&str> = sent.iter().filter_map(|l| l.split(' ').nth(3)).collect();
+        assert_eq!(ids, ["1AA-5/1", "1AA-5/2"], "{sent:?}");
+        // From the server itself: every server takes it, from either side.
+        assert!(sent.iter().all(|l| l.contains("SREDACT * #a ")), "{sent:?}");
+        // Once: the message is gone now.
+        server.remote_redact("2BBaaa", "#a", "1AA-5", "gone");
+        assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).count(), 0);
+        // Another server's batch is that server's to name.
+        server.remote_redact("2BBaaa", "#a", "2BB-9", "gone");
+        assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).count(), 0);
+    }
+
+    #[test]
+    fn the_origin_names_remembered_lines_only_in_the_batch_s_channel() {
+        let server = test_server();
+        server.history.set_msgid_prefix("1AA");
+        let (link, mut rx) = link_handle("2BB", "irc.b");
+        server.register_link(link);
+        server.get_or_create_channel("#a", "#a");
+        server.get_or_create_channel("#b", "#b");
+        // Relayed to #a (a plugin rewrote its lines): no record here, it
+        // left the history, yet the lines are remembered.
+        for line in ["1AA-5/1c", "1AA-5/2"] {
+            server.note_relayed_line("1AA-5", line, "#a");
+        }
+        // A REDACT naming it in another channel names none of them.
+        server.remote_redact("2BBaaa", "#b", "1AA-5", "");
+        assert!(sredact_ids(&mut rx).is_empty());
+        // In its own channel, under its new name too, it names them.
+        assert!(server.rename_channel("#a", "#c").is_ok());
+        server.remote_redact("2BBaaa", "#c", "1AA-5", "");
+        assert_eq!(sredact_ids(&mut rx), ["1AA-5/1c", "1AA-5/2"]);
+    }
+
+    #[test]
+    fn redacting_a_relayed_multiline_message_names_its_lines_too() {
+        let server = test_server();
+        let (link, mut rx) = link_handle("2BB", "irc.b");
+        server.register_link(link);
+        // The first line is the batch msgid itself, named anyway.
+        for line in ["B", "B/1c", "B/2"] {
+            server.note_relayed_line("B", line, "#a");
+        }
+        server.note_relayed_line("C", "C/1", "#a");
+        server.propagate_redact(7, "#a", "B", "oops", &[]);
+        let mut sent = Vec::new();
+        while let Ok(line) = rx.try_recv() {
+            sent.push(String::from_utf8_lossy(&line).trim_end().to_owned());
+        }
+        let ids: Vec<&str> = sent.iter().filter_map(|l| l.split(' ').nth(3)).collect();
+        assert_eq!(ids, ["B", "B/1c", "B/2"], "{sent:?}");
+        assert!(sent.iter().all(|l| l.contains("SREDACT")), "{sent:?}");
+        // Named once: a second REDACT of the batch sends only its msgid.
+        server.propagate_redact(7, "#a", "B", "oops", &[]);
+        assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).count(), 1);
+        // A plain message has no lines to name.
+        server.propagate_redact(7, "#a", "X", "", &[]);
+        assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).count(), 1);
+    }
+
+    fn sredact_ids(rx: &mut mpsc::Receiver<Bytes>) -> Vec<String> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|line| String::from_utf8_lossy(&line).trim_end().to_owned())
+            .filter(|line| line.contains("SREDACT"))
+            .filter_map(|line| line.split(' ').nth(3).map(str::to_owned))
+            .collect()
+    }
+
+    #[test]
+    fn an_unremembered_multiline_redaction_names_its_lines_from_the_record() {
+        // After a restart, or once the batch left the bounded memory: the
+        // line msgids follow from the stored message.
+        let server = test_server();
+        let (link, mut rx) = link_handle("2BB", "irc.b");
+        server.register_link(link);
+        let stored = crate::history::StoredMessage {
+            msgid: "B".to_owned(),
+            time_ms: 1,
+            source: "n!u@h".to_owned(),
+            account: None,
+            kind: crate::history::MessageKind::PrivMsg,
+            target: "#a".to_owned(),
+            text: "one\n\nthree".to_owned(),
+        };
+        server.propagate_redact(7, "#a", "B", "", &[Arc::new(stored.clone())]);
+        assert_eq!(sredact_ids(&mut rx), ["B", "B/1", "B/2"]);
+        // A single-line message names only itself.
+        let single = crate::history::StoredMessage {
+            text: "one".to_owned(),
+            ..stored.clone()
+        };
+        server.propagate_redact(7, "#a", "B", "", &[Arc::new(single.clone())]);
+        assert_eq!(sredact_ids(&mut rx), ["B"]);
+        // A batch stored line by line here (it came through a server older
+        // than 1.9.1): every line removed is named.
+        let line = |id: &str| {
+            Arc::new(crate::history::StoredMessage {
+                msgid: id.to_owned(),
+                ..single.clone()
+            })
+        };
+        server.propagate_redact(7, "#a", "B", "", &[line("B"), line("B/1"), line("B/2c")]);
+        assert_eq!(sredact_ids(&mut rx), ["B", "B/1", "B/2c"]);
+    }
+
+    #[test]
+    fn a_server_that_received_a_batch_names_its_lines_when_redacting() {
+        // An operator on a 1.9.1 server that only received the batch: its
+        // REDACT names the line msgids too, as the origin's would.
+        let server = test_server();
+        let (link, mut rx) = link_handle("2BB", "irc.b");
+        server.register_link(link);
+        server.remote_batch_open(
+            "2BB",
+            "B".to_owned(),
+            "2BBaaa".to_owned(),
+            "#a".to_owned(),
+            false,
+            1,
+            None,
+        );
+        // The first line carries the batch msgid itself.
+        for (line, text) in [("B", "one"), ("B/1c", " more"), ("B/2", "two")] {
+            assert!(server.remote_batch_line("2BB", "2BBaaa", "#a", false, Some(line), text));
+        }
+        // A line for another destination, or a notice, is not the batch's.
+        assert!(!server.remote_batch_line("2BB", "2BBaaa", "#b", false, Some("B/3"), "x"));
+        assert!(!server.remote_batch_line("2BB", "2BBaaa", "#a", true, Some("B/3"), "x"));
+        // Nor does a close for another destination end it.
+        server.remote_batch_close("2BB", "B", "2BBaaa", "#b");
+        assert!(server.remote_batch_line("2BB", "2BBaaa", "#A", false, Some("B/3"), "four"));
+        server.remote_batch_close("2BB", "B", "2BBaaa", "#a");
+        let _ = sredact_ids(&mut rx);
+        server.propagate_redact(7, "#a", "B", "", &[]);
+        assert_eq!(sredact_ids(&mut rx), ["B", "B/1c", "B/2", "B/3"]);
+    }
+
+    #[test]
+    fn a_batch_fits_a_receiver_within_the_limits_it_holds_a_peer_to() {
+        let short = vec!["x"; MAX_REMOTE_BATCH_LINES];
+        assert!(fits_remote_batch(short.iter().copied()));
+        let more = vec!["x"; MAX_REMOTE_BATCH_LINES + 1];
+        assert!(!fits_remote_batch(more.iter().copied()));
+        // A plugin's 400-byte rewrite of 21 one-byte lines is too big.
+        let long = "y".repeat(400);
+        assert!(!fits_remote_batch(std::iter::repeat_n(long.as_str(), 21)));
+        assert!(fits_remote_batch(std::iter::repeat_n(long.as_str(), 20)));
+    }
+
+    #[test]
+    fn a_hop_passes_on_lines_its_plugin_grew_past_the_limits_without_smulti() {
+        let message = RemoteMultiline {
+            msgid: "B",
+            source: "alice!a@h",
+            target: "#c",
+            notice: false,
+            time_ms: 1,
+            tags: None,
+            account: None,
+            bot: false,
+            oper: false,
+        };
+        let ids: Vec<String> = (0..21)
+            .map(|i| crate::s2s::batch_line_msgid("B", i, false))
+            .collect();
+        let starts = |frames: &[Bytes]| {
+            frames
+                .iter()
+                .filter(|f| String::from_utf8_lossy(f).contains("SMULTI"))
+                .count()
+        };
+        let short = vec![("x".to_owned(), false); 21];
+        let frames = message.frames(&short, &ids, true);
+        assert_eq!((frames.len(), starts(&frames)), (23, 2));
+        let grown = vec![("y".repeat(400), false); 21];
+        let frames = message.frames(&grown, &ids, true);
+        assert_eq!((frames.len(), starts(&frames)), (21, 0));
+        // Each line keeps the msgid it came with.
+        for (frame, id) in frames.iter().zip(&ids) {
+            assert!(String::from_utf8_lossy(frame).contains(&format!(" {id} ")));
+        }
+    }
+
+    #[test]
+    fn a_collected_batch_follows_its_renamed_destination() {
+        let server = test_server();
+        let open = |msgid: &str, target: &str| {
+            server.remote_batch_open(
+                "2BB",
+                msgid.to_owned(),
+                "2BBaaa".to_owned(),
+                target.to_owned(),
+                false,
+                1,
+                None,
+            );
+        };
+        open("B", "#Old");
+        open("S", "@#old");
+        open("D", "Bob");
+        assert!(server.remote_batch_line("2BB", "2BBaaa", "#old", false, Some("B"), "one"));
+        assert_eq!(server.remote_batch_frames("B"), 3);
+        assert_eq!(server.next_expired_remote_batch("2BB"), None);
+        server.retarget_remote_batches("#old", "#new");
+        server.retarget_remote_batches("bob", "robert");
+        // Lines and the end may name the new destination, or still the old
+        // one (sent before the peer learned of the rename).
+        assert!(server.remote_batch_line("2BB", "2BBaaa", "#old", false, Some("B/1"), "x"));
+        assert!(!server.remote_batch_line("2BB", "2BBaaa", "#other", false, Some("B/2"), "y"));
+        assert!(server.remote_batch_line("2BB", "2BBaaa", "#NEW", false, Some("B/2"), "two"));
+        assert!(server.remote_batch_line("2BB", "2BBaaa", "@#new", false, Some("S"), "ops"));
+        assert!(server.remote_batch_line("2BB", "2BBaaa", "robert", false, Some("D"), "hi"));
+        assert!(server.remote_batch_line("2BB", "2BBaaa", "Bob", false, Some("D/1"), "there"));
+        server.remote_batch_close("2BB", "B", "2BBaaa", "#other");
+        assert_eq!(server.remote_batch_frames("B"), 5);
+        server.remote_batch_close("2BB", "B", "2BBaaa", "#old");
+        assert_eq!(server.remote_batch_frames("B"), 0);
+        server.remote_batch_close("2BB", "D", "2BBaaa", "bob");
+        assert_eq!(server.remote_batch_frames("D"), 0);
+    }
+
+    #[test]
+    fn a_batch_redacted_while_collected_is_neither_delivered_nor_stored() {
+        let server = test_server();
+        let (_channel, _created, _guard) = server.begin_join("#a", "#a");
+        for (msgid, redact) in [("K", false), ("R", true)] {
+            server.remote_batch_open(
+                "2BB",
+                msgid.to_owned(),
+                "n!u@h".to_owned(),
+                "#a".to_owned(),
+                false,
+                1,
+                None,
+            );
+            assert!(server.remote_batch_line("2BB", "n!u@h", "#a", false, Some(msgid), "one"));
+            if redact {
+                server.remote_redact("2BBaaa", "#A", msgid, "");
+            }
+            // Its other lines are still taken in, not shown on their own.
+            let line = format!("{msgid}/1");
+            assert!(server.remote_batch_line("2BB", "n!u@h", "#a", false, Some(&line), "two"));
+            server.remote_batch_close("2BB", msgid, "n!u@h", "#a");
+        }
+        let stored: Vec<String> = server
+            .history
+            .latest("#a", &crate::history::Selector::Latest, 10, true)
+            .iter()
+            .map(|m| m.msgid.clone())
+            .collect();
+        assert_eq!(stored, ["K"]);
+    }
+
+    /// A channel that went while a peer's batch for it was collected, and
+    /// was created anew under its name, is another channel: the batch is
+    /// neither shown there nor stored in its history, whether or not
+    /// something still holds the old entry. A registered channel's name
+    /// keeps its messages across such a gap.
+    #[test]
+    fn a_batch_for_a_channel_that_went_meanwhile_skips_its_successor() {
+        let server = Arc::new(test_server());
+        assert!(server.register_channel("#kept", "founder"));
+        for (name, delivered) in [("#gone", false), ("#kept", true)] {
+            for hold in [false, true] {
+                let (first, created, joining) = server.begin_join(name, name);
+                assert!(created);
+                server.remote_batch_open(
+                    "2BB",
+                    "B".to_owned(),
+                    "n!u@h".to_owned(),
+                    name.to_owned(),
+                    false,
+                    1,
+                    None,
+                );
+                assert!(server.remote_batch_line("2BB", "n!u@h", name, false, Some("B"), "one"));
+                // Nobody stays in it: it goes, and someone creates it again.
+                drop(joining);
+                server.reap_channel(name);
+                assert!(server.find_channel(name).is_none());
+                let held = hold.then_some(first);
+                let (channel, created, _guard) = server.begin_join(name, name);
+                assert!(created);
+                let (bob, mut rx) = local_client(&server, 7, "bob");
+                channel.data.lock().members.insert(
+                    bob.id,
+                    Member {
+                        entry: bob.clone(),
+                        prefix: MemberPrefix {
+                            op: false,
+                            voice: false,
+                        },
+                    },
+                );
+                server.remote_batch_close("2BB", "B", "n!u@h", name);
+                let stored = server
+                    .history
+                    .latest(name, &crate::history::Selector::Latest, 10, true)
+                    .len();
+                assert_eq!(stored, usize::from(delivered), "{name} held: {hold}");
+                let shown = drain_mailbox(&mut rx).contains("one");
+                assert_eq!(shown, delivered, "{name} held: {hold}");
+                server.history.redact_all(name, "B");
+                server.channels.remove(name);
+                drop(held);
+            }
+        }
+    }
+
+    /// A registered channel keeps its messages across an empty period only
+    /// under the same registration: one registered anew under its name
+    /// meanwhile is another channel.
+    #[test]
+    fn a_batch_for_a_registered_channel_skips_a_registration_made_since() {
+        let server = Arc::new(test_server());
+        for (name, again) in [("#again", true), ("#kept", false)] {
+            assert!(server.register_channel(name, "founder"));
+            let (_first, created, joining) = server.begin_join(name, name);
+            assert!(created);
+            server.remote_batch_open(
+                "2BB",
+                "B".to_owned(),
+                "n!u@h".to_owned(),
+                name.to_owned(),
+                false,
+                1,
+                None,
+            );
+            assert!(server.remote_batch_line("2BB", "n!u@h", name, false, Some("B"), "one"));
+            drop(joining);
+            server.reap_channel(name);
+            if again {
+                server.drop_channel_registration(name);
+                assert!(server.register_channel(name, "other"));
+            }
+            let (channel, _, _guard) = server.begin_join(name, name);
+            let (bob, mut rx) = local_client(&server, 7, "bob");
+            channel.data.lock().members.insert(
+                bob.id,
+                Member {
+                    entry: bob.clone(),
+                    prefix: MemberPrefix::default(),
+                },
+            );
+            server.remote_batch_close("2BB", "B", "n!u@h", name);
+            assert_eq!(drain_mailbox(&mut rx).contains("one"), !again, "{name}");
+            assert_eq!(server.history.find(name, "B").is_some(), !again, "{name}");
+            server.release_nick("bob");
+        }
+    }
+
+    /// Renames while a peer's batch for a channel's name opens: one moves
+    /// away, another takes the name and is registered, moves away too, and
+    /// the first comes back. The batch is bound to a channel with its own
+    /// registration, and the other, back under the name once the first is
+    /// gone, does not get it.
+    #[test]
+    fn a_peer_s_batch_binds_a_channel_with_its_own_registration() {
+        let server = Arc::new(test_server());
+        let (first, created, joining) = server.begin_join("#a", "#a");
+        assert!(created);
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        let renaming = Arc::new(Mutex::new(None));
+        {
+            let hook = server.open_hook.clone();
+            let (server, kept, renaming) = (server.clone(), kept.clone(), renaming.clone());
+            let (mut found, mut read) = (true, true);
+            let (go, went) = std::sync::mpsc::channel::<()>();
+            let (done, finished) = std::sync::mpsc::channel::<()>();
+            let mut went = Some(went);
+            *hook.0.lock() = Some(Box::new(move |point| {
+                // Let the renames run, if they can: the first two after the
+                // channel is found, the others after its registration is
+                // read.
+                let wait = |finished: &std::sync::mpsc::Receiver<()>| {
+                    let _ = finished.recv_timeout(std::time::Duration::from_millis(300));
+                };
+                if point == "found" && std::mem::take(&mut found) {
+                    let (server, kept, done) = (server.clone(), kept.clone(), done.clone());
+                    let went = went.take().expect("once");
+                    *renaming.lock() = Some(std::thread::spawn(move || {
+                        assert!(server.rename_channel("#a", "#m").is_ok());
+                        kept.lock().push(server.begin_join("#a", "#a"));
+                        assert!(server.register_channel("#a", "founder"));
+                        let _ = done.send(());
+                        went.recv().expect("go");
+                        assert!(server.rename_channel("#a", "#n").is_ok());
+                        assert!(server.rename_channel("#m", "#a").is_ok());
+                        let _ = done.send(());
+                    }));
+                    wait(&finished);
+                } else if point == "registration" && std::mem::take(&mut read) {
+                    go.send(()).expect("go");
+                    wait(&finished);
+                }
+            }));
+        }
+        server.remote_batch_open(
+            "2BB",
+            "B".to_owned(),
+            "n!u@h".to_owned(),
+            "#a".to_owned(),
+            false,
+            1,
+            None,
+        );
+        *server.open_hook.0.lock() = None;
+        renaming
+            .lock()
+            .take()
+            .expect("renamed")
+            .join()
+            .expect("renames");
+        assert!(server.remote_batch_line("2BB", "n!u@h", "#a", false, Some("B"), "one"));
+        {
+            let open = server.remote_batches.lock();
+            let batch = open.get("B").expect("open");
+            let bound = batch
+                .channel
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .expect("bound");
+            let name = server.fold(&bound.data.lock().name);
+            assert_eq!(batch.registration, server.registration_id(&name), "{name}");
+        }
+        // The first goes; the other comes back under the name, with bob.
+        drop(first);
+        drop(joining);
+        server.reap_channel("#a");
+        assert!(server.find_channel("#a").is_none());
+        assert!(server.rename_channel("#n", "#a").is_ok());
+        let other = server.find_channel("#a").expect("back");
+        let (bob, mut rx) = local_client(&server, 7, "bob");
+        other.data.lock().members.insert(
+            bob.id,
+            Member {
+                entry: bob.clone(),
+                prefix: MemberPrefix::default(),
+            },
+        );
+        server.remote_batch_close("2BB", "B", "n!u@h", "#a");
+        assert!(!drain_mailbox(&mut rx).contains("one"));
+        assert!(server.history.find("#a", "B").is_none());
+    }
+
+    /// Relay the multiline message `msgid` of `lines` from `n!u@h` on peer
+    /// `2BB` to `target`, start to end.
+    fn relay_batch_from_peer(server: &Server, msgid: &str, target: &str, lines: &[&str]) {
+        server.remote_batch_open(
+            "2BB",
+            msgid.to_owned(),
+            "n!u@h".to_owned(),
+            target.to_owned(),
+            false,
+            1,
+            None,
+        );
+        for (index, text) in lines.iter().enumerate() {
+            let id = crate::s2s::batch_line_msgid(msgid, index, false);
+            assert!(server.remote_batch_line("2BB", "n!u@h", target, false, Some(&id), text));
+        }
+        server.remote_batch_close("2BB", msgid, "n!u@h", target);
+    }
+
+    #[test]
+    fn a_relayed_batch_longer_than_a_sendq_reaches_the_client_whole() {
+        let server = test_server();
+        let lines: Vec<String> = (0..10).map(|i| format!("line {i}")).collect();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        for multiline in [false, true] {
+            // A SendQ of four lines, empty, and a message of ten.
+            let (entry, mut rx) = ClientEntry::new(1, "127.0.0.1".to_owned(), 4);
+            entry.data.lock().nick = "bob".to_owned();
+            if multiline {
+                entry.set_caps(caps_of(&[
+                    crate::cap::Cap::Batch,
+                    crate::cap::Cap::Multiline,
+                ]));
+            }
+            let (channel, _) = server.get_or_create_channel("#a", "#a");
+            channel.data.lock().members.insert(
+                1,
+                Member {
+                    entry: entry.clone(),
+                    prefix: MemberPrefix::default(),
+                },
+            );
+            relay_batch_from_peer(&server, if multiline { "M" } else { "P" }, "#a", &lines);
+            assert!(!entry.overflowed());
+            let got = drain_mailbox(&mut rx);
+            assert_eq!(got.matches("PRIVMSG #a :line ").count(), 10, "{got}");
+            assert_eq!(got.contains("BATCH +"), multiline, "{got}");
+            let order: Vec<usize> = (0..10)
+                .map(|i| got.find(&format!(":line {i}\r\n")).unwrap_or(usize::MAX))
+                .collect();
+            assert!(order.is_sorted(), "{got}");
+        }
+    }
+
+    #[test]
+    fn a_relayed_batch_reaches_each_device_as_it_negotiated() {
+        let server = test_server();
+        let (plain, mut plain_rx) = ClientEntry::new(1, "127.0.0.1".to_owned(), 64);
+        let (device, mut device_rx) = ClientEntry::new(2, "127.0.0.1".to_owned(), 64);
+        plain.data.lock().nick = "bob".to_owned();
+        device.set_caps(caps_of(&[
+            crate::cap::Cap::Batch,
+            crate::cap::Cap::Multiline,
+            crate::cap::Cap::MessageTags,
+        ]));
+        plain.attach(device);
+        server.claim_nick("bob", &plain);
+        relay_batch_from_peer(&server, "D", "bob", &["one", "", "two"]);
+        let plain_got = drain_mailbox(&mut plain_rx);
+        let device_got = drain_mailbox(&mut device_rx);
+        // The device without the cap: the lines alone, no frame, no blank
+        // line, no reference to a batch it never saw.
+        assert_eq!(
+            plain_got,
+            ":n!u@h PRIVMSG bob :one\r\n:n!u@h PRIVMSG bob :two\r\n"
+        );
+        // The one with it: the whole batch.
+        assert!(device_got.contains(" BATCH +"), "{device_got}");
+        assert!(device_got.contains("PRIVMSG bob :\r\n"), "{device_got}");
+        assert!(device_got.contains(" BATCH -"), "{device_got}");
+        // A local line in a batch, the same way.
+        let event = crate::deliver::Event::new(":a!u@h PRIVMSG bob :x".to_owned())
+            .with_batch(crate::cap::Cap::Multiline, "r".to_owned());
+        crate::deliver::to_client(&plain, &event);
+        crate::deliver::to_client_capped(&plain, &event, crate::cap::Cap::Multiline);
+        assert_eq!(drain_mailbox(&mut plain_rx), ":a!u@h PRIVMSG bob :x\r\n");
+        assert_eq!(
+            drain_mailbox(&mut device_rx),
+            "@batch=r :a!u@h PRIVMSG bob :x\r\n".repeat(2)
+        );
+    }
+
+    #[test]
+    fn a_redaction_under_the_old_name_cancels_a_batch_collected_across_a_rename() {
+        let server = test_server();
+        // An operator of the channel sees a STATUSMSG batch to `@#old` too.
+        let (_op, mut op_rx) = local_in_channel(&server, 1, "op", "#old", true);
+        for target in ["#old", "@#old"] {
+            // A control batch, not redacted, and one redacted under `#old`.
+            for (msgid, text, redact) in [("C", "kept", false), ("B", "gone", true)] {
+                if server.find_channel("#old").is_none() {
+                    assert!(server.rename_channel("#new", "#old").is_ok());
+                }
+                server.remote_batch_open(
+                    "2BB",
+                    msgid.to_owned(),
+                    "n!u@h".to_owned(),
+                    target.to_owned(),
+                    false,
+                    1,
+                    None,
+                );
+                assert!(server.remote_batch_line("2BB", "n!u@h", target, false, Some(msgid), text));
+                assert!(server.rename_channel("#old", "#new").is_ok());
+                if redact {
+                    // A peer that has not seen the rename yet redacts under
+                    // `#old`.
+                    server.remote_redact("2BBaaa", "#OLD", msgid, "");
+                }
+                server.remote_batch_close("2BB", msgid, "n!u@h", target);
+                assert_eq!(server.remote_batch_frames(msgid), 0);
+            }
+            assert!(server.history.find("#new", "B").is_none(), "{target}");
+            let got = drain_mailbox(&mut op_rx);
+            assert!(got.contains(" :kept\r\n"), "{target}: {got}");
+            assert!(!got.contains("gone"), "{target}: {got}");
+            server.history.redact_all("#new", "C");
+        }
+    }
+
+    #[test]
+    fn a_redaction_under_the_old_name_finds_a_batch_committed_before_a_rename() {
+        let server = test_server();
+        let (bob, mut bob_rx) = local_in_channel(&server, 1, "bob", "#old", false);
+        bob.set_caps(caps_of(&[crate::cap::Cap::MessageRedaction]));
+        relay_batch_from_peer(&server, "B", "#old", &["one", "two"]);
+        assert!(server.rename_channel("#old", "#new").is_ok());
+        // A new channel takes the old name, with a message of its own.
+        let (carol, mut carol_rx) = local_in_channel(&server, 2, "carol", "#old", false);
+        relay_batch_from_peer(&server, "C", "#old", &["mine"]);
+        drain_mailbox(&mut bob_rx);
+        drain_mailbox(&mut carol_rx);
+        // A peer that has not seen the rename redacts under `#old`.
+        server.remote_redact("2BBaaa", "#old", "B", "");
+        assert!(server.history.find("#new", "B").is_none());
+        let got = drain_mailbox(&mut bob_rx);
+        assert!(got.contains("REDACT #new B"), "{got}");
+        assert!(drain_mailbox(&mut carol_rx).is_empty());
+        // The channel under the name now keeps its own message.
+        assert!(server.history.find("#old", "C").is_some());
+        server.remote_redact("2BBaaa", "#old", "C", "");
+        assert!(server.history.find("#old", "C").is_none());
+        drain_mailbox(&mut bob_rx);
+        drain_mailbox(&mut carol_rx);
+        // A message in neither ring (left memory, maybe still on disk) while
+        // another channel has the old name: no telling whose it was, so
+        // neither channel sees the redaction (its source and reason).
+        carol.set_caps(caps_of(&[crate::cap::Cap::MessageRedaction]));
+        server.remote_redact("2BBaaa", "#old", "Z", "private reason");
+        assert!(drain_mailbox(&mut bob_rx).is_empty());
+        assert!(drain_mailbox(&mut carol_rx).is_empty());
+        // With the old name free, it is the renamed channel's.
+        let reused = server.find_channel("#old").expect("#old");
+        reused.data.lock().members.clear();
+        server.reap_channel("#old");
+        server.remote_redact("2BBaaa", "#old", "Y", "private reason");
+        assert!(drain_mailbox(&mut bob_rx).contains("REDACT #new Y :private reason"));
+    }
+
+    #[test]
+    fn a_name_renamed_away_twice_routes_a_redaction_to_the_channel_holding_it() {
+        let server = test_server();
+        let (bob, mut bob_rx) = local_in_channel(&server, 1, "bob", "#a", false);
+        bob.set_caps(caps_of(&[crate::cap::Cap::MessageRedaction]));
+        relay_batch_from_peer(&server, "B", "#a", &["one", "two"]);
+        assert!(server.rename_channel("#a", "#b").is_ok());
+        // A new `#a`, renamed away too: the first route is kept.
+        let (carol, mut carol_rx) = local_in_channel(&server, 2, "carol", "#a", false);
+        carol.set_caps(caps_of(&[crate::cap::Cap::MessageRedaction]));
+        relay_batch_from_peer(&server, "C", "#a", &["mine"]);
+        assert!(server.rename_channel("#a", "#c").is_ok());
+        drain_mailbox(&mut bob_rx);
+        drain_mailbox(&mut carol_rx);
+        // A peer that saw neither rename redacts under `#a`.
+        server.remote_redact("2BBaaa", "#a", "B", "private reason");
+        assert!(server.history.find("#b", "B").is_none());
+        assert!(drain_mailbox(&mut bob_rx).contains("REDACT #b B :private reason"));
+        assert!(drain_mailbox(&mut carol_rx).is_empty());
+        server.remote_redact("2BBaaa", "#a", "C", "");
+        assert!(server.history.find("#c", "C").is_none());
+        assert!(drain_mailbox(&mut carol_rx).contains("REDACT #c C"));
+        assert!(drain_mailbox(&mut bob_rx).is_empty());
+        // One in no history in memory: either may have held it, so
+        // neither sees its source and reason.
+        server.remote_redact("2BBaaa", "#a", "Z", "private reason");
+        assert!(drain_mailbox(&mut bob_rx).is_empty());
+        assert!(drain_mailbox(&mut carol_rx).is_empty());
+    }
+
+    #[test]
+    fn a_redaction_under_the_old_name_reaches_a_reaped_registered_channel_s_history() {
+        let server = test_server();
+        assert!(server.register_channel("#old", "founder"));
+        let (_bob, _bob_rx) = local_in_channel(&server, 1, "bob", "#old", false);
+        relay_batch_from_peer(&server, "B", "#old", &["one", "two"]);
+        assert!(server.rename_channel("#old", "#new").is_ok());
+        // Everyone leaves: the entry goes, the registered history stays.
+        // Something (a task still busy with it) keeps hold of the entry
+        // throughout: held is not listed, and its route still follows the
+        // history.
+        let channel = server.find_channel("#new").expect("#new");
+        channel.data.lock().members.clear();
+        server.reap_channel("#new");
+        assert!(server.find_channel("#new").is_none());
+        assert!(server.history.find("#new", "B").is_some());
+        // A peer that has not seen the rename redacts under `#old`: the
+        // next JOIN of `#new` does not replay it.
+        server.remote_redact("2BBaaa", "#old", "B", "");
+        assert!(server.history.find("#new", "B").is_none());
+        // Again, but `#new` is joined again (a new entry) and renamed on
+        // before the redaction comes: its route follows the history.
+        let (carol, mut carol_rx) = local_in_channel(&server, 2, "carol", "#new", false);
+        carol.set_caps(caps_of(&[crate::cap::Cap::MessageRedaction]));
+        relay_batch_from_peer(&server, "E", "#new", &["kept"]);
+        assert!(server.rename_channel("#new", "#later").is_ok());
+        drain_mailbox(&mut carol_rx);
+        server.remote_redact("2BBaaa", "#old", "E", "");
+        assert!(server.history.find("#later", "E").is_none());
+        assert!(drain_mailbox(&mut carol_rx).contains("REDACT #later E"));
+        drop(channel);
+    }
+
+    #[test]
+    fn a_redaction_racing_a_completing_batch_leaves_nothing_behind() {
+        let server = test_server();
+        let (bob, mut bob_rx) = local_in_channel(&server, 1, "bob", "#a", false);
+        bob.set_caps(caps_of(&[crate::cap::Cap::MessageRedaction]));
+        // Hold the channel's history order so the batch's end and the
+        // redaction both wait for it, then let them race.
+        let order = server.history_order("#a");
+        let closing = {
+            let server = server.clone();
+            std::thread::spawn(move || relay_batch_from_peer(&server, "B", "#a", &["one", "two"]))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let redacting = {
+            let server = server.clone();
+            std::thread::spawn(move || server.remote_redact("2BBaaa", "#a", "B", ""))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        drop(order);
+        closing.join().expect("the end of the batch");
+        redacting.join().expect("the redaction");
+        // Whichever went first, the message is not left in the history, and a
+        // client that saw it saw its redaction after it.
+        assert!(server.history.find("#a", "B").is_none());
+        let got = drain_mailbox(&mut bob_rx);
+        if let Some(shown) = got.find("PRIVMSG #a :one") {
+            assert!(got[shown..].contains("REDACT"), "{got}");
+        }
+    }
+
+    #[test]
+    fn an_unfinished_batch_is_delivered_after_its_timeout_or_link_loss() {
+        let server = test_server();
+        let (_bob, mut bob_rx) = local_in_channel(&server, 1, "bob", "#a", false);
+        for msgid in ["T", "L"] {
+            server.remote_batch_open(
+                "2BB",
+                msgid.to_owned(),
+                "n!u@h".to_owned(),
+                "#a".to_owned(),
+                false,
+                1,
+                None,
+            );
+            let text = format!("{msgid} one");
+            assert!(server.remote_batch_line("2BB", "n!u@h", "#a", false, Some(msgid), &text));
+        }
+        // Not yet expired: nothing to flush.
+        assert_eq!(server.next_expired_remote_batch("2BB"), None);
+        // `T` waited longer than a batch may.
+        {
+            let mut open = server.remote_batches.lock();
+            let batch = open.get_mut("T").expect("collected");
+            batch.opened = batch
+                .opened
+                .checked_sub(crate::session::CLIENT_BATCH_TIMEOUT * 2)
+                .expect("an earlier instant");
+        }
+        assert_eq!(
+            server.next_expired_remote_batch("2BB"),
+            Some(("T".to_owned(), 3))
+        );
+        server.flush_expired_remote_batch("2BB", "T");
+        assert!(server.history.find("#a", "T").is_some());
+        assert!(server.history.find("#a", "L").is_none());
+        assert!(drain_mailbox(&mut bob_rx).contains("PRIVMSG #a :T one"));
+        // `L`'s link drops before it ends: it is delivered with what came.
+        server.drop_link("2BB");
+        assert!(server.history.find("#a", "L").is_some());
+        assert!(drain_mailbox(&mut bob_rx).contains("PRIVMSG #a :L one"));
+        assert_eq!(server.remote_batch_frames("L"), 0);
+    }
+
+    #[test]
+    fn a_batch_completing_across_a_nick_change_reaches_the_renamed_user() {
+        let server = test_server();
+        let (robert, mut robert_rx) = ClientEntry::new(1, "127.0.0.1".to_owned(), 64);
+        robert.data.lock().nick = "bob".to_owned();
+        server.claim_nick("bob", &robert);
+        server.remote_batch_open(
+            "2BB",
+            "D".to_owned(),
+            "n!u@h".to_owned(),
+            "bob".to_owned(),
+            false,
+            1,
+            None,
+        );
+        assert!(server.remote_batch_line("2BB", "n!u@h", "bob", false, Some("D"), "hi"));
+        // The end waits for the conversation's order under the old name ...
+        let order = server.history_order(&server.dm_key("n", "bob"));
+        let closing = {
+            let server = server.clone();
+            std::thread::spawn(move || server.remote_batch_close("2BB", "D", "n!u@h", "bob"))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        // ... while bob becomes robert, and someone else takes `bob`.
+        robert.data.lock().nick = "robert".to_owned();
+        server.release_nick("bob");
+        server.claim_nick("robert", &robert);
+        server.retarget_remote_batches("bob", "robert");
+        let (other, mut other_rx) = ClientEntry::new(2, "127.0.0.1".to_owned(), 64);
+        other.data.lock().nick = "bob".to_owned();
+        server.claim_nick("bob", &other);
+        drop(order);
+        closing.join().expect("the end of the batch");
+        assert!(drain_mailbox(&mut robert_rx).contains("PRIVMSG robert :hi"));
+        assert_eq!(drain_mailbox(&mut other_rx), "");
+    }
+
+    /// A link with a member of `#g` behind it, whose queue (of `room`
+    /// lines) is full; and a three-line message to `#g` from irc.b, not
+    /// finished.
+    fn batch_towards_a_full_link(
+        server: &Arc<Server>,
+        sid: &str,
+        uid: &str,
+        room: usize,
+    ) -> (LinkHandle, mpsc::Receiver<Bytes>) {
+        let (tx, rx) = mpsc::channel(room);
+        let link = LinkHandle::new(
+            sid.to_owned(),
+            "irc.x".to_owned(),
+            "d".to_owned(),
+            tx.clone(),
+        );
+        server.register_link(link.clone());
+        assert!(server.route_authorize(sid, sid));
+        assert!(server.accept_remote_user(remote(sid, uid, uid)).is_none());
+        server.remote_join("#g", uid, MemberPrefix::default(), 0);
+        for _ in 0..room {
+            tx.try_send(Bytes::from_static(b"filler")).expect("room");
+        }
+        (link, rx)
+    }
+
+    /// An operator's SQUIT takes a link down at once: what it leaves
+    /// unfinished goes out without another wait for room downstream.
+    #[tokio::test]
+    async fn a_squit_link_goes_without_waiting_for_room_for_its_batches() {
+        let server = test_server();
+        let (link_b, _rx_b) = link_handle("2BB", "irc.b");
+        server.register_link(link_b.clone());
+        assert!(server.route_authorize("2BB", "2BB"));
+        let _ = local_in_channel(&server, 1, "alice", "#g", false);
+        let (_link_c, _rx_c) = batch_towards_a_full_link(&server, "3CC", "3CCcarol", 2);
+        server.remote_batch_open(
+            "2BB",
+            "M".to_owned(),
+            "n!u@h".to_owned(),
+            "#g".to_owned(),
+            false,
+            1,
+            None,
+        );
+        assert!(server.remote_batch_line("2BB", "n!u@h", "#g", false, Some("M"), "line"));
+        assert!(server.squit_link("irc.b", "bye").is_some());
+        tokio::time::timeout(std::time::Duration::from_secs(2), server.end_link(&link_b))
+            .await
+            .expect("the link goes at once");
+        assert!(server.remote_batches.lock().is_empty());
+    }
+
+    /// The links a peer's message goes out on can change while it waits for
+    /// room: the room it gets is for the links it goes out on then.
+    /// However often the links a peer's message goes out on change while it
+    /// waits, the room it gets is for the links it goes out on then.
+    #[tokio::test]
+    async fn a_peer_s_batch_room_follows_every_change_of_its_links() {
+        let server = test_server();
+        let (link_b, _rx_b) = link_handle("2BB", "irc.b");
+        server.register_link(link_b);
+        assert!(server.route_authorize("2BB", "2BB"));
+        let (_link_c, first) = batch_towards_a_full_link(&server, "3CC", "3CCcarol", 8);
+        server.remote_batch_open(
+            "2BB",
+            "M".to_owned(),
+            "n!u@h".to_owned(),
+            "#g".to_owned(),
+            false,
+            1,
+            None,
+        );
+        assert!(server.remote_batch_line("2BB", "n!u@h", "#g", false, Some("M"), "line"));
+        let joining = {
+            let server = server.clone();
+            async move {
+                // Each joins (full) while the message waits, then the one
+                // before drains.
+                let mut previous = first;
+                let mut last = None;
+                for sid in ["4DD", "5EE", "6FF", "7GG"] {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    let (link, rx) = batch_towards_a_full_link(&server, sid, &format!("{sid}u"), 8);
+                    for _ in 0..8 {
+                        previous.recv().await.expect("filler");
+                    }
+                    previous = rx;
+                    last = Some(link);
+                }
+                for _ in 0..8 {
+                    previous.recv().await.expect("filler");
+                }
+                (last, previous)
+            }
+        };
+        let (room, (last, _rx)) =
+            tokio::join!(server.room_for_remote_batch("2BB", "M", 3), joining);
+        let last = last.expect("joined");
+        assert!(
+            last.reserved.lock().is_some(),
+            "room held on the last link too"
+        );
+        drop(room);
+    }
+
+    /// A dropped link's unfinished message whose wait for room runs out
+    /// (the flush's bound, shared with one before it) still takes room on a
+    /// link that joined during the wait, before it goes out.
+    #[tokio::test]
+    async fn a_dropped_link_s_batch_whose_wait_runs_out_takes_room_on_a_link_that_joined() {
+        let server = Arc::new(test_server());
+        let (link_b, _rx_b) = link_handle("2BB", "irc.b");
+        server.register_link(link_b);
+        assert!(server.route_authorize("2BB", "2BB"));
+        let (_link_c, mut rx_c) = batch_towards_a_full_link(&server, "3CC", "3CCcarol", 8);
+        // Two messages of one line (three frames each), unfinished.
+        for msgid in ["M", "N"] {
+            server.remote_batch_open(
+                "2BB",
+                msgid.to_owned(),
+                "n!u@h".to_owned(),
+                "#g".to_owned(),
+                false,
+                1,
+                None,
+            );
+            assert!(server.remote_batch_line("2BB", "n!u@h", "#g", false, Some(msgid), "line"));
+        }
+        let flushing = {
+            let server = server.clone();
+            tokio::spawn(async move { server.flush_remote_batches_of("2BB").await })
+        };
+        // After two seconds irc.c has room for the first, which fills it
+        // again; the second waits until the flush's bound.
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        for _ in 0..3 {
+            rx_c.recv().await.expect("filler");
+        }
+        while server.remote_batches.lock().len() > 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // While the second waits, a member behind irc.d joins.
+        let (tx_d, _rx_d) = mpsc::channel(8);
+        let link_d = LinkHandle::new("4DD".to_owned(), "irc.d".to_owned(), "d".to_owned(), tx_d);
+        let held = Arc::new(AtomicBool::new(false));
+        {
+            let held = held.clone();
+            *link_d.room_hook.0.lock() = Some(Box::new(move |point| {
+                if point == "reserved" {
+                    held.store(true, Ordering::SeqCst);
+                }
+            }));
+        }
+        server.register_link(link_d.clone());
+        assert!(server.route_authorize("4DD", "4DD"));
+        assert!(
+            server
+                .accept_remote_user(remote("4DD", "4DDdave", "dave"))
+                .is_none()
+        );
+        server.remote_join("#g", "4DDdave", MemberPrefix::default(), 0);
+        tokio::time::timeout(LINK_ROOM_WAIT + std::time::Duration::from_secs(3), flushing)
+            .await
+            .expect("the flush ends")
+            .expect("joins");
+        assert!(held.load(Ordering::SeqCst), "room taken on irc.d too");
+        assert!(server.remote_batches.lock().is_empty());
+    }
+
+    /// A link joining during a wait for room that runs out: the room kept
+    /// then is still held on it, not only on the links waited for.
+    #[tokio::test]
+    async fn a_peer_s_batch_whose_wait_runs_out_holds_room_on_a_link_that_joined() {
+        let server = test_server();
+        let (link_b, _rx_b) = link_handle("2BB", "irc.b");
+        server.register_link(link_b);
+        assert!(server.route_authorize("2BB", "2BB"));
+        // irc.c stays full throughout.
+        let (_link_c, _rx_c) = batch_towards_a_full_link(&server, "3CC", "3CCcarol", 8);
+        server.remote_batch_open(
+            "2BB",
+            "M".to_owned(),
+            "n!u@h".to_owned(),
+            "#g".to_owned(),
+            false,
+            1,
+            None,
+        );
+        assert!(server.remote_batch_line("2BB", "n!u@h", "#g", false, Some("M"), "line"));
+        let waiting = {
+            let server = server.clone();
+            tokio::spawn(async move { server.room_for_remote_batch("2BB", "M", 3).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let (tx_d, _rx_d) = mpsc::channel(8);
+        let link_d = LinkHandle::new("4DD".to_owned(), "irc.d".to_owned(), "d".to_owned(), tx_d);
+        server.register_link(link_d.clone());
+        assert!(server.route_authorize("4DD", "4DD"));
+        assert!(
+            server
+                .accept_remote_user(remote("4DD", "4DDdave", "dave"))
+                .is_none()
+        );
+        server.remote_join("#g", "4DDdave", MemberPrefix::default(), 0);
+        let room =
+            tokio::time::timeout(LINK_ROOM_WAIT + std::time::Duration::from_secs(3), waiting)
+                .await
+                .expect("the wait ends")
+                .expect("joins");
+        assert!(link_d.reserved.lock().is_some(), "room held on irc.d too");
+        drop(room);
+    }
+
+    #[tokio::test]
+    async fn a_peer_s_batch_gets_room_on_a_link_that_joined_while_it_waited() {
+        let server = test_server();
+        let (link_b, _rx_b) = link_handle("2BB", "irc.b");
+        server.register_link(link_b);
+        assert!(server.route_authorize("2BB", "2BB"));
+        let (_link_c, mut rx_c) = batch_towards_a_full_link(&server, "3CC", "3CCcarol", 8);
+        server.remote_batch_open(
+            "2BB",
+            "M".to_owned(),
+            "n!u@h".to_owned(),
+            "#g".to_owned(),
+            false,
+            1,
+            None,
+        );
+        assert!(server.remote_batch_line("2BB", "n!u@h", "#g", false, Some("M"), "line"));
+        let waiting = {
+            let server = server.clone();
+            tokio::spawn(async move { server.room_for_remote_batch("2BB", "M", 3).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // While it waits, a member behind irc.d joins.
+        let (tx_d, _rx_d) = mpsc::channel(8);
+        let link_d = LinkHandle::new("4DD".to_owned(), "irc.d".to_owned(), "d".to_owned(), tx_d);
+        server.register_link(link_d.clone());
+        assert!(server.route_authorize("4DD", "4DD"));
+        assert!(
+            server
+                .accept_remote_user(remote("4DD", "4DDdave", "dave"))
+                .is_none()
+        );
+        server.remote_join("#g", "4DDdave", MemberPrefix::default(), 0);
+        for _ in 0..3 {
+            rx_c.recv().await.expect("filler");
+        }
+        let room = tokio::time::timeout(std::time::Duration::from_secs(2), waiting)
+            .await
+            .expect("room")
+            .expect("joins");
+        assert!(link_d.reserved.lock().is_some(), "room held on irc.d too");
+        drop(room);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_link_s_unfinished_batches_wait_for_room_downstream() {
+        let server = test_server();
+        let (link_b, _rx_b) = link_handle("2BB", "irc.b");
+        server.register_link(link_b);
+        assert!(server.route_authorize("2BB", "2BB"));
+        // A small queue towards irc.c, with a member of #g behind it.
+        let (tx_c, mut rx_c) = mpsc::channel(8);
+        server.register_link(LinkHandle::new(
+            "3CC".to_owned(),
+            "irc.c".to_owned(),
+            "d".to_owned(),
+            tx_c.clone(),
+        ));
+        assert!(server.route_authorize("3CC", "3CC"));
+        assert!(
+            server
+                .accept_remote_user(remote("3CC", "3CCcarol", "carol"))
+                .is_none()
+        );
+        let _ = local_in_channel(&server, 1, "alice", "#g", false);
+        server.remote_join("#g", "3CCcarol", MemberPrefix::default(), 0);
+        // Two messages from irc.b, three lines each, neither finished.
+        for msgid in ["M1", "M2"] {
+            server.remote_batch_open(
+                "2BB",
+                msgid.to_owned(),
+                "n!u@h".to_owned(),
+                "#g".to_owned(),
+                false,
+                1,
+                None,
+            );
+            for i in 0..3 {
+                let id = if i == 0 {
+                    msgid.to_owned()
+                } else {
+                    format!("{msgid}/{i}")
+                };
+                assert!(server.remote_batch_line("2BB", "n!u@h", "#g", false, Some(&id), "line"));
+            }
+        }
+        // irc.c's queue holds 2 more lines; each message takes 5.
+        for _ in 0..6 {
+            tx_c.try_send(Bytes::from_static(b"filler")).expect("room");
+        }
+        let flushing = {
+            let server = server.clone();
+            tokio::spawn(async move { server.flush_remote_batches_of("2BB").await })
+        };
+        let pending = || server.remote_batches.lock().len();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(pending(), 2, "sent without room");
+        let mut got = Vec::new();
+        for _ in 0..6 {
+            got.push(rx_c.recv().await.expect("filler"));
+        }
+        // One message goes out; the other waits for its own room.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(pending(), 1, "one at a time");
+        while let Ok(line) = rx_c.try_recv() {
+            got.push(line);
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(2), flushing)
+            .await
+            .expect("finishes")
+            .expect("joins");
+        while let Ok(line) = rx_c.try_recv() {
+            got.push(line);
+        }
+        assert_eq!(pending(), 0);
+        let lines = got
+            .iter()
+            .filter(|l| String::from_utf8_lossy(l).contains(":line"))
+            .count();
+        assert_eq!(lines, 6, "every line, none dropped");
+    }
+
+    #[test]
+    fn a_private_batch_goes_to_nobody_once_its_recipient_left() {
+        let server = test_server();
+        assert!(server.route_authorize("2BB", "2BB"));
+        let (link_c, mut rx_c) = link_handle("3CC", "irc.c");
+        server.register_link(link_c);
+        assert!(server.route_authorize("3CC", "3CC"));
+        // A local recipient, and a remote one, each leaving while a message
+        // to it is collected; a new user takes the nick each time.
+        let (bob, _bob_rx) = local_client(&server, 1, "bob");
+        assert!(
+            server
+                .accept_remote_user(remote("3CC", "3CCcarol", "carol"))
+                .is_none()
+        );
+        for (msgid, nick) in [("L", "bob"), ("R", "carol")] {
+            server.remote_batch_open(
+                "2BB",
+                msgid.to_owned(),
+                "n!u@h".to_owned(),
+                nick.to_owned(),
+                false,
+                1,
+                None,
+            );
+            assert!(server.remote_batch_line("2BB", "n!u@h", nick, false, Some(msgid), "private"));
+        }
+        server.release_nick("bob");
+        drop(bob);
+        let (_new_bob, mut new_bob_rx) = local_client(&server, 2, "bob");
+        server.remote_quit("3CCcarol", "bye");
+        assert!(
+            server
+                .accept_remote_user(remote("3CC", "3CCcarl", "carol"))
+                .is_none()
+        );
+        let _ = drain_mailbox(&mut new_bob_rx);
+        while rx_c.try_recv().is_ok() {}
+        server.remote_batch_close("2BB", "L", "n!u@h", "bob");
+        server.remote_batch_close("2BB", "R", "n!u@h", "carol");
+        assert_eq!(drain_mailbox(&mut new_bob_rx), "");
+        assert!(rx_c.try_recv().is_err(), "the new carol's server got it");
+        assert!(server.remote_batches.lock().is_empty());
+        let key = server.dm_key("n", "bob");
+        assert!(
+            server
+                .history
+                .latest(&key, &crate::history::Selector::Latest, 10, false)
+                .is_empty()
+        );
+    }
+
+    /// The conversation with a remote user found already is that user's,
+    /// even once its nick has gone to another user.
+    #[test]
+    fn a_dm_key_with_a_remote_user_found_is_that_user_s() {
+        let server = test_server();
+        assert!(server.route_authorize("3CC", "3CC"));
+        assert!(
+            server
+                .accept_remote_user(remote("3CC", "3CCcarol", "carol"))
+                .is_none()
+        );
+        let carol = server.find_remote_user("carol").unwrap();
+        let key = server.dm_key("alice", "carol");
+        // carol becomes caro, and dave takes "carol".
+        let _ = server.remote_nick_change("3CCcarol", "caro");
+        assert!(
+            server
+                .accept_remote_user(remote("3CC", "3CCdave", "carol"))
+                .is_none()
+        );
+        assert_eq!(server.dm_key_with_remote("alice", &carol), key);
+        assert_ne!(server.dm_key("alice", "carol"), key);
+    }
+
+    /// A remote user's record carries its own epoch: one found before its
+    /// uid went to another user (its server restarted) is not that user.
+    #[test]
+    fn a_remote_user_s_identity_is_the_one_of_its_record() {
+        let server = test_server();
+        assert!(server.route_authorize("3CC", "3CC"));
+        assert!(
+            server
+                .accept_remote_user(remote("3CC", "3CCcarol", "carol"))
+                .is_none()
+        );
+        let old = server.find_remote_user("carol").unwrap();
+        server.remote_quit("3CCcarol", "restart");
+        assert!(
+            server
+                .accept_remote_user(remote("3CC", "3CCcarol", "carol"))
+                .is_none()
+        );
+        let new = server.find_remote_user("carol").unwrap();
+        assert_ne!(server.remote_identity(&old), server.remote_identity(&new));
+        assert_ne!(server.remote_dm_identity(&old), server.dm_identity("carol"));
+        assert!(server.remote_user_in_epoch(&old.uid, &old.epoch).is_none());
+        // A nick change keeps it.
+        let _ = server.remote_nick_change("3CCcarol", "caro");
+        let renamed = server.find_remote_user("caro").unwrap();
+        assert_eq!(
+            server.remote_identity(&renamed),
+            server.remote_identity(&new)
+        );
+    }
+
+    /// A peer's message whose channel was renamed to a longer name is cut
+    /// to fit the lines it goes out in under that name.
+    #[test]
+    fn a_peer_s_batch_is_cut_for_its_channel_s_name_now() {
+        let server = test_server();
+        assert!(server.route_authorize("2BB", "2BB"));
+        let (_carol, mut carol_rx) = local_in_channel(&server, 2, "carol", "#a", false);
+        let long = format!("#{}", "x".repeat(49));
+        let max = crate::history::line_text_max("n!u@h".len(), "PRIVMSG", "#a".len());
+        let text = "y".repeat(max);
+        server.remote_batch_open(
+            "2BB",
+            "C".to_owned(),
+            "n!u@h".to_owned(),
+            "#a".to_owned(),
+            false,
+            1,
+            None,
+        );
+        assert!(server.remote_batch_line("2BB", "n!u@h", "#a", false, Some("C"), &text));
+        assert!(server.rename_channel("#a", &long).is_ok());
+        // Listed after the rename moved those listed (see
+        // `a_peer_s_batch_follows_a_rename_it_was_listed_after`).
+        {
+            let mut open = server.remote_batches.lock();
+            let batch = open.get_mut("C").unwrap();
+            batch.target = "#a".to_owned();
+            batch.earlier.clear();
+        }
+        let _ = drain_mailbox(&mut carol_rx);
+        server.remote_batch_close("2BB", "C", "n!u@h", "#a");
+        let got = drain_mailbox(&mut carol_rx);
+        assert!(got.contains(&format!("PRIVMSG {long} :")), "{got}");
+        for line in got.split_inclusive("\r\n") {
+            assert!(line.len() <= 512, "{} bytes: {line}", line.len());
+        }
+    }
+
+    /// A remote recipient's uid comes back with its server restarted: the
+    /// user under it is another one, and gets nothing. A nick change keeps
+    /// it the same user.
+    #[test]
+    fn a_peer_s_private_batch_skips_a_reused_uid() {
+        let server = test_server();
+        assert!(server.route_authorize("2BB", "2BB"));
+        let (link_c, mut rx_c) = link_handle("3CC", "irc.c");
+        server.register_link(link_c);
+        assert!(server.route_authorize("3CC", "3CC"));
+        for (restarted, msgid) in [(true, "R"), (false, "N")] {
+            assert!(
+                server
+                    .accept_remote_user(remote("3CC", "3CCcarol", "carol"))
+                    .is_none()
+            );
+            server.remote_batch_open(
+                "2BB",
+                msgid.to_owned(),
+                "n!u@h".to_owned(),
+                "carol".to_owned(),
+                false,
+                1,
+                None,
+            );
+            assert!(server.remote_batch_line(
+                "2BB",
+                "n!u@h",
+                "carol",
+                false,
+                Some(msgid),
+                "private"
+            ));
+            if restarted {
+                server.remote_quit("3CCcarol", "restart");
+                assert!(
+                    server
+                        .accept_remote_user(remote("3CC", "3CCcarol", "carol"))
+                        .is_none()
+                );
+            } else {
+                let _ = server.remote_nick_change("3CCcarol", "caro");
+                // Under the name it had, as from a peer before the change.
+                let mut open = server.remote_batches.lock();
+                let batch = open.get_mut(msgid).unwrap();
+                batch.target = "carol".to_owned();
+                batch.earlier.clear();
+            }
+            while rx_c.try_recv().is_ok() {}
+            server.remote_batch_close("2BB", msgid, "n!u@h", "carol");
+            let mut got = String::new();
+            while let Ok(line) = rx_c.try_recv() {
+                got.push_str(&String::from_utf8_lossy(&line));
+            }
+            assert_eq!(
+                got.contains("private"),
+                !restarted,
+                "restarted: {restarted}: {got}"
+            );
+            server.remote_quit("3CCcarol", "bye");
+        }
+    }
+
+    /// A rename that is done before the batch for its destination is
+    /// listed leaves the batch under the old name: it goes to the user or
+    /// channel it was opened for all the same, under the name it has now.
+    #[test]
+    fn a_peer_s_batch_follows_a_rename_it_was_listed_after() {
+        let server = test_server();
+        assert!(server.route_authorize("2BB", "2BB"));
+        let (bob, mut bob_rx) = local_client(&server, 1, "bob");
+        let (_carol, mut carol_rx) = local_in_channel(&server, 2, "carol", "#old", true);
+        for (msgid, target) in [("U", "bob"), ("C", "#old"), ("S", "+#old")] {
+            server.remote_batch_open(
+                "2BB",
+                msgid.to_owned(),
+                "n!u@h".to_owned(),
+                target.to_owned(),
+                false,
+                1,
+                None,
+            );
+            assert!(server.remote_batch_line("2BB", "n!u@h", target, false, Some(msgid), "hi"));
+        }
+        bob.data.lock().nick = "robert".to_owned();
+        server.release_nick("bob");
+        server.claim_nick("robert", &bob);
+        assert!(server.rename_channel("#old", "#new").is_ok());
+        // The batches were listed after the rename moved those listed.
+        for (msgid, target) in [("U", "bob"), ("C", "#old"), ("S", "+#old")] {
+            let mut open = server.remote_batches.lock();
+            let batch = open.get_mut(msgid).unwrap();
+            batch.target = target.to_owned();
+            batch.earlier.clear();
+        }
+        let _ = drain_mailbox(&mut carol_rx);
+        for (msgid, target) in [("U", "bob"), ("C", "#old"), ("S", "+#old")] {
+            server.remote_batch_close("2BB", msgid, "n!u@h", target);
+        }
+        assert!(drain_mailbox(&mut bob_rx).contains("PRIVMSG robert :hi"));
+        let got = drain_mailbox(&mut carol_rx);
+        assert!(got.contains("PRIVMSG #new :hi"), "{got}");
+        assert!(got.contains("PRIVMSG +#new :hi"), "{got}");
+        assert!(server.history.find("#new", "C").is_some());
+        assert!(server.remote_batches.lock().is_empty());
+    }
+
+    #[test]
+    fn a_channel_rename_waits_for_a_commit_under_either_name() {
+        let server = test_server();
+        let _ = local_in_channel(&server, 1, "bob", "#old", false);
+        for held in ["#old", "#new"] {
+            let (from, to) = if held == "#old" {
+                ("#old", "#new")
+            } else {
+                ("#new", "#old")
+            };
+            let order = server.history_order(held);
+            let renaming = {
+                let server = server.clone();
+                std::thread::spawn(move || server.rename_channel(from, to).is_ok())
+            };
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            // Not while a commit or redaction holds one of the names.
+            assert!(server.find_channel(from).is_some());
+            assert!(!renaming.is_finished());
+            drop(order);
+            assert!(renaming.join().expect("the rename"));
+            assert!(server.find_channel(to).is_some());
+        }
+    }
+
+    #[test]
+    fn a_rename_is_announced_before_its_names_are_released() {
+        let server = test_server();
+        server.get_or_create_channel("#a", "#a");
+        let mut held = (false, false);
+        let renamed = server.rename_channel_then("#a", "#b", |channel| {
+            held = (
+                server.history_order_is_held("#a"),
+                server.history_order_is_held("#b"),
+            );
+            assert_eq!(channel.data.lock().name, "#b");
+        });
+        assert!(renamed.is_ok());
+        assert_eq!(held, (true, true));
+        assert!(!server.history_order_is_held("#b"));
+    }
+
+    #[test]
+    fn the_relayed_lines_of_old_batches_are_forgotten() {
+        let mut relayed = RelayedLines::default();
+        for i in 0..=MAX_RELAYED_BATCHES {
+            relayed.note(&format!("b{i}"), &format!("b{i}/0"), None);
+        }
+        assert!(relayed.take("b0").is_empty());
+        assert_eq!(relayed.take("b1"), ["b1/0"]);
+        assert_eq!(relayed.lines.len(), MAX_RELAYED_BATCHES - 1);
+    }
+
+    #[test]
+    fn a_late_history_record_follows_its_channel_and_skips_a_new_one() {
+        let server = test_server();
+        let msg = |id: &str| {
+            Arc::new(crate::history::StoredMessage {
+                msgid: id.to_owned(),
+                time_ms: 1,
+                source: "n!u@h".to_owned(),
+                account: None,
+                kind: crate::history::MessageKind::PrivMsg,
+                target: "#a".to_owned(),
+                text: id.to_owned(),
+            })
+        };
+        let ids = |folded: &str| -> Vec<String> {
+            server
+                .history
+                .latest(folded, &crate::history::Selector::Latest, 10, true)
+                .iter()
+                .map(|m| m.msgid.clone())
+                .collect()
+        };
+        let (old, _) = server.get_or_create_channel("#a", "#a");
+        // Accepted under #a, recorded after a rename to #b: it goes to #b.
+        assert!(server.rename_channel("#a", "#b").is_ok());
+        server.record_channel_history("#a", Some(&old), msg("m1"));
+        assert_eq!(ids("#b"), ["m1"]);
+        assert!(ids("#a").is_empty());
+        // A new #a is another channel: a late record of the old one stays
+        // out of it, and still lands where the old one lives now.
+        server.get_or_create_channel("#a", "#a");
+        server.record_channel_history("#a", Some(&old), msg("m2"));
+        assert!(ids("#a").is_empty());
+        assert_eq!(ids("#b"), ["m1", "m2"]);
+        // Once the old channel is gone and unregistered, nothing is kept.
+        server.reap_channel("#b");
+        server.record_channel_history("#b", Some(&old), msg("m3"));
+        assert!(ids("#b").is_empty());
+        // A registered name keeps history while no channel holds it …
+        let (a, _) = server.get_or_create_channel("#r", "#r");
+        assert!(server.register_channel("#r", "founder"));
+        server.reap_channel("#r");
+        server.record_channel_history("#r", None, msg("r1"));
+        assert_eq!(ids("#r"), ["r1"]);
+        // … but a late record of a channel that is gone is not kept: the
+        // registration may be a later channel's. Here #r was dropped, a new
+        // #r created, registered and emptied again before A's record came.
+        server.drop_channel_registration("#r");
+        let (b, _) = server.get_or_create_channel("#r", "#r");
+        assert!(!Arc::ptr_eq(&a, &b));
+        assert!(server.register_channel("#r", "founder"));
+        server.reap_channel("#r");
+        server.record_channel_history("#r", Some(&a), msg("r2"));
+        assert!(!ids("#r").contains(&"r2".to_owned()));
+        // Nor once a name's registration is dropped.
+        server.drop_channel_registration("#r");
+        server.record_channel_history("#r", None, msg("r3"));
+        assert!(!ids("#r").contains(&"r3".to_owned()));
     }
 
     #[test]

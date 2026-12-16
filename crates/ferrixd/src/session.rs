@@ -107,6 +107,10 @@ pub struct Session {
     pub ignored_batches: std::collections::VecDeque<String>,
     /// The multiline batch currently being delivered, if any.
     pub multiline_send: Option<MultilineSend>,
+    /// The history record of the multiline batch being delivered: its lines
+    /// are collected here and recorded as one message when the batch ends,
+    /// so `CHATHISTORY` replays it whole (see `Session::flush_multiline`).
+    pub multiline_history: Option<PendingHistory>,
     /// When a labeled command is in progress, its label and a buffer capturing
     /// the direct replies so they can be tagged/batched (labeled-response).
     label: RefCell<Option<String>>,
@@ -150,6 +154,24 @@ pub struct MultilineBatch {
     pub client_tags: Option<String>,
     /// When the batch was opened (client-batch `TIMEOUT`).
     pub opened: std::time::Instant,
+    /// When its `BATCH -` arrived, if it waited for link room before it
+    /// ran (see [`Session::multiline_end_room`]): the `TIMEOUT` is judged
+    /// then, not after the server's own wait.
+    pub closed_at: Option<std::time::Instant>,
+    /// What its target named when it opened: the batch goes to that
+    /// channel or user, under the name it has when the batch is delivered,
+    /// and never to another that took the name meanwhile (see
+    /// [`BoundTarget`]). `None` for a channel that did not exist then.
+    pub bound: Option<BoundTarget>,
+}
+
+/// The channel or user a multiline batch was opened for.
+#[derive(Debug, Clone)]
+pub enum BoundTarget {
+    /// A channel, by its entry.
+    Channel(std::sync::Weak<crate::state::ChannelEntry>),
+    /// A user, by its identity.
+    User(DmRecipient),
 }
 
 /// Which advertised limit a line would exceed, if the batch took it.
@@ -194,6 +216,28 @@ pub fn valid_batch_reference(reference: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
+/// Where a multiline batch's history record goes once the batch is complete.
+#[derive(Debug, Clone)]
+pub enum HistoryDestination {
+    /// A channel's history (recorded only while that channel still lives,
+    /// see `ServerState::record_channel_history`).
+    Channel(Arc<crate::state::ChannelEntry>),
+    /// A private conversation's history key.
+    Private,
+}
+
+/// A multiline batch's history record, collected line by line.
+#[derive(Debug, Clone)]
+pub struct PendingHistory {
+    /// The folded history key (channel name or private conversation key).
+    pub folded: String,
+    /// Which history the record goes to.
+    pub destination: HistoryDestination,
+    /// The record: the batch's msgid and time, its lines joined by `\n`
+    /// (a `draft/multiline-concat` line joins without one).
+    pub message: crate::history::StoredMessage,
+}
+
 /// A multiline batch being delivered (see `Session::flush_multiline`).
 #[derive(Debug, Clone)]
 pub struct MultilineSend {
@@ -214,10 +258,57 @@ pub struct MultilineSend {
     /// Whether the line being delivered continues the previous one
     /// (`draft/multiline-concat`).
     pub concat: bool,
+    /// The lines for linked servers, sent when the batch ends (see
+    /// [`BatchRelay`]).
+    pub relay: Option<BatchRelay>,
     /// A channel batch's mention push, made once when the batch ends, from
     /// the reassembled text (a nick split over concatenated lines still
     /// counts).
     pub channel_push: Option<ChannelPush>,
+    /// A private batch's recipient, bound when the batch opened: every line
+    /// goes to that user under the nick it has then, or (gone) to nobody,
+    /// never to another user who took its nick.
+    pub recipient: Option<DmRecipient>,
+    /// A channel batch's channel, bound when the batch opened: every line
+    /// goes to it under the name it has then.
+    pub channel: Option<Arc<crate::state::ChannelEntry>>,
+}
+
+/// Who a nick names, for a private multiline batch (see
+/// [`MultilineSend::recipient`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DmRecipient {
+    /// Nobody has the nick.
+    Nobody,
+    /// A local client, by its id.
+    Local(u64),
+    /// A user on a linked server, by its UID and the epoch it has here
+    /// (see [`crate::state::Server::remote_identity`]): the uid of a
+    /// server that restarted names another user.
+    Remote(String, String),
+}
+
+/// The lines of a multiline batch for linked servers, collected as they are
+/// delivered here and relayed when the batch ends: in the pieces the stored
+/// message cuts into ([`crate::history::text_pieces`]), whatever pieces the
+/// client cut, so their msgids ([`crate::s2s::batch_line_msgid`]) follow
+/// from the history record alone.
+#[derive(Debug, Clone)]
+pub struct BatchRelay {
+    /// The source the lines carry (the anonymous mask on a `+a` channel).
+    pub source: String,
+    /// The channel (with any STATUSMSG prefix) or the remote user's nick.
+    pub target: String,
+    /// For a private message, the recipient's UID: the relay goes to that
+    /// user under the nick it has then, not to whoever holds `target` by
+    /// then (see `Session::resolve_dm_relay`).
+    pub dm_uid: Option<String>,
+    /// The SID of that user's server, once found for the relay.
+    pub dm_sid: Option<String>,
+    /// The text so far, lines joined as the history record joins them.
+    pub text: String,
+    /// Whether a line was added yet.
+    pub started: bool,
 }
 
 /// The Web Push a multiline channel batch makes once it is complete.
@@ -269,6 +360,7 @@ impl Session {
             multiline: None,
             ignored_batches: std::collections::VecDeque::new(),
             multiline_send: None,
+            multiline_history: None,
             label: RefCell::new(None),
             label_buffer: RefCell::new(None),
             label_open: RefCell::new(None),
@@ -340,6 +432,94 @@ impl Session {
                 "Batch was left open for too long",
             );
         });
+    }
+
+    /// For the `BATCH -` that ends the open multiline batch: the links it
+    /// goes out on and the most link lines it takes there (its lines and
+    /// frames). The connection waits for that room before the command runs
+    /// (see [`crate::state::Server::room_on_links_for`]), as for a batch
+    /// passed on from a peer: a link queue filled past its end by one batch
+    /// would be taken for a stalled peer and closed.
+    ///
+    /// The time the end arrived is kept for the batch's `TIMEOUT`; an end
+    /// that comes too late waits for nothing (the batch fails).
+    pub fn multiline_end_room(&mut self, msg: &Message<'_>) -> Option<(Vec<String>, usize)> {
+        let Command::Named(name) = msg.command else {
+            return None;
+        };
+        if !name.eq_ignore_ascii_case("BATCH") {
+            return None;
+        }
+        let batch = self.multiline.as_mut().filter(|m| {
+            !m.failed
+                && msg
+                    .params
+                    .first()
+                    .and_then(|p| p.strip_prefix('-'))
+                    .is_some_and(|r| r == m.reference)
+        })?;
+        let now = std::time::Instant::now();
+        if now.saturating_duration_since(batch.opened) > CLIENT_BATCH_TIMEOUT {
+            return None;
+        }
+        batch.closed_at = Some(now);
+        // At most: each line in pieces of at least `MIN_PIECE` bytes (less
+        // the 3 a cut between UTF-8 characters may leave out), and the two
+        // frames. A plugin may rewrite a line to its longest text first: the
+        // room is for the line it may become, not the one the client sent.
+        let grown = self
+            .server
+            .plugins()
+            .map_or(0, |_| crate::plugin::MAX_TEXT_BYTES);
+        let lines = 2 + batch
+            .lines
+            .iter()
+            .map(|(text, _)| text.len().max(grown) / (crate::history::MIN_PIECE - 3) + 1)
+            .sum::<usize>();
+        let links = self.multiline_links();
+        (!links.is_empty()).then_some((links, lines))
+    }
+
+    /// The links the open multiline batch goes out on now: those towards
+    /// the channel or user it is bound to (see [`BoundTarget`]), under the
+    /// name it has now; none once that is gone.
+    #[must_use]
+    pub fn multiline_links(&self) -> Vec<String> {
+        let Some(batch) = self.multiline.as_ref() else {
+            return Vec::new();
+        };
+        let target = match &batch.bound {
+            None => Some(batch.target.clone()),
+            Some(BoundTarget::Channel(opened)) => opened
+                .upgrade()
+                .filter(|channel| {
+                    let folded = self.server.fold(&channel.data.lock().name);
+                    self.server
+                        .find_channel(&folded)
+                        .is_some_and(|listed| std::sync::Arc::ptr_eq(&listed, channel))
+                })
+                .map(|channel| {
+                    let name = channel.data.lock().name.clone();
+                    // With the STATUSMSG prefix it was sent with.
+                    match batch.target.split_at_checked(1) {
+                        Some((sigil @ ("@" | "+"), rest)) if self.server.is_channel(rest) => {
+                            format!("{sigil}{name}")
+                        }
+                        _ => name,
+                    }
+                }),
+            Some(BoundTarget::User(DmRecipient::Remote(uid, epoch))) => self
+                .server
+                .remote_user_in_epoch(uid, epoch)
+                .map(|user| user.nick),
+            // A local user, or nobody: no link.
+            Some(BoundTarget::User(_)) => None,
+        };
+        target.map_or_else(Vec::new, |target| {
+            let mut links = self.server.links_towards(&target);
+            links.sort();
+            links
+        })
     }
 
     /// Whether `msg` is a line the open multiline batch will still take: a
@@ -577,18 +757,28 @@ impl Session {
         let Some(buffer) = self.label_buffer.borrow_mut().take() else {
             return;
         };
+        for line in self.labeled(&label, buffer) {
+            self.conn.send_direct(line);
+        }
+    }
+
+    /// The reply lines `buffer` to the request labeled `label`, carrying the
+    /// label as `labeled-response` asks: an `ACK` for none, the tag on a
+    /// single line (or on the one batch that holds them all), else wrapped
+    /// in a `labeled-response` batch.
+    fn labeled(&self, label: &str, buffer: Vec<Bytes>) -> Vec<Bytes> {
         let label_tag = format!("label={label}");
         match buffer.len() {
             0 => {
                 let ack = Line::server(self.server_name()).command("ACK").build();
-                self.conn.send_direct(prepend_tag(&ack, &label_tag));
+                vec![prepend_tag(&ack, &label_tag)]
             }
-            1 => self.conn.send_direct(prepend_tag(&buffer[0], &label_tag)),
+            1 => vec![prepend_tag(&buffer[0], &label_tag)],
             _ if one_batch(&buffer) => {
-                self.conn.send_direct(prepend_tag(&buffer[0], &label_tag));
-                for line in &buffer[1..] {
-                    self.conn.send_direct(line.clone());
-                }
+                let mut out = Vec::with_capacity(buffer.len());
+                out.push(prepend_tag(&buffer[0], &label_tag));
+                out.extend(buffer.into_iter().skip(1));
+                out
             }
             _ => {
                 let reference = self.server.history.next_msgid();
@@ -597,24 +787,26 @@ impl Session {
                     .param(&format!("+{reference}"))
                     .param("labeled-response")
                     .build();
-                self.conn.send_direct(prepend_tag(&open, &label_tag));
+                let mut out = Vec::with_capacity(buffer.len() + 2);
+                out.push(prepend_tag(&open, &label_tag));
                 let batch_tag = format!("batch={reference}");
-                for line in &buffer {
+                for line in buffer {
                     // A line inside a nested batch (the `metadata` batch of
                     // a registration burst, say) keeps its inner reference;
                     // the nested batch's own markers join the outer one.
-                    if in_batch(line) {
-                        self.conn.send_direct(line.clone());
+                    if in_batch(&line) {
+                        out.push(line);
                     } else {
-                        self.conn.send_direct(prepend_tag(line, &batch_tag));
+                        out.push(prepend_tag(&line, &batch_tag));
                     }
                 }
-                self.conn.send_direct(
+                out.push(
                     Line::server(self.server_name())
                         .command("BATCH")
                         .param(&format!("-{reference}"))
                         .build(),
                 );
+                out
             }
         }
     }
@@ -641,6 +833,31 @@ impl Session {
         for conn in self.entry.connections() {
             if conn.id != self.conn.id {
                 conn.send_direct(event.render_for(conn.own_caps()));
+            }
+        }
+    }
+
+    /// [`Self::deliver_self`] (with `echo`) or [`Self::deliver_siblings`]
+    /// (without), but only to the user's connections that admit `cap`: the
+    /// `draft/multiline` frames and blank lines of a batch this device sent
+    /// reach each of the others as that one negotiated.
+    pub fn deliver_own_capped(
+        &self,
+        event: &crate::deliver::Event,
+        echo: bool,
+        cap: crate::cap::Cap,
+    ) {
+        let caps = self.caps();
+        if echo && caps.admits(cap) {
+            self.emit(event.render_for(caps));
+        }
+        if Arc::ptr_eq(&self.entry, &self.conn) && self.entry.live_connections() <= 1 {
+            return;
+        }
+        for conn in self.entry.connections() {
+            let caps = conn.own_caps();
+            if conn.id != self.conn.id && caps.admits(cap) {
+                conn.send_direct(event.render_for(caps));
             }
         }
     }
@@ -744,6 +961,41 @@ impl Session {
         } else {
             for line in out {
                 self.conn.send_direct(line);
+            }
+        }
+    }
+
+    /// Answer the current command with `lines` between `open` and `close`,
+    /// streamed as the client reads them (see [`Session::take_stream`]):
+    /// for a reply larger than the SendQ. The opener carries the command's
+    /// label; whatever the command queued before goes first.
+    pub fn stream_reply(&self, open: Option<Bytes>, lines: Vec<Bytes>, close: Option<Bytes>) {
+        if self.label_open.borrow().is_some() {
+            self.end_label();
+        }
+        let label = self.label.borrow_mut().take();
+        let buffered = self.label_buffer.borrow_mut().take();
+        let mut stream = self.stream.borrow_mut();
+        let out = stream.get_or_insert_with(Vec::new);
+        match (label, open) {
+            // Without an opener to carry it (no `batch`), the label goes on
+            // the whole reply as for any other: queued in the stream too.
+            (Some(label), None) => {
+                let mut reply = buffered.unwrap_or_default();
+                reply.extend(lines);
+                reply.extend(close);
+                out.extend(self.labeled(&label, reply));
+            }
+            (label, open) => {
+                for line in buffered.into_iter().flatten() {
+                    self.conn.send_direct(line);
+                }
+                out.extend(open.map(|open| match &label {
+                    Some(label) => prepend_tag(&open, &format!("label={label}")),
+                    None => open,
+                }));
+                out.extend(lines);
+                out.extend(close);
             }
         }
     }
@@ -1490,6 +1742,8 @@ mod tests {
             label: None,
             client_tags: None,
             opened: std::time::Instant::now(),
+            closed_at: None,
+            bound: None,
         }
     }
 

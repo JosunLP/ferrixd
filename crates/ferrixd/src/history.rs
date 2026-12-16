@@ -18,7 +18,9 @@ use tokio::sync::{mpsc, oneshot};
 pub enum PersistOp {
     /// Store a message under a folded target.
     Store(String, Arc<StoredMessage>),
-    /// Delete one message by msgid (draft/message-redaction).
+    /// Delete one message by msgid (draft/message-redaction), and the lines
+    /// of the batch it names that were stored one by one (`<msgid>/<n>`,
+    /// see [`crate::s2s::batch_line_msgid`]), in memory or not.
     Delete {
         /// The folded target the message was stored under.
         folded: String,
@@ -227,6 +229,66 @@ pub struct StoredMessage {
     pub text: String,
 }
 
+/// The longest text a line `:<source> <COMMAND> <target> :<text>` can carry
+/// within the 510-byte frame (512 with CRLF), given the lengths of its
+/// source and target.
+#[must_use]
+pub fn line_text_max(source_len: usize, command: &str, target_len: usize) -> usize {
+    let overhead = 1 + source_len + 1 + command.len() + 1 + target_len + 2;
+    510usize.saturating_sub(overhead)
+}
+
+/// The smallest piece [`text_pieces`] cuts. A source and target long enough
+/// to leave less (an absurd `CHGHOST`) get pieces over the frame limit
+/// rather than a flood of tiny ones: a multiline message is then at most
+/// [`crate::cap::MULTILINE_MAX_LINES`] lines plus its bytes over this many
+/// pieces.
+pub const MIN_PIECE: usize = 64;
+
+/// The text of a multiline message cut into wire lines: each line (split at
+/// line feeds) in pieces of at most `max` (but at least [`MIN_PIECE`])
+/// bytes, cut on char boundaries. A
+/// piece after a line's first continues it (`draft/multiline-concat`); a
+/// blank line is one empty piece.
+#[must_use]
+pub fn text_pieces(text: &str, max: usize) -> Vec<(&str, bool)> {
+    let max = max.max(MIN_PIECE);
+    let mut pieces = Vec::new();
+    for line in text.split('\n') {
+        let mut rest = line;
+        let mut concat = false;
+        loop {
+            let mut cut = rest.len().min(max);
+            while !rest.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            let (piece, tail) = rest.split_at(cut);
+            pieces.push((piece, concat));
+            if tail.is_empty() {
+                break;
+            }
+            rest = tail;
+            concat = true;
+        }
+    }
+    pieces
+}
+
+/// The wire lines of a stored multiline message, as its sender relayed
+/// them: [`text_pieces`] at the length its source and target leave. A
+/// multiline message is sent in exactly these pieces (whatever pieces its
+/// client cut), so the line msgids it was relayed under follow from the
+/// stored message alone, also after a restart.
+#[must_use]
+pub fn message_pieces(message: &StoredMessage) -> Vec<(&str, bool)> {
+    let max = line_text_max(
+        message.source.len(),
+        message.kind.command(),
+        message.target.len(),
+    );
+    text_pieces(&message.text, max)
+}
+
 /// The private history key for a direct-message conversation between two folded
 /// nicks (symmetric; contains a NUL so it cannot collide with a channel name).
 #[must_use]
@@ -296,6 +358,15 @@ impl History {
         let _ = self.msgid_prefix.set(format!("{sid}-"));
     }
 
+    /// Whether `msgid` was minted by this server (see
+    /// [`History::set_msgid_prefix`]).
+    #[must_use]
+    pub fn is_own_msgid(&self, msgid: &str) -> bool {
+        self.msgid_prefix
+            .get()
+            .is_some_and(|prefix| !prefix.is_empty() && msgid.starts_with(prefix.as_str()))
+    }
+
     /// Attach a write-behind persistence sink (called once at startup).
     pub fn attach_persistence(&self, sink: PersistSink) {
         let _ = self.persist.set(sink);
@@ -360,16 +431,47 @@ impl History {
 
     /// Remove a message by msgid from the ring and durable storage
     /// (draft/message-redaction). Returns the removed message, if found.
+    /// A multiline message that reached this server line by line (through a
+    /// linked server older than 1.9.1) is stored as lines whose msgids are
+    /// `<msgid>/<n>`: redacting the batch msgid removes all of them, and the
+    /// first is returned.
     pub fn redact(&self, folded_target: &str, msgid: &str) -> Option<Arc<StoredMessage>> {
-        let removed = {
-            let ring = self.log.get(folded_target)?;
-            let mut ring = ring.lock();
-            let index = ring.iter().position(|m| m.msgid == msgid)?;
-            ring.remove(index)
+        self.redact_all(folded_target, msgid).into_iter().next()
+    }
+
+    /// [`History::redact`], returning every message removed: the one named
+    /// by `msgid` (first), and the stored lines of the batch it names.
+    pub fn redact_all(&self, folded_target: &str, msgid: &str) -> Vec<Arc<StoredMessage>> {
+        // A target whose ring left memory may still have rows on disk.
+        let removed: Vec<Arc<StoredMessage>> = match self.log.get(folded_target) {
+            None => Vec::new(),
+            Some(ring) => {
+                let mut ring = ring.lock();
+                let mut removed: Vec<Arc<StoredMessage>> = ring
+                    .iter()
+                    .position(|m| m.msgid == msgid)
+                    .and_then(|index| ring.remove(index))
+                    .into_iter()
+                    .collect();
+                // The other lines of a batch stored line by line (it came
+                // through a server older than 1.9.1; its first line is the
+                // batch msgid itself).
+                let lines = format!("{msgid}/");
+                ring.retain(|m| {
+                    let line = m.msgid.starts_with(&lines)
+                        && crate::s2s::parse_batch_line_msgid(&m.msgid)
+                            .is_some_and(|(batch, _)| batch == msgid);
+                    if line {
+                        removed.push(m.clone());
+                    }
+                    !line
+                });
+                removed
+            }
         };
-        if removed.is_some()
-            && let Some(sink) = self.persist.get()
-        {
+        // On disk whatever is still there: a line that left memory may not
+        // have left the database.
+        if let Some(sink) = self.persist.get() {
             sink.send(PersistOp::Delete {
                 folded: folded_target.to_owned(),
                 msgid: msgid.to_owned(),
@@ -848,6 +950,71 @@ mod tests {
 
     fn texts(v: &[Arc<StoredMessage>]) -> Vec<String> {
         v.iter().map(|m| m.text.clone()).collect()
+    }
+
+    #[test]
+    fn redacting_a_batch_msgid_removes_its_relayed_lines() {
+        let h = seeded();
+        for (i, id) in ["B", "B/1c", "B/2", "BX/1", "C/1"].iter().enumerate() {
+            let mut m = (*msg(10 + i as u64, 100 + i as u64)).clone();
+            m.msgid = (*id).to_owned();
+            h.record("#c", Arc::new(m));
+        }
+        let removed: Vec<String> = h
+            .redact_all("#c", "B")
+            .iter()
+            .map(|m| m.msgid.clone())
+            .collect();
+        assert_eq!(removed, ["B", "B/1c", "B/2"]);
+        let left = h.latest("#c", &Selector::Latest, 100, true);
+        assert_eq!(left.len(), 7);
+        // An exact msgid still names only its own message.
+        assert_eq!(h.redact_all("#c", "C/1").len(), 1);
+        assert!(h.redact_all("#c", "nothing").is_empty());
+    }
+
+    #[test]
+    fn a_redaction_reaches_the_disk_when_the_target_left_memory() {
+        let h = History::new(100, 1000);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        h.attach_persistence(PersistSink::new(tx, Arc::new(PersistProgress::default())));
+        // No ring for #gone: its rows are only on disk.
+        assert!(h.redact_all("#gone", "B").is_empty());
+        let delete = rx.try_recv().ok();
+        assert!(
+            matches!(&delete, Some(PersistOp::Delete { folded, msgid }) if folded == "#gone" && msgid == "B"),
+            "expected a delete, got {delete:?}"
+        );
+    }
+
+    #[test]
+    fn a_message_is_cut_into_the_same_pieces_whoever_cuts_it() {
+        assert_eq!(
+            text_pieces("ab\n\ncd", 10),
+            [("ab", false), ("", false), ("cd", false)]
+        );
+        let long = format!("{}\nk", "a".repeat(150));
+        assert_eq!(
+            text_pieces(&long, 70),
+            [
+                (&long[..70], false),
+                (&long[70..140], true),
+                (&long[140..150], true),
+                ("k", false)
+            ]
+        );
+        // Never inside a char, and never below the floor.
+        let accent = format!("{}é", "a".repeat(63));
+        assert_eq!(
+            text_pieces(&accent, 1),
+            [(&accent[..63], false), ("é", true)]
+        );
+        let mut m = (*msg(1, 1)).clone();
+        m.text = "x".repeat(1000);
+        let max = line_text_max(m.source.len(), "PRIVMSG", m.target.len());
+        let pieces = message_pieces(&m);
+        assert_eq!(pieces.len(), 1000usize.div_ceil(max));
+        assert!(pieces[1..].iter().all(|(_, concat)| *concat));
     }
 
     #[test]

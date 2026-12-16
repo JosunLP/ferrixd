@@ -6,6 +6,182 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.9.1] — 2026-12-15
+
+A fix release for multi-line messages. No configuration, CLI or plugin-ABI
+changes; a drop-in upgrade from 1.9.0. One new S2S frame (`SMULTI`), which
+older servers ignore.
+
+### Fixed
+
+- **Multi-line messages stay whole in the history.** A `draft/multiline`
+  batch was stored line by line, so `CHATHISTORY` replayed it as separate
+  messages: code blocks, tables and lists fell apart after a reload or when
+  joining a channel. The server now stores a batch as one message (its batch
+  msgid, its lines joined by line feeds) and replays it as a nested
+  `draft/multiline` batch; clients without that capability get one message
+  per non-blank line, as live. `SEARCH` results do the same; a page that
+  expands to more lines than the client's SendQ holds is streamed as the
+  client reads it. Messages stored before this release keep their old form.
+- **Multi-line messages can be deleted.** `REDACT` with the msgid clients see
+  for a batch answered `UNKNOWN_MSGID`, because the history only knew the
+  msgids of the single lines.
+- **Multi-line messages cross linked servers whole.** A batch was relayed as
+  single lines, so users on other servers got it line by line (code blocks
+  and tables broke there even live), their history stored each line, and a
+  `REDACT` by the batch msgid did not reach it. The lines now travel inside
+  new `SMULTI` frames: a 1.9.1 server delivers them as one
+  `draft/multiline` batch with the origin's msgid, stores one message and
+  passes the frames on, for channels and private messages alike. Servers
+  before 1.9.1 ignore the frames and still show the single lines; a
+  `REDACT` of the batch, on whichever server it is made, also names each
+  line msgid over the link, so those servers, and 1.9.1 servers behind
+  them, remove the lines too, also after a restart: a batch goes over the
+  link in the pieces its stored text cuts into, not in the client's
+  `draft/multiline-concat` pieces (the text is the same; local recipients
+  still get the client's pieces), so the line msgids follow from the
+  stored message. The first line carries the batch msgid itself. A batch
+  that arrived line by line through a server before 1.9.1 is removed,
+  shown and named over the link line by line too. A server waits for room
+  on its other links before it passes a whole batch on, and delivers a
+  batch whose end never came after 30 seconds.
+- **Multi-line messages to `@#channel` stay with their audience.** The
+  `BATCH` frames of a STATUSMSG batch reached nobody and its blank lines
+  reached every multiline-capable member; both now reach only the members
+  with the status, as its other lines do.
+- **Each device of a multiclient user gets messages as it negotiated.** A
+  line was rendered once for the capabilities of all of the user's
+  connections, so a device without `draft/multiline` got `BATCH` frames,
+  blank batch lines and `batch` references it could not use (and the same
+  for other capability-dependent forms, such as `extended-join`). Each
+  connection now gets the line rendered for its own capabilities, and a
+  line meant only for some capability reaches only the devices that have it,
+  also for a batch the user sends from another device (whose `BATCH` frames
+  that device's siblings got only with `echo-message` on the sending one).
+  A private message to a user on a linked server now also reaches the
+  sender's other devices when the sending one has no `echo-message`, as one
+  to a local user does.
+- **A multi-line message can't overflow a link's queue.** A batch a local
+  user ended went to linked servers at once, however full their queues
+  were: a queue that filled up took the link down as stalled. The end now
+  waits briefly for room for all of its lines, as a batch passed on from
+  another server does, counting each line at the longest text a plugin may
+  rewrite it to.
+- **Plugins see relayed private messages, as relayed channel messages.**
+  With `expose_private_messages` on, a DM from a user on another server
+  reached a local recipient without `ferrix_on_private_message`, single
+  lines and multi-line messages alike: a block or rewrite applied only on
+  the sender's server. The recipient's server now runs it too.
+- **A multi-line DM follows its recipient's nick.** Its lines go to linked
+  servers once the batch ends, under the nick the recipient had when the
+  lines were sent: a nick change in between, with another user taking the
+  old nick, could hand them to that user. The relay now finds the recipient
+  by its UID, under its nick then; one who left gets nothing. The history
+  record names it so too, so a `REDACT` after a restart names the line
+  msgids it went out under. A multi-line DM from a linked server is bound to
+  its recipient when it starts: if that user leaves before its end, nobody
+  gets it, not whoever took the nick.
+- **A dropped link's unfinished multi-line messages wait for room.** They
+  were all sent on at once when the link went down; each now waits for room
+  on the links it goes out on, as one that timed out does. A local `SQUIT`
+  ends a wait for room for a relayed batch's end at once.
+- **Multi-line messages ending together can't overflow a link.** Each
+  waited for room on its links for itself, so two that ended at once could
+  both find it free and together fill the queue past its end, which closes
+  the link. The room a message finds is now held for it, as queue slots,
+  until its lines are queued; another message waits until then, and a link
+  relaying other lines meanwhile finds the room taken. A line another
+  producer sends while the queue has no room besides (also while the room
+  is being taken) waits behind the held room instead of closing the link; the room is for the links a message
+  goes out on as it is sent (they are looked at again after the wait, and
+  when the wait runs out, what room the links it goes out on then have is
+  held); and the wait, its turn included, lasts 10 seconds at most. A `KILL` ends the
+  wait of a client's message, which is then not sent, and an operator's
+  `SQUIT` takes a link down without waiting again for room for what it
+  leaves unfinished.
+- **A multi-line message goes to whom it was opened for.** A batch is bound
+  to the channel or user its target names when the client opens it, and
+  every line goes there under the name it has as the batch ends: a channel
+  renamed meanwhile, or a recipient's nick change, no longer hands the
+  lines (or some of them) to a channel or user that took the old name; its
+  `BATCH` frames, and the room it waits for on linked servers, go there
+  too. A recipient that left gets nothing, and the sender a "No such
+  nick"; so does a user of a linked server whose uid a restart of that
+  server handed to someone else.
+- **A multi-line message from a linked server goes to the channel it was
+  for.** One whose channel emptied and was created anew while it was
+  collected is no longer shown or stored there: the new channel starts
+  afresh. A registered channel keeps its messages across such a gap, as it
+  keeps its history, while it is the same registration (the one of the
+  channel it is bound to, also when the channel is renamed and another
+  registered under its name as the message opens). A message whose
+  channel or recipient was renamed just before it opened still goes there,
+  under the new name, its lines cut to fit that name; a user's, only while
+  it is the same user (a uid reused after a restart of its server is
+  someone else). A multi-line message to a channel that empties and goes
+  while it is relayed is not passed on to the linked members of a channel
+  created under its name since.
+- **A multi-line message ended in time is not timed out by the server.**
+  The 30-second batch limit is judged when its `BATCH -` arrives, not after
+  the server waited for room on its links.
+- **A redaction under a channel's old name finds it in more cases.** A name
+  that two channels were renamed away from routes a `REDACT` from a server
+  that missed the renames to the channel holding the message, not to the
+  last one renamed; a registered channel whose last members left keeps its
+  route, so its history no longer replays the message.
+- **A relayed DM is recorded for the user it is delivered to,** not for
+  whoever holds that nick once the plugins ran.
+- **A multi-line message from a linked server can't overflow a SendQ.** It
+  reached each device as one queue entry, rendered for that device, so a
+  message of more lines than a client's SendQ (`sendq_lines`) no longer
+  disconnects it, and its lines stay together.
+- **A deletion can't overtake the message it deletes.** A `REDACT` made
+  while a multi-line message was being stored and relayed (on its server or
+  on one it passes through) could reach a linked server before the message,
+  which then kept it. Storing, delivering and relaying a multi-line message
+  and redacting one now happen in order per channel or conversation, also
+  across a channel rename or a nick change.
+- **A plugin's rewrite of a message fits the line.** A replacement text
+  could make a message line longer than 512 bytes for a long sender mask
+  or target; it is now cut to fit, as the sender's own text is.
+- **Each line of a multi-line message is deleted on older servers, also
+  when a plugin changed it on the way.** A deletion made on a server other
+  than the author's named the lines as that server's stored copy cut them,
+  which a plugin there or on the way could have changed. The author's
+  server now names the lines it sent itself when such a deletion reaches
+  it (only for the channel the message went to), after a restart too, and
+  also once the message left its own history. A multi-line message to a
+  channel renamed just before it ended is also stored under the new name.
+- **A message to oneself is delivered once per device.** A multi-line
+  message a user sent themselves reached their other devices (and, with
+  `echo-message`, the sending one) twice inside the same batch. The sending
+  device's copy now carries the batch's `label`, and comes with
+  `echo-message` even when the user silenced themselves.
+- **`draft/multiline-concat` without `message-tags`.** A client reading
+  batches without `message-tags` got the pieces of a long line live as
+  separate lines; it now gets the marker, as on replay.
+- **`draft/multiline` without `batch` gets plain lines.** A client that
+  negotiated `draft/multiline` but not `batch` got `BATCH` frames and
+  `batch` tags it cannot read; it now gets a multi-line message line by
+  line, like a client without either.
+- **A multi-line message survives a channel rename at its end.** A rename
+  between the delivery of a batch's lines and its end dropped the closing
+  `BATCH` and the relay to linked servers; both now go out under the
+  channel's new name.  Linked servers get the rename before any message under the new name,
+  and a deletion made under the old name on a server that has not seen the
+  rename yet removes the message under the new one.
+- **A nick change can't strand a multi-line message on linked servers.**
+  A nick change on another device of the user while a batch was on its way
+  to linked servers made them reject its lines (sent under the old nick);
+  the change now waits until the batch has gone out.
+
+### Added
+
+- **Web client Markdown:** the rest of the extended syntax: `==highlight==`,
+  subscript (`H~2~O`), superscript (`X^2^`), footnotes (`[^1]` with a
+  `[^1]: …` line), definition lists (`: ` lines after a term). Custom heading
+  IDs (`{#id}`) are dropped instead of shown.
+
 ## [1.9.0] — 2026-12-15
 
 A web client release: a session without an account can register one, richer
@@ -1475,7 +1651,8 @@ daemon is the product, the crates are its implementation.
 - Bounded SendQ, token-bucket rate limits, per-IP connection throttling, ping
   timeouts, K/D/G-lines, and HMAC host cloaking.
 
-[Unreleased]: https://github.com/ferrixd/ferrixd/compare/v1.9.0...HEAD
+[Unreleased]: https://github.com/ferrixd/ferrixd/compare/v1.9.1...HEAD
+[1.9.1]: https://github.com/ferrixd/ferrixd/releases/tag/v1.9.1
 [1.9.0]: https://github.com/ferrixd/ferrixd/releases/tag/v1.9.0
 [1.8.2]: https://github.com/ferrixd/ferrixd/releases/tag/v1.8.2
 [1.8.1]: https://github.com/ferrixd/ferrixd/releases/tag/v1.8.1

@@ -192,6 +192,15 @@ export function renderMarkdown(text: string): Node[] {
         return [h('em', {}, ...inline(node.c))];
       case 'del':
         return [h('del', {}, ...inline(node.c))];
+      case 'mark':
+        return [h('mark', { class: 'md-mark' }, ...inline(node.c))];
+      case 'sub':
+        return [h('sub', {}, ...inline(node.c))];
+      case 'sup':
+        return [h('sup', {}, ...inline(node.c))];
+      case 'fnref':
+        // No link: anchors would collide between messages.
+        return [h('sup', { class: 'md-fnref' }, `[${node.n}]`)];
       case 'url':
         return [h('a', linkAttrs(node.href), node.v ?? node.href)];
       case 'link': {
@@ -262,8 +271,23 @@ export function renderMarkdown(text: string): Node[] {
           ),
         );
       }
+      case 'deflist':
+        return h(
+          'dl',
+          { class: 'md-dl' },
+          ...node.items.flatMap((item) => [h('dt', {}, ...inline(item.term)), ...item.defs.map((def) => h('dd', {}, ...blockContent(def)))]),
+        );
+      case 'footnotes':
+        return h(
+          'ol',
+          { class: 'md-footnotes', 'aria-label': t('chat.footnotes') },
+          ...node.items.map((item) => h('li', { value: String(item.n) }, ...blockContent(item.c))),
+        );
     }
   };
+  /** Blocks inside an item: a leading paragraph stays inline. */
+  const blockContent = (blocks: Block[]): Node[] =>
+    blocks.flatMap((child, index) => (index === 0 && child.t === 'para' ? inline(child.c) : [block(child)]));
   const blocks = parseMarkdown(text);
   // A one-paragraph message stays inline, like plain text.
   const [only] = blocks;

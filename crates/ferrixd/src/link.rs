@@ -344,12 +344,18 @@ where
     let writing = tokio::spawn(link_writer(writer, burst, rx));
 
     let result = read_loop(&mut reader, &sid, server, &shutdown).await;
-    server.drop_link(&sid);
+    // Its unfinished multiline messages first, with room for each (TS6
+    // peers never open one).
+    server.end_link(&handle).await;
     drop(handle);
     finish_writer(writing, WRITER_GRACE).await;
     info!(event = "link.down", peer = %name, protocol = "ferrix", "S2S link down");
     result
 }
+
+/// How soon the next expired multiline message of a peer is delivered after
+/// one was: soon, but with the peer's frames read in between.
+const BATCH_EXPIRY_NEXT: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// Apply inbound link messages to network state until the link closes or a local
 /// `SQUIT` fires `shutdown`.
@@ -362,6 +368,10 @@ async fn read_loop<R>(
 where
     R: AsyncRead + Unpin,
 {
+    // A multiline message from this peer whose end never came is delivered
+    // with what it has once its time is up (see `RemoteBatch`).
+    let mut batch_expiry = tokio::time::interval(std::time::Duration::from_secs(5));
+    batch_expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         // Never let this peer's lines outrun the other links' queues.
         server.room_on_other_links(peer_sid).await;
@@ -370,6 +380,29 @@ where
             () = shutdown.notified() => {
                 info!(%peer_sid, "link closed by local SQUIT");
                 return Ok(());
+            }
+            _ = batch_expiry.tick() => {
+                // One batch per tick, waiting for room on the links it goes
+                // out on alone (no frame of this peer is read meanwhile, so
+                // it fans out into what was waited for). More expired ones
+                // come on the next ticks, soon, with this peer's frames read
+                // in between; a local SQUIT ends the wait.
+                if let Some((msgid, frames)) = server.next_expired_remote_batch(peer_sid) {
+                    let room = tokio::select! {
+                        biased;
+                        () = shutdown.notified() => {
+                            info!(%peer_sid, "link closed by local SQUIT");
+                            return Ok(());
+                        }
+                        room = server.room_for_remote_batch(peer_sid, &msgid, frames) => room,
+                    };
+                    server.flush_expired_remote_batch(peer_sid, &msgid);
+                    drop(room);
+                    if server.next_expired_remote_batch(peer_sid).is_some() {
+                        batch_expiry.reset_after(BATCH_EXPIRY_NEXT);
+                    }
+                }
+                continue;
             }
             frame = reader.next() => frame,
         };
@@ -391,6 +424,23 @@ where
             warn!(%peer_sid, "dropping S2S frame about a server-local & channel");
             continue;
         }
+        // The end of a multiline message fans out into all its lines at
+        // once: room for every one of them first. A local SQUIT ends the
+        // wait, as it does the expiry's. The room is kept until the lines
+        // are queued (see `LinkRoom`).
+        let room = if let LinkMessage::MultilineEnd { msgid, .. } = &link_msg {
+            let frames = server.remote_batch_frames(msgid);
+            Some(tokio::select! {
+                biased;
+                () = shutdown.notified() => {
+                    info!(%peer_sid, "link closed by local SQUIT");
+                    return Ok(());
+                }
+                room = server.room_for_remote_batch(peer_sid, msgid, frames) => room,
+            })
+        } else {
+            None
+        };
         // Serialized copy for multi-hop forwarding: state changes applied from
         // this link are re-announced down every OTHER link (loop-free on a
         // link tree), so servers more than one hop away stay in sync.
@@ -426,6 +476,7 @@ where
                     oper: false,
                     invisible: false,
                     bot: false,
+                    epoch: String::new(),
                 }) {
                     Some(kill) => {
                         // The incoming user lost a collision: reject it at its
@@ -586,6 +637,17 @@ where
                 text,
             } => {
                 if server.remote_source_authorized(peer_sid, &source) {
+                    // A line of a multiline message is kept for the whole.
+                    if server.remote_batch_line(
+                        peer_sid,
+                        &source,
+                        &target,
+                        notice,
+                        msgid.as_deref(),
+                        &text,
+                    ) {
+                        continue;
+                    }
                     // Delivers locally, or forwards towards the target's server.
                     server.deliver_remote_message(
                         &source, &target, notice, msgid, time_ms, tags, &text,
@@ -593,6 +655,30 @@ where
                 } else {
                     warn!(%peer_sid, %source, "rejecting relayed DM with forged source");
                 }
+            }
+            LinkMessage::MultilineStart {
+                msgid,
+                source,
+                target,
+                notice,
+                time_ms,
+                tags,
+            } => {
+                if server.remote_source_authorized(peer_sid, &source) {
+                    server
+                        .remote_batch_open(peer_sid, msgid, source, target, notice, time_ms, tags);
+                } else {
+                    warn!(%peer_sid, %source, "rejecting SMULTI with forged source");
+                }
+            }
+            LinkMessage::MultilineEnd {
+                msgid,
+                source,
+                target,
+            } => {
+                // Delivers, records and passes on the whole message.
+                server.remote_batch_close(peer_sid, &msgid, &source, &target);
+                drop(room);
             }
             LinkMessage::TagMessage {
                 source,
@@ -644,6 +730,17 @@ where
                 text,
             } => {
                 if server.remote_source_authorized(peer_sid, &source) {
+                    // A line of a multiline message is kept for the whole.
+                    if server.remote_batch_line(
+                        peer_sid,
+                        &source,
+                        &channel,
+                        notice,
+                        msgid.as_deref(),
+                        &text,
+                    ) {
+                        continue;
+                    }
                     // Delivers locally and relays to other peers with members.
                     server.deliver_channel_message(
                         peer_sid, &source, &channel, notice, msgid, time_ms, tags, &text,
@@ -790,9 +887,9 @@ where
                 reason,
             } => {
                 if link_source_authorized(server, peer_sid, &source) {
-                    if server.remote_rename(&source, &old, &new, &reason) {
+                    server.remote_rename(&source, &old, &new, &reason, || {
                         server.forward_to_links(peer_sid, &raw);
-                    }
+                    });
                 } else {
                     warn!(%peer_sid, %source, "rejecting SRENAME with unauthorised origin");
                 }
@@ -1287,6 +1384,7 @@ where
                     oper: false,
                     invisible: false,
                     bot: false,
+                    epoch: String::new(),
                 }) {
                     Some(kill) => {
                         server.send_to_link(peer_sid, kill.to_line());
@@ -1749,6 +1847,78 @@ mod tests {
         })
     }
 
+    /// A TS6 peer knows no `SMULTI`: the frames are dropped at the bridge,
+    /// and a multiline message reaches it as the ordinary lines between
+    /// them, as a server older than 1.9.1 gets it.
+    #[test]
+    fn a_ts6_peer_gets_a_multiline_message_as_single_lines() {
+        let server = test_server();
+        assert!(server.route_authorize("42X", "42X"));
+        assert!(
+            server
+                .accept_remote_user(crate::state::RemoteUser {
+                    server_sid: "42X".to_owned(),
+                    uid: "42XAAAAAB".to_owned(),
+                    nick: "nina".to_owned(),
+                    user: "u".to_owned(),
+                    host: "h".to_owned(),
+                    account: None,
+                    realname: "r".to_owned(),
+                    away: None,
+                    oper: false,
+                    invisible: false,
+                    bot: false,
+                    epoch: String::new(),
+                })
+                .is_none()
+        );
+        let source = "nina!u@h".to_owned();
+        let line = |msgid: &str, text: &str| LinkMessage::ChanMessage {
+            source: source.clone(),
+            channel: "#g".to_owned(),
+            notice: false,
+            msgid: Some(msgid.to_owned()),
+            time_ms: Some(1),
+            tags: None,
+            text: text.to_owned(),
+        };
+        let frames = [
+            LinkMessage::MultilineStart {
+                msgid: "B".to_owned(),
+                source: source.clone(),
+                target: "#g".to_owned(),
+                notice: false,
+                time_ms: 1,
+                tags: None,
+            },
+            line("B", "one"),
+            line("B/1c", "two"),
+            LinkMessage::MultilineEnd {
+                msgid: "B".to_owned(),
+                source: source.clone(),
+                target: "#g".to_owned(),
+            },
+        ];
+        let mut mapper = UidMapper::default();
+        let out: Vec<Vec<Bytes>> = frames
+            .iter()
+            .map(|frame| ts6::encode_outbound(frame, &server, &mut mapper, &HashSet::new()))
+            .collect();
+        assert!(out[0].is_empty() && out[3].is_empty(), "{out:?}");
+        let lines: Vec<String> = out[1..3]
+            .iter()
+            .flatten()
+            .map(|l| String::from_utf8_lossy(l).into_owned())
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                ":42XAAAAAB PRIVMSG #g :one\r\n",
+                ":42XAAAAAB PRIVMSG #g :two\r\n"
+            ]
+        );
+    }
+
     fn uid(sid: &str, uid: &str, nick: &str) -> LinkMessage {
         LinkMessage::Uid {
             sid: sid.to_owned(),
@@ -1997,6 +2167,104 @@ mod tests {
         );
     }
 
+    /// The end of a relayed multiline message waits for room on the links
+    /// it goes out on; a local `SQUIT` ends that wait, as it ends the read.
+    #[tokio::test]
+    async fn a_local_squit_ends_the_wait_for_room_for_a_batch_s_end() {
+        let server = test_server();
+        // irc.d, with a member of #g, has 98 free slots once bob is known:
+        // enough for any single line, not for a message of 120 lines.
+        let (d_tx, _d_rx) = mpsc::channel::<Bytes>(200);
+        server.register_link(LinkHandle::new(
+            "3DD".to_owned(),
+            "irc.d".to_owned(),
+            "D".to_owned(),
+            d_tx.clone(),
+        ));
+        assert!(server.route_authorize("3DD", "3DD"));
+        let _ = server.accept_remote_user(crate::state::RemoteUser {
+            server_sid: "3DD".to_owned(),
+            uid: "3DDcarol".to_owned(),
+            nick: "carol".to_owned(),
+            user: "u".to_owned(),
+            host: "h".to_owned(),
+            account: None,
+            realname: "r".to_owned(),
+            away: None,
+            oper: false,
+            invisible: false,
+            bot: false,
+            epoch: String::new(),
+        });
+        let _ = server.get_or_create_channel("#g", "#g");
+        server.remote_join("#g", "3DDcarol", MemberPrefix::default(), 0);
+        for _ in 0..100 {
+            d_tx.try_send(Bytes::from_static(b"filler")).expect("room");
+        }
+        let (mut peer, srv) = tokio::io::duplex(65_536);
+        peer.write_all(&uid("2BB", "2BBbob", "bob").to_line())
+            .await
+            .unwrap();
+        let join = LinkMessage::Sjoin {
+            channel: "#g".to_owned(),
+            uid: "2BBbob".to_owned(),
+            op: false,
+            voice: false,
+            ts: 0,
+        };
+        peer.write_all(&join.to_line()).await.unwrap();
+        let source = "bob!u@h".to_owned();
+        let start = LinkMessage::MultilineStart {
+            msgid: "B".to_owned(),
+            source: source.clone(),
+            target: "#g".to_owned(),
+            notice: false,
+            time_ms: 1,
+            tags: None,
+        };
+        peer.write_all(&start.to_line()).await.unwrap();
+        for i in 0..120 {
+            let line = LinkMessage::ChanMessage {
+                source: source.clone(),
+                channel: "#g".to_owned(),
+                notice: false,
+                msgid: Some(if i == 0 {
+                    "B".to_owned()
+                } else {
+                    format!("B/{i}")
+                }),
+                time_ms: Some(1),
+                tags: None,
+                text: "x".to_owned(),
+            };
+            peer.write_all(&line.to_line()).await.unwrap();
+        }
+        let end = LinkMessage::MultilineEnd {
+            msgid: "B".to_owned(),
+            source,
+            target: "#g".to_owned(),
+        };
+        peer.write_all(&end.to_line()).await.unwrap();
+        // The peer stays connected: only the SQUIT ends the loop.
+        let shutdown = Arc::new(tokio::sync::Notify::new());
+        let reading = {
+            let (server, shutdown) = (server.clone(), shutdown.clone());
+            tokio::spawn(async move {
+                let mut reader = FramedRead::new(srv, IrcCodec::new(LINK_MAX_LINE));
+                read_loop(&mut reader, "2BB", &server, &shutdown).await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!reading.is_finished(), "the end went out without room");
+        shutdown.notify_one();
+        tokio::time::timeout(Duration::from_secs(1), reading)
+            .await
+            .expect("the SQUIT did not end the wait")
+            .expect("joins")
+            .expect("ends cleanly");
+        drop(peer);
+    }
+
     /// A topology introduction that names a server already reachable through
     /// another link is a cycle: the read loop answers ERROR and drops the link.
     #[tokio::test]
@@ -2085,6 +2353,7 @@ mod tests {
                         oper: false,
                         invisible: false,
                         bot: false,
+                        epoch: String::new(),
                     })
                     .is_none()
             );
@@ -2170,6 +2439,7 @@ mod tests {
                     oper: false,
                     invisible: false,
                     bot: false,
+                    epoch: String::new(),
                 })
                 .is_none()
         );
@@ -2269,6 +2539,7 @@ mod tests {
                         oper: false,
                         invisible: false,
                         bot: false,
+                        epoch: String::new(),
                     })
                     .is_none()
             );

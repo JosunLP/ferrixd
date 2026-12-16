@@ -8,7 +8,10 @@
  * Supported: **bold**, *italic* / _italic_, ~~strikethrough~~, `code`,
  * fenced code blocks, > quotes, - / 1. lists (nested by indenting, with
  * continuation lines and `[ ]` / `[x]` task items), # headings (1–6),
- * --- rules, GFM tables, [links](url) and bare or <angle-bracket> links. Link targets must be http(s) URLs;
+ * --- rules, GFM tables, ==highlight==, H~2~O subscript, X^2^ superscript,
+ * footnotes ([^1] with a `[^1]: …` line), definition lists (`: ` lines after
+ * a term), heading IDs (`{#id}`, dropped: a message has no anchors),
+ * [links](url) and bare or <angle-bracket> links. Link targets must be http(s) URLs;
  * anything else (javascript:, data:, relative paths) stays literal text.
  * ![images](url) become plain links: nothing is fetched while rendering.
  * mIRC formatting codes pass through untouched as text.
@@ -17,7 +20,8 @@
 export type Inline =
   | { t: 'text'; v: string }
   | { t: 'code'; v: string }
-  | { t: 'strong' | 'em' | 'del'; c: Inline[] }
+  | { t: 'strong' | 'em' | 'del' | 'mark' | 'sub' | 'sup'; c: Inline[] }
+  | { t: 'fnref'; n: number }
   | { t: 'link'; href: string; c: Inline[]; title?: string }
   | { t: 'image'; href: string; alt: string; title?: string }
   | { t: 'url'; href: string; v?: string };
@@ -39,7 +43,21 @@ export type Block =
   | { t: 'list'; ordered: boolean; start: number; items: ListItem[] }
   | { t: 'heading'; level: number; c: Inline[] }
   | { t: 'hr' }
-  | { t: 'table'; align: Align[]; head: Inline[][]; rows: Inline[][][] };
+  | { t: 'table'; align: Align[]; head: Inline[][]; rows: Inline[][][] }
+  | { t: 'deflist'; items: DefItem[] }
+  | { t: 'footnotes'; items: Footnote[] };
+
+/** A definition list's term and its definitions. */
+export interface DefItem {
+  term: Inline[];
+  defs: Block[][];
+}
+
+/** A footnote: its number (by first reference) and its text. */
+export interface Footnote {
+  n: number;
+  c: Block[];
+}
 
 /** Longer messages are shown without Markdown (keeps parsing cheap). */
 export const MAX_MARKDOWN = 16_000;
@@ -134,7 +152,7 @@ export function findLinks(text: string): { index: number; text: string; href: st
 }
 
 const ESCAPABLE_TITLE = new Set(['"', "'", ')', '(', '\\']);
-const ESCAPABLE = new Set('\\`*_~[]()#+-.!>|<'.split(''));
+const ESCAPABLE = new Set('\\`*_~[]()#+-.!>|<=^:{}'.split(''));
 
 /** An http(s) URL that is safe as a link target, or null. */
 export function safeHref(url: string): string | null {
@@ -152,7 +170,7 @@ const isWordChar = (c: string | undefined) => c !== undefined && /[\p{L}\p{N}]/u
 
 /** Whether `text` uses any Markdown at all (a fast path for plain chat). */
 export function hasMarkdown(text: string): boolean {
-  return /[*_~`[\]<>#\\|]|^\s*(?:[-+]|\d+[.)])\s|^ {0,3}-{3,}\s*$|https?:\/\//m.test(text);
+  return /[*_~`[\]<>#\\|^]|==|^\s*(?:[-+]|\d+[.)])\s|^ {0,3}:\s|^ {0,3}-{3,}\s*$|https?:\/\//m.test(text);
 }
 
 // ----- blocks ---------------------------------------------------------------
@@ -196,8 +214,25 @@ function heading(line: string): { level: number; text: string } | null {
     end = hashes;
     while (end > m[0].length && line[end - 1] === ' ') end--;
   }
-  return { level: m[1]?.length ?? 1, text: line.slice(m[0].length, end) };
+  let text = line.slice(m[0].length, end);
+  return { level: m[1]?.length ?? 1, text: withoutHeadingId(text) };
 }
+
+/** A heading's text without a custom heading ID (`{#id}`) at its end: it
+ * names an anchor, and a message has none. Linear scans only: a regex
+ * like `/[ \t]+\{#[\w-]+\}$/` retries from every space of a long run. */
+function withoutHeadingId(text: string): string {
+  if (!text.endsWith('}')) return text;
+  const open = text.lastIndexOf('{#');
+  if (open < 1 || !/^[\w-]+$/.test(text.slice(open + 2, -1))) return text;
+  let end = open;
+  while (end > 0 && (text[end - 1] === ' ' || text[end - 1] === '\t')) end--;
+  return end < open && end > 0 ? text.slice(0, end) : text;
+}
+/** A definition: `: ` and its text, after a term. */
+const DEFINITION = /^ {0,3}:[ \t]+(\S.*)$/;
+/** A footnote definition: `[^label]: text`. */
+const FOOTNOTE_DEF = /^ {0,3}\[\^([^\]\s]{1,32})\]:[ \t]*(.*)$/;
 
 const leading = (line: string) => line.length - line.trimStart().length;
 const isOrdered = (marker: string) => marker[0] !== undefined && marker[0] >= '0' && marker[0] <= '9';
@@ -399,7 +434,83 @@ function readList(lines: string[], i: number, depth: number): Read {
  * and after a blank line so does an ordered item at any number (only a
  * `1.` may interrupt a paragraph directly, as in CommonMark). */
 function endsPara(lines: string[], i: number): boolean {
-  return interrupts(lines, i) || (!(lines[i - 1] ?? '').trim() && ITEM.test(lines[i] ?? ''));
+  return interrupts(lines, i) || (!(lines[i - 1] ?? '').trim() && ITEM.test(lines[i] ?? '')) || DEFINITION.test(lines[i + 1] ?? '') || DEFINITION.test(lines[i] ?? '');
+}
+
+/** Collect the indented, non-blank lines from `lines[j]` on into `body`,
+ * up to a line `stops` names: they continue a definition or a footnote.
+ * The indent they share is taken off, so a code block in them keeps its
+ * own. Returns the index after them. */
+function continuation(lines: string[], j: number, body: string[], stops: (line: string) => boolean = () => false): number {
+  const start = j;
+  // Inside a code block a line is code: it stops nothing. The lines are
+  // read as the body will be: after what `body` holds already (the text
+  // on the opening line, which may open a fence), without the indent they
+  // share; a fence in a list item ends with the item, as `itemBody` ends
+  // it. When a line shares less indent, the lines before it are read again.
+  const head = [...body];
+  let code: CodeTracker | null = null;
+  let shared = Infinity;
+  for (; j < lines.length; j++) {
+    const line = lines[j] ?? '';
+    const lead = leading(line);
+    if (lead < 2 || !line.trim()) break;
+    if (!code || lead < shared) {
+      shared = Math.min(shared, lead);
+      code = new CodeTracker();
+      for (const before of head) code.outside(before);
+      for (let k = start; k < j; k++) code.outside((lines[k] ?? '').slice(shared));
+    }
+    if (code.outside(line.slice(shared)) && stops(line)) break;
+  }
+  const taken = lines.slice(start, j);
+  const indent = Math.min(...taken.map(leading));
+  for (const line of taken) body.push(line.slice(indent).trimEnd());
+  return j;
+}
+
+/** Blocks for a definition's or a footnote's text. */
+function nestedBlocks(content: string, depth: number): Block[] {
+  return depth < MAX_DEPTH ? parseMarkdown(content, depth + 1) : [{ t: 'para', c: parseInline(content, depth) }];
+}
+
+/** Whether `lines[j]` is a term: a line with a definition right after it. */
+const isTerm = (lines: string[], j: number) => !!(lines[j] ?? '').trim() && !DEFINITION.test(lines[j] ?? '') && DEFINITION.test(lines[j + 1] ?? '');
+
+/** The `: definition` lines from `lines[j]` on, with their continuations. */
+function readDefinitions(lines: string[], j: number, depth: number): { defs: Block[][]; next: number } {
+  const defs: Block[][] = [];
+  for (let m = DEFINITION.exec(lines[j] ?? ''); m; m = DEFINITION.exec(lines[j] ?? '')) {
+    const body = [m[1] ?? ''];
+    // A further `: ` line is the next definition, not a continuation.
+    j = continuation(lines, j + 1, body, (line) => DEFINITION.test(line));
+    defs.push(nestedBlocks(body.join('\n'), depth));
+  }
+  return { defs, next: j };
+}
+
+/** Where the next term of a definition list starts after a blank line, or
+ * `j` when the list ends there. */
+function nextTerm(lines: string[], j: number): number {
+  let k = j;
+  while (k < lines.length && !(lines[k] ?? '').trim()) k++;
+  return k > j && isTerm(lines, k) && !interrupts(lines, k) ? k : j;
+}
+
+/** A definition list: a term line, then one or more `: definition` lines
+ * (indented lines continue a definition); further terms may follow, a
+ * blank line apart. */
+function readDefList(lines: string[], i: number, depth: number): Read {
+  if (!isTerm(lines, i)) return null;
+  const items: DefItem[] = [];
+  let j = i;
+  while (isTerm(lines, j)) {
+    const term = parseInline((lines[j] ?? '').trim(), depth);
+    const read = readDefinitions(lines, j + 1, depth);
+    items.push({ term, defs: read.defs });
+    j = nextTerm(lines, read.next);
+  }
+  return { block: { t: 'deflist', items }, next: j };
 }
 
 function readPara(lines: string[], i: number, depth: number): Read {
@@ -410,8 +521,153 @@ function readPara(lines: string[], i: number, depth: number): Read {
   return { block: para.length ? { t: 'para', c: parseInline(para.join('\n'), depth) } : null, next: j };
 }
 
-/** Parse a whole message into blocks. */
+/** The footnotes of the message being parsed: their texts by label and
+ * the numbers given to them, in the order they are first referenced. */
+interface Notes {
+  defs: Map<string, string>;
+  order: Map<string, number>;
+}
+let notes: Notes | null = null;
+
+/** A fence open while footnotes are taken: its marker and the indent a
+ * closing fence may have at most. */
+interface OpenFence {
+  marker: string;
+  maxClose: number;
+}
+
+/** List markers a fence may follow on its line (`- ```` `), spaced as
+ * `ITEM` takes them. */
+const ITEM_PREFIX = /^[ \t]*(?:(?:[-*+]|\d{1,9}[.)]) +)*/;
+
+/** The fence open after `line`: a fence it opens, null when it closes
+ * the `open` one, else `open` unchanged. */
+function fenceAfter(line: string, open: OpenFence | null, itemColumn = 0): OpenFence | null {
+  if (open) {
+    // As in `readFence`: up to three spaces past the fence's container.
+    const close = /^( *)(`{3,}|~{3,})[ \t]*$/.exec(line);
+    const closes = close && (close[1]?.length ?? 0) <= open.maxClose && close[2]?.[0] === open.marker[0] && (close[2]?.length ?? 0) >= open.marker.length;
+    return closes ? null : open;
+  }
+  // A fence in a list item follows its marker, or is indented to its text.
+  const prefix = ITEM_PREFIX.exec(line)?.[0] ?? '';
+  const fence = /^(`{3,}|~{3,})(.*)$/.exec(line.slice(prefix.length));
+  if (!fence || (fence[1]?.startsWith('`') && fence[2]?.includes('`'))) return null;
+  const marked = prefix.trim() !== '';
+  const indent = prefix.length;
+  // A fence on an item's own line or indented to the text of the item it
+  // continues (`itemColumn`) has that item as its container, as `readList`
+  // takes the item's indent off before `readFence` reads it; like
+  // `FENCE`, it may sit up to three spaces past it. Indented further, or
+  // past three spaces outside a list, it is no fence (indentation alone
+  // makes no container).
+  let container: number;
+  if (marked) container = indent;
+  else if (itemColumn > 0 && indent >= itemColumn && indent - itemColumn <= 3) container = itemColumn;
+  else if (indent <= 3) container = 0;
+  else return null;
+  return { marker: fence[1] ?? '```', maxClose: container + 3 };
+}
+
+/** A list marker at the start of a line, with the spaces after it. */
+const MARKER = /^ *(?:[-*+]|\d{1,9}[.)]) +(?=\S)/;
+
+/** Follows the code blocks of a message line by line, as footnotes are
+ * taken out of it. */
+class CodeTracker {
+  private fence: OpenFence | null = null;
+  // The list items the lines are in, outermost first: the indent of each
+  // marker and the column of its text.
+  private items: { marker: number; column: number }[] = [];
+  // The marker indent of the item an open fence is in (-1 outside a list).
+  private owner = -1;
+
+  /** Whether `line` is outside code; moves past it either way. */
+  outside(line: string): boolean {
+    if (this.fence && this.owner >= 0 && this.endsOwner(line)) this.fence = null;
+    if (this.fence) {
+      this.fence = fenceAfter(line, this.fence, this.items.at(-1)?.column ?? 0);
+      return false;
+    }
+    this.follow(line);
+    const top = this.items.at(-1);
+    this.fence = fenceAfter(line, null, top?.column ?? 0);
+    this.owner = this.fence && top ? top.marker : -1;
+    return true;
+  }
+
+  /** Whether `line` ends the item a fence is in, as `itemBody` ends it: a
+   * line indented less than two spaces, or a marker at or left of the
+   * item's own. Any other line stays in the fence, as code. */
+  private endsOwner(line: string): boolean {
+    const lead = leading(line);
+    return !!line.trim() && (lead < 2 || (lead <= this.owner && MARKER.test(line)));
+  }
+
+  /** Move the item stack past `line` (outside code). */
+  private follow(line: string): void {
+    if (!line.trim()) return;
+    const lead = leading(line);
+    const marker = MARKER.exec(line);
+    // A marker ends the items it is not nested in; any other line ends
+    // those it is not indented two spaces into.
+    while (this.items.length) {
+      const below = this.items.at(-2)?.column ?? 0;
+      const top = this.items.at(-1);
+      const ends = marker ? lead <= (top?.marker ?? 0) : lead < below + 2;
+      if (!ends) break;
+      this.items.pop();
+    }
+    // `- - x` opens two items: the text is after both markers.
+    if (marker) this.items.push({ marker: lead, column: (ITEM_PREFIX.exec(line)?.[0] ?? marker[0]).length });
+  }
+}
+
+/** Take footnote definitions (`[^label]: text`, with indented lines that
+ * continue it) out of a message's lines, outside code blocks. */
+function takeFootnotes(lines: string[]): { lines: string[]; defs: Map<string, string> } {
+  const out: string[] = [];
+  const defs = new Map<string, string>();
+  const code = new CodeTracker();
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i] ?? '';
+    const def = code.outside(line) ? FOOTNOTE_DEF.exec(line) : null;
+    if (!def || defs.size >= MAX_FOOTNOTES) {
+      out.push(line);
+      continue;
+    }
+    const body = [def[2] ?? ''];
+    i = continuation(lines, i + 1, body) - 1;
+    const label = (def[1] ?? '').toLowerCase();
+    if (!defs.has(label)) defs.set(label, body.join('\n'));
+  }
+  return { lines: out, defs };
+}
+
+/** Footnotes beyond this stay text. */
+const MAX_FOOTNOTES = 32;
+
+/** Parse a whole message into blocks. Footnotes referenced in it follow
+ * as a last block. */
 export function parseMarkdown(text: string, depth = 0): Block[] {
+  if (depth > 0 || notes) return parseBlocks(text, depth);
+  const taken = takeFootnotes(text.split('\n'));
+  if (!taken.defs.size) return parseBlocks(text, depth);
+  notes = { defs: taken.defs, order: new Map() };
+  try {
+    const blocks = parseBlocks(taken.lines.join('\n'), depth);
+    const used = notes;
+    // A footnote's own text may reference no further footnote.
+    notes = { defs: new Map(), order: new Map() };
+    const items: Footnote[] = [...used.order].map(([label, n]) => ({ n, c: parseBlocks(used.defs.get(label) ?? '', 1) }));
+    if (items.length) blocks.push({ t: 'footnotes', items });
+    return blocks;
+  } finally {
+    notes = null;
+  }
+}
+
+function parseBlocks(text: string, depth: number): Block[] {
   const lines = text.split('\n');
   const blocks: Block[] = [];
   let i = 0;
@@ -426,6 +682,7 @@ export function parseMarkdown(text: string, depth = 0): Block[] {
         readHeading(lines, i, depth) ??
         readTable(lines, i, depth) ??
         readList(lines, i, depth) ??
+        readDefList(lines, i, depth) ??
         readPara(lines, i, depth));
     if (read?.block) blocks.push(read.block);
     i = Math.max(read?.next ?? i + 1, i + 1);
@@ -593,6 +850,27 @@ function linkAt(s: string, i: number, budget: ScanBudget): { label: string; url:
   return { label: s.slice(i + 1, j), url, end: k + 1, ...(title !== undefined ? { title } : {}) };
 }
 
+type Emphasis = 'strong' | 'em' | 'del' | 'mark' | 'sub' | 'sup';
+
+/** Whether `text` may be sub- or superscript. */
+function scriptContent(text: string): boolean {
+  return text.length <= 32 && !/[\s/]/.test(text) && !findLinks(text).length;
+}
+
+/** The emphasis a run of `run` delimiters `c` may open, longest first. */
+function delimiterTries(c: string, run: number): [number, Emphasis][] {
+  switch (c) {
+    case '~':
+      return run >= 2 ? [[2, 'del']] : [[1, 'sub']];
+    case '=':
+      return run >= 2 ? [[2, 'mark']] : [];
+    case '^':
+      return run === 1 ? [[1, 'sup']] : [];
+    default:
+      return run >= 2 ? [[2, 'strong'], [1, 'em']] : [[1, 'em']];
+  }
+}
+
 /** Parse inline Markdown. Links inside links are left as text. */
 export function parseInline(s: string, depth = 0, inLink = false, budget: ScanBudget = newBudget(s)): Inline[] {
   const out: Inline[] = [];
@@ -643,6 +921,22 @@ export function parseInline(s: string, depth = 0, inLink = false, budget: ScanBu
         continue;
       }
     }
+    if (c === '[' && s[i + 1] === '^' && notes) {
+      // A label is at most 32 characters: look no further for its `]`.
+      const close = s.slice(i + 2, i + 35).indexOf(']') + i + 2;
+      const label = close > i + 2 ? s.slice(i + 2, close).toLowerCase() : '';
+      if (label && notes.defs.has(label)) {
+        let n = notes.order.get(label);
+        if (n === undefined) {
+          n = notes.order.size + 1;
+          notes.order.set(label, n);
+        }
+        flush();
+        out.push({ t: 'fnref', n });
+        i = close + 1;
+        continue;
+      }
+    }
     if (!inLink && nested && (c === '[' || (c === '!' && s[i + 1] === '['))) {
       const image = c === '!';
       const link = linkAt(s, image ? i + 1 : i, budget);
@@ -656,19 +950,23 @@ export function parseInline(s: string, depth = 0, inLink = false, budget: ScanBu
         continue;
       }
     }
-    if (nested && (c === '*' || c === '_' || c === '~')) {
+    if (nested && (c === '*' || c === '_' || c === '~' || c === '=' || c === '^')) {
       let run = 0;
       while (s[i + run] === c) run++;
       const after = s[i + run];
       const canOpen = !isSpace(after) && (c !== '_' || !isWordChar(s[i - 1]));
       if (canOpen) {
-        const tries: [number, 'strong' | 'em' | 'del'][] = c === '~' ? (run >= 2 ? [[2, 'del']] : []) : run >= 2 ? [[2, 'strong'], [1, 'em']] : [[1, 'em']];
+        const tries: [number, Emphasis][] = delimiterTries(c, run);
         let matched = false;
         for (const [len, kind] of tries) {
           // The opener is the first `len` characters of the run; the rest
           // of the run belongs to the content ("***x***" is strong(em(x))).
           const close = findCloser(s, i + run, c, len, budget);
           if (close === -1) continue;
+          // Sub- and superscript are short and hold no spaces, paths or
+          // links (H~2~O, X^2^), so a lone `~` or `^` in a sentence, or
+          // around a path or link, stays text.
+          if ((kind === 'sub' || kind === 'sup') && !scriptContent(s.slice(i + len, close))) continue;
           flush();
           // The content is scanned on the same budget.
           const innerBudget: ScanBudget = { left: budget.left, spans: new Map() };
@@ -703,6 +1001,8 @@ export function plainText(nodes: Inline[]): string {
           return n.v ?? n.href;
         case 'image':
           return n.alt;
+        case 'fnref':
+          return `[${n.n}]`;
         default:
           return plainText(n.c);
       }
@@ -729,6 +1029,10 @@ export function blocksText(blocks: Block[]): string {
           return [b.head, ...b.rows].map((row) => row.map(plainText).join(' · ')).join('\n');
         case 'hr':
           return '';
+        case 'deflist':
+          return b.items.map((item) => [plainText(item.term), ...item.defs.map(blocksText)].join('\n')).join('\n');
+        case 'footnotes':
+          return b.items.map((item) => `[${item.n}] ${blocksText(item.c)}`).join('\n');
       }
     })
     .filter(Boolean)

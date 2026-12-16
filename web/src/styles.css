@@ -357,7 +357,7 @@ input[role='switch']:checked::after { transform: translateX(16px); }
 .line.error .text { color: var(--mention); }
 /* Markdown in messages: blocks keep the body's pre-wrap spacing tight. */
 .line .body .md-p, .line .body .md-h { margin: 0; }
-.line .body > :is(.md-p, .md-h, .md-pre, .md-quote, .md-list, .md-hr, .md-table-wrap) + :is(.md-p, .md-h, .md-pre, .md-quote, .md-list, .md-hr, .md-table-wrap) { margin-top: 6px; }
+.line .body > :is(.md-p, .md-h, .md-pre, .md-quote, .md-list, .md-hr, .md-table-wrap, .md-dl, .md-footnotes) + :is(.md-p, .md-h, .md-pre, .md-quote, .md-list, .md-hr, .md-table-wrap, .md-dl, .md-footnotes) { margin-top: 6px; }
 .line .body .md-h { font-weight: 700; line-height: 1.3; margin-bottom: 2px; }
 .line .body .md-h1 { font-size: 1.3em; }
 .line .body .md-h2 { font-size: 1.15em; }
@@ -384,13 +384,21 @@ input[role='switch']:checked::after { transform: translateX(16px); }
 .line .body .md-table tbody tr:nth-child(even) { background: color-mix(in srgb, var(--surface-2) 45%, transparent); }
 .line .body .md-table .md-center { text-align: center; }
 .line .body .md-table .md-right { text-align: right; font-variant-numeric: tabular-nums; }
+.line .body .md-mark { background: color-mix(in srgb, var(--accent) 28%, transparent); color: inherit; border-radius: 3px; padding: 0 2px; }
+.line .body :is(sub, sup) { line-height: 0; font-size: 0.75em; }
+.line .body .md-fnref { color: var(--muted); margin-left: 1px; }
+.line .body .md-dl { margin: 2px 0; white-space: normal; }
+.line .body .md-dl dt { font-weight: 650; }
+.line .body .md-dl dd { margin: 0 0 2px 1.4em; white-space: pre-wrap; }
+.line .body .md-footnotes { margin: 6px 0 0; padding: 4px 0 0 1.6em; border-top: 1px solid var(--border); font-size: var(--fs-sm); color: var(--text-2); white-space: normal; }
+.line .body .md-footnotes li { white-space: pre-wrap; }
 .line .body .md-host { color: var(--muted); font-size: var(--fs-sm); }
 .line .body .md-image { display: inline-flex; align-items: center; gap: 4px; }
 .line .body .md-image .icon { width: 14px; height: 14px; }
 .line .body :is(.md-pre, .md-table-wrap):focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 /* Compact density shows the body inline after the nick; a message with
    blocks starts on its own line instead of wrapping around them. */
-:root[data-density='compact'] .line .body:has(> :is(.md-p, .md-h, .md-pre, .md-quote, .md-list, .md-hr, .md-table-wrap)) { display: block; }
+:root[data-density='compact'] .line .body:has(> :is(.md-p, .md-h, .md-pre, .md-quote, .md-list, .md-hr, .md-table-wrap, .md-dl, .md-footnotes)) { display: block; }
 .line .quote {
   display: flex; align-items: center; gap: 6px; width: fit-content; max-width: 100%; min-height: 0;
   border: none; border-left: 3px solid var(--border-strong); border-radius: 0 6px 6px 0; background: var(--surface-2);

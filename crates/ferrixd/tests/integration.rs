@@ -1382,6 +1382,192 @@ async fn multiline_batch_is_delivered() {
 }
 
 #[tokio::test]
+async fn multiline_without_batch_arrives_as_plain_lines() {
+    // A client that negotiated draft/multiline but not batch cannot read
+    // a BATCH line, so it gets the message one line at a time.
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 12330);
+    let mut b = Conn::spawn(ctx.clone(), 12331);
+    a.register("alice").await;
+    b.register("bob").await;
+    b.send("CAP REQ :draft/multiline").await;
+    b.expect("ACK").await;
+    a.send("JOIN #r").await;
+    a.expect("End of /NAMES").await;
+    b.send("JOIN #r").await;
+    b.expect("End of /NAMES").await;
+    a.expect("JOIN").await;
+
+    a.send("CAP REQ :batch draft/multiline").await;
+    a.expect("ACK").await;
+    a.send("BATCH +ml draft/multiline #r").await;
+    a.send("@batch=ml PRIVMSG #r :line one").await;
+    a.send("@batch=ml PRIVMSG #r :line two").await;
+    a.send("BATCH -ml").await;
+    a.send("BATCH +dm draft/multiline bob").await;
+    a.send("@batch=dm PRIVMSG bob :direct one").await;
+    a.send("@batch=dm PRIVMSG bob :direct two").await;
+    a.send("BATCH -dm").await;
+
+    let got = b.expect("direct two").await;
+    assert!(
+        got.contains("line one") && got.contains("line two") && got.contains("direct one"),
+        "multiline not delivered: {got}"
+    );
+    assert!(!got.contains("BATCH"), "batch framing without batch: {got}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[expect(
+    clippy::await_holding_lock,
+    reason = "the test holds a history order while the server works around it"
+)]
+async fn a_multiline_batch_ends_under_its_channel_s_new_name() {
+    // The channel is renamed after the batch's lines went out, before it is
+    // committed: it is closed (and stored) under the new name.
+    let ctx = test_context();
+    // A new name whose order lock comes after the old one's: the rename then
+    // holds the old name's while it waits for the new one's.
+    let before = "#before";
+    let after = (0..)
+        .map(|i| format!("#after{i}"))
+        .find(|name| {
+            Server::history_order_stripe_of(name) > Server::history_order_stripe_of(before)
+        })
+        .expect("a later stripe");
+    let caps = "batch draft/multiline draft/channel-rename message-tags";
+    let mut op = Conn::spawn(ctx.clone(), 12334);
+    let mut a = Conn::spawn(ctx.clone(), 12332);
+    let mut b = Conn::spawn(ctx.clone(), 12333);
+    op.register_caps("opal", caps).await;
+    a.register_caps("alice", caps).await;
+    b.register_caps("bob", caps).await;
+    for conn in [&mut op, &mut a, &mut b] {
+        conn.send(&format!("JOIN {before}")).await;
+        conn.expect("End of /NAMES").await;
+    }
+
+    let held = ctx.server.history_order(&after);
+    op.send(&format!("RENAME {before} {after}")).await;
+    // The rename holds the old name's order, waiting for the new one's.
+    wait_for("the rename to hold the old name", || {
+        ctx.server.history_order_is_held(before)
+    })
+    .await;
+    a.send(&format!("BATCH +ml draft/multiline {before}")).await;
+    a.send(&format!("@batch=ml PRIVMSG {before} :line one"))
+        .await;
+    a.send("BATCH -ml").await;
+    // Its lines went out; its commit waits for the old name's order. No
+    // recipient can tell: a batch reaches them only once it is closed, and
+    // a task woken by the blocked one may wait on its worker thread.
+    wait_for("the batch's lines to go out", || {
+        ctx.server.multiline_commits_waiting() == 1
+    })
+    .await;
+    drop(held);
+
+    // The batch is closed (its commit found the channel under its new
+    // name), not dropped with its old one.
+    let got = b.expect("BATCH -").await;
+    assert!(got.contains(":line one"), "{got}");
+    a.send("PING :done").await;
+    let sender = a.expect("done").await;
+    assert!(!sender.contains(" 401 "), "{sender}");
+    let stored = ctx.server.history.latest(
+        &ctx.server.fold(&after),
+        &ferrixd::history::Selector::Latest,
+        10,
+        true,
+    );
+    assert!(
+        stored
+            .iter()
+            .any(|m| m.text == "line one" && m.target == after),
+        "not stored under the new name"
+    );
+}
+
+/// A plugin that replaces every channel message with `len` bytes of `a`.
+fn growing_plugin(len: usize) -> ferrixd::plugin::PluginHost {
+    let wat_src = format!(
+        r#"(module
+          (import "ferrix" "set_text" (func $set_text (param i32 i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0) "{}")
+          (global $next (mut i32) (i32.const 4096))
+          (func (export "alloc") (param $size i32) (result i32)
+            (local $p i32)
+            (local.set $p (global.get $next))
+            (global.set $next (i32.add (global.get $next) (local.get $size)))
+            (local.get $p))
+          (func (export "ferrix_on_message") (param i32 i32) (result i32)
+            (call $set_text (i32.const 0) (i32.const {len}))
+            (i32.const 0)))"#,
+        "a".repeat(len)
+    );
+    let mut host = ferrixd::plugin::PluginHost::new(ferrixd::plugin::DEFAULT_FUEL);
+    host.load_bytes("grower", &wat::parse_str(&wat_src).unwrap())
+        .unwrap();
+    host
+}
+
+#[tokio::test]
+async fn a_plugin_rewrite_is_cut_to_fit_the_line() {
+    // The longest text a plugin may set, for a long nick in a long channel:
+    // the line it makes would pass 512 bytes; it is cut to fit, live, in a
+    // multiline batch and on replay.
+    let ctx = test_context();
+    ctx.server.attach_plugins(growing_plugin(400));
+    let nick = "n".repeat(30);
+    let channel = format!("#{}", "c".repeat(49));
+    let caps = "batch draft/multiline draft/chathistory server-time message-tags";
+    let mut a = Conn::spawn(ctx.clone(), 12380);
+    a.register_caps(&nick, caps).await;
+    let mut b = Conn::spawn(ctx.clone(), 12381);
+    b.register_caps("bob", caps).await;
+    let mut plain = Conn::spawn(ctx.clone(), 12382);
+    plain.register("carol").await;
+    for conn in [&mut a, &mut b, &mut plain] {
+        conn.send(&format!("JOIN {channel}")).await;
+        conn.expect("End of /NAMES").await;
+    }
+    // A single message first, read on its own.
+    a.send(&format!("PRIVMSG {channel} :short")).await;
+    let single = plain.expect(&format!("PRIVMSG {channel} :")).await;
+    let single = single + &plain.sync().await;
+    b.expect(&format!("PRIVMSG {channel} :")).await;
+    b.sync().await;
+    a.send(&format!("BATCH +m draft/multiline {channel}")).await;
+    a.send(&format!("@batch=m PRIVMSG {channel} :one")).await;
+    a.send(&format!("@batch=m PRIVMSG {channel} :two")).await;
+    a.send("BATCH -m").await;
+    let live = b.expect("BATCH -").await;
+    let fallback = plain.expect(&format!("PRIVMSG {channel} :")).await;
+    let fallback = fallback + &plain.sync().await;
+    b.send(&format!("CHATHISTORY LATEST {channel} * 10")).await;
+    let replay = b.expect("BATCH -").await;
+    let replay = replay + &b.sync().await;
+    // The batch's two lines, each at least one piece.
+    for (got, least) in [(&single, 1), (&live, 2), (&fallback, 2), (&replay, 2)] {
+        let lines: Vec<&str> = got
+            .split("\r\n")
+            .filter(|l| l.contains(&format!("PRIVMSG {channel} :aaa")))
+            .collect();
+        assert!(lines.len() >= least, "{got}");
+        for line in lines {
+            // The line without its tags, and its CRLF.
+            let body = if line.starts_with('@') {
+                line.split_once(' ').map_or(line, |(_, rest)| rest)
+            } else {
+                line
+            };
+            assert!(body.len() + 2 <= 512, "{} bytes: {body}", body.len() + 2);
+        }
+    }
+}
+
+#[tokio::test]
 async fn register_creates_and_logs_in_account() {
     let mut a = Conn::spawn(test_context(), 9901);
     a.register("alice").await;
@@ -3730,6 +3916,124 @@ async fn rejoin_restores_an_accounts_channels() {
 }
 
 #[tokio::test]
+async fn a_batch_reaches_the_sender_s_other_devices_as_each_negotiated() {
+    // One device of alice sends multiline batches; another reads batches,
+    // a third negotiated only draft/multiline (no batch) and gets plain
+    // lines: no BATCH frames, no blank lines.
+    let ctx = multiclient_context(false, false);
+    let mut phone = Conn::spawn(ctx.clone(), 12340);
+    sasl_register_caps(&mut phone, "alice", "pw", "batch draft/multiline").await;
+    phone.send("JOIN #room").await;
+    phone.expect("366").await;
+    let mut bob = Conn::spawn(ctx.clone(), 12341);
+    bob.register("bob").await;
+    bob.send("JOIN #room").await;
+    bob.expect("366").await;
+    let mut laptop = Conn::spawn(ctx.clone(), 12342);
+    sasl_register_caps(&mut laptop, "alice", "pw", "batch draft/multiline").await;
+    laptop.expect("366").await;
+    let mut old = Conn::spawn(ctx.clone(), 12343);
+    sasl_register_caps(&mut old, "alice", "pw", "draft/multiline").await;
+    old.expect("366").await;
+
+    for (reference, target) in [("ch", "#room"), ("dm", "bob")] {
+        phone
+            .send(&format!("BATCH +{reference} draft/multiline {target}"))
+            .await;
+        for text in ["first", "", "last"] {
+            phone
+                .send(&format!("@batch={reference} PRIVMSG {target} :{text}"))
+                .await;
+        }
+        phone.send(&format!("BATCH -{reference}")).await;
+
+        let framed = laptop.expect("BATCH -").await;
+        assert!(
+            framed.contains("draft/multiline")
+                && framed.contains(&format!("PRIVMSG {target} :last")),
+            "{framed}"
+        );
+        let plain = old.expect(&format!("PRIVMSG {target} :last")).await;
+        let plain = plain + &old.sync().await;
+        assert!(
+            plain.contains(&format!("PRIVMSG {target} :first")),
+            "{plain}"
+        );
+        assert!(
+            !plain.contains("BATCH"),
+            "batch frames without batch: {plain}"
+        );
+        assert!(
+            !plain.contains(&format!("PRIVMSG {target} :\r"))
+                && !plain.contains(&format!("PRIVMSG {target} :\n")),
+            "a blank batch line without batch: {plain:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_batch_to_oneself_reaches_each_device_once() {
+    // Every device of alice is the recipient of a batch she sends herself:
+    // each gets one opener, one copy of each line and one closer, with or
+    // without echo-message.
+    let ctx = multiclient_context(false, false);
+    let mut phone = Conn::spawn(ctx.clone(), 12360);
+    sasl_register_caps(
+        &mut phone,
+        "alice",
+        "pw",
+        "batch draft/multiline echo-message labeled-response",
+    )
+    .await;
+    let mut laptop = Conn::spawn(ctx.clone(), 12361);
+    sasl_register_caps(&mut laptop, "alice", "pw", "batch draft/multiline").await;
+
+    phone.send("BATCH +me draft/multiline alice").await;
+    for text in ["note", "", "end"] {
+        phone
+            .send(&format!("@batch=me PRIVMSG alice :{text}"))
+            .await;
+    }
+    phone.send("BATCH -me").await;
+    for device in [&mut phone, &mut laptop] {
+        let got = device.expect("BATCH -").await;
+        let got = got + &device.sync().await;
+        assert_eq!(got.matches("BATCH +").count(), 1, "{got}");
+        assert_eq!(got.matches("BATCH -").count(), 1, "{got}");
+        assert_eq!(got.matches("PRIVMSG alice :note").count(), 1, "{got}");
+        assert_eq!(got.matches("PRIVMSG alice :end").count(), 1, "{got}");
+        assert_eq!(got.matches("PRIVMSG alice :\r\n").count(), 1, "{got:?}");
+    }
+
+    // Labeled: the sending device gets its copy as the labeled response,
+    // not a bare ACK next to an unlabeled batch.
+    phone
+        .send("@label=L1 BATCH +lb draft/multiline alice")
+        .await;
+    phone.send("@batch=lb PRIVMSG alice :labeled").await;
+    phone.send("BATCH -lb").await;
+    let got = phone.expect("PRIVMSG alice :labeled").await;
+    let got = got + &phone.sync().await;
+    assert!(got.contains("label=L1"), "{got}");
+    assert!(!got.contains(" ACK"), "{got}");
+    assert_eq!(got.matches("PRIVMSG alice :labeled").count(), 1, "{got}");
+    laptop.expect("PRIVMSG alice :labeled").await;
+    laptop.expect("BATCH -").await;
+
+    // Silenced: no copy as the recipient, the echo all the same.
+    phone.send("SILENCE +*!*@*").await;
+    phone.sync().await;
+    phone.send("BATCH +sb draft/multiline alice").await;
+    phone.send("@batch=sb PRIVMSG alice :silenced").await;
+    phone.send("BATCH -sb").await;
+    let got = phone.expect("BATCH -").await;
+    let got = got + &phone.sync().await;
+    assert_eq!(got.matches("PRIVMSG alice :silenced").count(), 1, "{got}");
+    let got = laptop.expect("BATCH -").await;
+    assert_eq!(got.matches("PRIVMSG alice :silenced").count(), 1, "{got}");
+}
+
+#[tokio::test]
 async fn kill_ends_every_device_and_always_on() {
     let ctx = multiclient_context(true, false);
     let hash = ferrixd::account::AccountStore::hash_password("pw", "root").unwrap();
@@ -5869,6 +6173,72 @@ async fn drain_waits_for_persistence_and_the_last_message_survives_a_restart() {
         .find(|m| m.text == "last words")
         .unwrap_or_else(|| panic!("last words lost: {history:?}"));
     assert_eq!(last.msgid, msgid);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_multiline_message_survives_a_restart_whole_and_can_be_deleted_after_it() {
+    let dir = empty_dir("multiline-restart");
+    let db = dir.join("ferrixd.db");
+    let caps = "batch draft/multiline echo-message message-tags server-time draft/chathistory draft/message-redaction";
+    let start = || {
+        let ctx = persistent_context(&db);
+        for account in ["alice", "bob"] {
+            ctx.server.accounts.set_password(account, "pw").unwrap();
+        }
+        ctx
+    };
+    let ctx = start();
+    let mut alice = Conn::spawn(ctx.clone(), 12370);
+    sasl_register_caps(&mut alice, "alice", "pw", caps).await;
+    let mut bob = Conn::spawn(ctx.clone(), 12371);
+    sasl_register_caps(&mut bob, "bob", "pw", caps).await;
+    alice.send("BATCH +m draft/multiline bob").await;
+    for text in ["first", "", "last"] {
+        alice.send(&format!("@batch=m PRIVMSG bob :{text}")).await;
+    }
+    alice.send("BATCH -m").await;
+    let msgid = multiline_batch_msgid(&alice.expect("BATCH -").await);
+    bob.expect("BATCH -").await;
+    ctx.server.history.flush_barrier().unwrap().await.unwrap();
+
+    // After a restart the message is still one message, replayed as one.
+    let restarted = start();
+    let mut alice = Conn::spawn(restarted.clone(), 12372);
+    sasl_register_caps(&mut alice, "alice", "pw", caps).await;
+    alice.send("CHATHISTORY LATEST bob * 10").await;
+    let replay = alice.expect("BATCH -").await;
+    let replay = replay + &alice.sync().await;
+    assert!(
+        replay.contains(&format!("msgid={msgid}")) && replay.contains("draft/multiline bob"),
+        "{replay}"
+    );
+    assert!(
+        replay.contains("PRIVMSG bob :first") && replay.contains("PRIVMSG bob :last"),
+        "{replay}"
+    );
+
+    // It is deleted by the msgid clients know, and stays deleted.
+    alice.send(&format!("REDACT bob {msgid}")).await;
+    let redacted = alice.expect("REDACT").await;
+    assert!(!redacted.contains("FAIL"), "{redacted}");
+    restarted
+        .server
+        .history
+        .flush_barrier()
+        .unwrap()
+        .await
+        .unwrap();
+    let again = start();
+    let mut alice = Conn::spawn(again.clone(), 12373);
+    sasl_register_caps(&mut alice, "alice", "pw", caps).await;
+    alice.send("CHATHISTORY LATEST bob * 10").await;
+    let replay = alice.expect("BATCH -").await;
+    let replay = replay + &alice.sync().await;
+    assert!(
+        !replay.contains("first") && !replay.contains("last"),
+        "{replay}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -8018,10 +8388,16 @@ async fn multiline_checks_targets_commands_and_counts_line_feeds() {
         !seen.contains("wrong target") && !seen.contains(":two"),
         "{seen}"
     );
+    // The batch's lines, joined, are exactly its nine chunks.
+    let text: String = seen
+        .lines()
+        .filter(|line| line.contains(" PRIVMSG bob :y"))
+        .filter_map(|line| line.split_once(" PRIVMSG bob :").map(|(_, t)| t.trim_end()))
+        .collect();
     assert_eq!(
-        seen.matches(&chunk).count(),
-        9,
-        "the fitting batch was not delivered"
+        text,
+        chunk.repeat(9),
+        "the fitting batch was not delivered whole"
     );
 }
 
@@ -8385,4 +8761,674 @@ async fn renaming_keeps_the_channel_type_and_anonymity() {
         assert!(!resync.contains(nick), "resync listed {nick}: {resync}");
     }
     assert!(resync.contains("JOIN &masked"), "{resync}");
+}
+
+#[tokio::test]
+async fn multiline_history_replays_one_message_and_redacts_by_batch_msgid() {
+    let ctx = test_context();
+    let mut alice = Conn::spawn(ctx.clone(), 12301);
+    let mut bob = Conn::spawn(ctx.clone(), 12302);
+    let mut carol = Conn::spawn(ctx.clone(), 12303);
+    alice
+        .register_caps(
+            "alice",
+            "draft/multiline batch message-tags echo-message draft/message-redaction",
+        )
+        .await;
+    bob.register_caps(
+        "bob",
+        "draft/multiline batch message-tags server-time draft/chathistory draft/message-redaction",
+    )
+    .await;
+    carol
+        .register_caps("carol", "batch message-tags draft/chathistory")
+        .await;
+    for conn in [&mut alice, &mut bob, &mut carol] {
+        conn.send("JOIN #mlh").await;
+        conn.expect("End of /NAMES").await;
+    }
+    alice.sync().await;
+
+    // A code block with a blank line and a line continued by concat.
+    alice.send("BATCH +ml draft/multiline #mlh").await;
+    alice.send("@batch=ml PRIVMSG #mlh :```").await;
+    alice.send("@batch=ml PRIVMSG #mlh :fn main() {").await;
+    alice.send("@batch=ml PRIVMSG #mlh :").await;
+    alice.send("@batch=ml PRIVMSG #mlh :    let x =").await;
+    alice
+        .send("@batch=ml;draft/multiline-concat PRIVMSG #mlh : 1;")
+        .await;
+    alice.send("@batch=ml PRIVMSG #mlh :}").await;
+    alice.send("@batch=ml PRIVMSG #mlh :```").await;
+    alice.send("BATCH -ml").await;
+    let echo = alice.expect("BATCH -").await;
+    let msgid = echo
+        .lines()
+        .find(|l| l.contains("BATCH +"))
+        .and_then(|l| l.split("msgid=").nth(1))
+        .and_then(|s| s.split([';', ' ']).next())
+        .expect("batch msgid")
+        .to_owned();
+    alice.send("PRIVMSG #mlh :after").await;
+    alice.expect("after").await;
+
+    // A multiline client gets the message back as one nested batch, under
+    // the msgid it saw live, with its blank line; the concat line is joined
+    // to the line it continues (it fits one line).
+    bob.sync().await;
+    bob.send("CHATHISTORY LATEST #mlh * 10").await;
+    let replay = bob.expect("after").await;
+    let replay = replay + &bob.sync().await;
+    let start = replay
+        .lines()
+        .find(|l| l.contains("draft/multiline #mlh"))
+        .unwrap_or_else(|| panic!("no nested multiline batch: {replay}"));
+    assert!(start.contains(&format!("msgid={msgid}")), "{start}");
+    assert!(
+        start.contains("batch="),
+        "not nested in the history batch: {start}"
+    );
+    let inner: Vec<&str> = replay
+        .lines()
+        .filter(|l| l.contains("PRIVMSG #mlh") && !l.contains("after"))
+        .collect();
+    assert_eq!(inner.len(), 6, "{replay}");
+    assert!(inner.iter().all(|l| !l.contains("msgid=")), "{replay}");
+    assert!(inner[2].ends_with("PRIVMSG #mlh :"), "{replay}");
+    assert!(inner[3].ends_with(":    let x = 1;"), "{replay}");
+
+    // Without multiline: one message per non-blank line, the msgid on the first.
+    carol.sync().await;
+    carol.send("CHATHISTORY LATEST #mlh * 10").await;
+    let fallback = carol.expect("after").await;
+    let lines: Vec<&str> = fallback
+        .lines()
+        .filter(|l| l.contains("PRIVMSG #mlh") && !l.contains("after"))
+        .collect();
+    assert_eq!(lines.len(), 5, "{fallback}");
+    assert!(lines[0].contains(&format!("msgid={msgid}")), "{fallback}");
+    assert!(
+        lines[1..].iter().all(|l| !l.contains("msgid=")),
+        "{fallback}"
+    );
+    assert!(!fallback.contains("draft/multiline"), "{fallback}");
+
+    // The batch msgid names the message: its author can redact it.
+    alice.send(&format!("REDACT #mlh {msgid}")).await;
+    let redact = bob.expect("REDACT").await;
+    assert!(redact.contains(&msgid), "{redact}");
+    bob.send("CHATHISTORY LATEST #mlh * 10").await;
+    let after = bob.expect("after").await + &bob.sync().await;
+    assert!(
+        !after.contains("fn main"),
+        "redacted message replayed: {after}"
+    );
+}
+
+/// Reads the `msgid` tag off the `BATCH +` line of a multiline batch.
+fn multiline_batch_msgid(lines: &str) -> String {
+    lines
+        .lines()
+        .find(|l| l.contains("BATCH +") && l.contains("draft/multiline"))
+        .and_then(|l| l.split("msgid=").nth(1))
+        .and_then(|s| s.split([';', ' ']).next())
+        .unwrap_or_else(|| panic!("no multiline batch msgid: {lines}"))
+        .to_owned()
+}
+
+#[tokio::test]
+async fn multiline_messages_span_linked_servers() {
+    let (_hub, _leaf, hub_ctx, leaf_ctx) = linked_call_servers("multiline").await;
+    let ml_caps = "draft/multiline batch message-tags server-time echo-message draft/chathistory draft/message-redaction";
+    let mut alice = Conn::spawn(hub_ctx.clone(), 12304);
+    alice.register_caps("alice", ml_caps).await;
+    let mut bob = Conn::spawn(leaf_ctx.clone(), 12305);
+    bob.register_caps("bob", ml_caps).await;
+    let mut carol = Conn::spawn(leaf_ctx.clone(), 12306);
+    carol
+        .register_caps("carol", "batch message-tags draft/chathistory")
+        .await;
+    alice.send("JOIN #mls").await;
+    alice.expect("End of /NAMES").await;
+    for c in [&mut bob, &mut carol] {
+        c.send("JOIN #mls").await;
+        c.expect("End of /NAMES").await;
+    }
+    alice.expect("carol!").await;
+
+    // A channel batch arrives on the leaf as one batch, under the msgid
+    // its author saw.
+    alice.send("BATCH +ml draft/multiline #mls").await;
+    alice.send("@batch=ml PRIVMSG #mls :```").await;
+    alice.send("@batch=ml PRIVMSG #mls :fn main() {").await;
+    alice.send("@batch=ml PRIVMSG #mls :").await;
+    // A line too long for one wire line, in two client pieces: it goes on
+    // in two pieces, the second continuing the first.
+    alice
+        .send(&format!(
+            "@batch=ml PRIVMSG #mls :    let s = \"{}",
+            "a".repeat(250)
+        ))
+        .await;
+    alice
+        .send(&format!(
+            "@batch=ml;draft/multiline-concat PRIVMSG #mls :{}\";",
+            "a".repeat(250)
+        ))
+        .await;
+    alice.send("@batch=ml PRIVMSG #mls :}").await;
+    alice.send("@batch=ml PRIVMSG #mls :```").await;
+    alice.send("BATCH -ml").await;
+    let msgid = multiline_batch_msgid(&alice.expect("BATCH -").await);
+    let live = bob.expect("BATCH -").await;
+    assert_eq!(multiline_batch_msgid(&live), msgid, "{live}");
+    let inner: Vec<&str> = live
+        .lines()
+        .filter(|l| l.contains("PRIVMSG #mls"))
+        .collect();
+    assert_eq!(inner.len(), 7, "{live}");
+    assert!(inner[2].ends_with("PRIVMSG #mls :"), "{live}");
+    assert!(inner[4].contains("draft/multiline-concat"), "{live}");
+    assert!(
+        !live.contains(&format!("{msgid}/")),
+        "line msgids leaked: {live}"
+    );
+
+    // Without the cap: the non-blank lines, the msgid on the first.
+    let mut fallback = String::new();
+    while !fallback.contains("PRIVMSG #mls :}") {
+        fallback += &carol.expect("PRIVMSG #mls").await;
+        fallback.push('\n');
+    }
+    fallback += &carol.expect("PRIVMSG #mls :```").await;
+    let lines: Vec<&str> = fallback
+        .lines()
+        .filter(|l| l.contains("PRIVMSG #mls"))
+        .collect();
+    assert_eq!(lines.len(), 6, "{fallback}");
+    assert!(lines[0].contains(&format!("msgid={msgid}")), "{fallback}");
+    assert!(!fallback.contains("BATCH"), "{fallback}");
+
+    // History on the leaf holds it as one message.
+    alice.send("PRIVMSG #mls :after").await;
+    bob.expect("after").await;
+    bob.send("CHATHISTORY LATEST #mls * 10").await;
+    let replay = bob.expect("after").await + &bob.sync().await;
+    let start = replay
+        .lines()
+        .find(|l| l.contains("draft/multiline #mls"))
+        .unwrap_or_else(|| panic!("no nested multiline batch: {replay}"));
+    assert!(start.contains(&format!("msgid={msgid}")), "{start}");
+    let inner = replay
+        .lines()
+        .filter(|l| l.contains("PRIVMSG #mls") && !l.contains("after"))
+        .count();
+    assert_eq!(inner, 7, "{replay}");
+
+    // Redacting by the batch msgid on the hub removes it on the leaf.
+    alice.send(&format!("REDACT #mls {msgid}")).await;
+    let redact = bob.expect("REDACT").await;
+    assert!(redact.contains(&msgid), "{redact}");
+    // The line msgids sent along for older servers reach no client here.
+    alice.send("PRIVMSG #mls :barrier").await;
+    let rest = bob.expect("barrier").await;
+    assert!(!rest.contains("REDACT"), "{rest}");
+    bob.send("CHATHISTORY LATEST #mls * 10").await;
+    let after = bob.expect("barrier").await + &bob.sync().await;
+    assert!(
+        !after.contains("fn main"),
+        "redacted message replayed: {after}"
+    );
+
+    // A private batch to a user on the leaf: one batch, one history record,
+    // and redactable by its msgid.
+    alice.send("BATCH +dm draft/multiline bob").await;
+    alice.send("@batch=dm PRIVMSG bob :| a | b |").await;
+    alice.send("@batch=dm PRIVMSG bob :|---|---|").await;
+    alice.send("@batch=dm PRIVMSG bob :| 1 | 2 |").await;
+    alice.send("BATCH -dm").await;
+    let echo = alice.expect("BATCH -").await;
+    let dm_id = multiline_batch_msgid(&echo);
+    // The sender's echo is the batch too: its lines carry no msgid of
+    // their own, so the batch msgid is the one to redact.
+    let echoed: Vec<&str> = echo.lines().filter(|l| l.contains("PRIVMSG bob")).collect();
+    assert_eq!(echoed.len(), 3, "{echo}");
+    assert!(
+        echoed
+            .iter()
+            .all(|l| l.contains("batch=") && !l.contains("msgid=")),
+        "{echo}"
+    );
+    let dm = bob.expect("BATCH -").await;
+    assert_eq!(multiline_batch_msgid(&dm), dm_id, "{dm}");
+    assert_eq!(
+        dm.lines().filter(|l| l.contains("PRIVMSG bob")).count(),
+        3,
+        "{dm}"
+    );
+    bob.send("CHATHISTORY LATEST alice * 10").await;
+    let replay = bob.expect("BATCH -").await + &bob.sync().await;
+    assert!(replay.contains(&format!("msgid={dm_id}")), "{replay}");
+    assert_eq!(
+        replay
+            .lines()
+            .filter(|l| l.contains("draft/multiline bob") || l.contains("draft/multiline alice"))
+            .count(),
+        1,
+        "{replay}"
+    );
+    alice.send(&format!("REDACT bob {dm_id}")).await;
+    let redact = bob.expect("REDACT").await;
+    assert!(redact.contains(&dm_id), "{redact}");
+}
+
+#[tokio::test]
+async fn a_dm_to_another_server_reaches_the_sender_s_other_devices() {
+    // The sending device has no echo-message: its other devices still see
+    // what it sent to a user on another server, each as it negotiated.
+    let (hub, _leaf, hub_ctx, leaf_ctx) = linked_call_servers("ml-devices").await;
+    hub.server
+        .set_multiclient_policy(ferrixd::config::MulticlientConfig {
+            enabled: true,
+            ..Default::default()
+        });
+    let mut bob = Conn::spawn(leaf_ctx.clone(), 12350);
+    tagged_login(&mut bob, "bob").await;
+    let mut phone = Conn::spawn(hub_ctx.clone(), 12351);
+    sasl_register_caps(&mut phone, "alice", "pw", "batch draft/multiline").await;
+    let mut laptop = Conn::spawn(hub_ctx.clone(), 12352);
+    sasl_register_caps(&mut laptop, "alice", "pw", "batch draft/multiline").await;
+    let mut old = Conn::spawn(hub_ctx.clone(), 12353);
+    sasl_register_caps(&mut old, "alice", "pw", "draft/multiline").await;
+    wait_for("bob to be known on the hub", || {
+        hub.server.find_remote_user("bob").is_some()
+    })
+    .await;
+
+    phone.send("PRIVMSG bob :single").await;
+    laptop.expect("PRIVMSG bob :single").await;
+    old.expect("PRIVMSG bob :single").await;
+
+    phone.send("BATCH +dm draft/multiline bob").await;
+    for text in ["first", "", "last"] {
+        phone.send(&format!("@batch=dm PRIVMSG bob :{text}")).await;
+    }
+    phone.send("BATCH -dm").await;
+    let framed = laptop.expect("BATCH -").await;
+    assert!(
+        framed.contains("draft/multiline bob")
+            && framed.contains("PRIVMSG bob :first")
+            && framed.contains("PRIVMSG bob :last"),
+        "{framed}"
+    );
+    let plain = old.expect("PRIVMSG bob :last").await;
+    let plain = plain + &old.sync().await;
+    assert!(plain.contains("PRIVMSG bob :first"), "{plain}");
+    assert!(
+        !plain.contains("BATCH"),
+        "batch frames without batch: {plain}"
+    );
+    assert!(
+        !plain.contains("PRIVMSG bob :\r\n"),
+        "a blank batch line without batch: {plain:?}"
+    );
+    bob.expect("last").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[expect(
+    clippy::await_holding_lock,
+    reason = "the test holds a history order while the server works around it"
+)]
+async fn a_nick_change_on_another_device_waits_for_a_batch_s_relay() {
+    // One device sends a batch, another changes the shared nick before the
+    // batch goes to linked servers: they still get it under the nick it
+    // was sent with, then the change.
+    let (hub, _leaf, hub_ctx, leaf_ctx) = linked_call_servers("ml-nick").await;
+    hub.server
+        .set_multiclient_policy(ferrixd::config::MulticlientConfig {
+            enabled: true,
+            ..Default::default()
+        });
+    let mut bob = Conn::spawn(leaf_ctx.clone(), 12390);
+    bob.send("CAP REQ :batch draft/multiline message-tags")
+        .await;
+    bob.expect("ACK").await;
+    sasl_register(&mut bob, "bob", "pw", "bob").await;
+    let mut phone = Conn::spawn(hub_ctx.clone(), 12391);
+    sasl_register_caps(&mut phone, "alice", "pw", "batch draft/multiline").await;
+    let mut laptop = Conn::spawn(hub_ctx.clone(), 12392);
+    sasl_register_caps(&mut laptop, "alice", "pw", "batch draft/multiline").await;
+    for conn in [&mut bob, &mut phone] {
+        conn.send("JOIN #d").await;
+        conn.expect("End of /NAMES").await;
+    }
+    // Each server knows the other's member before anything is sent.
+    wait_for("bob in #d on the hub", || {
+        hub.server
+            .channel_link_peers("#d")
+            .is_some_and(|peers| !peers.is_empty())
+    })
+    .await;
+    phone.send("PRIVMSG #d :hello").await;
+    bob.expect(":hello").await;
+
+    // The batch's commit waits for the channel's order, held here.
+    let held = hub.server.history_order(&hub.server.fold("#d"));
+    phone.send("BATCH +ml draft/multiline #d").await;
+    phone.send("@batch=ml PRIVMSG #d :line one").await;
+    phone.send("@batch=ml PRIVMSG #d :line two").await;
+    phone.send("BATCH -ml").await;
+    // Its lines went out here; it holds alice's identity until its relay.
+    wait_for("the batch to wait for its commit", || {
+        hub.server.multiline_commits_waiting() == 1
+    })
+    .await;
+    laptop.send("NICK alicia").await;
+    // Time for the nick change to go out, if it were not held back.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(held);
+
+    let got = bob.expect("BATCH -").await;
+    assert!(
+        got.contains(":alice!") && got.contains(":line one") && got.contains(":line two"),
+        "{got}"
+    );
+    bob.expect(" NICK ").await;
+}
+
+#[tokio::test]
+async fn a_history_page_of_multiline_messages_larger_than_the_sendq_is_streamed() {
+    // A small SendQ: two 40-line messages expand past it on replay.
+    let mut ctx = test_context();
+    ctx.sendq_lines = 60;
+    let mut alice = Conn::spawn(ctx.clone(), 12307);
+    alice
+        .register_caps("alice", "draft/multiline batch message-tags")
+        .await;
+    alice.send("JOIN #big").await;
+    alice.expect("366").await;
+    for n in 0..2 {
+        alice
+            .send(&format!("BATCH +m{n} draft/multiline #big"))
+            .await;
+        for i in 0..40 {
+            alice
+                .send(&format!("@batch=m{n} PRIVMSG #big :m{n} line {i}"))
+                .await;
+        }
+        alice.send(&format!("BATCH -m{n}")).await;
+        alice.sync().await;
+    }
+    for (nick, caps, port, inner) in [
+        (
+            "bob",
+            "draft/multiline batch message-tags draft/chathistory labeled-response",
+            12308,
+            "BATCH -",
+        ),
+        (
+            "carol",
+            "batch message-tags draft/chathistory labeled-response",
+            12309,
+            "m1 line 39",
+        ),
+    ] {
+        let mut c = Conn::spawn(ctx.clone(), port);
+        c.register_caps(nick, caps).await;
+        c.send("JOIN #big").await;
+        c.expect("366").await;
+        c.sync().await;
+        c.send("@label=h1 CHATHISTORY LATEST #big * 10").await;
+        let mut reply = c.expect(inner).await;
+        reply += &c.sync().await;
+        let open = reply
+            .lines()
+            .find(|l| l.contains(" chathistory #big"))
+            .unwrap_or_else(|| panic!("no history batch: {reply}"));
+        assert!(open.starts_with("@label=h1"), "{reply}");
+        let lines = reply.lines().filter(|l| l.contains("PRIVMSG #big")).count();
+        assert_eq!(lines, 80, "{nick}: {reply}");
+        assert!(!reply.contains("SendQ"), "{reply}");
+    }
+    // Without `batch` there is no opener to carry the label: the streamed
+    // reply is still labeled, as a shorter one would be.
+    let mut dave = Conn::spawn(ctx.clone(), 12314);
+    dave.register_caps("dave", "message-tags draft/chathistory labeled-response")
+        .await;
+    dave.send("JOIN #big").await;
+    dave.expect("366").await;
+    dave.sync().await;
+    dave.send("@label=h2 CHATHISTORY LATEST #big * 10").await;
+    let mut reply = dave.expect("m1 line 39").await;
+    reply += &dave.sync().await;
+    assert!(
+        reply.lines().any(|l| l.starts_with("@label=h2")),
+        "no labeled reply: {reply}"
+    );
+    let lines = reply.lines().filter(|l| l.contains("PRIVMSG #big")).count();
+    assert_eq!(lines, 80, "{reply}");
+}
+
+#[tokio::test]
+async fn relayed_multiline_line_msgids_follow_from_the_stored_message() {
+    // A server older than 1.9.1 stores a relayed multiline message line by
+    // line. The lines go out in the pieces the stored message cuts into,
+    // whatever pieces the client cut, so a REDACT can name every one from
+    // the record alone (after a restart too).
+    let ctx = test_context();
+    let (tx, mut link) = tokio::sync::mpsc::channel(256);
+    ctx.server.register_link(ferrixd::state::LinkHandle::new(
+        "9OL".to_owned(),
+        "old.test".to_owned(),
+        "d".to_owned(),
+        tx,
+    ));
+    let mut alice = Conn::spawn(ctx.clone(), 12310);
+    alice
+        .register_caps(
+            "alice",
+            "draft/multiline batch message-tags echo-message draft/message-redaction",
+        )
+        .await;
+    alice.send("JOIN #rc").await;
+    alice.expect("366").await;
+    // A member behind the old server, so the channel's lines go there.
+    ctx.server.register_remote_user(ferrixd::state::RemoteUser {
+        server_sid: "9OL".to_owned(),
+        uid: "9OLAAAAAA".to_owned(),
+        nick: "olduser".to_owned(),
+        user: "o".to_owned(),
+        host: "old.test".to_owned(),
+        account: None,
+        realname: "o".to_owned(),
+        away: None,
+        oper: false,
+        invisible: false,
+        bot: false,
+        epoch: String::new(),
+    });
+    ctx.server
+        .remote_join("#rc", "9OLAAAAAA", Default::default(), 0);
+    alice.expect("olduser").await;
+    while link.try_recv().is_ok() {}
+
+    let concat = "@batch=ml;draft/multiline-concat PRIVMSG #rc :";
+    alice.send("BATCH +ml draft/multiline #rc").await;
+    alice.send("@batch=ml PRIVMSG #rc :first").await;
+    // One line in two client pieces too long together for one wire line.
+    alice
+        .send(&format!("@batch=ml PRIVMSG #rc :{}", "x".repeat(300)))
+        .await;
+    alice.send(&format!("{concat}{}", "y".repeat(300))).await;
+    alice.send("@batch=ml PRIVMSG #rc :").await;
+    // Two short client pieces that fit one wire line.
+    alice.send("@batch=ml PRIVMSG #rc :ab").await;
+    alice.send(&format!("{concat}cd")).await;
+    alice.send("BATCH -ml").await;
+    let msgid = multiline_batch_msgid(&alice.expect("BATCH -").await);
+
+    let mut relayed = Vec::new();
+    while !relayed.iter().any(|l: &String| l.starts_with("SMULTI -")) {
+        let frame = tokio::time::timeout(Duration::from_secs(5), link.recv())
+            .await
+            .expect("the batch reaches the link")
+            .unwrap();
+        relayed.push(String::from_utf8_lossy(&frame).trim_end().to_owned());
+    }
+    let relayed_ids: Vec<String> = relayed
+        .iter()
+        .filter(|l| l.starts_with("SCMSG "))
+        .map(|l| l.split(' ').nth(4).unwrap().to_owned())
+        .collect();
+
+    let record = ctx
+        .server
+        .history
+        .latest("#rc", &ferrixd::history::Selector::Latest, 10, true)
+        .into_iter()
+        .find(|m| m.msgid == msgid)
+        .expect("the batch is one history record");
+    let x = "x".repeat(300);
+    let y = "y".repeat(300);
+    assert_eq!(record.text, format!("first\n{x}{y}\n\nabcd"));
+    let derived: Vec<String> = ferrixd::history::message_pieces(&record)
+        .into_iter()
+        .enumerate()
+        .map(|(i, (_, c))| ferrixd::s2s::batch_line_msgid(&msgid, i, c))
+        .collect();
+    assert_eq!(relayed_ids, derived, "{relayed:#?}");
+    // The long line went out continued, the short pieces as one line, and
+    // the first line under the batch msgid itself.
+    assert_eq!(
+        derived,
+        [
+            msgid.clone(),
+            format!("{msgid}/1"),
+            format!("{msgid}/2c"),
+            format!("{msgid}/3"),
+            format!("{msgid}/4"),
+        ]
+    );
+
+    // Not remembered (as after a restart): the REDACT names the same lines.
+    ctx.server
+        .propagate_redact(0, "#rc", &msgid, "", std::slice::from_ref(&record));
+    ctx.server
+        .propagate_redact(0, "#rc", &msgid, "", std::slice::from_ref(&record));
+    let mut sredacts = Vec::new();
+    while let Ok(frame) = link.try_recv() {
+        let line = String::from_utf8_lossy(&frame).trim_end().to_owned();
+        if line.contains("SREDACT") {
+            sredacts.push(line.split(' ').nth(3).unwrap().to_owned());
+        }
+    }
+    assert_eq!(sredacts.len(), 2 * derived.len(), "{sredacts:?}");
+    assert_eq!(sredacts[derived.len()..], derived[..], "{sredacts:?}");
+}
+
+#[tokio::test]
+async fn a_statusmsg_multiline_batch_reaches_only_the_status_members() {
+    let ctx = test_context();
+    let caps = "draft/multiline batch message-tags";
+    let mut alice = Conn::spawn(ctx.clone(), 12311);
+    alice.register_caps("alice", caps).await;
+    let mut carol = Conn::spawn(ctx.clone(), 12312);
+    carol.register_caps("carol", caps).await;
+    let mut bob = Conn::spawn(ctx.clone(), 12313);
+    bob.register_caps("bob", caps).await;
+    alice.send("JOIN #st").await;
+    alice.expect("366").await;
+    for c in [&mut carol, &mut bob] {
+        c.send("JOIN #st").await;
+        c.expect("366").await;
+    }
+    alice.send("MODE #st +o carol").await;
+    bob.expect("MODE #st +o carol").await;
+
+    alice.send("BATCH +s draft/multiline @#st").await;
+    alice.send("@batch=s PRIVMSG @#st :ops only").await;
+    alice.send("@batch=s PRIVMSG @#st :").await;
+    alice.send("@batch=s PRIVMSG @#st :still ops").await;
+    alice.send("BATCH -s").await;
+    let seen = carol.expect("BATCH -").await;
+    assert!(seen.contains("draft/multiline @#st"), "{seen}");
+    assert_eq!(
+        seen.lines().filter(|l| l.contains("PRIVMSG @#st")).count(),
+        3,
+        "{seen}"
+    );
+
+    // Neither the frames nor the blank line reach a member without status.
+    alice.send("PRIVMSG #st :barrier").await;
+    let rest = bob.expect("barrier").await;
+    assert!(!rest.contains("BATCH") && !rest.contains("@#st"), "{rest}");
+}
+
+#[tokio::test]
+async fn search_replays_a_multiline_message_as_one() {
+    let ctx = test_context();
+    let path = std::env::temp_dir().join(format!(
+        "ferrixd-it-search-multiline-{}.db",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let (_, sink) = ferrixd::persist::open(&path.display().to_string(), 100).unwrap();
+    ctx.server.history.attach_persistence(sink);
+    ctx.server
+        .attach_search(ferrixd::search::SearchIndex::open(&path, 50).unwrap());
+
+    let mut alice = Conn::spawn(ctx.clone(), 12320);
+    let mut bob = Conn::spawn(ctx.clone(), 12321);
+    let mut carol = Conn::spawn(ctx.clone(), 12322);
+    alice
+        .register_caps("alice", "draft/multiline batch message-tags echo-message")
+        .await;
+    bob.register_caps("bob", "soju.im/search draft/multiline batch message-tags")
+        .await;
+    carol
+        .register_caps("carol", "soju.im/search batch message-tags")
+        .await;
+    for conn in [&mut alice, &mut bob, &mut carol] {
+        conn.send("JOIN #mls").await;
+        conn.expect("End of /NAMES").await;
+    }
+    alice.sync().await;
+    alice.send("BATCH +ml draft/multiline #mls").await;
+    alice.send("@batch=ml PRIVMSG #mls :alpha first").await;
+    alice.send("@batch=ml PRIVMSG #mls :").await;
+    alice.send("@batch=ml PRIVMSG #mls :omega last").await;
+    alice.send("BATCH -ml").await;
+    alice.expect("BATCH -").await;
+    ctx.server.history.flush_barrier().unwrap().await.unwrap();
+
+    // A multiline client: the message as one nested batch, blank line kept.
+    bob.sync().await;
+    bob.send("SEARCH text=alpha").await;
+    let found = bob.expect("soju.im/search").await;
+    let found = found + &bob.sync().await;
+    assert!(found.contains("draft/multiline #mls"), "{found}");
+    let lines: Vec<&str> = found
+        .lines()
+        .filter(|l| l.contains("PRIVMSG #mls"))
+        .collect();
+    assert_eq!(lines.len(), 3, "{found}");
+    assert!(lines[0].ends_with(":alpha first"), "{found}");
+    assert!(lines[1].ends_with("PRIVMSG #mls :"), "{found}");
+    assert!(lines[2].ends_with(":omega last"), "{found}");
+
+    // Without multiline: its non-blank lines, one message each.
+    carol.sync().await;
+    carol.send("SEARCH text=alpha").await;
+    let found = carol.expect("soju.im/search").await;
+    let found = found + &carol.sync().await;
+    assert!(!found.contains("draft/multiline"), "{found}");
+    let lines: Vec<&str> = found
+        .lines()
+        .filter(|l| l.contains("PRIVMSG #mls"))
+        .collect();
+    assert_eq!(lines.len(), 2, "{found}");
+    assert!(lines[0].ends_with(":alpha first"), "{found}");
+    assert!(lines[1].ends_with(":omega last"), "{found}");
+    let _ = std::fs::remove_file(&path);
 }

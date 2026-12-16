@@ -415,3 +415,173 @@ describe('second review regressions', () => {
     expect(previewText(text, true, 80)).toBe('label tail');
   });
 });
+
+describe('extended syntax (markdownlang.com/extended)', () => {
+  it('renders highlight, subscript and superscript', () => {
+    const el = md('I need to highlight these ==very important words==. H~2~O and X^2^');
+    expect(el.querySelector('mark')?.textContent).toBe('very important words');
+    expect(el.querySelector('sub')?.textContent).toBe('2');
+    expect(el.querySelector('sup')?.textContent).toBe('2');
+  });
+
+  it('leaves lone tildes, carets and equals signs alone', () => {
+    expect(parseInline('about ~5 to ~10 min, 2^10 = 1024, a == b')).toEqual([{ t: 'text', v: 'about ~5 to ~10 min, 2^10 = 1024, a == b' }]);
+    expect(parseInline('~/a ~/b')).toEqual([{ t: 'text', v: '~/a ~/b' }]);
+    expect(parseInline('~~gone~~')).toEqual([{ t: 'del', c: [{ t: 'text', v: 'gone' }] }]);
+  });
+
+  it('drops a custom heading ID', () => {
+    expect(parseMarkdown('### My Great Heading {#custom-id}')).toEqual([{ t: 'heading', level: 3, c: [{ t: 'text', v: 'My Great Heading' }] }]);
+  });
+
+  it('renders definition lists', () => {
+    const el = md('First Term\n: This is the definition of the first term.\n\nSecond Term\n: This is one definition of the second term.\n: This is another definition of the second term.');
+    expect(Array.from(el.querySelectorAll('dl dt'), (d) => d.textContent)).toEqual(['First Term', 'Second Term']);
+    expect(el.querySelectorAll('dl dd')).toHaveLength(3);
+    expect(el.querySelectorAll('dl')).toHaveLength(1);
+  });
+
+  it('keeps a paragraph before a definition list apart', () => {
+    expect(parseMarkdown('Intro\nTerm\n: def').map((b) => b.t)).toEqual(['para', 'deflist']);
+  });
+
+  it('renders footnotes in the order they are referenced', () => {
+    const blocks = parseMarkdown("Here's a simple footnote,[^1] and here's a longer one.[^bignote]\n\n[^1]: This is the first footnote.\n\n[^bignote]: Here's one with multiple paragraphs.\n    Indent to include it.");
+    expect(blocks.at(-1)).toMatchObject({ t: 'footnotes', items: [{ n: 1 }, { n: 2 }] });
+    const el = md("Text[^a]\n\n[^a]: Note **one**.");
+    expect(el.querySelector('sup.md-fnref')?.textContent).toBe('[1]');
+    expect(el.querySelector('.md-footnotes li strong')?.textContent).toBe('one');
+  });
+
+  it('leaves unknown footnote references and definitions in code alone', () => {
+    expect(md('see [^x]').textContent).toBe('see [^x]');
+    const blocks = parseMarkdown('```\n[^1]: not a note\n```\nx[^1]');
+    expect(blocks.map((b) => b.t)).toEqual(['code', 'para']);
+  });
+
+  it('renders the extended table and fenced code examples', () => {
+    const el = md('| Syntax | Description |\n| ----------- | ----------- |\n| Header | Title |\n| Paragraph | Text |\n\n```json\n{\n  "firstName": "John",\n  "age": 25\n}\n```');
+    expect(el.querySelectorAll('table tbody tr')).toHaveLength(2);
+    expect(el.querySelector('pre code')?.textContent).toBe('{\n  "firstName": "John",\n  "age": 25\n}');
+  });
+});
+
+describe('heading IDs', () => {
+  it('drops a heading ID in linear time and keeps a bare one', () => {
+    expect(parseMarkdown('# Title  {#a-b_c}')).toEqual([{ t: 'heading', level: 1, c: [{ t: 'text', v: 'Title' }] }]);
+    expect(parseMarkdown('# {#only}')).toEqual([{ t: 'heading', level: 1, c: [{ t: 'text', v: '{#only}' }] }]);
+    expect(parseMarkdown('# a{#x}')).toEqual([{ t: 'heading', level: 1, c: [{ t: 'text', v: 'a{#x}' }] }]);
+    const long = '# a' + ' '.repeat(40_000) + '{#x y}';
+    const start = performance.now();
+    for (let i = 0; i < 20; i++) parseMarkdown(long);
+    expect(performance.now() - start).toBeLessThan(500);
+  });
+});
+
+describe('footnote review regressions', () => {
+  it('keeps footnote-like lines inside a nested, deeper indented code block', () => {
+    const blocks = parseMarkdown('- a\n  - b\n      ```\n   [^1]: y\n      ```\nref[^1]');
+    expect(blocks.some((b) => b.t === 'footnotes')).toBe(false);
+    expect(JSON.stringify(blocks)).toContain('[^1]: y');
+  });
+
+  it('keeps footnote-like lines in a fence that follows a list marker', () => {
+    const blocks = parseMarkdown('- ```\n  [^a]: literal\n  ```\nref[^a]');
+    expect(blocks.some((b) => b.t === 'footnotes')).toBe(false);
+    expect(JSON.stringify(blocks)).toContain('[^a]: literal');
+  });
+
+  it('closes a fence on an item continuation line within its item', () => {
+    const blocks = parseMarkdown('- item\n  ```\n     ```\n[^a]: note\nref[^a]');
+    expect(blocks.at(-1)).toMatchObject({ t: 'footnotes', items: [{ n: 1 }] });
+    expect(JSON.stringify(blocks)).not.toContain('[^a]: note');
+  });
+
+  it('does not close a fence at a fence indented four spaces', () => {
+    const blocks = parseMarkdown('```\n    ```\n[^a]: literal\n```\nref[^a]');
+    expect(blocks.some((b) => b.t === 'footnotes')).toBe(false);
+    expect(blocks[0]).toMatchObject({ t: 'code', v: '    ```\n[^a]: literal' });
+  });
+
+  it('keeps the relative indent of code in a definition', () => {
+    const blocks = parseMarkdown('Term\n: code\n    ```\n      a\n        b\n    ```');
+    expect(JSON.stringify(blocks)).toContain(JSON.stringify({ t: 'code', v: '  a\n    b' }));
+  });
+
+  it('reads indented sibling definitions as two', () => {
+    const [list] = parseMarkdown('Term\n  : first\n  : second');
+    expect(list).toMatchObject({ t: 'deflist', items: [{ defs: [[{ t: 'para' }], [{ t: 'para' }]] }] });
+    expect(blocksText([list!])).toContain('second');
+  });
+
+  it('scans many footnote openers in linear time', () => {
+    const text = 'a[^x]\n\n[^x]: n\n\n' + '[^'.repeat(50_000) + ']';
+    const start = performance.now();
+    parseMarkdown(text);
+    expect(performance.now() - start).toBeLessThan(500);
+  });
+});
+
+describe('fence container review regressions', () => {
+  it('keeps a definition-like line in a fenced code block of a definition', () => {
+    const el = md('Term\n: code\n  ```\n  : literal\n  ```');
+    expect(el.querySelectorAll('dd')).toHaveLength(1);
+    expect(el.querySelector('dd pre code')?.textContent).toBe(': literal');
+  });
+
+  it('reads a fence of a definition without the indent its lines share', () => {
+    const el = md('Term\n: code\n    ```\n  : literal\n    ```');
+    expect(el.querySelectorAll('dd')).toHaveLength(1);
+    expect(el.querySelector('dd pre code')?.textContent).toBe(': literal');
+  });
+
+  it('reads a fence opened on the definition line itself', () => {
+    const el = md('Term\n: ```\n  : literal\n  ```');
+    expect(el.querySelectorAll('dd')).toHaveLength(1);
+    expect(el.querySelector('dd pre code')?.textContent).toBe(': literal');
+  });
+
+  it('ends a fence of a list item in a definition with the item', () => {
+    const el = md('Term\n: code\n  - ```\n    content\n  : second');
+    expect(el.querySelector('dl')?.querySelectorAll(':scope > dd')).toHaveLength(2);
+    expect(el.querySelector('dd li pre code')?.textContent).toBe('content');
+  });
+
+  it('reads a definition again when a later line shares less indent', () => {
+    const el = md('Term\n: code\n      ```\n  prose\n  : second');
+    expect(el.querySelector('dl')?.querySelectorAll(':scope > dd')).toHaveLength(2);
+    expect(el.querySelectorAll('dl')).toHaveLength(1);
+  });
+
+  it('ends an unclosed fence of a list item with the item', () => {
+    const blocks = parseMarkdown('- ```\n  code\n\nref[^a]\n[^a]: note');
+    expect(blocks.at(-1)).toMatchObject({ t: 'footnotes', items: [{ n: 1 }] });
+  });
+
+  it('keeps a fence of a wide list item open on its two-space lines', () => {
+    const blocks = parseMarkdown('-   ```\n  [^a]: code\n\nref[^a]\n[^a]: note');
+    expect(blocks.at(-1)).toMatchObject({ t: 'footnotes', items: [{ n: 1 }] });
+    expect(JSON.stringify(blocks)).toContain('[^a]: code');
+    expect(JSON.stringify(blocks.at(-1))).toContain('note');
+  });
+
+  it('ends an unclosed fence of a nested item at its sibling', () => {
+    const blocks = parseMarkdown('- outer\n  - ```\n    code\n  - ref[^a]\n  [^a]: note');
+    expect(blocks.at(-1)).toMatchObject({ t: 'footnotes', items: [{ n: 1 }] });
+  });
+
+  it('ends an unclosed fence of a list item at the next sibling item', () => {
+    const blocks = parseMarkdown('- ```\n  code\n- ref[^a]\n\n[^a]: note');
+    expect(blocks.at(-1)).toMatchObject({ t: 'footnotes', items: [{ n: 1 }] });
+  });
+
+  it('opens no fence four spaces in outside a list', () => {
+    const blocks = parseMarkdown('    ```\n[^a]: note\nref[^a]');
+    expect(blocks.at(-1)).toMatchObject({ t: 'footnotes', items: [{ n: 1 }] });
+  });
+
+  it('takes no tab-separated marker as a list item in front of a fence', () => {
+    const blocks = parseMarkdown('-\t```\n[^a]: note\nref[^a]');
+    expect(blocks.at(-1)).toMatchObject({ t: 'footnotes', items: [{ n: 1 }] });
+  });
+});

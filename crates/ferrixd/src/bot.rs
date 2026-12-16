@@ -140,11 +140,11 @@ async fn bot_task(
                 let bytes = match line {
                     Outbound::Line(bytes) | Outbound::Close(bytes) => bytes,
                 };
-                if let Some(payload) = addressed_to_bot(&bytes, &entry.nick())
-                    && let Some(plugins) = server.plugins()
-                {
-                    let outcome = plugins.on_bot_message(&plugin, &payload);
-                    server.apply_plugin_actions(outcome.actions);
+                for payload in addressed_payloads(&bytes, &entry.nick()) {
+                    if let Some(plugins) = server.plugins() {
+                        let outcome = plugins.on_bot_message(&plugin, &payload);
+                        server.apply_plugin_actions(outcome.actions);
+                    }
                 }
             }
         }
@@ -200,6 +200,16 @@ fn split_lines(text: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// The payloads of the lines in a queue entry addressed to the bot `nick`
+/// (see [`addressed_to_bot`]). An entry can hold several lines: a multiline
+/// message from a linked server comes as one.
+fn addressed_payloads(bytes: &[u8], nick: &str) -> Vec<String> {
+    bytes
+        .split_inclusive(|b| *b == b'\n')
+        .filter_map(|line| addressed_to_bot(line, nick))
+        .collect()
 }
 
 /// If a line the server sent the bot is a message *to* it — private, or a
@@ -288,5 +298,20 @@ mod tests {
         assert!(addressed_to_bot(b":bob!b@h PRIVMSG #help :unrelated", "helper").is_none());
         assert!(addressed_to_bot(b":helper!b@h PRIVMSG #help :helper echo", "helper").is_none());
         assert!(addressed_to_bot(b":irc.test NOTICE helper :hi", "helper").is_none());
+    }
+
+    #[test]
+    fn each_line_of_a_queue_entry_reaches_the_plugin() {
+        let entry = b":alice!a@h PRIVMSG helper :one\r\n\
+            :alice!a@h PRIVMSG #help :unrelated\r\n\
+            :alice!a@h PRIVMSG helper :two\r\n";
+        let texts: Vec<String> = addressed_payloads(entry, "helper")
+            .iter()
+            .map(|p| {
+                let v: serde_json::Value = serde_json::from_str(p).unwrap();
+                v["text"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        assert_eq!(texts, ["one", "two"]);
     }
 }
