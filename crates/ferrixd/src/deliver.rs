@@ -308,11 +308,16 @@ impl Event {
         } else {
             &self.client_tags
         };
-        if let Some(tags) = client_tags
-            && caps.has(Cap::MessageTags)
-        {
-            sep(&mut out, &mut wrote_tag);
-            out.push_str(tags);
+        if let Some(tags) = client_tags {
+            if caps.has(Cap::MessageTags) {
+                sep(&mut out, &mut wrote_tag);
+                out.push_str(tags);
+            } else if in_batch && tags.split(';').any(|tag| tag == "draft/multiline-concat") {
+                // Part of the multiline framing, not a client tag: a batch
+                // reader gets it without message-tags too, as on replay.
+                sep(&mut out, &mut wrote_tag);
+                out.push_str("draft/multiline-concat");
+            }
         }
         if let Some(time) = &self.time
             && caps.has(Cap::ServerTime)
@@ -548,6 +553,31 @@ mod filter_tests {
         assert_eq!(
             filter_tags(&line, tags_only),
             Bytes::from_static(b"@msgid=1 :n!u@h PRIVMSG #c :hi\r\n")
+        );
+    }
+
+    #[test]
+    fn a_batch_reader_gets_the_concat_marker_without_message_tags() {
+        let event = Event::new(":n!u@h PRIVMSG #c :piece".to_owned())
+            .with_batch(Cap::Multiline, "r".to_owned())
+            .with_client_tags("+x=1;draft/multiline-concat".to_owned());
+        let mut reader = CapSet::empty();
+        reader.insert(Cap::Batch);
+        reader.insert(Cap::Multiline);
+        assert_eq!(
+            &event.render_for(reader)[..],
+            b"@batch=r;draft/multiline-concat :n!u@h PRIVMSG #c :piece\r\n"
+        );
+        let mut tagged = reader;
+        tagged.insert(Cap::MessageTags);
+        assert_eq!(
+            &event.render_for(tagged)[..],
+            b"@batch=r;+x=1;draft/multiline-concat :n!u@h PRIVMSG #c :piece\r\n"
+        );
+        // Outside the batch the piece is a line of its own: no marker.
+        assert_eq!(
+            &event.render_for(CapSet::empty())[..],
+            b":n!u@h PRIVMSG #c :piece\r\n"
         );
     }
 

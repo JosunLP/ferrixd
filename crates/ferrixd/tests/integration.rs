@@ -1475,9 +1475,84 @@ async fn a_multiline_batch_ends_under_its_channel_s_new_name() {
         true,
     );
     assert!(
-        stored.iter().any(|m| m.text == "line one"),
+        stored
+            .iter()
+            .any(|m| m.text == "line one" && m.target == after),
         "not stored under the new name"
     );
+}
+
+/// A plugin that replaces every channel message with `len` bytes of `a`.
+fn growing_plugin(len: usize) -> ferrixd::plugin::PluginHost {
+    let wat_src = format!(
+        r#"(module
+          (import "ferrix" "set_text" (func $set_text (param i32 i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0) "{}")
+          (global $next (mut i32) (i32.const 4096))
+          (func (export "alloc") (param $size i32) (result i32)
+            (local $p i32)
+            (local.set $p (global.get $next))
+            (global.set $next (i32.add (global.get $next) (local.get $size)))
+            (local.get $p))
+          (func (export "ferrix_on_message") (param i32 i32) (result i32)
+            (call $set_text (i32.const 0) (i32.const {len}))
+            (i32.const 0)))"#,
+        "a".repeat(len)
+    );
+    let mut host = ferrixd::plugin::PluginHost::new(ferrixd::plugin::DEFAULT_FUEL);
+    host.load_bytes("grower", &wat::parse_str(&wat_src).unwrap())
+        .unwrap();
+    host
+}
+
+#[tokio::test]
+async fn a_plugin_rewrite_is_cut_to_fit_the_line() {
+    // The longest text a plugin may set, for a long nick in a long channel:
+    // the line it makes would pass 512 bytes; it is cut to fit, live, in a
+    // multiline batch and on replay.
+    let ctx = test_context();
+    ctx.server.attach_plugins(growing_plugin(400));
+    let nick = "n".repeat(30);
+    let channel = format!("#{}", "c".repeat(49));
+    let caps = "batch draft/multiline draft/chathistory server-time message-tags";
+    let mut a = Conn::spawn(ctx.clone(), 12380);
+    a.register_caps(&nick, caps).await;
+    let mut b = Conn::spawn(ctx.clone(), 12381);
+    b.register_caps("bob", caps).await;
+    let mut plain = Conn::spawn(ctx.clone(), 12382);
+    plain.register("carol").await;
+    for conn in [&mut a, &mut b, &mut plain] {
+        conn.send(&format!("JOIN {channel}")).await;
+        conn.expect("End of /NAMES").await;
+    }
+    a.send(&format!("PRIVMSG {channel} :short")).await;
+    a.send(&format!("BATCH +m draft/multiline {channel}")).await;
+    a.send(&format!("@batch=m PRIVMSG {channel} :one")).await;
+    a.send(&format!("@batch=m PRIVMSG {channel} :two")).await;
+    a.send("BATCH -m").await;
+    let live = b.expect("BATCH -").await;
+    let fallback = plain.expect(&format!("PRIVMSG {channel} :")).await;
+    let fallback = fallback + &plain.sync().await;
+    b.send(&format!("CHATHISTORY LATEST {channel} * 10")).await;
+    let replay = b.expect("BATCH -").await;
+    let replay = replay + &b.sync().await;
+    for got in [&live, &fallback, &replay] {
+        let lines: Vec<&str> = got
+            .split("\r\n")
+            .filter(|l| l.contains(&format!("PRIVMSG {channel} :aaa")))
+            .collect();
+        assert!(!lines.is_empty(), "{got}");
+        for line in lines {
+            // The line without its tags, and its CRLF.
+            let body = if line.starts_with('@') {
+                line.split_once(' ').map_or(line, |(_, rest)| rest)
+            } else {
+                line
+            };
+            assert!(body.len() + 2 <= 512, "{} bytes: {body}", body.len() + 2);
+        }
+    }
 }
 
 #[tokio::test]
@@ -3885,6 +3960,41 @@ async fn a_batch_reaches_the_sender_s_other_devices_as_each_negotiated() {
 }
 
 #[tokio::test]
+async fn a_batch_to_oneself_reaches_each_device_once() {
+    // Every device of alice is the recipient of a batch she sends herself:
+    // each gets one opener, one copy of each line and one closer, with or
+    // without echo-message.
+    let ctx = multiclient_context(false, false);
+    let mut phone = Conn::spawn(ctx.clone(), 12360);
+    sasl_register_caps(
+        &mut phone,
+        "alice",
+        "pw",
+        "batch draft/multiline echo-message",
+    )
+    .await;
+    let mut laptop = Conn::spawn(ctx.clone(), 12361);
+    sasl_register_caps(&mut laptop, "alice", "pw", "batch draft/multiline").await;
+
+    phone.send("BATCH +me draft/multiline alice").await;
+    for text in ["note", "", "end"] {
+        phone
+            .send(&format!("@batch=me PRIVMSG alice :{text}"))
+            .await;
+    }
+    phone.send("BATCH -me").await;
+    for device in [&mut phone, &mut laptop] {
+        let got = device.expect("BATCH -").await;
+        let got = got + &device.sync().await;
+        assert_eq!(got.matches("BATCH +").count(), 1, "{got}");
+        assert_eq!(got.matches("BATCH -").count(), 1, "{got}");
+        assert_eq!(got.matches("PRIVMSG alice :note").count(), 1, "{got}");
+        assert_eq!(got.matches("PRIVMSG alice :end").count(), 1, "{got}");
+        assert_eq!(got.matches("PRIVMSG alice :\r\n").count(), 1, "{got:?}");
+    }
+}
+
+#[tokio::test]
 async fn kill_ends_every_device_and_always_on() {
     let ctx = multiclient_context(true, false);
     let hash = ferrixd::account::AccountStore::hash_password("pw", "root").unwrap();
@@ -6024,6 +6134,72 @@ async fn drain_waits_for_persistence_and_the_last_message_survives_a_restart() {
         .find(|m| m.text == "last words")
         .unwrap_or_else(|| panic!("last words lost: {history:?}"));
     assert_eq!(last.msgid, msgid);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_multiline_message_survives_a_restart_whole_and_can_be_deleted_after_it() {
+    let dir = empty_dir("multiline-restart");
+    let db = dir.join("ferrixd.db");
+    let caps = "batch draft/multiline echo-message message-tags server-time draft/chathistory draft/message-redaction";
+    let start = || {
+        let ctx = persistent_context(&db);
+        for account in ["alice", "bob"] {
+            ctx.server.accounts.set_password(account, "pw").unwrap();
+        }
+        ctx
+    };
+    let ctx = start();
+    let mut alice = Conn::spawn(ctx.clone(), 12370);
+    sasl_register_caps(&mut alice, "alice", "pw", caps).await;
+    let mut bob = Conn::spawn(ctx.clone(), 12371);
+    sasl_register_caps(&mut bob, "bob", "pw", caps).await;
+    alice.send("BATCH +m draft/multiline bob").await;
+    for text in ["first", "", "last"] {
+        alice.send(&format!("@batch=m PRIVMSG bob :{text}")).await;
+    }
+    alice.send("BATCH -m").await;
+    let msgid = multiline_batch_msgid(&alice.expect("BATCH -").await);
+    bob.expect("BATCH -").await;
+    ctx.server.history.flush_barrier().unwrap().await.unwrap();
+
+    // After a restart the message is still one message, replayed as one.
+    let restarted = start();
+    let mut alice = Conn::spawn(restarted.clone(), 12372);
+    sasl_register_caps(&mut alice, "alice", "pw", caps).await;
+    alice.send("CHATHISTORY LATEST bob * 10").await;
+    let replay = alice.expect("BATCH -").await;
+    let replay = replay + &alice.sync().await;
+    assert!(
+        replay.contains(&format!("msgid={msgid}")) && replay.contains("draft/multiline bob"),
+        "{replay}"
+    );
+    assert!(
+        replay.contains("PRIVMSG bob :first") && replay.contains("PRIVMSG bob :last"),
+        "{replay}"
+    );
+
+    // It is deleted by the msgid clients know, and stays deleted.
+    alice.send(&format!("REDACT bob {msgid}")).await;
+    let redacted = alice.expect("REDACT").await;
+    assert!(!redacted.contains("FAIL"), "{redacted}");
+    restarted
+        .server
+        .history
+        .flush_barrier()
+        .unwrap()
+        .await
+        .unwrap();
+    let again = start();
+    let mut alice = Conn::spawn(again.clone(), 12373);
+    sasl_register_caps(&mut alice, "alice", "pw", caps).await;
+    alice.send("CHATHISTORY LATEST bob * 10").await;
+    let replay = alice.expect("BATCH -").await;
+    let replay = replay + &alice.sync().await;
+    assert!(
+        !replay.contains("first") && !replay.contains("last"),
+        "{replay}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -8854,7 +9030,7 @@ async fn a_dm_to_another_server_reaches_the_sender_s_other_devices() {
         "batch frames without batch: {plain}"
     );
     assert!(
-        !plain.contains("PRIVMSG bob :\n"),
+        !plain.contains("PRIVMSG bob :\r\n"),
         "a blank batch line without batch: {plain:?}"
     );
     bob.expect("last").await;

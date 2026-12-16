@@ -74,6 +74,19 @@ older servers ignore.
 - **A plugin's rewrite of a message fits the line.** A replacement text
   could make a message line longer than 512 bytes for a long sender mask
   or target; it is now cut to fit, as the sender's own text is.
+- **Each line of a multi-line message is deleted on older servers, also
+  when a plugin changed it on the way.** A deletion made on a server other
+  than the author's named the lines as that server's stored copy cut them,
+  which a plugin there or on the way could have changed. The author's
+  server now names the lines it sent itself when such a deletion reaches
+  it, after a restart too. A multi-line message to a channel renamed just
+  before it ended is also stored under the new name.
+- **A message to oneself is delivered once per device.** A multi-line
+  message a user sent themselves reached their other devices (and, with
+  `echo-message`, the sending one) twice inside the same batch.
+- **`draft/multiline-concat` without `message-tags`.** A client reading
+  batches without `message-tags` got the pieces of a long line live as
+  separate lines; it now gets the marker, as on replay.
 - **`draft/multiline` without `batch` gets plain lines.** A client that
   negotiated `draft/multiline` but not `batch` got `BATCH` frames and
   `batch` tags it cannot read; it now gets a multi-line message line by

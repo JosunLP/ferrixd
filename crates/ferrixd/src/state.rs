@@ -7485,6 +7485,51 @@ impl Server {
         }
     }
 
+    /// A REDACT from elsewhere removed `msgid`, a multiline channel message
+    /// this server sent out: name its lines over every link too (with the
+    /// server as source, so each server takes them whichever side they come
+    /// from). Servers older than 1.9.1 stored the lines one by one, under the
+    /// line msgids given here: every server passes a batch's lines on under
+    /// them, while the server that made the REDACT names those its own
+    /// record gives, which a plugin there or on the way may have changed.
+    /// This server's record is the text and target it relayed, so the names
+    /// hold after a restart too.
+    fn name_own_batch_lines(
+        &self,
+        target: &str,
+        msgid: &str,
+        reason: &str,
+        removed: &[Arc<crate::history::StoredMessage>],
+    ) {
+        if self.links.is_empty() || !self.history.is_own_msgid(msgid) {
+            return;
+        }
+        let Some(message) = removed
+            .iter()
+            .find(|m| m.msgid == msgid && m.kind.is_message())
+        else {
+            return;
+        };
+        let mut lines = self.relayed_lines.lock().take(msgid);
+        if lines.is_empty() {
+            lines = crate::history::message_pieces(message)
+                .into_iter()
+                .enumerate()
+                .skip(1)
+                .map(|(index, (_, concat))| crate::s2s::batch_line_msgid(msgid, index, concat))
+                .collect();
+        }
+        for line in lines {
+            let msg = crate::s2s::LinkMessage::Sredact {
+                source: "*".to_owned(),
+                target: target.to_owned(),
+                msgid: line,
+                reason: reason.to_owned(),
+            };
+            self.propagate_to_links(&msg.to_line());
+        }
+    }
+
     /// Remember that a line of the local multiline message `batch` was
     /// relayed under `line` (see [`Server::propagate_redact`]).
     pub fn note_relayed_line(&self, batch: &str, line: &str) {
@@ -7562,7 +7607,9 @@ impl Server {
         };
         if self.is_channel(target) {
             let folded = self.fold(target);
-            let ids = shown(self.history.redact_all(&folded, msgid));
+            let removed = self.history.redact_all(&folded, msgid);
+            self.name_own_batch_lines(target, msgid, reason, &removed);
+            let ids = shown(removed);
             if let Some(channel) = self.find_channel(&folded) {
                 let display = channel.data.lock().name.clone();
                 for id in &ids {
@@ -11470,6 +11517,43 @@ mod tests {
         assert!(parts.iter().all(|p| p.len() <= 101));
         assert_eq!(parts.concat(), text);
         assert_eq!(split_utf8("short", 10), ["short"]);
+    }
+
+    #[test]
+    fn the_origin_names_the_lines_of_its_batch_redacted_elsewhere() {
+        let server = test_server();
+        server.history.set_msgid_prefix("1AA");
+        let (link, mut rx) = link_handle("2BB", "irc.b");
+        server.register_link(link);
+        let stored = |msgid: &str| {
+            Arc::new(crate::history::StoredMessage {
+                msgid: msgid.to_owned(),
+                time_ms: 1,
+                source: "n!u@h".to_owned(),
+                account: None,
+                kind: crate::history::MessageKind::PrivMsg,
+                target: "#a".to_owned(),
+                text: "one\ntwo\nthree".to_owned(),
+            })
+        };
+        // Its own batch, stored (after a restart: nothing remembered), and
+        // one from another server.
+        server.history.record("#a", stored("1AA-5"));
+        server.history.record("#a", stored("2BB-9"));
+        server.remote_redact("2BBaaa", "#a", "1AA-5", "gone");
+        let sent: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|line| String::from_utf8_lossy(&line).trim_end().to_owned())
+            .collect();
+        let ids: Vec<&str> = sent.iter().filter_map(|l| l.split(' ').nth(3)).collect();
+        assert_eq!(ids, ["1AA-5/1", "1AA-5/2"], "{sent:?}");
+        // From the server itself: every server takes it, from either side.
+        assert!(sent.iter().all(|l| l.contains("SREDACT * #a ")), "{sent:?}");
+        // Once: the message is gone now.
+        server.remote_redact("2BBaaa", "#a", "1AA-5", "gone");
+        assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).count(), 0);
+        // Another server's batch is that server's to name.
+        server.remote_redact("2BBaaa", "#a", "2BB-9", "gone");
+        assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).count(), 0);
     }
 
     #[test]

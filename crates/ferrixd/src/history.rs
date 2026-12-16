@@ -358,6 +358,15 @@ impl History {
         let _ = self.msgid_prefix.set(format!("{sid}-"));
     }
 
+    /// Whether `msgid` was minted by this server (see
+    /// [`History::set_msgid_prefix`]).
+    #[must_use]
+    pub fn is_own_msgid(&self, msgid: &str) -> bool {
+        self.msgid_prefix
+            .get()
+            .is_some_and(|prefix| !prefix.is_empty() && msgid.starts_with(prefix.as_str()))
+    }
+
     /// Attach a write-behind persistence sink (called once at startup).
     pub fn attach_persistence(&self, sink: PersistSink) {
         let _ = self.persist.set(sink);

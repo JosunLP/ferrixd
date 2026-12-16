@@ -2237,7 +2237,14 @@ impl Session {
                 batch.target.clone(),
             ),
         };
-        if let Some(pending) = self.multiline_history.take() {
+        if let Some(mut pending) = self.multiline_history.take() {
+            // A channel's record names the channel as it is now, as the
+            // relay does: the line msgids a REDACT names after a restart
+            // are cut from the record with its target's length.
+            if batch_channel.is_some() {
+                pending.folded = server.fold(&target);
+                pending.message.target.clone_from(&target);
+            }
             self.store_history(&pending.folded, pending.destination, pending.message);
         }
         self.multiline_frame(&target, &send, false);
@@ -2495,6 +2502,11 @@ impl Session {
         } else if let Some(dest) = self.server.find_client(&self.server.fold(target)) {
             // Of a multiclient recipient, only the devices with the cap.
             deliver::to_client_capped(&dest, &event, Cap::Multiline);
+            // A batch to oneself reached every device as its recipient: a
+            // second copy would open the same batch twice.
+            if dest.id == self.entry.id {
+                return;
+            }
         }
         // The sender sees its own batch frames only with echo-message; its
         // other devices see them as they see its lines, each if it reads
@@ -3841,13 +3853,15 @@ impl Session {
                         .push_to(&dest, &event, self.account().as_deref());
                 }
             }
-            if blank_batch_line {
+            // A line of a batch to oneself reached every device as its
+            // recipient, inside the batch: no second copy there.
+            let batch_to_self = batch_ref.is_some() && dest.id == self.entry.id;
+            if batch_to_self {
+                // Delivered above.
+            } else if blank_batch_line {
                 // A blank batch line does not exist outside the batch: only
-                // the connections that read batches get it (a DM to oneself
-                // reached the other devices as its recipient).
-                if echo || dest.id != self.entry.id {
-                    self.deliver_own_capped(&event, echo, Cap::Multiline);
-                }
+                // the connections that read batches get it.
+                self.deliver_own_capped(&event, echo, Cap::Multiline);
             } else if echo {
                 self.deliver_self(&event);
             } else if dest.id != self.entry.id {
