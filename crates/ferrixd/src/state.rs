@@ -724,6 +724,12 @@ pub const LINK_ROOM_LINES: usize = 64;
 /// treats that link as stalled.
 pub const LINK_ROOM_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How often a peer's multiline message waits for room again when the
+/// links it goes out on changed while it waited (see
+/// [`Server::room_for_remote_batch`]): after that, it waits once more for
+/// the links of the moment and goes out.
+const REMOTE_BATCH_ROOM_TRIES: usize = 3;
+
 /// How often a producer waiting for room on a link's queue looks again. It
 /// polls rather than queueing for permits: a waiting `reserve_many` keeps
 /// each slot it is handed, so a block waiting for room would starve every
@@ -748,6 +754,9 @@ pub struct LinkHandle {
     pub ts6: bool,
     /// The send queue overflowed: the link is closing.
     overflowed: Arc<AtomicBool>,
+    /// An operator closed the link (`SQUIT`): it goes at once, without
+    /// waiting for room for what it leaves behind.
+    squit: Arc<AtomicBool>,
     /// Multi-link reservations in progress on this queue (see
     /// [`hold_on_all`]): slots they take may be given back at once.
     tentative: Arc<AtomicUsize>,
@@ -861,6 +870,7 @@ impl LinkHandle {
             shutdown: Arc::new(Notify::new()),
             ts6: false,
             overflowed: Arc::new(AtomicBool::new(false)),
+            squit: Arc::new(AtomicBool::new(false)),
             tentative: Arc::new(AtomicUsize::new(0)),
             given_back: Arc::new(AtomicU64::new(0)),
             gate: Arc::new(tokio::sync::Mutex::new(())),
@@ -1087,6 +1097,14 @@ impl LinkHandle {
     /// through the usual `drop_link` netsplit path.
     pub fn request_close(&self) {
         self.shutdown.notify_one();
+    }
+
+    /// An operator closes the link: [`Self::request_close`], and what it
+    /// leaves behind goes out without waiting for room (see
+    /// [`Server::end_link`]).
+    pub fn squit(&self) {
+        self.squit.store(true, Ordering::SeqCst);
+        self.request_close();
     }
 
     /// The shutdown signal to select on inside the read loop.
@@ -3552,7 +3570,7 @@ impl Server {
             reason: reason.to_owned(),
         };
         handle.send(squit.to_line());
-        handle.request_close();
+        handle.squit();
         // Keep the link down: the config-driven reconnect loop consults this
         // and exits instead of re-dialing 30 seconds later.
         self.links_admin_down.lock().insert(handle.name.clone());
@@ -3790,6 +3808,18 @@ impl Server {
     fn netjoin_for(&self, server_sid: &str) -> Option<Arc<crate::deliver::NetBatch>> {
         let peer = self.remote_routes.get(server_sid).map(|p| p.clone())?;
         self.net_joins.get(&peer).map(|b| b.clone())
+    }
+
+    /// A link's read loop ended: its unfinished multiline messages go out,
+    /// each with room on the links it goes out on (see
+    /// [`Self::flush_remote_batches_of`]), then the netsplit. A link an
+    /// operator closed goes at once: its messages go out as
+    /// [`Self::drop_link`] sends them, without another wait for room.
+    pub async fn end_link(&self, handle: &LinkHandle) {
+        if !handle.squit.load(Ordering::SeqCst) {
+            self.flush_remote_batches_of(&handle.sid).await;
+        }
+        self.drop_link(&handle.sid);
     }
 
     /// Drop a peer link: netsplit — quit all of its users from every channel
@@ -5247,6 +5277,33 @@ impl Server {
     /// members of its channel, or the one towards its recipient. Room is
     /// waited for on these alone; a link it never reaches can't hold it up.
     #[must_use]
+    /// Room for the `frames` of a peer's multiline message on the links it
+    /// goes out on ([`Self::room_on_links_for`]). Those can change while it
+    /// waits (a peer's member joins the channel): then the room is for the
+    /// links it goes out on now, waited for again (a few times at most).
+    pub async fn room_for_remote_batch(
+        &self,
+        origin_sid: &str,
+        msgid: &str,
+        frames: usize,
+    ) -> LinkRoom {
+        let sorted = |mut links: Vec<String>| {
+            links.sort();
+            links
+        };
+        let mut links = sorted(self.remote_batch_links(origin_sid, msgid));
+        for _ in 0..REMOTE_BATCH_ROOM_TRIES {
+            let room = self.room_on_links_for(&links, frames).await;
+            let now = sorted(self.remote_batch_links(origin_sid, msgid));
+            if now == links {
+                return room;
+            }
+            drop(room);
+            links = now;
+        }
+        self.room_on_links_for(&links, frames).await
+    }
+
     pub fn remote_batch_links(&self, origin_sid: &str, msgid: &str) -> Vec<String> {
         let Some(target) = self
             .remote_batches
@@ -5389,8 +5446,7 @@ impl Server {
             let Some((msgid, frames)) = next else {
                 return;
             };
-            let links = self.remote_batch_links(origin_sid, &msgid);
-            let room = self.room_on_links_for(&links, frames);
+            let room = self.room_for_remote_batch(origin_sid, &msgid, frames);
             let room = tokio::time::timeout_at(deadline, room).await;
             if room.is_err() {
                 tracing::warn!(peer = %origin_sid, "flushing a dropped link's multiline messages without room");
@@ -13486,6 +13542,105 @@ mod tests {
         closing.join().expect("the end of the batch");
         assert!(drain_mailbox(&mut robert_rx).contains("PRIVMSG robert :hi"));
         assert_eq!(drain_mailbox(&mut other_rx), "");
+    }
+
+    /// A link with a member of `#g` behind it, whose queue (of `room`
+    /// lines) is full; and a three-line message to `#g` from irc.b, not
+    /// finished.
+    fn batch_towards_a_full_link(
+        server: &Arc<Server>,
+        sid: &str,
+        uid: &str,
+        room: usize,
+    ) -> (LinkHandle, mpsc::Receiver<Bytes>) {
+        let (tx, rx) = mpsc::channel(room);
+        let link = LinkHandle::new(
+            sid.to_owned(),
+            "irc.x".to_owned(),
+            "d".to_owned(),
+            tx.clone(),
+        );
+        server.register_link(link.clone());
+        assert!(server.route_authorize(sid, sid));
+        assert!(server.accept_remote_user(remote(sid, uid, uid)).is_none());
+        server.remote_join("#g", uid, MemberPrefix::default(), 0);
+        for _ in 0..room {
+            tx.try_send(Bytes::from_static(b"filler")).expect("room");
+        }
+        (link, rx)
+    }
+
+    /// An operator's SQUIT takes a link down at once: what it leaves
+    /// unfinished goes out without another wait for room downstream.
+    #[tokio::test]
+    async fn a_squit_link_goes_without_waiting_for_room_for_its_batches() {
+        let server = test_server();
+        let (link_b, _rx_b) = link_handle("2BB", "irc.b");
+        server.register_link(link_b.clone());
+        assert!(server.route_authorize("2BB", "2BB"));
+        let _ = local_in_channel(&server, 1, "alice", "#g", false);
+        let (_link_c, _rx_c) = batch_towards_a_full_link(&server, "3CC", "3CCcarol", 2);
+        server.remote_batch_open(
+            "2BB",
+            "M".to_owned(),
+            "n!u@h".to_owned(),
+            "#g".to_owned(),
+            false,
+            1,
+            None,
+        );
+        assert!(server.remote_batch_line("2BB", "n!u@h", "#g", false, Some("M"), "line"));
+        assert!(server.squit_link("irc.b", "bye").is_some());
+        tokio::time::timeout(std::time::Duration::from_secs(2), server.end_link(&link_b))
+            .await
+            .expect("the link goes at once");
+        assert!(server.remote_batches.lock().is_empty());
+    }
+
+    /// The links a peer's message goes out on can change while it waits for
+    /// room: the room it gets is for the links it goes out on then.
+    #[tokio::test]
+    async fn a_peer_s_batch_gets_room_on_a_link_that_joined_while_it_waited() {
+        let server = test_server();
+        let (link_b, _rx_b) = link_handle("2BB", "irc.b");
+        server.register_link(link_b);
+        assert!(server.route_authorize("2BB", "2BB"));
+        let (_link_c, mut rx_c) = batch_towards_a_full_link(&server, "3CC", "3CCcarol", 8);
+        server.remote_batch_open(
+            "2BB",
+            "M".to_owned(),
+            "n!u@h".to_owned(),
+            "#g".to_owned(),
+            false,
+            1,
+            None,
+        );
+        assert!(server.remote_batch_line("2BB", "n!u@h", "#g", false, Some("M"), "line"));
+        let waiting = {
+            let server = server.clone();
+            tokio::spawn(async move { server.room_for_remote_batch("2BB", "M", 3).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // While it waits, a member behind irc.d joins.
+        let (tx_d, _rx_d) = mpsc::channel(8);
+        let link_d = LinkHandle::new("4DD".to_owned(), "irc.d".to_owned(), "d".to_owned(), tx_d);
+        server.register_link(link_d.clone());
+        assert!(server.route_authorize("4DD", "4DD"));
+        assert!(
+            server
+                .accept_remote_user(remote("4DD", "4DDdave", "dave"))
+                .is_none()
+        );
+        server.remote_join("#g", "4DDdave", MemberPrefix::default(), 0);
+        for _ in 0..3 {
+            rx_c.recv().await.expect("filler");
+        }
+        let room = tokio::time::timeout(std::time::Duration::from_secs(2), waiting)
+            .await
+            .expect("room")
+            .expect("joins");
+        assert!(link_d.reserved.lock().is_some(), "room held on irc.d too");
+        drop(room);
     }
 
     #[tokio::test]

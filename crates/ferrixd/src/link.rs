@@ -346,8 +346,7 @@ where
     let result = read_loop(&mut reader, &sid, server, &shutdown).await;
     // Its unfinished multiline messages first, with room for each (TS6
     // peers never open one).
-    server.flush_remote_batches_of(&sid).await;
-    server.drop_link(&sid);
+    server.end_link(&handle).await;
     drop(handle);
     finish_writer(writing, WRITER_GRACE).await;
     info!(event = "link.down", peer = %name, protocol = "ferrix", "S2S link down");
@@ -389,14 +388,13 @@ where
                 // come on the next ticks, soon, with this peer's frames read
                 // in between; a local SQUIT ends the wait.
                 if let Some((msgid, frames)) = server.next_expired_remote_batch(peer_sid) {
-                    let links = server.remote_batch_links(peer_sid, &msgid);
                     let room = tokio::select! {
                         biased;
                         () = shutdown.notified() => {
                             info!(%peer_sid, "link closed by local SQUIT");
                             return Ok(());
                         }
-                        room = server.room_on_links_for(&links, frames) => room,
+                        room = server.room_for_remote_batch(peer_sid, &msgid, frames) => room,
                     };
                     server.flush_expired_remote_batch(peer_sid, &msgid);
                     drop(room);
@@ -432,14 +430,13 @@ where
         // are queued (see `LinkRoom`).
         let room = if let LinkMessage::MultilineEnd { msgid, .. } = &link_msg {
             let frames = server.remote_batch_frames(msgid);
-            let links = server.remote_batch_links(peer_sid, msgid);
             Some(tokio::select! {
                 biased;
                 () = shutdown.notified() => {
                     info!(%peer_sid, "link closed by local SQUIT");
                     return Ok(());
                 }
-                room = server.room_on_links_for(&links, frames) => room,
+                room = server.room_for_remote_batch(peer_sid, msgid, frames) => room,
             })
         } else {
             None
