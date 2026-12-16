@@ -624,9 +624,12 @@ impl RenamedChannels {
         // The routes to it from names it had before follow it, as do the
         // routes to a channel gone from `old` since (a registered channel
         // reaped and joined again is a new entry): the history under `old`
-        // moves with this rename, and a route follows its history.
+        // moves with this rename, and a route follows its history. A route
+        // to a listed channel names it as it is now, so one that names
+        // `old` and is not `channel` is gone from the list, whether or not
+        // something still holds its entry.
         for route in self.by_old.values_mut().flatten() {
-            if route.is(channel) || (route.name == old && route.channel.upgrade().is_none()) {
+            if route.is(channel) || route.name == old {
                 new.clone_into(&mut route.name);
             }
         }
@@ -5274,10 +5277,13 @@ impl Server {
     /// channel's next one under the name.
     fn remote_batch_channel(&self, batch: &RemoteBatch, folded: &str) -> Option<Arc<ChannelEntry>> {
         let channel = self.find_channel(folded)?;
-        match batch.channel.as_ref().and_then(Weak::upgrade) {
-            Some(opened) => Arc::ptr_eq(&opened, &channel).then_some(channel),
-            None => self.is_channel_registered(folded).then_some(channel),
-        }
+        // One reaped while something still holds it is gone all the same.
+        let same = batch
+            .channel
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|opened| Arc::ptr_eq(&opened, &channel));
+        (same || self.is_channel_registered(folded)).then_some(channel)
     }
 
     fn deliver_remote_channel_batch(&self, msgid: &str, snapshot: RemoteBatch) {
@@ -7978,11 +7984,15 @@ impl Server {
             if !self.is_channel(target) {
                 return Vec::new();
             }
-            self.renamed_channels
-                .lock()
-                .get(key)
+            let routes = self.renamed_channels.lock().get(key);
+            routes
                 .into_iter()
                 .map(|(live, last)| {
+                    // Live only while listed under the name its route has:
+                    // an entry reaped while something still holds it is
+                    // gone, and its history is where its route says.
+                    let live = live
+                        .filter(|c| self.find_channel(&last).is_some_and(|f| Arc::ptr_eq(&f, c)));
                     let now = live
                         .as_ref()
                         .map_or(last, |channel| self.fold(&channel.data.lock().name));
@@ -12732,49 +12742,57 @@ mod tests {
 
     /// A channel that went while a peer's batch for it was collected, and
     /// was created anew under its name, is another channel: the batch is
-    /// neither shown there nor stored in its history. A registered
-    /// channel's name keeps its messages across such a gap.
+    /// neither shown there nor stored in its history, whether or not
+    /// something still holds the old entry. A registered channel's name
+    /// keeps its messages across such a gap.
     #[test]
     fn a_batch_for_a_channel_that_went_meanwhile_skips_its_successor() {
         let server = Arc::new(test_server());
         assert!(server.register_channel("#kept", "founder"));
         for (name, delivered) in [("#gone", false), ("#kept", true)] {
-            drop(server.begin_join(name, name));
-            server.remote_batch_open(
-                "2BB",
-                "B".to_owned(),
-                "n!u@h".to_owned(),
-                name.to_owned(),
-                false,
-                1,
-                None,
-            );
-            assert!(server.remote_batch_line("2BB", "n!u@h", name, false, Some("B"), "one"));
-            // Nobody was in it: it goes, and someone creates it again.
-            server.reap_channel(name);
-            assert!(server.find_channel(name).is_none());
-            let (channel, created, _guard) = server.begin_join(name, name);
-            assert!(created);
-            let (bob, mut rx) = local_client(&server, 7, "bob");
-            channel.data.lock().members.insert(
-                bob.id,
-                Member {
-                    entry: bob.clone(),
-                    prefix: MemberPrefix {
-                        op: false,
-                        voice: false,
+            for hold in [false, true] {
+                let (first, created, joining) = server.begin_join(name, name);
+                assert!(created);
+                server.remote_batch_open(
+                    "2BB",
+                    "B".to_owned(),
+                    "n!u@h".to_owned(),
+                    name.to_owned(),
+                    false,
+                    1,
+                    None,
+                );
+                assert!(server.remote_batch_line("2BB", "n!u@h", name, false, Some("B"), "one"));
+                // Nobody stays in it: it goes, and someone creates it again.
+                drop(joining);
+                server.reap_channel(name);
+                assert!(server.find_channel(name).is_none());
+                let held = hold.then_some(first);
+                let (channel, created, _guard) = server.begin_join(name, name);
+                assert!(created);
+                let (bob, mut rx) = local_client(&server, 7, "bob");
+                channel.data.lock().members.insert(
+                    bob.id,
+                    Member {
+                        entry: bob.clone(),
+                        prefix: MemberPrefix {
+                            op: false,
+                            voice: false,
+                        },
                     },
-                },
-            );
-            server.remote_batch_close("2BB", "B", "n!u@h", name);
-            let stored = server
-                .history
-                .latest(name, &crate::history::Selector::Latest, 10, true)
-                .len();
-            assert_eq!(stored, usize::from(delivered), "{name}");
-            let shown = drain_mailbox(&mut rx).contains("one");
-            assert_eq!(shown, delivered, "{name}");
-            server.channels.remove(name);
+                );
+                server.remote_batch_close("2BB", "B", "n!u@h", name);
+                let stored = server
+                    .history
+                    .latest(name, &crate::history::Selector::Latest, 10, true)
+                    .len();
+                assert_eq!(stored, usize::from(delivered), "{name} held: {hold}");
+                let shown = drain_mailbox(&mut rx).contains("one");
+                assert_eq!(shown, delivered, "{name} held: {hold}");
+                server.history.redact_all(name, "B");
+                server.channels.remove(name);
+                drop(held);
+            }
         }
     }
 
@@ -12985,9 +13003,11 @@ mod tests {
         relay_batch_from_peer(&server, "B", "#old", &["one", "two"]);
         assert!(server.rename_channel("#old", "#new").is_ok());
         // Everyone leaves: the entry goes, the registered history stays.
+        // Something (a task still busy with it) keeps hold of the entry
+        // throughout: held is not listed, and its route still follows the
+        // history.
         let channel = server.find_channel("#new").expect("#new");
         channel.data.lock().members.clear();
-        drop(channel);
         server.reap_channel("#new");
         assert!(server.find_channel("#new").is_none());
         assert!(server.history.find("#new", "B").is_some());
@@ -13005,6 +13025,7 @@ mod tests {
         server.remote_redact("2BBaaa", "#old", "E", "");
         assert!(server.history.find("#later", "E").is_none());
         assert!(drain_mailbox(&mut carol_rx).contains("REDACT #later E"));
+        drop(channel);
     }
 
     #[test]
