@@ -616,9 +616,12 @@ impl RenameRoute {
 
 impl RenamedChannels {
     fn note(&mut self, old: &str, new: &str, channel: &Arc<ChannelEntry>) {
-        // The routes to it from names it had before follow it.
+        // The routes to it from names it had before follow it, as do the
+        // routes to a channel gone from `old` since (a registered channel
+        // reaped and joined again is a new entry): the history under `old`
+        // moves with this rename, and a route follows its history.
         for route in self.by_old.values_mut().flatten() {
-            if route.is(channel) {
+            if route.is(channel) || (route.name == old && route.channel.upgrade().is_none()) {
                 new.clone_into(&mut route.name);
             }
         }
@@ -12819,6 +12822,16 @@ mod tests {
         // next JOIN of `#new` does not replay it.
         server.remote_redact("2BBaaa", "#old", "B", "");
         assert!(server.history.find("#new", "B").is_none());
+        // Again, but `#new` is joined again (a new entry) and renamed on
+        // before the redaction comes: its route follows the history.
+        let (carol, mut carol_rx) = local_in_channel(&server, 2, "carol", "#new", false);
+        carol.set_caps(caps_of(&[crate::cap::Cap::MessageRedaction]));
+        relay_batch_from_peer(&server, "E", "#new", &["kept"]);
+        assert!(server.rename_channel("#new", "#later").is_ok());
+        drain_mailbox(&mut carol_rx);
+        server.remote_redact("2BBaaa", "#old", "E", "");
+        assert!(server.history.find("#later", "E").is_none());
+        assert!(drain_mailbox(&mut carol_rx).contains("REDACT #later E"));
     }
 
     #[test]
