@@ -11576,22 +11576,40 @@ mod tests {
         let shutdown = link.shutdown_signal();
         server.register_link(link.clone());
         let sender = Arc::new(std::sync::Mutex::new(None));
+        // The sender says when it finds the queue full; the reservation is
+        // published only after that, so the line meets it unpublished.
+        let (found_full, full) = std::sync::mpsc::channel();
+        {
+            let found_full = std::sync::Mutex::new(Some(found_full));
+            *link.send_hook.0.lock() = Some(Box::new(move |point| {
+                if point == "full"
+                    && let Some(found_full) = found_full.lock().unwrap().take()
+                {
+                    let _ = found_full.send(());
+                }
+            }));
+        }
         {
             let (other, sender) = (link.clone(), sender.clone());
             let mut once = true;
+            let full = std::sync::Mutex::new(full);
             *link.room_hook.0.lock() = Some(Box::new(move |point| {
                 if point == "reserved" && std::mem::take(&mut once) {
                     let other = other.clone();
                     *sender.lock().unwrap() = Some(std::thread::spawn(move || {
                         other.send(Bytes::from_static(b"X\r\n"));
                     }));
-                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    full.lock()
+                        .unwrap()
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .expect("the line finds the queue full");
                 }
             }));
         }
         let room = server.room_on_links_for(&["3CC".to_owned()], 2).await;
         let sending = sender.lock().unwrap().take().expect("sent meanwhile");
         sending.join().unwrap();
+        *link.send_hook.0.lock() = None;
         link.send(Bytes::from_static(b"B0\r\n"));
         link.send(Bytes::from_static(b"B1\r\n"));
         let mut got = Vec::new();
