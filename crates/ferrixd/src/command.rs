@@ -2207,9 +2207,22 @@ impl Session {
         // From the record to the relay, in the history order (see
         // `Server::history_order`): a REDACT that finds the message goes to
         // the links only after its lines, so no server gets them after it.
+        // A channel's order is the one of its name as it is now, checked
+        // again once held: a rename holds the order of both names.
         let server = self.server.clone();
-        let order_key = self.multiline_history.as_ref().map(|p| p.folded.clone());
-        let order = order_key.as_deref().map(|key| server.history_order(key));
+        let order = self
+            .multiline_history
+            .as_ref()
+            .map(|pending| match &pending.destination {
+                HistoryDestination::Channel(channel) => loop {
+                    let key = server.fold(&channel.data.lock().name);
+                    let order = server.history_order(&key);
+                    if server.fold(&channel.data.lock().name) == key {
+                        break order;
+                    }
+                },
+                HistoryDestination::Private => server.history_order(&pending.folded),
+            });
         if let Some(pending) = self.multiline_history.take() {
             self.store_history(&pending.folded, pending.destination, pending.message);
         }
@@ -3438,7 +3451,8 @@ impl Session {
         // The relayed line (`:<mask> PRIVMSG <target> :<text>`) must fit the
         // 510-byte frame (512 with CRLF): cut the text so it does, for every
         // recipient and the history alike.
-        let text = truncate_to(text, self.message_text_max(command, target));
+        let text_max = self.message_text_max(command, target);
+        let text = truncate_to(text, text_max);
         // STATUSMSG: a leading `@`/`+` on a channel target restricts delivery
         // to members holding at least that prefix (ops, or ops+voiced).
         let (status, target) = split_status(&self.server, target);
@@ -3484,7 +3498,8 @@ impl Session {
                 }
                 None => None,
             };
-            let text = plugin_replacement.as_deref().unwrap_or(text);
+            // A plugin's rewrite fits the frame too.
+            let text = truncate_to(plugin_replacement.as_deref().unwrap_or(text), text_max);
 
             // RFC 2811 `+a`: everyone — the sender's own echo and the history
             // included — sees the message as from the anonymous identity, with
@@ -3658,7 +3673,8 @@ impl Session {
                 }
                 None => None,
             };
-            let text = plugin_replacement.as_deref().unwrap_or(text);
+            // A plugin's rewrite fits the frame too.
+            let text = truncate_to(plugin_replacement.as_deref().unwrap_or(text), text_max);
             let folded = self.server.fold(target);
             let Some(dest) = self.server.find_client(&folded) else {
                 // Not local: relay to a remote user over the S2S link if known.
@@ -8312,7 +8328,7 @@ impl Session {
 }
 
 /// `text` cut to at most `max` bytes on a character boundary.
-fn truncate_to(text: &str, max: usize) -> &str {
+pub(crate) fn truncate_to(text: &str, max: usize) -> &str {
     if text.len() <= max {
         return text;
     }

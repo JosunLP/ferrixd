@@ -8878,3 +8878,71 @@ async fn a_statusmsg_multiline_batch_reaches_only_the_status_members() {
     let rest = bob.expect("barrier").await;
     assert!(!rest.contains("BATCH") && !rest.contains("@#st"), "{rest}");
 }
+
+#[tokio::test]
+async fn search_replays_a_multiline_message_as_one() {
+    let ctx = test_context();
+    let path = std::env::temp_dir().join(format!(
+        "ferrixd-it-search-multiline-{}.db",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let (_, sink) = ferrixd::persist::open(&path.display().to_string(), 100).unwrap();
+    ctx.server.history.attach_persistence(sink);
+    ctx.server
+        .attach_search(ferrixd::search::SearchIndex::open(&path, 50).unwrap());
+
+    let mut alice = Conn::spawn(ctx.clone(), 12320);
+    let mut bob = Conn::spawn(ctx.clone(), 12321);
+    let mut carol = Conn::spawn(ctx.clone(), 12322);
+    alice
+        .register_caps("alice", "draft/multiline batch message-tags echo-message")
+        .await;
+    bob.register_caps("bob", "soju.im/search draft/multiline batch message-tags")
+        .await;
+    carol
+        .register_caps("carol", "soju.im/search batch message-tags")
+        .await;
+    for conn in [&mut alice, &mut bob, &mut carol] {
+        conn.send("JOIN #mls").await;
+        conn.expect("End of /NAMES").await;
+    }
+    alice.sync().await;
+    alice.send("BATCH +ml draft/multiline #mls").await;
+    alice.send("@batch=ml PRIVMSG #mls :alpha first").await;
+    alice.send("@batch=ml PRIVMSG #mls :").await;
+    alice.send("@batch=ml PRIVMSG #mls :omega last").await;
+    alice.send("BATCH -ml").await;
+    alice.expect("BATCH -").await;
+    ctx.server.history.flush_barrier().unwrap().await.unwrap();
+
+    // A multiline client: the message as one nested batch, blank line kept.
+    bob.sync().await;
+    bob.send("SEARCH text=alpha").await;
+    let found = bob.expect("soju.im/search").await;
+    let found = found + &bob.sync().await;
+    assert!(found.contains("draft/multiline #mls"), "{found}");
+    let lines: Vec<&str> = found
+        .lines()
+        .filter(|l| l.contains("PRIVMSG #mls"))
+        .collect();
+    assert_eq!(lines.len(), 3, "{found}");
+    assert!(lines[0].ends_with(":alpha first"), "{found}");
+    assert!(lines[1].ends_with("PRIVMSG #mls :"), "{found}");
+    assert!(lines[2].ends_with(":omega last"), "{found}");
+
+    // Without multiline: its non-blank lines, one message each.
+    carol.sync().await;
+    carol.send("SEARCH text=alpha").await;
+    let found = carol.expect("soju.im/search").await;
+    let found = found + &carol.sync().await;
+    assert!(!found.contains("draft/multiline"), "{found}");
+    let lines: Vec<&str> = found
+        .lines()
+        .filter(|l| l.contains("PRIVMSG #mls"))
+        .collect();
+    assert_eq!(lines.len(), 2, "{found}");
+    assert!(lines[0].ends_with(":alpha first"), "{found}");
+    assert!(lines[1].ends_with(":omega last"), "{found}");
+    let _ = std::fs::remove_file(&path);
+}

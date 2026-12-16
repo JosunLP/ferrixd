@@ -64,7 +64,11 @@ older servers ignore.
   while a multi-line message was being stored and relayed (on its server or
   on one it passes through) could reach a linked server before the message,
   which then kept it. Storing, delivering and relaying a multi-line message
-  and redacting one now happen in order per channel or conversation.
+  and redacting one now happen in order per channel or conversation, also
+  across a channel rename or a nick change.
+- **A plugin's rewrite of a message fits the line.** A replacement text
+  could make a message line longer than 512 bytes for a long sender mask
+  or target; it is now cut to fit, as the sender's own text is.
 
 ### Added
 

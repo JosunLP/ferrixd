@@ -498,6 +498,14 @@ impl RemoteParts {
 /// How many locks [`Server::history_order`] spreads conversations over.
 const HISTORY_ORDER_STRIPES: usize = 64;
 
+/// The [`Server::history_order`] lock `key` uses.
+fn history_order_stripe(key: &str) -> usize {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hasher);
+    usize::try_from(hasher.finish() % HISTORY_ORDER_STRIPES as u64).unwrap_or(0)
+}
+
 /// How many local multiline messages [`RelayedLines`] remembers.
 const MAX_RELAYED_BATCHES: usize = 4096;
 
@@ -4901,39 +4909,56 @@ impl Server {
         if self.is_channel(batch.target.trim_start_matches(['@', '+'])) {
             self.deliver_remote_channel_batch(msgid, batch);
         } else {
-            self.deliver_remote_user_batch(msgid, &batch);
+            self.deliver_remote_user_batch(msgid);
         }
     }
 
     /// Take the open multiline message `msgid` out to commit it, holding
     /// the history order (see [`Self::deliver_remote_batch`]): `None` when
     /// it was redacted meanwhile (or is gone).
-    fn take_remote_batch(&self, msgid: &str) -> Option<RemoteBatch> {
-        let batch = self.remote_batches.lock().remove(msgid)?;
-        (!batch.redacted).then_some(batch)
+    ///
+    /// `key_of` names the history the message goes to. A rename meanwhile
+    /// moves it (`retarget_remote_batches`; a channel's, under the order of
+    /// both names), so the key is checked again once its order is held, and
+    /// the batch taken out names its destination as it is now.
+    fn take_remote_batch(
+        &self,
+        msgid: &str,
+        key_of: impl Fn(&RemoteBatch) -> String,
+    ) -> Option<(parking_lot::MutexGuard<'_, ()>, RemoteBatch)> {
+        loop {
+            let key = self.remote_batches.lock().get(msgid).map(&key_of)?;
+            let order = self.history_order(&key);
+            let mut open = self.remote_batches.lock();
+            if key_of(open.get(msgid)?) != key {
+                continue;
+            }
+            let batch = open.remove(msgid)?;
+            return (!batch.redacted).then_some((order, batch));
+        }
     }
 
-    fn deliver_remote_channel_batch(&self, msgid: &str, batch: RemoteBatch) {
-        let (status, base_name) = match batch.target.split_at_checked(1) {
-            Some(("@", rest)) => (Some(true), rest),
-            Some(("+", rest)) => (Some(false), rest),
-            _ => (None, batch.target.as_str()),
-        };
-        let folded = self.fold(base_name);
-        let Some(channel) = self.find_channel(&folded) else {
+    fn deliver_remote_channel_batch(&self, msgid: &str, snapshot: RemoteBatch) {
+        let base_of = |target: &str| target.trim_start_matches(['@', '+']).to_owned();
+        let base_name = base_of(&snapshot.target);
+        if self.find_channel(&self.fold(&base_name)).is_none() {
             self.remote_batches.lock().remove(msgid);
             return;
-        };
-        let source_nick = batch.source.split('!').next().unwrap_or(&batch.source);
+        }
+        let source_nick = snapshot
+            .source
+            .split('!')
+            .next()
+            .unwrap_or(&snapshot.source);
         // The plugin policy, line by line as for a local batch (and never
         // for server-originated output, see `deliver_channel_message`).
-        let from_server = self.server_source_sid(&batch.source).is_some();
-        let mut lines = Vec::with_capacity(batch.lines.len());
-        let mut ids = Vec::with_capacity(batch.lines.len());
-        for ((text, concat), id) in batch.lines.iter().zip(&batch.ids) {
+        let from_server = self.server_source_sid(&snapshot.source).is_some();
+        let mut lines = Vec::with_capacity(snapshot.lines.len());
+        let mut ids = Vec::with_capacity(snapshot.lines.len());
+        for ((text, concat), id) in snapshot.lines.iter().zip(&snapshot.ids) {
             let text = match self.plugins().filter(|_| !from_server) {
                 Some(host) => {
-                    let outcome = host.on_channel_message(source_nick, base_name, text);
+                    let outcome = host.on_channel_message(source_nick, &base_name, text);
                     self.apply_plugin_actions(outcome.actions);
                     if outcome.verdict == crate::plugin::Verdict::Block {
                         continue;
@@ -4946,10 +4971,32 @@ impl Server {
             ids.push(id.clone());
         }
         // Committed in the history order (see `deliver_remote_batch`); the
-        // plugins ran before it.
-        let _order = self.history_order(&folded);
-        if self.take_remote_batch(msgid).is_none() {
+        // plugins ran before it. The batch taken out names the channel as it
+        // is now.
+        let Some((_order, batch)) =
+            self.take_remote_batch(msgid, |b| self.fold(&base_of(&b.target)))
+        else {
             return;
+        };
+        let (status, base_name) = match batch.target.split_at_checked(1) {
+            Some(("@", rest)) => (Some(true), rest),
+            Some(("+", rest)) => (Some(false), rest),
+            _ => (None, batch.target.as_str()),
+        };
+        let folded = self.fold(base_name);
+        let Some(channel) = self.find_channel(&folded) else {
+            return;
+        };
+        let wire_target_len = batch.target.len();
+        // A plugin's rewrite fits the frame (`:<source> <COMMAND> <target> :`).
+        let max = crate::history::line_text_max(
+            batch.source.len(),
+            if batch.notice { "NOTICE" } else { "PRIVMSG" },
+            wire_target_len,
+        );
+        for (text, _) in &mut lines {
+            let fitted = crate::command::truncate_to(text, max).len();
+            text.truncate(fitted);
         }
         if lines.iter().all(|(text, _)| text.is_empty()) {
             return;
@@ -5024,17 +5071,21 @@ impl Server {
         }
     }
 
-    fn deliver_remote_user_batch(&self, msgid: &str, batch: &RemoteBatch) {
-        let folded_target = self.fold(&batch.target);
-        let source_nick = batch.source.split('!').next().unwrap_or(&batch.source);
-        let key = self.dm_key(source_nick, &folded_target);
-        // Committed in the history order (see `deliver_remote_batch`).
-        let _order = self.history_order(&key);
-        if self.take_remote_batch(msgid).is_none()
-            || batch.lines.iter().all(|(text, _)| text.is_empty())
-        {
+    fn deliver_remote_user_batch(&self, msgid: &str) {
+        // Committed in the history order (see `deliver_remote_batch`), to
+        // the recipient as it is named now.
+        let key_of = |b: &RemoteBatch| {
+            let source_nick = b.source.split('!').next().unwrap_or(&b.source);
+            self.dm_key(source_nick, &self.fold(&b.target))
+        };
+        let Some((_order, batch)) = self.take_remote_batch(msgid, key_of) else {
+            return;
+        };
+        if batch.lines.iter().all(|(text, _)| text.is_empty()) {
             return;
         }
+        let key = key_of(&batch);
+        let folded_target = self.fold(&batch.target);
         let (account, bot, oper) = self.remote_source_meta(&batch.source);
         if let Some(client) = self.find_client(&folded_target) {
             let target_nick = client.nick();
@@ -6605,6 +6656,9 @@ impl Server {
             return Err(RenameError::NoSuchChannel);
         };
         let mut moved_registration = false;
+        // No multiline message is committed, nor a message redacted, under
+        // either name meanwhile (see `Server::history_order`).
+        let _order = self.history_order_of_both(old_folded, &new_folded);
         // Until the old name is gone (below), no message is recorded under
         // it: its history is on the way to the new name.
         let moving = self.history_move.write();
@@ -7284,11 +7338,31 @@ impl Server {
     /// nothing (an open batch it marks instead). Never held across plugin
     /// calls or an `.await`, and never two at once.
     pub fn history_order(&self, key: &str) -> parking_lot::MutexGuard<'_, ()> {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        key.hash(&mut hasher);
-        let stripe = usize::try_from(hasher.finish() % HISTORY_ORDER_STRIPES as u64).unwrap_or(0);
-        self.history_order[stripe].lock()
+        self.history_order[history_order_stripe(key)].lock()
+    }
+
+    /// [`Self::history_order`] of two keys at once, for a channel rename:
+    /// taken in stripe order, so two renames can't deadlock. While it is
+    /// held, nothing is committed or redacted under either name, so a
+    /// commit that holds the order of the name it found keeps it until it
+    /// is done.
+    fn history_order_of_both(
+        &self,
+        a: &str,
+        b: &str,
+    ) -> (
+        parking_lot::MutexGuard<'_, ()>,
+        Option<parking_lot::MutexGuard<'_, ()>>,
+    ) {
+        let (first, second) = {
+            let (x, y) = (history_order_stripe(a), history_order_stripe(b));
+            (x.min(y), (x != y).then_some(x.max(y)))
+        };
+        let first = self.history_order[first].lock();
+        (
+            first,
+            second.map(|stripe| self.history_order[stripe].lock()),
+        )
     }
 
     /// Propagate a local message redaction to all peers (S2S). Flooded like
@@ -8356,7 +8430,18 @@ impl Server {
             }
             None => None,
         };
-        let text = plugin_replacement.as_deref().unwrap_or(text);
+        // A plugin's rewrite fits the frame (`:<source> <COMMAND> <target> :`).
+        let text = match plugin_replacement.as_deref() {
+            Some(replacement) => crate::command::truncate_to(
+                replacement,
+                crate::history::line_text_max(
+                    source.len(),
+                    if notice { "NOTICE" } else { "PRIVMSG" },
+                    channel_name.len(),
+                ),
+            ),
+            None => text,
+        };
         let display = channel.data.lock().name.clone();
         let (account, bot, oper) = self.remote_source_meta(source);
         let push_account = account.clone();
@@ -11654,6 +11739,108 @@ mod tests {
         let got = drain_mailbox(&mut bob_rx);
         if let Some(shown) = got.find("PRIVMSG #a :one") {
             assert!(got[shown..].contains("REDACT"), "{got}");
+        }
+    }
+
+    #[test]
+    fn an_unfinished_batch_is_delivered_after_its_timeout_or_link_loss() {
+        let server = test_server();
+        let (_bob, mut bob_rx) = local_in_channel(&server, 1, "bob", "#a", false);
+        for msgid in ["T", "L"] {
+            server.remote_batch_open(
+                "2BB",
+                msgid.to_owned(),
+                "n!u@h".to_owned(),
+                "#a".to_owned(),
+                false,
+                1,
+                None,
+            );
+            let text = format!("{msgid} one");
+            assert!(server.remote_batch_line("2BB", "n!u@h", "#a", false, Some(msgid), &text));
+        }
+        // Not yet expired: nothing to flush.
+        assert_eq!(server.next_expired_remote_batch("2BB"), None);
+        // `T` waited longer than a batch may.
+        {
+            let mut open = server.remote_batches.lock();
+            let batch = open.get_mut("T").expect("collected");
+            batch.opened = batch
+                .opened
+                .checked_sub(crate::session::CLIENT_BATCH_TIMEOUT * 2)
+                .expect("an earlier instant");
+        }
+        assert_eq!(
+            server.next_expired_remote_batch("2BB"),
+            Some(("T".to_owned(), 3))
+        );
+        server.flush_expired_remote_batch("2BB", "T");
+        assert!(server.history.find("#a", "T").is_some());
+        assert!(server.history.find("#a", "L").is_none());
+        assert!(drain_mailbox(&mut bob_rx).contains("PRIVMSG #a :T one"));
+        // `L`'s link drops before it ends: it is delivered with what came.
+        server.drop_link("2BB");
+        assert!(server.history.find("#a", "L").is_some());
+        assert!(drain_mailbox(&mut bob_rx).contains("PRIVMSG #a :L one"));
+        assert_eq!(server.remote_batch_frames("L"), 0);
+    }
+
+    #[test]
+    fn a_batch_completing_across_a_nick_change_reaches_the_renamed_user() {
+        let server = test_server();
+        let (robert, mut robert_rx) = ClientEntry::new(1, "127.0.0.1".to_owned(), 64);
+        robert.data.lock().nick = "robert".to_owned();
+        server.claim_nick("robert", &robert);
+        server.remote_batch_open(
+            "2BB",
+            "D".to_owned(),
+            "n!u@h".to_owned(),
+            "bob".to_owned(),
+            false,
+            1,
+            None,
+        );
+        assert!(server.remote_batch_line("2BB", "n!u@h", "bob", false, Some("D"), "hi"));
+        // The end waits for the conversation's order under the old name ...
+        let order = server.history_order(&server.dm_key("n", "bob"));
+        let closing = {
+            let server = server.clone();
+            std::thread::spawn(move || server.remote_batch_close("2BB", "D", "n!u@h", "bob"))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        // ... while bob becomes robert, and someone else takes `bob`.
+        server.retarget_remote_batches("bob", "robert");
+        let (other, mut other_rx) = ClientEntry::new(2, "127.0.0.1".to_owned(), 64);
+        other.data.lock().nick = "bob".to_owned();
+        server.claim_nick("bob", &other);
+        drop(order);
+        closing.join().expect("the end of the batch");
+        assert!(drain_mailbox(&mut robert_rx).contains("PRIVMSG robert :hi"));
+        assert_eq!(drain_mailbox(&mut other_rx), "");
+    }
+
+    #[test]
+    fn a_channel_rename_waits_for_a_commit_under_either_name() {
+        let server = test_server();
+        let _ = local_in_channel(&server, 1, "bob", "#old", false);
+        for held in ["#old", "#new"] {
+            let (from, to) = if held == "#old" {
+                ("#old", "#new")
+            } else {
+                ("#new", "#old")
+            };
+            let order = server.history_order(held);
+            let renaming = {
+                let server = server.clone();
+                std::thread::spawn(move || server.rename_channel(from, to).is_ok())
+            };
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            // Not while a commit or redaction holds one of the names.
+            assert!(server.find_channel(from).is_some());
+            assert!(!renaming.is_finished());
+            drop(order);
+            assert!(renaming.join().expect("the rename"));
+            assert!(server.find_channel(to).is_some());
         }
     }
 
