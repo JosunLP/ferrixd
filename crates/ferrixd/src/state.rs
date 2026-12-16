@@ -1181,6 +1181,9 @@ pub struct Server {
     /// Held while a change that other links must see in order is applied
     /// and queued for relay (see [`Server::relay_ordered`]).
     relay_order: parking_lot::Mutex<()>,
+    /// Multiline messages whose lines went out, waiting for their
+    /// history order to commit (see [`Server::multiline_commits_waiting`]).
+    commits_waiting: AtomicUsize,
     /// Test checkpoint: how often a step found [`Self::relay_ordered`]
     /// taken and waited for it.
     #[cfg(test)]
@@ -1379,6 +1382,7 @@ impl Server {
             persistence_path: OnceLock::new(),
             links: DashMap::new(),
             relay_order: parking_lot::Mutex::new(()),
+            commits_waiting: AtomicUsize::new(0),
             #[cfg(test)]
             relay_waits: AtomicUsize::new(0),
             remote_routes: DashMap::new(),
@@ -7486,6 +7490,25 @@ impl Server {
     #[must_use]
     pub fn history_order_stripe_of(key: &str) -> usize {
         history_order_stripe(key)
+    }
+
+    /// How many multiline messages have delivered their lines and wait for
+    /// their history order to commit (for tests that order a commit
+    /// against a rename).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn multiline_commits_waiting(&self) -> usize {
+        self.commits_waiting.load(Ordering::SeqCst)
+    }
+
+    /// Note that a multiline message waits for its commit (`true`) or got
+    /// its order (`false`).
+    pub(crate) fn note_commit_waiting(&self, waiting: bool) {
+        if waiting {
+            self.commits_waiting.fetch_add(1, Ordering::SeqCst);
+        } else {
+            self.commits_waiting.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 
     /// Whether the [`Self::history_order`] of `key` is held now (for

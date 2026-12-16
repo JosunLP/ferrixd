@@ -2221,6 +2221,7 @@ impl Session {
         // then closes, and goes to linked servers, under that name (with its
         // STATUSMSG prefix): a rename since its lines went out moved them.
         let server = self.server.clone();
+        server.note_commit_waiting(true);
         let (order, target) = match &batch_channel {
             Some(channel) => loop {
                 let name = channel.data.lock().name.clone();
@@ -2242,6 +2243,7 @@ impl Session {
                 batch.target.clone(),
             ),
         };
+        server.note_commit_waiting(false);
         if let Some(mut pending) = self.multiline_history.take() {
             // A channel's record names the channel as it is now, as the
             // relay does: the line msgids a REDACT names after a restart

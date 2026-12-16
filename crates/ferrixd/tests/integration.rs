@@ -1454,18 +1454,17 @@ async fn a_multiline_batch_ends_under_its_channel_s_new_name() {
         ctx.server.history_order_is_held(before)
     })
     .await;
-    let alice = ctx.server.find_client("alice").expect("alice");
     a.send(&format!("BATCH +ml draft/multiline {before}")).await;
     a.send(&format!("@batch=ml PRIVMSG {before} :line one"))
         .await;
     a.send("BATCH -ml").await;
-    // The batch is being sent (it holds its sender's identity from its
-    // first line to its relay): its line goes out at once, with no await
-    // in between, and its commit then waits for the old name's order. No
+    // Its lines went out; its commit waits for the old name's order. No
     // recipient can tell: a batch reaches them only once it is closed, and
     // a task woken by the blocked one may wait on its worker thread.
-    wait_for("the batch to be sent", || alice.identity_order_is_held()).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_for("the batch's lines to go out", || {
+        ctx.server.multiline_commits_waiting() == 1
+    })
+    .await;
     drop(held);
 
     // The batch is closed (its commit found the channel under its new
@@ -9120,9 +9119,9 @@ async fn a_nick_change_on_another_device_waits_for_a_batch_s_relay() {
     phone.send("@batch=ml PRIVMSG #d :line one").await;
     phone.send("@batch=ml PRIVMSG #d :line two").await;
     phone.send("BATCH -ml").await;
-    let alice = hub.server.find_client("alice").expect("alice");
-    wait_for("the batch to hold alice's identity", || {
-        alice.identity_order_is_held()
+    // Its lines went out here; it holds alice's identity until its relay.
+    wait_for("the batch to wait for its commit", || {
+        hub.server.multiline_commits_waiting() == 1
     })
     .await;
     laptop.send("NICK alicia").await;
