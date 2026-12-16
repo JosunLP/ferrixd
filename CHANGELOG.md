@@ -90,18 +90,31 @@ older servers ignore.
   both find it free and together fill the queue past its end, which closes
   the link. The room a message finds is now held for it, as queue slots,
   until its lines are queued; another message waits until then, and a link
-  relaying other lines meanwhile finds the room taken.
+  relaying other lines meanwhile finds the room taken. A line another
+  producer sends while the queue has no room besides waits behind the held
+  room instead of closing the link; the room is for the links a message
+  goes out on as it is sent (they are looked at again after the wait); and
+  the wait, its turn included, lasts 10 seconds at most. A `KILL` ends the
+  wait of a client's message, which is then not sent, and an operator's
+  `SQUIT` takes a link down without waiting again for room for what it
+  leaves unfinished.
 - **A multi-line message goes to whom it was opened for.** A batch is bound
   to the channel or user its target names when the client opens it, and
   every line goes there under the name it has as the batch ends: a channel
   renamed meanwhile, or a recipient's nick change, no longer hands the
-  lines (or some of them) to a channel or user that took the old name. A
-  recipient that left gets nothing, and the sender a "No such nick".
+  lines (or some of them) to a channel or user that took the old name; its
+  `BATCH` frames, and the room it waits for on linked servers, go there
+  too. A recipient that left gets nothing, and the sender a "No such
+  nick"; so does a user of a linked server whose uid a restart of that
+  server handed to someone else.
 - **A multi-line message from a linked server goes to the channel it was
   for.** One whose channel emptied and was created anew while it was
   collected is no longer shown or stored there: the new channel starts
   afresh. A registered channel keeps its messages across such a gap, as it
-  keeps its history.
+  keeps its history, while it is the same registration. A message whose
+  channel or recipient was renamed just before it opened still goes there,
+  under the new name; a user's, only while it is the same user (a uid
+  reused after a restart of its server is someone else).
 - **A multi-line message ended in time is not timed out by the server.**
   The 30-second batch limit is judged when its `BATCH -` arrives, not after
   the server waited for room on its links.

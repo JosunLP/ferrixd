@@ -907,7 +907,7 @@ impl LinkHandle {
         }
         // A block whose room is held here goes into that room; while
         // another's room is held, a line that does not fit waits for it.
-        let bytes = match self.into_room(bytes) {
+        let bytes = match self.queue_by_room(bytes) {
             Ok(queued) => return queued,
             Err(bytes) => bytes,
         };
@@ -953,7 +953,7 @@ impl LinkHandle {
     /// their order): the slots it holds may yet come back unused, so a
     /// queue full of them is not a queue that stopped draining. `Err` when
     /// no room is held, or the line can go in as usual.
-    fn into_room(&self, bytes: Bytes) -> Result<bool, Bytes> {
+    fn queue_by_room(&self, bytes: Bytes) -> Result<bool, Bytes> {
         let mut reserved = self.reserved.lock();
         let Some(room) = reserved.as_mut() else {
             return Err(bytes);
@@ -5307,11 +5307,6 @@ impl Server {
             .map(|(id, b)| (id.clone(), b.lines.len() + 2))
     }
 
-    /// The links the multiline message `msgid` being collected from
-    /// `origin_sid` goes out on when it is delivered: the other peers with
-    /// members of its channel, or the one towards its recipient. Room is
-    /// waited for on these alone; a link it never reaches can't hold it up.
-    #[must_use]
     /// Room for the `frames` of a peer's multiline message on the links it
     /// goes out on ([`Self::room_on_links_for`]). Those can change while it
     /// waits (a peer's member joins the channel): then the room is for the
@@ -5339,6 +5334,12 @@ impl Server {
         self.room_on_links_for(&links, frames).await
     }
 
+    /// The links the multiline message `msgid` being collected from
+    /// `origin_sid` goes out on when it is delivered: the other peers with
+    /// members of its channel, or the one towards its recipient, as they
+    /// are now. Room is waited for on these alone; a link it never reaches
+    /// can't hold it up.
+    #[must_use]
     pub fn remote_batch_links(&self, origin_sid: &str, msgid: &str) -> Vec<String> {
         let Some(batch) = self.remote_batches.lock().get(msgid).cloned() else {
             return Vec::new();
