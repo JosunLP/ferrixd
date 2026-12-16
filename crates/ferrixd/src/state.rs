@@ -4309,17 +4309,24 @@ impl Server {
             return self.client_dm_identity(&client);
         }
         if let Some(user) = self.find_remote_user(&folded) {
-            return match user.account {
-                Some(account) => format!("a:{}", self.fold(&account)),
-                // Remote uids restart with their server: the epoch keeps
-                // this guest's conversations from the next one's.
-                None => match self.remote_epochs.get(&user.uid) {
-                    Some(epoch) => format!("g:{}.{}", user.uid, epoch.as_str()),
-                    None => format!("g:{}", user.uid),
-                },
-            };
+            return self.remote_dm_identity(&user);
         }
         folded
+    }
+
+    /// [`Server::dm_identity`] of a remote user found already (not looked
+    /// up by its nick again).
+    #[must_use]
+    pub fn remote_dm_identity(&self, user: &RemoteUser) -> String {
+        match &user.account {
+            Some(account) => format!("a:{}", self.fold(account)),
+            // Remote uids restart with their server: the epoch keeps this
+            // guest's conversations from the next one's.
+            None => match self.remote_epochs.get(&user.uid) {
+                Some(epoch) => format!("g:{}.{}", user.uid, epoch.as_str()),
+                None => format!("g:{}", user.uid),
+            },
+        }
     }
 
     /// [`Server::dm_identity`] of the local user `client`, whatever nick it
@@ -4355,6 +4362,14 @@ impl Server {
     #[must_use]
     pub fn dm_key(&self, a: &str, b: &str) -> String {
         crate::history::pair_key(&self.dm_identity(a), &self.dm_identity(b))
+    }
+
+    /// [`Server::dm_key`] of the conversation between the user `a` and the
+    /// remote user `b` found already: `b` as it was found, whoever has its
+    /// nick by now.
+    #[must_use]
+    pub fn dm_key_with_remote(&self, a: &str, b: &RemoteUser) -> String {
+        crate::history::pair_key(&self.dm_identity(a), &self.remote_dm_identity(b))
     }
 
     /// Display name for a party of a direct-message key: the current nick of
@@ -13902,6 +13917,30 @@ mod tests {
                 .latest(&key, &crate::history::Selector::Latest, 10, false)
                 .is_empty()
         );
+    }
+
+    /// The conversation with a remote user found already is that user's,
+    /// even once its nick has gone to another user.
+    #[test]
+    fn a_dm_key_with_a_remote_user_found_is_that_user_s() {
+        let server = test_server();
+        assert!(server.route_authorize("3CC", "3CC"));
+        assert!(
+            server
+                .accept_remote_user(remote("3CC", "3CCcarol", "carol"))
+                .is_none()
+        );
+        let carol = server.find_remote_user("carol").unwrap();
+        let key = server.dm_key("alice", "carol");
+        // carol becomes caro, and dave takes "carol".
+        let _ = server.remote_nick_change("3CCcarol", "caro");
+        assert!(
+            server
+                .accept_remote_user(remote("3CC", "3CCdave", "carol"))
+                .is_none()
+        );
+        assert_eq!(server.dm_key_with_remote("alice", &carol), key);
+        assert_ne!(server.dm_key("alice", "carol"), key);
     }
 
     /// A remote recipient's uid comes back with its server restarted: the

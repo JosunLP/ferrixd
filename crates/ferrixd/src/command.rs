@@ -2240,7 +2240,23 @@ impl Session {
         };
         self.multiline_send = Some(send.clone());
         self.multiline_history = None;
-        self.multiline_frame(&batch.target, &send, true);
+        // The batch opens where its lines go: to the channel or user it is
+        // bound to, under the name it has now.
+        let frame_target = match (&batch_channel, &send.recipient) {
+            (Some(channel), _) => {
+                let name = channel.data.lock().name.clone();
+                match status {
+                    Some(true) => format!("@{name}"),
+                    Some(false) => format!("+{name}"),
+                    None => name,
+                }
+            }
+            (None, Some(user)) => self
+                .dm_recipient_nick(user)
+                .unwrap_or_else(|| batch.target.clone()),
+            (None, None) => batch.target.clone(),
+        };
+        self.multiline_frame(&frame_target, &send, true);
         for (line, concat) in &batch.lines {
             // The concat marker (a spec tag, not a client-only one) rides in
             // the line's tag string, so batch recipients and other servers
@@ -2309,7 +2325,11 @@ impl Session {
                 self.multiline_history
                     .as_ref()
                     .map(|pending| server.history_order(&pending.folded)),
-                batch.target.clone(),
+                // A user's batch closes for that user, as it opened.
+                send.recipient
+                    .as_ref()
+                    .and_then(|user| self.dm_recipient_nick(user))
+                    .unwrap_or_else(|| batch.target.clone()),
             ),
         };
         server.note_commit_waiting(false);
@@ -2462,7 +2482,15 @@ impl Session {
         let Some(uid) = ml.relay.as_ref().and_then(|r| r.dm_uid.clone()) else {
             return;
         };
-        let Some(user) = self.server.remote_user_by_uid(&uid) else {
+        // A bound recipient while it is the same user (see
+        // `DmRecipient::Remote`).
+        let user = match &ml.recipient {
+            Some(crate::session::DmRecipient::Remote(bound, epoch)) if *bound == uid => {
+                self.server.remote_user_in_epoch(&uid, epoch)
+            }
+            _ => self.server.remote_user_by_uid(&uid),
+        };
+        let Some(user) = user else {
             ml.relay = None;
             return;
         };
@@ -2643,13 +2671,29 @@ impl Session {
     fn multiline_frame(&self, target: &str, send: &crate::session::MultilineSend, open: bool) {
         // A STATUSMSG batch (`@#chan`) goes to the members its lines reach.
         let (status, channel_name) = split_status(&self.server, target);
+        // To the channel or user the batch is bound to (see
+        // `flush_multiline`), not whatever has its name now.
+        let channel = if self.server.is_channel(channel_name) {
+            send.channel
+                .clone()
+                .or_else(|| self.server.find_channel(&self.server.fold(channel_name)))
+        } else {
+            None
+        };
+        let dest = if self.server.is_channel(channel_name) {
+            None
+        } else {
+            match &send.recipient {
+                Some(crate::session::DmRecipient::Local(id)) => self.bound_local(*id),
+                Some(_) => None,
+                None => self.server.find_client(&self.server.fold(target)),
+            }
+        };
         // RFC 2811 `+a`: the frames must not unmask the sender either (the
         // lines inside already come from `anonymous`).
-        let anonymous = self.server.is_channel(channel_name)
-            && self
-                .server
-                .find_channel(&self.server.fold(channel_name))
-                .is_some_and(|c| c.data.lock().modes.anonymous);
+        let anonymous = channel
+            .as_ref()
+            .is_some_and(|c| c.data.lock().modes.anonymous);
         let (nick, user, host) = if anonymous {
             let (n, u, h) = state::ANONYMOUS;
             (n.to_owned(), u.to_owned(), h.to_owned())
@@ -2678,7 +2722,7 @@ impl Session {
             }
         }
         if self.server.is_channel(channel_name) {
-            if let Some(channel) = self.server.find_channel(&self.server.fold(channel_name)) {
+            if let Some(channel) = channel {
                 deliver::to_channel_capped_status(
                     &channel,
                     &event,
@@ -2687,7 +2731,7 @@ impl Session {
                     Some(self.entry.id),
                 );
             }
-        } else if let Some(dest) = self.server.find_client(&self.server.fold(target)) {
+        } else if let Some(dest) = dest {
             if dest.id == self.entry.id {
                 // A batch to oneself reaches every device once, as its
                 // recipient (unless it silenced itself), this one through
@@ -3922,11 +3966,12 @@ impl Session {
             let Some(dest) = local else {
                 // Not local: relay to a remote user over the S2S link if known.
                 if let Some(remote) = remote {
-                    let folded = self.server.fold(&remote.nick);
                     // Record the outbound DM so CHATHISTORY covers cross-server
-                    // conversations from this side too.
+                    // conversations from this side too: keyed by the
+                    // recipient found, not looked up by its nick again.
+                    let key = self.server.dm_key_with_remote(&nick, &remote);
                     self.record_message(
-                        &self.server.dm_key(&nick, &folded),
+                        &key,
                         HistoryDestination::Private,
                         StoredMessage {
                             msgid: msgid.clone(),
@@ -8746,6 +8791,105 @@ mod batch_recipient_tests {
     fn end_batch(session: &mut Session) {
         let end = ferrix_protocol::Message::parse(b"BATCH -m").expect("parses");
         dispatch(session, &end);
+    }
+
+    fn multiline_caps(entry: &Arc<ClientEntry>) {
+        let caps = [crate::cap::Cap::Batch, crate::cap::Cap::Multiline];
+        entry.set_caps(crate::cap::CapSet::from_bits(
+            caps.iter().fold(0, |bits, c| bits | c.bit()),
+        ));
+    }
+
+    /// A batch opens and closes where its lines go: for the user it was
+    /// opened for under the nick it has now, not for whoever took the nick
+    /// it named; for the channel it was opened for under its new name, not
+    /// for the one that took its old name.
+    #[test]
+    fn a_batch_s_frames_go_where_its_lines_go() {
+        let server = server();
+        let (alice, _alice_rx) = client(&server, 1, "alice");
+        let (bob, mut bob_rx) = client(&server, 2, "bob");
+        let (eve, mut eve_rx) = client(&server, 3, "eve");
+        let (carol, mut carol_rx) = client(&server, 4, "carol");
+        for entry in [&bob, &eve, &carol] {
+            multiline_caps(entry);
+        }
+        let join = |entry: &Arc<ClientEntry>, name: &str| {
+            let (channel, _) = server.get_or_create_channel(&server.fold(name), name);
+            channel.data.lock().members.insert(
+                entry.id,
+                crate::state::Member {
+                    entry: entry.clone(),
+                    prefix: crate::state::MemberPrefix::default(),
+                },
+            );
+        };
+        join(&alice, "#a");
+        join(&bob, "#a");
+        let mut session = session_for(&server, alice);
+        open_batch(&mut session, "bob", &["one"]);
+        swap_nicks(&server, &bob, &eve);
+        end_batch(&mut session);
+        let got = received(&mut bob_rx);
+        assert!(got.contains("draft/multiline robert"), "{got}");
+        assert!(got.contains("BATCH -"), "{got}");
+        let got = received(&mut eve_rx);
+        assert!(!got.contains("BATCH"), "{got}");
+        open_batch(&mut session, "#a", &["two"]);
+        assert!(server.rename_channel("#a", "#b").is_ok());
+        join(&carol, "#a");
+        end_batch(&mut session);
+        let got = received(&mut bob_rx);
+        assert!(got.contains("draft/multiline #b"), "{got}");
+        assert!(got.contains("BATCH -"), "{got}");
+        let got = received(&mut carol_rx);
+        assert!(!got.contains("BATCH"), "{got}");
+    }
+
+    /// A private batch's relay goes to the remote user it is bound to only
+    /// while it is that user: not to another under its uid after its
+    /// server restarted.
+    #[test]
+    fn a_private_batch_s_relay_skips_a_remote_uid_reused_before_it_ends() {
+        let server = server();
+        assert!(server.route_authorize("3CC", "3CC"));
+        assert!(
+            server
+                .accept_remote_user(remote_user("3CCcarol", "carol"))
+                .is_none()
+        );
+        let (alice, _alice_rx) = client(&server, 1, "alice");
+        let mut session = session_for(&server, alice);
+        let carol = server.find_remote_user("carol").unwrap();
+        let (uid, epoch) = server.remote_identity(&carol);
+        session.multiline_send = Some(crate::session::MultilineSend {
+            reference: "r".to_owned(),
+            msgid: "m".to_owned(),
+            time_ms: 0,
+            msgid_pending: false,
+            client_tags: None,
+            pushed: std::collections::HashSet::new(),
+            concat: false,
+            relay: Some(crate::session::BatchRelay {
+                source: "alice!alice@h".to_owned(),
+                target: "carol".to_owned(),
+                dm_uid: Some(uid.clone()),
+                dm_sid: None,
+                text: "hi".to_owned(),
+                started: true,
+            }),
+            channel_push: None,
+            recipient: Some(crate::session::DmRecipient::Remote(uid, epoch)),
+            channel: None,
+        });
+        server.remote_quit("3CCcarol", "restart");
+        assert!(
+            server
+                .accept_remote_user(remote_user("3CCcarol", "carol"))
+                .is_none()
+        );
+        session.resolve_dm_relay();
+        assert!(session.multiline_send.as_ref().unwrap().relay.is_none());
     }
 
     /// A user on a linked server, `uid`, called `nick`.
