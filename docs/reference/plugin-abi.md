@@ -84,7 +84,9 @@ Rules:
   node delivers — locally originated **and** relayed over S2S.
 - `ferrix_on_private_message` fires **only** when the operator set
   `[plugins].expose_private_messages = true`; by default plugins never see
-  DMs.
+  DMs. It fires on the server of the sender and on the server of a
+  recipient relayed over S2S (single lines and multi-line messages alike);
+  a server that only passes a DM on towards its recipient does not run it.
 - `ferrix_on_nick` fires for a **registered** client's nick change (not
   for the nick chosen during the initial handshake); `ferrix_on_topic`,
   `ferrix_on_kick`, `ferrix_on_mode` (channel modes only, after the op

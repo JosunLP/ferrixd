@@ -4728,13 +4728,17 @@ impl Server {
         let folded_target = self.fold(target);
         let source_nick = source.split('!').next().unwrap_or(source);
         if let Some(client) = self.find_client(&folded_target) {
+            let target_nick = client.nick();
+            let Some(text) = self.relayed_private_policy(source, &target_nick, notice, text) else {
+                return;
+            };
+            let text = text.as_str();
             let (account, bot, oper) = self.remote_source_meta(source);
             let push_account = account.clone();
             // Keep the origin's msgid/time when the wire carried them, so the
             // message is identical on every server (cross-server msgid refs).
             let msgid = msgid.unwrap_or_else(|| self.history.next_msgid());
             let now_ms = time_ms.unwrap_or_else(now_millis);
-            let target_nick = client.nick();
             self.history.record(
                 &self.dm_key(source_nick, &folded_target),
                 Arc::new(crate::history::StoredMessage {
@@ -4784,6 +4788,45 @@ impl Server {
             };
             self.send_towards(&remote.server_sid, msg.to_line());
         }
+    }
+
+    /// The plugin policy on a private message relayed to the local user
+    /// `target`, as on a local one: only where the operator exposes private
+    /// messages to plugins, and never on server-originated output (see
+    /// `deliver_channel_message`). `None` when a plugin blocks it, else its
+    /// text, a rewrite cut to fit the frame. Applied where the recipient
+    /// is: a server that only passes the message on keeps out of it.
+    fn relayed_private_policy(
+        &self,
+        source: &str,
+        target: &str,
+        notice: bool,
+        text: &str,
+    ) -> Option<String> {
+        let Some(host) = self
+            .plugins()
+            .filter(|_| self.server_source_sid(source).is_none())
+        else {
+            return Some(text.to_owned());
+        };
+        let source_nick = source.split('!').next().unwrap_or(source);
+        let outcome = host.on_private_message(source_nick, target, text);
+        self.apply_plugin_actions(outcome.actions);
+        if outcome.verdict == crate::plugin::Verdict::Block {
+            return None;
+        }
+        Some(match outcome.replacement {
+            Some(replacement) => crate::command::truncate_to(
+                &replacement,
+                crate::history::line_text_max(
+                    source.len(),
+                    if notice { "NOTICE" } else { "PRIVMSG" },
+                    target.len(),
+                ),
+            )
+            .to_owned(),
+            None => text.to_owned(),
+        })
     }
 
     /// A peer starts relaying a multiline message (`SMULTI +`): collect its
@@ -5026,7 +5069,7 @@ impl Server {
         if self.is_channel(batch.target.trim_start_matches(['@', '+'])) {
             self.deliver_remote_channel_batch(msgid, batch);
         } else {
-            self.deliver_remote_user_batch(msgid);
+            self.deliver_remote_user_batch(msgid, &batch);
         }
     }
 
@@ -5188,14 +5231,37 @@ impl Server {
         }
     }
 
-    fn deliver_remote_user_batch(&self, msgid: &str) {
+    fn deliver_remote_user_batch(&self, msgid: &str, snapshot: &RemoteBatch) {
+        // The plugin policy, line by line as for a local batch, unless the
+        // message only passes through towards a remote recipient (see
+        // `relayed_private_policy`). Run before the commit, as for a
+        // channel's.
+        let folded = self.fold(&snapshot.target);
+        let policed = self.find_remote_user(&folded).is_none().then(|| {
+            let target_nick = self
+                .find_client(&folded)
+                .map_or_else(|| snapshot.target.clone(), |client| client.nick());
+            snapshot
+                .lines
+                .iter()
+                .filter_map(|(text, concat)| {
+                    self.relayed_private_policy(
+                        &snapshot.source,
+                        &target_nick,
+                        snapshot.notice,
+                        text,
+                    )
+                    .map(|text| (text, *concat))
+                })
+                .collect::<Vec<_>>()
+        });
         // Committed in the history order (see `deliver_remote_batch`), to
         // the recipient as it is named now.
         let key_of = |b: &RemoteBatch| {
             let source_nick = b.source.split('!').next().unwrap_or(&b.source);
             self.dm_key(source_nick, &self.fold(&b.target))
         };
-        let Some((_order, batch)) = self.take_remote_batch(msgid, key_of) else {
+        let Some((_order, mut batch)) = self.take_remote_batch(msgid, key_of) else {
             return;
         };
         if batch.lines.iter().all(|(text, _)| text.is_empty()) {
@@ -5205,6 +5271,15 @@ impl Server {
         let folded_target = self.fold(&batch.target);
         let (account, bot, oper) = self.remote_source_meta(&batch.source);
         if let Some(client) = self.find_client(&folded_target) {
+            // One that was a remote user's nick a moment ago (not the user
+            // it was for) gets nothing the policy did not see.
+            let Some(lines) = policed else {
+                return;
+            };
+            if lines.iter().all(|(text, _)| text.is_empty()) {
+                return;
+            }
+            batch.lines = lines;
             let target_nick = client.nick();
             let joined = join_batch_lines(&batch.lines);
             self.history.record(
@@ -11550,6 +11625,230 @@ mod tests {
             },
         );
         (entry, rx)
+    }
+
+    /// A local registered client in no channel, and its mailbox.
+    fn local_client(server: &Arc<Server>, id: u64, nick: &str) -> (Arc<ClientEntry>, MailboxRx) {
+        let (entry, rx) = ClientEntry::new(id, "127.0.0.1".to_owned(), 64);
+        {
+            let mut d = entry.data.lock();
+            d.nick = nick.to_owned();
+            d.user = nick.to_owned();
+            d.host = "h".to_owned();
+            d.registered = true;
+        }
+        server.claim_nick(&server.fold(nick), &entry);
+        (entry, rx)
+    }
+
+    /// A plugin host whose private-message hook blocks every message, or
+    /// rewrites each to `[dm]`; private messages exposed to it.
+    fn private_message_plugin(block: bool) -> crate::plugin::PluginHost {
+        let body = if block {
+            "(i32.const 1)".to_owned()
+        } else {
+            "(call $set_text (i32.const 0) (i32.const 4)) (i32.const 0)".to_owned()
+        };
+        let wat_src = format!(
+            r#"(module
+              (import "ferrix" "set_text" (func $set_text (param i32 i32)))
+              (memory (export "memory") 1)
+              (data (i32.const 0) "[dm]")
+              (global $next (mut i32) (i32.const 4096))
+              (func (export "alloc") (param $size i32) (result i32)
+                (local $p i32)
+                (local.set $p (global.get $next))
+                (global.set $next (i32.add (global.get $next) (local.get $size)))
+                (local.get $p))
+              (func (export "ferrix_on_private_message") (param i32 i32) (result i32)
+                {body}))"#
+        );
+        let mut host = crate::plugin::PluginHost::new(crate::plugin::DEFAULT_FUEL);
+        host.load_bytes("dm", &wat::parse_str(&wat_src).expect("parses"))
+            .expect("loads");
+        host.set_expose_private_messages(true);
+        host
+    }
+
+    #[test]
+    fn relayed_private_messages_pass_the_private_message_policy() {
+        for block in [false, true] {
+            let server = test_server();
+            server.attach_plugins(private_message_plugin(block));
+            assert!(server.route_authorize("2BB", "2BB"));
+            assert!(
+                server
+                    .accept_remote_user(remote("2BB", "2BBalice", "alice"))
+                    .is_none()
+            );
+            let (_bob, mut bob_rx) = local_client(&server, 1, "bob");
+            let source = "alice!u@h";
+            // A single relayed DM.
+            server.deliver_remote_message(
+                source,
+                "bob",
+                false,
+                Some("M1".to_owned()),
+                Some(1),
+                None,
+                "single secret",
+            );
+            // A multiline one, as one message.
+            server.remote_batch_open(
+                "2BB",
+                "B1".to_owned(),
+                source.to_owned(),
+                "bob".to_owned(),
+                false,
+                2,
+                None,
+            );
+            assert!(server.remote_batch_line("2BB", source, "bob", false, Some("B1"), "batch one"));
+            assert!(server.remote_batch_line(
+                "2BB",
+                source,
+                "bob",
+                false,
+                Some("B1/1"),
+                "batch two"
+            ));
+            server.remote_batch_close("2BB", "B1", source, "bob");
+            let seen = drain_mailbox(&mut bob_rx);
+            assert!(
+                !seen.contains("secret") && !seen.contains("batch"),
+                "{seen}"
+            );
+            let stored: Vec<String> = server
+                .history
+                .latest(
+                    &server.dm_key("alice", "bob"),
+                    &crate::history::Selector::Latest,
+                    10,
+                    false,
+                )
+                .iter()
+                .map(|m| m.text.clone())
+                .collect();
+            if block {
+                assert!(!seen.contains("PRIVMSG"), "{seen}");
+                assert!(stored.is_empty(), "{stored:?}");
+            } else {
+                assert_eq!(seen.matches("PRIVMSG bob :[dm]").count(), 3, "{seen}");
+                assert_eq!(stored, ["[dm]", "[dm]\n[dm]"]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_private_batch_is_relayed_to_its_recipient_under_the_nick_it_has_then() {
+        let server = test_server();
+        let (link_b, mut rx_b) = link_handle("2BB", "irc.b");
+        let (link_c, mut rx_c) = link_handle("3CC", "irc.c");
+        server.register_link(link_b);
+        server.register_link(link_c);
+        assert!(server.route_authorize("2BB", "2BB"));
+        assert!(server.route_authorize("3CC", "3CC"));
+        assert!(
+            server
+                .accept_remote_user(remote("2BB", "2BBbob", "bob"))
+                .is_none()
+        );
+        let (alice, _alice_rx) = local_client(&server, 1, "alice");
+        let mut session = crate::session::Session::new(
+            server.clone(),
+            alice,
+            std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            None,
+        );
+        let send = crate::session::MultilineSend {
+            reference: "r".to_owned(),
+            msgid: "B1".to_owned(),
+            time_ms: 1,
+            msgid_pending: false,
+            client_tags: None,
+            pushed: std::collections::HashSet::new(),
+            concat: false,
+            relay: Some(crate::session::BatchRelay {
+                source: "alice!alice@h".to_owned(),
+                target: "bob".to_owned(),
+                dm_uid: Some("2BBbob".to_owned()),
+                text: "one\ntwo".to_owned(),
+                started: true,
+            }),
+            channel_push: None,
+        };
+        session.multiline_send = Some(send.clone());
+        // Between its lines and their relay: bob is renamed, and another
+        // user, on another server, takes the nick.
+        let _ = server.remote_nick_change("2BBbob", "robert");
+        assert!(
+            server
+                .accept_remote_user(remote("3CC", "3CCbob", "bob"))
+                .is_none()
+        );
+        session.relay_batch("bob", &send, false);
+        let mut to_b = String::new();
+        while let Ok(line) = rx_b.try_recv() {
+            to_b.push_str(&String::from_utf8_lossy(&line));
+        }
+        assert!(rx_c.try_recv().is_err(), "the new bob's server got it");
+        assert_eq!(
+            to_b.matches("SMSG alice!alice@h robert ").count(),
+            2,
+            "{to_b}"
+        );
+        assert!(to_b.contains("SMULTI +B1 alice!alice@h robert "), "{to_b}");
+        assert!(to_b.contains("SMULTI -B1 alice!alice@h robert"), "{to_b}");
+        assert!(!to_b.contains(" bob "), "{to_b}");
+        // A recipient gone meanwhile gets nothing, and nobody in its place.
+        session.multiline_send = Some(send.clone());
+        server.remote_quit("2BBbob", "bye");
+        let _ = server.remote_nick_change("3CCbob", "robert");
+        session.relay_batch("bob", &send, false);
+        assert!(rx_b.try_recv().is_err());
+        assert!(rx_c.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_local_batch_end_makes_room_for_what_plugins_may_grow_it_to() {
+        let server = test_server();
+        let (link, _rx) = link_handle("2BB", "irc.b");
+        server.register_link(link);
+        assert!(server.route_authorize("2BB", "2BB"));
+        assert!(
+            server
+                .accept_remote_user(remote("2BB", "2BBbob", "bob"))
+                .is_none()
+        );
+        let (alice, _alice_rx) = local_in_channel(&server, 1, "alice", "#g", false);
+        server.remote_join("#g", "2BBbob", MemberPrefix::default(), 0);
+        let mut session = crate::session::Session::new(
+            server.clone(),
+            alice,
+            std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            None,
+        );
+        // Short lines, each of which a plugin may make its longest text.
+        let lines = crate::cap::MULTILINE_MAX_LINES;
+        session.multiline = Some(crate::session::MultilineBatch {
+            reference: "m".to_owned(),
+            target: "#g".to_owned(),
+            is_notice: false,
+            lines: vec![("x".to_owned(), false); lines],
+            bytes: lines * 2,
+            failed: false,
+            label: None,
+            client_tags: None,
+            opened: std::time::Instant::now(),
+        });
+        let end = ferrix_protocol::Message::parse(b"BATCH -m").expect("parses");
+        let grown = vec!["é".repeat(crate::plugin::MAX_TEXT_BYTES / 2); lines].join("\n");
+        let most = crate::history::text_pieces(&grown, 0).len() + 2;
+        let (_, room) = session.multiline_end_room(&end).expect("goes to irc.b");
+        assert!(room < most, "without plugins: {room}");
+        server.attach_plugins(private_message_plugin(false));
+        let (_, room) = session.multiline_end_room(&end).expect("goes to irc.b");
+        assert!(room >= most, "{room} < {most}");
     }
 
     #[test]

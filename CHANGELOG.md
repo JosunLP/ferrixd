@@ -65,7 +65,18 @@ older servers ignore.
   user ended went to linked servers at once, however full their queues
   were: a queue that filled up took the link down as stalled. The end now
   waits briefly for room for all of its lines, as a batch passed on from
-  another server does.
+  another server does, counting each line at the longest text a plugin may
+  rewrite it to.
+- **Plugins see relayed private messages, as relayed channel messages.**
+  With `expose_private_messages` on, a DM from a user on another server
+  reached a local recipient without `ferrix_on_private_message`, single
+  lines and multi-line messages alike: a block or rewrite applied only on
+  the sender's server. The recipient's server now runs it too.
+- **A multi-line DM follows its recipient's nick.** Its lines go to linked
+  servers once the batch ends, under the nick the recipient had when the
+  lines were sent: a nick change in between, with another user taking the
+  old nick, could hand them to that user. The relay now finds the recipient
+  by its UID, under its nick then; one who left gets nothing.
 - **A multi-line message from a linked server can't overflow a SendQ.** It
   reached each device as one queue entry, rendered for that device, so a
   message of more lines than a client's SendQ (`sendq_lines`) no longer

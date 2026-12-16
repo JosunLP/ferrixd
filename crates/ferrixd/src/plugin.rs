@@ -70,7 +70,7 @@ pub const ABI_VERSION: u32 = 4;
 // --- plugin output bounds (all enforced host-side) -------------------------
 /// Longest replacement/notice text a plugin can produce (bytes, pre-truncated
 /// on a char boundary). Comfortably under the 512-byte IRC line limit.
-const MAX_TEXT_BYTES: usize = 400;
+pub const MAX_TEXT_BYTES: usize = 400;
 /// Longest custom FAIL reason a plugin can produce (bytes).
 const MAX_REASON_BYTES: usize = 200;
 /// Longest action target (nick or channel) a plugin can name (bytes).

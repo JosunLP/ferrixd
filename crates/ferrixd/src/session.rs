@@ -260,8 +260,10 @@ pub struct BatchRelay {
     pub source: String,
     /// The channel (with any STATUSMSG prefix) or the remote user's nick.
     pub target: String,
-    /// For a private message, the SID of the recipient's server.
-    pub dm_sid: Option<String>,
+    /// For a private message, the recipient's UID: the relay goes to that
+    /// user under the nick it has then, not to whoever holds `target` by
+    /// then (see `Session::relay_batch`).
+    pub dm_uid: Option<String>,
     /// The text so far, lines joined as the history record joins them.
     pub text: String,
     /// Whether a line was added yet.
@@ -414,9 +416,19 @@ impl Session {
                     .is_some_and(|r| r == m.reference)
         })?;
         let links = self.server.links_towards(&batch.target);
-        // At most: each line in pieces of at least `MIN_PIECE` bytes, and
-        // the two frames.
-        let lines = batch.lines.len() + batch.bytes / crate::history::MIN_PIECE + 2;
+        // At most: each line in pieces of at least `MIN_PIECE` bytes (less
+        // the 3 a cut between UTF-8 characters may leave out), and the two
+        // frames. A plugin may rewrite a line to its longest text first: the
+        // room is for the line it may become, not the one the client sent.
+        let grown = self
+            .server
+            .plugins()
+            .map_or(0, |_| crate::plugin::MAX_TEXT_BYTES);
+        let lines = 2 + batch
+            .lines
+            .iter()
+            .map(|(text, _)| text.len().max(grown) / (crate::history::MIN_PIECE - 3) + 1)
+            .sum::<usize>();
         (!links.is_empty()).then_some((links, lines))
     }
 

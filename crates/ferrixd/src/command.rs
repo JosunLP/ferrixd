@@ -2282,7 +2282,7 @@ impl Session {
         batch_ref: Option<&str>,
         source: &str,
         target: &str,
-        dm_sid: Option<&str>,
+        dm_uid: Option<&str>,
         text: &str,
     ) -> bool {
         let Some(ml) = self.multiline_send.as_mut().filter(|_| batch_ref.is_some()) else {
@@ -2291,7 +2291,7 @@ impl Session {
         let relay = ml.relay.get_or_insert_with(|| crate::session::BatchRelay {
             source: source.to_owned(),
             target: target.to_owned(),
-            dm_sid: dm_sid.map(str::to_owned),
+            dm_uid: dm_uid.map(str::to_owned),
             text: String::new(),
             started: false,
         });
@@ -2313,23 +2313,41 @@ impl Session {
     /// one message, when they fit the limits a receiver holds a batch to. A
     /// plugin may have grown them past those: they then go on their own, as
     /// to a server older than 1.9.1, rather than be dropped there.
-    fn relay_batch(&mut self, target: &str, send: &crate::session::MultilineSend, notice: bool) {
+    pub(crate) fn relay_batch(
+        &mut self,
+        target: &str,
+        send: &crate::session::MultilineSend,
+        notice: bool,
+    ) {
         let Some(relay) = self.multiline_send.as_mut().and_then(|ml| ml.relay.take()) else {
             return;
         };
         // A channel message goes under `target`, the channel's name as it is
-        // now (see `flush_multiline`); a DM to the recipient it was sent to.
-        let relay_target = if relay.dm_sid.is_none() {
-            target.to_owned()
+        // now (see `flush_multiline`); a DM to the user it was sent to, as
+        // named now: a nick change meanwhile (and another user taking the
+        // old nick) does not hand it to someone else. Gone, it goes nowhere.
+        let dm = match &relay.dm_uid {
+            None => None,
+            Some(uid) => match self.server.remote_user_by_uid(uid) {
+                Some(user) => Some((user.nick, user.server_sid)),
+                None => return,
+            },
+        };
+        let (relay_target, dm_sid) = match dm {
+            None => (target.to_owned(), None),
+            Some((nick, sid)) => (nick, Some(sid)),
+        };
+        let frame_target = if dm_sid.is_some() {
+            relay_target.as_str()
         } else {
-            relay.target.clone()
+            target
         };
         let command = if notice { "NOTICE" } else { "PRIVMSG" };
         let max = crate::history::line_text_max(relay.source.len(), command, relay_target.len());
         let pieces = crate::history::text_pieces(&relay.text, max);
         let framed = state::fits_remote_batch(pieces.iter().map(|(text, _)| *text));
         if framed {
-            self.relay_multiline_frame(target, send, notice, true);
+            self.relay_multiline_frame(frame_target, dm_sid.as_deref(), send, notice, true);
         }
         for (index, (text, concat)) in pieces.into_iter().enumerate() {
             let msgid = crate::s2s::batch_line_msgid(&send.msgid, index, concat);
@@ -2338,7 +2356,7 @@ impl Session {
                 .note_relayed_line(&send.msgid, &msgid, &relay_target);
             // The batch's client tags; a continuation is marked by its msgid.
             let tags = send.client_tags.clone();
-            match &relay.dm_sid {
+            match &dm_sid {
                 None => self.server.relay_channel_message(
                     &relay.source,
                     &relay_target,
@@ -2364,17 +2382,18 @@ impl Session {
             }
         }
         if framed {
-            self.relay_multiline_frame(target, send, notice, false);
+            self.relay_multiline_frame(frame_target, dm_sid.as_deref(), send, notice, false);
         }
     }
 
     /// Tell linked servers that a multiline message starts (`SMULTI +`) or
     /// is complete (`SMULTI -`): they collect its lines, relayed in between,
     /// into one message. Sent where its lines go: to the peers with members
-    /// of the channel, or towards a remote recipient's server.
+    /// of the channel, or towards a remote recipient's server (`dm_sid`).
     fn relay_multiline_frame(
         &self,
         target: &str,
+        dm_sid: Option<&str>,
         send: &crate::session::MultilineSend,
         notice: bool,
         open: bool,
@@ -2388,12 +2407,8 @@ impl Session {
                 None => return,
             }
         } else {
-            let folded = self.server.fold(target);
-            if self.server.find_client(&folded).is_some() {
-                return;
-            }
-            match self.server.find_remote_user(&folded) {
-                Some(remote) => vec![remote.server_sid],
+            match dm_sid {
+                Some(sid) => vec![sid.to_owned()],
                 None => return,
             }
         };
@@ -3751,7 +3766,7 @@ impl Session {
                         batch_ref,
                         &source_mask,
                         &remote.nick,
-                        Some(&remote.server_sid),
+                        Some(&remote.uid),
                         text,
                     ) {
                         let relayed = crate::s2s::LinkMessage::UserMessage {
