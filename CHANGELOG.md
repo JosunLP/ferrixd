@@ -69,6 +69,14 @@ older servers ignore.
 - **A plugin's rewrite of a message fits the line.** A replacement text
   could make a message line longer than 512 bytes for a long sender mask
   or target; it is now cut to fit, as the sender's own text is.
+- **`draft/multiline` without `batch` gets plain lines.** A client that
+  negotiated `draft/multiline` but not `batch` got `BATCH` frames and
+  `batch` tags it cannot read; it now gets a multi-line message line by
+  line, like a client without either.
+- **A multi-line message survives a channel rename at its end.** A rename
+  between the delivery of a batch's lines and its end dropped the closing
+  `BATCH` and the relay to linked servers; both now go out under the
+  channel's new name.
 
 ### Added
 

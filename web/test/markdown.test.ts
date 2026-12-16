@@ -535,6 +535,18 @@ describe('fence container review regressions', () => {
     expect(el.querySelector('dd pre code')?.textContent).toBe(': literal');
   });
 
+  it('reads a fence opened on the definition line itself', () => {
+    const el = md('Term\n: ```\n  : literal\n  ```');
+    expect(el.querySelectorAll('dd')).toHaveLength(1);
+    expect(el.querySelector('dd pre code')?.textContent).toBe(': literal');
+  });
+
+  it('ends a fence of a list item in a definition with the item', () => {
+    const el = md('Term\n: code\n  - ```\n    content\n  : second');
+    expect(el.querySelector('dl')?.querySelectorAll(':scope > dd')).toHaveLength(2);
+    expect(el.querySelector('dd li pre code')?.textContent).toBe('content');
+  });
+
   it('reads a definition again when a later line shares less indent', () => {
     const el = md('Term\n: code\n      ```\n  prose\n  : second');
     expect(el.querySelector('dl')?.querySelectorAll(':scope > dd')).toHaveLength(2);

@@ -274,7 +274,8 @@ impl Event {
             mask |= cap.bit();
         }
         if let Some((cap, _)) = &self.batch {
-            mask |= cap.bit();
+            // `admits` reads `batch` alongside `draft/multiline`.
+            mask |= cap.bit() | Cap::Batch.bit();
         }
         mask
     }
@@ -291,7 +292,10 @@ impl Event {
         // A line of a batch: recipients with the batch's capability see the
         // batch tag and the line's own tags (the msgid is on the batch start);
         // the others get it as a plain message with the fallback tags.
-        let in_batch = self.batch.as_ref().is_some_and(|(cap, _)| caps.has(*cap));
+        let in_batch = self
+            .batch
+            .as_ref()
+            .is_some_and(|(cap, _)| caps.admits(*cap));
         if let Some((_, reference)) = &self.batch
             && in_batch
         {
@@ -377,11 +381,11 @@ pub fn to_client_capped(entry: &ClientEntry, event: &Event, required: Cap) {
 /// multiline fallback tags, an `extended-join` suffix, whether the line is
 /// sent at all) must follow each device's own caps.
 fn to_connections(entry: &ClientEntry, event: &Event, required: Option<Cap>) {
-    let mask = event.variant_mask() | required.map_or(0, Cap::bit);
+    let mask = event.variant_mask() | required.map_or(0, |cap| cap.bit() | Cap::Batch.bit());
     let mut cache: SmallVec<[(u64, Bytes); 2]> = SmallVec::new();
     entry.for_each_connection(|conn| {
         let caps = conn.own_caps();
-        if required.is_some_and(|cap| !caps.has(cap)) {
+        if required.is_some_and(|cap| !caps.admits(cap)) {
             return;
         }
         let key = caps.masked(mask).bits();
@@ -457,7 +461,7 @@ fn to_channel_filtered(
             continue;
         }
         let caps = member.entry.caps();
-        if required.is_some_and(|cap| !caps.has(cap)) {
+        if required.is_some_and(|cap| !caps.admits(cap)) {
             continue;
         }
         if let Some(op_only) = status

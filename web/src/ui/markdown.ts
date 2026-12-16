@@ -443,33 +443,30 @@ function endsPara(lines: string[], i: number): boolean {
  * own. Returns the index after them. */
 function continuation(lines: string[], j: number, body: string[], stops: (line: string) => boolean = () => false): number {
   const start = j;
-  // Inside a fence a line is code: it stops nothing. Fences are read as
-  // the body will be, without the indent its lines share; when a line
-  // shares less, the lines before it are read again.
-  let fence: OpenFence | null = null;
+  // Inside a code block a line is code: it stops nothing. The lines are
+  // read as the body will be: after what `body` holds already (the text
+  // on the opening line, which may open a fence), without the indent they
+  // share; a fence in a list item ends with the item, as `itemBody` ends
+  // it. When a line shares less indent, the lines before it are read again.
+  const head = [...body];
+  let code: CodeTracker | null = null;
   let shared = Infinity;
   for (; j < lines.length; j++) {
     const line = lines[j] ?? '';
     const lead = leading(line);
     if (lead < 2 || !line.trim()) break;
-    if (lead < shared) {
-      shared = lead;
-      fence = fenceAt(lines, start, j, shared);
+    if (!code || lead < shared) {
+      shared = Math.min(shared, lead);
+      code = new CodeTracker();
+      for (const before of head) code.outside(before);
+      for (let k = start; k < j; k++) code.outside((lines[k] ?? '').slice(shared));
     }
-    if (!fence && stops(line)) break;
-    fence = fenceAfter(line.slice(shared), fence);
+    if (code.outside(line.slice(shared)) && stops(line)) break;
   }
   const taken = lines.slice(start, j);
   const indent = Math.min(...taken.map(leading));
   for (const line of taken) body.push(line.slice(indent).trimEnd());
   return j;
-}
-
-/** The fence open after `lines[from..to]`, read without `indent`. */
-function fenceAt(lines: string[], from: number, to: number, indent: number): OpenFence | null {
-  let fence: OpenFence | null = null;
-  for (let k = from; k < to; k++) fence = fenceAfter((lines[k] ?? '').slice(indent), fence);
-  return fence;
 }
 
 /** Blocks for a definition's or a footnote's text. */

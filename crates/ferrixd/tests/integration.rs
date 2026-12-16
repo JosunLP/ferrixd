@@ -1382,6 +1382,105 @@ async fn multiline_batch_is_delivered() {
 }
 
 #[tokio::test]
+async fn multiline_without_batch_arrives_as_plain_lines() {
+    // A client that negotiated draft/multiline but not batch cannot read
+    // a BATCH line, so it gets the message one line at a time.
+    let ctx = test_context();
+    let mut a = Conn::spawn(ctx.clone(), 12330);
+    let mut b = Conn::spawn(ctx.clone(), 12331);
+    a.register("alice").await;
+    b.register("bob").await;
+    b.send("CAP REQ :draft/multiline").await;
+    b.expect("ACK").await;
+    a.send("JOIN #r").await;
+    a.expect("End of /NAMES").await;
+    b.send("JOIN #r").await;
+    b.expect("End of /NAMES").await;
+    a.expect("JOIN").await;
+
+    a.send("CAP REQ :batch draft/multiline").await;
+    a.expect("ACK").await;
+    a.send("BATCH +ml draft/multiline #r").await;
+    a.send("@batch=ml PRIVMSG #r :line one").await;
+    a.send("@batch=ml PRIVMSG #r :line two").await;
+    a.send("BATCH -ml").await;
+    a.send("BATCH +dm draft/multiline bob").await;
+    a.send("@batch=dm PRIVMSG bob :direct one").await;
+    a.send("@batch=dm PRIVMSG bob :direct two").await;
+    a.send("BATCH -dm").await;
+
+    let got = b.expect("direct two").await;
+    assert!(
+        got.contains("line one") && got.contains("line two") && got.contains("direct one"),
+        "multiline not delivered: {got}"
+    );
+    assert!(!got.contains("BATCH"), "batch framing without batch: {got}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[expect(
+    clippy::await_holding_lock,
+    reason = "the test holds a history order while the server works around it"
+)]
+async fn a_multiline_batch_ends_under_its_channel_s_new_name() {
+    // The channel is renamed after the batch's lines went out, before it is
+    // committed: it is closed (and stored) under the new name.
+    let ctx = test_context();
+    // A new name whose order lock comes after the old one's: the rename then
+    // holds the old name's while it waits for the new one's.
+    let before = "#before";
+    let after = (0..)
+        .map(|i| format!("#after{i}"))
+        .find(|name| {
+            Server::history_order_stripe_of(name) > Server::history_order_stripe_of(before)
+        })
+        .expect("a later stripe");
+    let caps = "batch draft/multiline draft/channel-rename message-tags";
+    let mut op = Conn::spawn(ctx.clone(), 12334);
+    let mut a = Conn::spawn(ctx.clone(), 12332);
+    let mut b = Conn::spawn(ctx.clone(), 12333);
+    op.register_caps("opal", caps).await;
+    a.register_caps("alice", caps).await;
+    b.register_caps("bob", caps).await;
+    for conn in [&mut op, &mut a, &mut b] {
+        conn.send(&format!("JOIN {before}")).await;
+        conn.expect("End of /NAMES").await;
+    }
+
+    let held = ctx.server.history_order(&after);
+    op.send(&format!("RENAME {before} {after}")).await;
+    // The rename holds the old name's order, waiting for the new one's.
+    while !ctx.server.history_order_is_held(before) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    a.send(&format!("BATCH +ml draft/multiline {before}")).await;
+    a.send(&format!("@batch=ml PRIVMSG {before} :line one"))
+        .await;
+    a.send("BATCH -ml").await;
+    // Its lines are taken in; its commit waits for the old name's order.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(held);
+
+    // The batch is closed (its commit found the channel under its new
+    // name), not dropped with its old one.
+    let got = b.expect("BATCH -").await;
+    assert!(got.contains(":line one"), "{got}");
+    a.send("PING :done").await;
+    let sender = a.expect("done").await;
+    assert!(!sender.contains(" 401 "), "{sender}");
+    let stored = ctx.server.history.latest(
+        &ctx.server.fold(&after),
+        &ferrixd::history::Selector::Latest,
+        10,
+        true,
+    );
+    assert!(
+        stored.iter().any(|m| m.text == "line one"),
+        "not stored under the new name"
+    );
+}
+
+#[tokio::test]
 async fn register_creates_and_logs_in_account() {
     let mut a = Conn::spawn(test_context(), 9901);
     a.register("alice").await;

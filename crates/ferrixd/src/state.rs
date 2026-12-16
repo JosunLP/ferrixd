@@ -469,7 +469,7 @@ impl RemoteParts {
         if let Some((_, bytes)) = self.rendered.iter().find(|(k, _)| *k == caps.bits()) {
             return bytes.clone();
         }
-        let batch = caps.has(crate::cap::Cap::Multiline);
+        let batch = caps.admits(crate::cap::Cap::Multiline);
         let mut out = Vec::new();
         for (event, batch_only) in &self.parts {
             if batch || !batch_only {
@@ -4865,6 +4865,55 @@ impl Server {
             .map(|(id, b)| (id.clone(), b.lines.len() + 2))
     }
 
+    /// The links the multiline message `msgid` being collected from
+    /// `origin_sid` goes out on when it is delivered: the other peers with
+    /// members of its channel, or the one towards its recipient. Room is
+    /// waited for on these alone; a link it never reaches can't hold it up.
+    #[must_use]
+    pub fn remote_batch_links(&self, origin_sid: &str, msgid: &str) -> Vec<String> {
+        let Some(target) = self
+            .remote_batches
+            .lock()
+            .get(msgid)
+            .map(|b| b.target.clone())
+        else {
+            return Vec::new();
+        };
+        let mut links: Vec<String> = if self.is_channel(target.trim_start_matches(['@', '+'])) {
+            self.channel_link_peers(&target)
+                .map(|peers| peers.into_iter().collect())
+                .unwrap_or_default()
+        } else if self.find_client(&self.fold(&target)).is_some() {
+            Vec::new()
+        } else {
+            self.find_remote_user(&self.fold(&target))
+                .and_then(|user| self.route_for(&user.server_sid))
+                .into_iter()
+                .collect()
+        };
+        links.retain(|sid| sid != origin_sid);
+        links
+    }
+
+    /// Wait (up to [`LINK_ROOM_WAIT`] each) until each of the links `sids`
+    /// has room for `lines` more lines.
+    pub async fn room_on_links_for(&self, sids: &[String], lines: usize) {
+        let waiting: Vec<LinkHandle> = self
+            .links
+            .iter()
+            .filter(|l| sids.contains(&l.sid) && l.tx.capacity() < lines)
+            .map(|l| l.clone())
+            .collect();
+        for link in waiting {
+            if tokio::time::timeout(LINK_ROOM_WAIT, link.room_for(lines))
+                .await
+                .is_err()
+            {
+                tracing::warn!(event = "link.backpressure_timeout", peer = %link.name, "a link is not draining its send queue");
+            }
+        }
+    }
+
     /// Deliver, with what it has, the multiline message `msgid` from
     /// `origin_sid` whose end never came; it is delivered once.
     pub fn flush_expired_remote_batch(&self, origin_sid: &str, msgid: &str) {
@@ -7341,6 +7390,23 @@ impl Server {
         self.history_order[history_order_stripe(key)].lock()
     }
 
+    /// Which of the [`Self::history_order`] locks `key` shares: a rename
+    /// takes the lower of its two names' first (for tests that order a
+    /// commit against a rename).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn history_order_stripe_of(key: &str) -> usize {
+        history_order_stripe(key)
+    }
+
+    /// Whether the [`Self::history_order`] of `key` is held now (for
+    /// tests that order a commit against a rename).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn history_order_is_held(&self, key: &str) -> bool {
+        self.history_order[history_order_stripe(key)].is_locked()
+    }
+
     /// [`Self::history_order`] of two keys at once, for a channel rename:
     /// taken in stripe order, so two renames can't deadlock. While it is
     /// held, nothing is committed or redacted under either name, so a
@@ -7451,8 +7517,13 @@ impl Server {
         {
             let folded = self.fold(base);
             if let Some(batch) = self.remote_batches.lock().get_mut(msgid) {
-                let batch_base = batch.target.trim_start_matches(['@', '+']);
-                if self.fold(batch_base) == folded {
+                // Under its destination's name, or one it had before a
+                // rename (a peer that has not seen the rename yet), as its
+                // lines are matched.
+                let base_of = |name: &str| name.trim_start_matches(['@', '+']).to_owned();
+                if self.fold(&base_of(&batch.target)) == folded
+                    || batch.earlier.iter().any(|name| base_of(name) == folded)
+                {
                     batch.redacted = true;
                 }
             }
@@ -11710,6 +11781,30 @@ mod tests {
             drain_mailbox(&mut device_rx),
             "@batch=r :a!u@h PRIVMSG bob :x\r\n".repeat(2)
         );
+    }
+
+    #[test]
+    fn a_redaction_under_the_old_name_cancels_a_batch_collected_across_a_rename() {
+        let server = test_server();
+        let (_channel, _created, _guard) = server.begin_join("#new", "#new");
+        for target in ["#old", "@#old"] {
+            server.remote_batch_open(
+                "2BB",
+                "B".to_owned(),
+                "n!u@h".to_owned(),
+                target.to_owned(),
+                false,
+                1,
+                None,
+            );
+            assert!(server.remote_batch_line("2BB", "n!u@h", target, false, Some("B"), "one"));
+            server.retarget_remote_batches("#old", "#new");
+            // A peer that has not seen the rename yet redacts under `#old`.
+            server.remote_redact("2BBaaa", "#OLD", "B", "");
+            server.remote_batch_close("2BB", "B", "n!u@h", target);
+            assert_eq!(server.remote_batch_frames("B"), 0);
+            assert!(server.history.find("#new", "B").is_none(), "{target}");
+        }
     }
 
     #[test]

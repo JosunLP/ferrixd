@@ -236,6 +236,15 @@ impl CapSet {
         self.0 & cap.bit() != 0
     }
 
+    /// Can a client with this set take what `cap` gates? Like [`Self::has`],
+    /// but `draft/multiline` framing also needs `batch`: a client that
+    /// negotiated only the former cannot read a `BATCH` line, so it is
+    /// treated as one without either and gets the lines one by one.
+    #[must_use]
+    pub const fn admits(self, cap: Cap) -> bool {
+        self.has(cap) && (!matches!(cap, Cap::Multiline) || self.has(Cap::Batch))
+    }
+
     /// Add a capability.
     pub fn insert(&mut self, cap: Cap) {
         self.0 |= cap.bit();

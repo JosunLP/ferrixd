@@ -2160,10 +2160,14 @@ impl Session {
         }
         // A sender who may not speak in the channel gets one refusal, and
         // nobody sees an (empty) batch from them.
-        let (_, channel_name) = split_status(&self.server, &batch.target);
-        if self.server.is_channel(channel_name)
-            && let Some(channel) = self.server.find_channel(&self.server.fold(channel_name))
-            && let Some((display, reason)) = self.channel_send_refusal(&channel)
+        let (status, channel_name) = split_status(&self.server, &batch.target);
+        let batch_channel = self
+            .server
+            .is_channel(channel_name)
+            .then(|| self.server.find_channel(&self.server.fold(channel_name)))
+            .flatten();
+        if let Some(channel) = &batch_channel
+            && let Some((display, reason)) = self.channel_send_refusal(channel)
         {
             if !batch.is_notice {
                 self.numeric(ERR_CANNOTSENDTOCHAN, &[&display], Some(reason));
@@ -2208,26 +2212,36 @@ impl Session {
         // `Server::history_order`): a REDACT that finds the message goes to
         // the links only after its lines, so no server gets them after it.
         // A channel's order is the one of its name as it is now, checked
-        // again once held: a rename holds the order of both names.
+        // again once held: a rename holds the order of both names. The batch
+        // then closes, and goes to linked servers, under that name (with its
+        // STATUSMSG prefix): a rename since its lines went out moved them.
         let server = self.server.clone();
-        let order = self
-            .multiline_history
-            .as_ref()
-            .map(|pending| match &pending.destination {
-                HistoryDestination::Channel(channel) => loop {
-                    let key = server.fold(&channel.data.lock().name);
-                    let order = server.history_order(&key);
-                    if server.fold(&channel.data.lock().name) == key {
-                        break order;
-                    }
-                },
-                HistoryDestination::Private => server.history_order(&pending.folded),
-            });
+        let (order, target) = match &batch_channel {
+            Some(channel) => loop {
+                let name = channel.data.lock().name.clone();
+                let key = server.fold(&name);
+                let order = server.history_order(&key);
+                if server.fold(&channel.data.lock().name) == key {
+                    let target = match status {
+                        Some(true) => format!("@{name}"),
+                        Some(false) => format!("+{name}"),
+                        None => name,
+                    };
+                    break (Some(order), target);
+                }
+            },
+            None => (
+                self.multiline_history
+                    .as_ref()
+                    .map(|pending| server.history_order(&pending.folded)),
+                batch.target.clone(),
+            ),
+        };
         if let Some(pending) = self.multiline_history.take() {
             self.store_history(&pending.folded, pending.destination, pending.message);
         }
-        self.multiline_frame(&batch.target, &send, false);
-        self.relay_batch(&batch.target, &send, batch.is_notice);
+        self.multiline_frame(&target, &send, false);
+        self.relay_batch(&target, &send, batch.is_notice);
         drop(order);
         // Web Push for a channel batch: once, on the whole text.
         if let Some(push) = self.multiline_send.take().and_then(|ml| ml.channel_push)
@@ -2289,8 +2303,15 @@ impl Session {
         let Some(relay) = self.multiline_send.as_mut().and_then(|ml| ml.relay.take()) else {
             return;
         };
+        // A channel message goes under `target`, the channel's name as it is
+        // now (see `flush_multiline`); a DM to the recipient it was sent to.
+        let relay_target = if relay.dm_sid.is_none() {
+            target.to_owned()
+        } else {
+            relay.target.clone()
+        };
         let command = if notice { "NOTICE" } else { "PRIVMSG" };
-        let max = crate::history::line_text_max(relay.source.len(), command, relay.target.len());
+        let max = crate::history::line_text_max(relay.source.len(), command, relay_target.len());
         let pieces = crate::history::text_pieces(&relay.text, max);
         let framed = state::fits_remote_batch(pieces.iter().map(|(text, _)| *text));
         if framed {
@@ -2305,7 +2326,7 @@ impl Session {
             match &relay.dm_sid {
                 None => self.server.relay_channel_message(
                     &relay.source,
-                    &relay.target,
+                    &relay_target,
                     notice,
                     Some(msgid),
                     Some(send.time_ms),
@@ -2316,7 +2337,7 @@ impl Session {
                 Some(sid) => {
                     let line = crate::s2s::LinkMessage::UserMessage {
                         source: relay.source.clone(),
-                        target: relay.target.clone(),
+                        target: relay_target.clone(),
                         notice,
                         msgid: Some(msgid),
                         time_ms: Some(send.time_ms),
@@ -2477,7 +2498,7 @@ impl Session {
         }
         // The sender sees its own batch frames only with echo-message.
         let caps = self.caps();
-        if caps.has(Cap::EchoMessage) && caps.has(Cap::Multiline) {
+        if caps.has(Cap::EchoMessage) && caps.admits(Cap::Multiline) {
             self.deliver_self(&event);
         }
     }
@@ -3629,7 +3650,7 @@ impl Session {
             // The sender's own copy goes through the session, so a labeled
             // PRIVMSG gets a labeled echo instead of a bare ACK. A multiclient
             // user's other devices always see what this one sent.
-            if blank_batch_line && !self.caps().has(Cap::Multiline) {
+            if blank_batch_line && !self.caps().admits(Cap::Multiline) {
                 // A blank batch line does not exist outside the batch.
             } else if echo {
                 self.deliver_self(&event);
@@ -3716,7 +3737,7 @@ impl Session {
                     }
                     // The sender's copy carries the batch identity, as for a
                     // local recipient: the batch msgid is the one REDACT knows.
-                    if echo && !(blank_batch_line && !self.caps().has(Cap::Multiline)) {
+                    if echo && !(blank_batch_line && !self.caps().admits(Cap::Multiline)) {
                         let body = Line::user(&nick, &user, &host)
                             .command(command)
                             .param(&remote.nick)
@@ -3810,7 +3831,7 @@ impl Session {
                         .push_to(&dest, &event, self.account().as_deref());
                 }
             }
-            if blank_batch_line && !self.caps().has(Cap::Multiline) {
+            if blank_batch_line && !self.caps().admits(Cap::Multiline) {
                 // A blank batch line does not exist outside the batch.
             } else if echo {
                 self.deliver_self(&event);

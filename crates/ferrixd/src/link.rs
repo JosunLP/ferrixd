@@ -351,6 +351,10 @@ where
     result
 }
 
+/// How soon the next expired multiline message of a peer is delivered after
+/// one was: soon, but with the peer's frames read in between.
+const BATCH_EXPIRY_NEXT: std::time::Duration = std::time::Duration::from_millis(10);
+
 /// Apply inbound link messages to network state until the link closes or a local
 /// `SQUIT` fires `shutdown`.
 async fn read_loop<R>(
@@ -376,11 +380,25 @@ where
                 return Ok(());
             }
             _ = batch_expiry.tick() => {
-                // One batch at a time: no frame of this peer is read
-                // meanwhile, so each fans out into what was waited for.
-                while let Some((msgid, frames)) = server.next_expired_remote_batch(peer_sid) {
-                    server.room_on_other_links_for(peer_sid, frames).await;
+                // One batch per tick, waiting for room on the links it goes
+                // out on alone (no frame of this peer is read meanwhile, so
+                // it fans out into what was waited for). More expired ones
+                // come on the next ticks, soon, with this peer's frames read
+                // in between; a local SQUIT ends the wait.
+                if let Some((msgid, frames)) = server.next_expired_remote_batch(peer_sid) {
+                    let links = server.remote_batch_links(peer_sid, &msgid);
+                    tokio::select! {
+                        biased;
+                        () = shutdown.notified() => {
+                            info!(%peer_sid, "link closed by local SQUIT");
+                            return Ok(());
+                        }
+                        () = server.room_on_links_for(&links, frames) => {}
+                    }
                     server.flush_expired_remote_batch(peer_sid, &msgid);
+                    if server.next_expired_remote_batch(peer_sid).is_some() {
+                        batch_expiry.reset_after(BATCH_EXPIRY_NEXT);
+                    }
                 }
                 continue;
             }
@@ -408,7 +426,8 @@ where
         // once: room for every one of them first.
         if let LinkMessage::MultilineEnd { msgid, .. } = &link_msg {
             let frames = server.remote_batch_frames(msgid);
-            server.room_on_other_links_for(peer_sid, frames).await;
+            let links = server.remote_batch_links(peer_sid, msgid);
+            server.room_on_links_for(&links, frames).await;
         }
         // Serialized copy for multi-hop forwarding: state changes applied from
         // this link are re-announced down every OTHER link (loop-free on a
