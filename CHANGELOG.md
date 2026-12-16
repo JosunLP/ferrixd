@@ -83,7 +83,18 @@ older servers ignore.
   gets it, not whoever took the nick.
 - **A dropped link's unfinished multi-line messages wait for room.** They
   were all sent on at once when the link went down; each now waits for room
-  on the links it goes out on, as one that timed out does.
+  on the links it goes out on, as one that timed out does. A local `SQUIT`
+  ends a wait for room for a relayed batch's end at once.
+- **A multi-line message ended in time is not timed out by the server.**
+  The 30-second batch limit is judged when its `BATCH -` arrives, not after
+  the server waited for room on its links.
+- **A redaction under a channel's old name finds it in more cases.** A name
+  that two channels were renamed away from routes a `REDACT` from a server
+  that missed the renames to the channel holding the message, not to the
+  last one renamed; a registered channel whose last members left keeps its
+  route, so its history no longer replays the message.
+- **A relayed DM is recorded for the user it is delivered to,** not for
+  whoever holds that nick once the plugins ran.
 - **A multi-line message from a linked server can't overflow a SendQ.** It
   reached each device as one queue entry, rendered for that device, so a
   message of more lines than a client's SendQ (`sendq_lines`) no longer

@@ -2018,12 +2018,16 @@ impl Session {
                 label: self.take_label(),
                 client_tags,
                 opened: std::time::Instant::now(),
+                closed_at: None,
             });
         } else if let Some(name) = reference.strip_prefix('-') {
             match self.multiline.take() {
                 Some(batch) if batch.reference == name => {
+                    // Judged when the end arrived (see `multiline_end_room`).
+                    let closed = batch.closed_at.unwrap_or_else(std::time::Instant::now);
                     if !batch.failed
-                        && batch.opened.elapsed() > crate::session::CLIENT_BATCH_TIMEOUT
+                        && closed.saturating_duration_since(batch.opened)
+                            > crate::session::CLIENT_BATCH_TIMEOUT
                     {
                         self.under_label(batch.label.clone(), |this| {
                             this.fail(

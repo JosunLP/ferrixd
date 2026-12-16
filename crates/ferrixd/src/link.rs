@@ -426,11 +426,19 @@ where
             continue;
         }
         // The end of a multiline message fans out into all its lines at
-        // once: room for every one of them first.
+        // once: room for every one of them first. A local SQUIT ends the
+        // wait, as it does the expiry's.
         if let LinkMessage::MultilineEnd { msgid, .. } = &link_msg {
             let frames = server.remote_batch_frames(msgid);
             let links = server.remote_batch_links(peer_sid, msgid);
-            server.room_on_links_for(&links, frames).await;
+            tokio::select! {
+                biased;
+                () = shutdown.notified() => {
+                    info!(%peer_sid, "link closed by local SQUIT");
+                    return Ok(());
+                }
+                () = server.room_on_links_for(&links, frames) => {}
+            }
         }
         // Serialized copy for multi-hop forwarding: state changes applied from
         // this link are re-announced down every OTHER link (loop-free on a
@@ -2152,6 +2160,103 @@ mod tests {
                 && forwarded.contains("SAWAY 2BBbob :afk"),
             "authorized frames were not forwarded to the other link: {forwarded:?}"
         );
+    }
+
+    /// The end of a relayed multiline message waits for room on the links
+    /// it goes out on; a local `SQUIT` ends that wait, as it ends the read.
+    #[tokio::test]
+    async fn a_local_squit_ends_the_wait_for_room_for_a_batch_s_end() {
+        let server = test_server();
+        // irc.d, with a member of #g, has 98 free slots once bob is known:
+        // enough for any single line, not for a message of 120 lines.
+        let (d_tx, _d_rx) = mpsc::channel::<Bytes>(200);
+        server.register_link(LinkHandle::new(
+            "3DD".to_owned(),
+            "irc.d".to_owned(),
+            "D".to_owned(),
+            d_tx.clone(),
+        ));
+        assert!(server.route_authorize("3DD", "3DD"));
+        let _ = server.accept_remote_user(crate::state::RemoteUser {
+            server_sid: "3DD".to_owned(),
+            uid: "3DDcarol".to_owned(),
+            nick: "carol".to_owned(),
+            user: "u".to_owned(),
+            host: "h".to_owned(),
+            account: None,
+            realname: "r".to_owned(),
+            away: None,
+            oper: false,
+            invisible: false,
+            bot: false,
+        });
+        let _ = server.get_or_create_channel("#g", "#g");
+        server.remote_join("#g", "3DDcarol", MemberPrefix::default(), 0);
+        for _ in 0..100 {
+            d_tx.try_send(Bytes::from_static(b"filler")).expect("room");
+        }
+        let (mut peer, srv) = tokio::io::duplex(65_536);
+        peer.write_all(&uid("2BB", "2BBbob", "bob").to_line())
+            .await
+            .unwrap();
+        let join = LinkMessage::Sjoin {
+            channel: "#g".to_owned(),
+            uid: "2BBbob".to_owned(),
+            op: false,
+            voice: false,
+            ts: 0,
+        };
+        peer.write_all(&join.to_line()).await.unwrap();
+        let source = "bob!u@h".to_owned();
+        let start = LinkMessage::MultilineStart {
+            msgid: "B".to_owned(),
+            source: source.clone(),
+            target: "#g".to_owned(),
+            notice: false,
+            time_ms: 1,
+            tags: None,
+        };
+        peer.write_all(&start.to_line()).await.unwrap();
+        for i in 0..120 {
+            let line = LinkMessage::ChanMessage {
+                source: source.clone(),
+                channel: "#g".to_owned(),
+                notice: false,
+                msgid: Some(if i == 0 {
+                    "B".to_owned()
+                } else {
+                    format!("B/{i}")
+                }),
+                time_ms: Some(1),
+                tags: None,
+                text: "x".to_owned(),
+            };
+            peer.write_all(&line.to_line()).await.unwrap();
+        }
+        let end = LinkMessage::MultilineEnd {
+            msgid: "B".to_owned(),
+            source,
+            target: "#g".to_owned(),
+        };
+        peer.write_all(&end.to_line()).await.unwrap();
+        // The peer stays connected: only the SQUIT ends the loop.
+        let shutdown = Arc::new(tokio::sync::Notify::new());
+        let reading = {
+            let (server, shutdown) = (server.clone(), shutdown.clone());
+            tokio::spawn(async move {
+                let mut reader = FramedRead::new(srv, IrcCodec::new(LINK_MAX_LINE));
+                read_loop(&mut reader, "2BB", &server, &shutdown).await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!reading.is_finished(), "the end went out without room");
+        shutdown.notify_one();
+        tokio::time::timeout(Duration::from_secs(1), reading)
+            .await
+            .expect("the SQUIT did not end the wait")
+            .expect("joins")
+            .expect("ends cleanly");
+        drop(peer);
     }
 
     /// A topology introduction that names a server already reachable through

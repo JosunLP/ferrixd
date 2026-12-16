@@ -154,6 +154,10 @@ pub struct MultilineBatch {
     pub client_tags: Option<String>,
     /// When the batch was opened (client-batch `TIMEOUT`).
     pub opened: std::time::Instant,
+    /// When its `BATCH -` arrived, if it waited for link room before it
+    /// ran (see [`Session::multiline_end_room`]): the `TIMEOUT` is judged
+    /// then, not after the server's own wait.
+    pub closed_at: Option<std::time::Instant>,
 }
 
 /// Which advertised limit a line would exceed, if the batch took it.
@@ -401,15 +405,17 @@ impl Session {
     /// (see [`crate::state::Server::room_on_links_for`]), as for a batch
     /// passed on from a peer: a link queue filled past its end by one batch
     /// would be taken for a stalled peer and closed.
-    #[must_use]
-    pub fn multiline_end_room(&self, msg: &Message<'_>) -> Option<(Vec<String>, usize)> {
+    ///
+    /// The time the end arrived is kept for the batch's `TIMEOUT`; an end
+    /// that comes too late waits for nothing (the batch fails).
+    pub fn multiline_end_room(&mut self, msg: &Message<'_>) -> Option<(Vec<String>, usize)> {
         let Command::Named(name) = msg.command else {
             return None;
         };
         if !name.eq_ignore_ascii_case("BATCH") {
             return None;
         }
-        let batch = self.multiline.as_ref().filter(|m| {
+        let batch = self.multiline.as_mut().filter(|m| {
             !m.failed
                 && msg
                     .params
@@ -417,6 +423,11 @@ impl Session {
                     .and_then(|p| p.strip_prefix('-'))
                     .is_some_and(|r| r == m.reference)
         })?;
+        let now = std::time::Instant::now();
+        if now.saturating_duration_since(batch.opened) > CLIENT_BATCH_TIMEOUT {
+            return None;
+        }
+        batch.closed_at = Some(now);
         let links = self.server.links_towards(&batch.target);
         // At most: each line in pieces of at least `MIN_PIECE` bytes (less
         // the 3 a cut between UTF-8 characters may leave out), and the two
@@ -1654,6 +1665,7 @@ mod tests {
             label: None,
             client_tags: None,
             opened: std::time::Instant::now(),
+            closed_at: None,
         }
     }
 

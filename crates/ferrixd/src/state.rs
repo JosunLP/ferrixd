@@ -581,22 +581,58 @@ impl RelayedLines {
 /// How many renamed-away channel names [`RenamedChannels`] remembers.
 const MAX_RENAMED_CHANNELS: usize = 1024;
 
+/// How many channels [`RenamedChannels`] remembers renamed away from one
+/// name (a name reused and renamed away again), oldest forgotten first.
+const MAX_RENAMES_PER_NAME: usize = 8;
+
 /// The channels recently renamed away from a name, by that (folded) name,
 /// oldest forgotten first: a REDACT from a server that has not seen the
 /// rename yet still finds the message under the channel's name now.
+///
+/// Each channel renamed away from a name has its own route there (a name
+/// reused and renamed away again does not overwrite the first), and a
+/// route keeps the name its channel had last: a registered channel reaped
+/// meanwhile keeps its history under that name.
 #[derive(Debug, Default)]
 struct RenamedChannels {
-    by_old: HashMap<String, std::sync::Weak<ChannelEntry>>,
+    by_old: HashMap<String, Vec<RenameRoute>>,
     order: std::collections::VecDeque<String>,
 }
 
+/// A channel renamed away from a name, and the (folded) name it had last.
+#[derive(Debug)]
+struct RenameRoute {
+    channel: std::sync::Weak<ChannelEntry>,
+    name: String,
+}
+
+impl RenameRoute {
+    fn is(&self, channel: &Arc<ChannelEntry>) -> bool {
+        // A route's weak reference keeps its channel's allocation, so no
+        // other channel can share the address.
+        std::ptr::eq(self.channel.as_ptr(), Arc::as_ptr(channel))
+    }
+}
+
 impl RenamedChannels {
-    fn note(&mut self, old: &str, channel: &Arc<ChannelEntry>) {
-        if self
-            .by_old
-            .insert(old.to_owned(), Arc::downgrade(channel))
-            .is_some()
-        {
+    fn note(&mut self, old: &str, new: &str, channel: &Arc<ChannelEntry>) {
+        // The routes to it from names it had before follow it.
+        for route in self.by_old.values_mut().flatten() {
+            if route.is(channel) {
+                new.clone_into(&mut route.name);
+            }
+        }
+        let routes = self.by_old.entry(old.to_owned()).or_default();
+        let known = !routes.is_empty();
+        routes.retain(|route| !route.is(channel));
+        routes.push(RenameRoute {
+            channel: Arc::downgrade(channel),
+            name: new.to_owned(),
+        });
+        if routes.len() > MAX_RENAMES_PER_NAME {
+            routes.remove(0);
+        }
+        if known {
             self.order.retain(|name| name != old);
         }
         while self.order.len() >= MAX_RENAMED_CHANNELS {
@@ -607,8 +643,15 @@ impl RenamedChannels {
         self.order.push_back(old.to_owned());
     }
 
-    fn get(&self, old: &str) -> Option<Arc<ChannelEntry>> {
-        self.by_old.get(old).and_then(std::sync::Weak::upgrade)
+    /// The channels renamed away from `old`: each live one, or the name it
+    /// had last if it is gone.
+    fn get(&self, old: &str) -> Vec<(Option<Arc<ChannelEntry>>, String)> {
+        self.by_old.get(old).map_or_else(Vec::new, |routes| {
+            routes
+                .iter()
+                .map(|route| (route.channel.upgrade(), route.name.clone()))
+                .collect()
+        })
     }
 }
 
@@ -4035,14 +4078,7 @@ impl Server {
     pub fn dm_identity(&self, nick: &str) -> String {
         let folded = self.fold(nick);
         if let Some(client) = self.find_client(&folded) {
-            let account = client.data.lock().account.clone();
-            return match account {
-                Some(account) => format!("a:{}", self.fold(&account)),
-                // Client ids restart at 1 with the process, so the UID alone
-                // would hand a persisted guest conversation to whoever gets
-                // the same id after a restart: the run's id makes it unique.
-                None => format!("g:{}.{}", self.local_uid(client.id), self.boot_id),
-            };
+            return self.client_dm_identity(&client);
         }
         if let Some(user) = self.find_remote_user(&folded) {
             return match user.account {
@@ -4056,6 +4092,20 @@ impl Server {
             };
         }
         folded
+    }
+
+    /// [`Server::dm_identity`] of the local user `client`, whatever nick it
+    /// (or anyone else) holds now.
+    #[must_use]
+    pub fn client_dm_identity(&self, client: &ClientEntry) -> String {
+        let account = client.data.lock().account.clone();
+        match account {
+            Some(account) => format!("a:{}", self.fold(&account)),
+            // Client ids restart at 1 with the process, so the UID alone
+            // would hand a persisted guest conversation to whoever gets the
+            // same id after a restart: the run's id makes it unique.
+            None => format!("g:{}.{}", self.local_uid(client.id), self.boot_id),
+        }
     }
 
     /// [`Server::dm_identity`] for a history *query* about `nick`: an offline
@@ -4754,8 +4804,14 @@ impl Server {
             // message is identical on every server (cross-server msgid refs).
             let msgid = msgid.unwrap_or_else(|| self.history.next_msgid());
             let now_ms = time_ms.unwrap_or_else(now_millis);
+            // The conversation of the user it is delivered to, not of
+            // whoever holds its nick once the plugins ran.
+            let key = crate::history::pair_key(
+                &self.dm_identity(source_nick),
+                &self.client_dm_identity(&client),
+            );
             self.history.record(
-                &self.dm_key(source_nick, &folded_target),
+                &key,
                 Arc::new(crate::history::StoredMessage {
                     msgid: msgid.clone(),
                     time_ms: now_ms,
@@ -6978,7 +7034,9 @@ impl Server {
             }
             self.channels.remove(old_folded);
             self.retarget_remote_batches(old_folded, new_name);
-            self.renamed_channels.lock().note(old_folded, &channel);
+            self.renamed_channels
+                .lock()
+                .note(old_folded, &new_folded, &channel);
         }
         drop(moving);
         let (local_ids, remote_uids) = {
@@ -7693,6 +7751,18 @@ impl Server {
         )
     }
 
+    /// The [`Self::history_order`] locks of all of `keys`, taken in stripe
+    /// order (as [`Self::history_order_of_both`] takes two).
+    fn history_order_of_all(&self, keys: &[&str]) -> Vec<parking_lot::MutexGuard<'_, ()>> {
+        let mut stripes: Vec<usize> = keys.iter().map(|k| history_order_stripe(k)).collect();
+        stripes.sort_unstable();
+        stripes.dedup();
+        stripes
+            .into_iter()
+            .map(|stripe| self.history_order[stripe].lock())
+            .collect()
+    }
+
     /// Propagate a local message redaction to all peers (S2S). Flooded like
     /// WALLOPS: every server holding replayable history for the target must
     /// delete the message.
@@ -7828,32 +7898,47 @@ impl Server {
         } else {
             self.dm_key(mask.split('!').next().unwrap_or(&mask), target)
         };
-        // A channel renamed away from the name (the peer has not seen the
-        // rename yet): the message may be stored under its name now. Its
-        // order is held too, so nothing is committed there meanwhile.
-        let moved_from = |key: &str| {
+        // Channels renamed away from the name (the peer has not seen the
+        // rename yet): the message may be stored under the name one has
+        // now (or had last, if it is gone). Their orders are held too, so
+        // nothing is committed there meanwhile.
+        let moved_from = |key: &str| -> Vec<(Option<Arc<ChannelEntry>>, String)> {
             if !self.is_channel(target) {
-                return None;
+                return Vec::new();
             }
-            let renamed = self.renamed_channels.lock().get(key)?;
-            let now = self.fold(&renamed.data.lock().name);
-            (now != key).then_some((renamed, now))
+            self.renamed_channels
+                .lock()
+                .get(key)
+                .into_iter()
+                .map(|(live, last)| {
+                    let now = live
+                        .as_ref()
+                        .map_or(last, |channel| self.fold(&channel.data.lock().name));
+                    (live, now)
+                })
+                .filter(|(_, now)| now != key)
+                .collect()
+        };
+        let same_routes = |a: &[(Option<Arc<ChannelEntry>>, String)],
+                           b: &[(Option<Arc<ChannelEntry>>, String)]| {
+            a.len() == b.len()
+                && a.iter().zip(b).all(|((x, m), (y, n))| {
+                    m == n
+                        && match (x, y) {
+                            (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+                            (None, None) => true,
+                            _ => false,
+                        }
+                })
         };
         // Checked again once the orders are held: a rename meanwhile (it
-        // holds the orders of both its names) may have moved it on.
+        // holds the orders of both its names) may have moved one on.
         let (moved, _order) = loop {
             let moved = moved_from(&key);
-            let order = match &moved {
-                Some((_, now)) => self.history_order_of_both(&key, now),
-                None => (self.history_order(&key), None),
-            };
-            let still = moved_from(&key);
-            let same = match (&moved, &still) {
-                (None, None) => true,
-                (Some((a, x)), Some((b, y))) => Arc::ptr_eq(a, b) && x == y,
-                _ => false,
-            };
-            if same {
+            let mut keys = vec![key.as_str()];
+            keys.extend(moved.iter().map(|(_, now)| now.as_str()));
+            let order = self.history_order_of_all(&keys);
+            if same_routes(&moved, &moved_from(&key)) {
                 break (moved, order);
             }
         };
@@ -7914,25 +7999,36 @@ impl Server {
             // message turns out to be in the channel renamed away from it.
             let mut channels: Vec<Arc<ChannelEntry>> = here.iter().cloned().collect();
             // Not under this name: under the name a channel renamed away
-            // from it has now (its order is held), if it is there. A msgid
-            // names one message, so a channel that took the name since
-            // keeps its own.
-            if removed.is_empty()
-                && let Some((renamed, now)) = &moved
-            {
-                removed = self.history.redact_all(now, msgid);
-                if !removed.is_empty() || channels.is_empty() {
-                    // Found there, or no other channel has the name.
-                    channels = vec![renamed.clone()];
-                } else {
-                    // In neither in memory (it may still be on disk, where
-                    // both deletes reach it), and either channel may have
-                    // held it: neither is told, as the REDACT carries its
-                    // source and reason, not for the other channel to see.
-                    // Its remembered lines are looked for in both.
-                    channels.push(renamed.clone());
-                    self.name_own_batch_lines(target, &channels, msgid, reason, &removed);
-                    return;
+            // from it has now, or had last (their orders are held), if it
+            // is there. A msgid names one message, so a channel that took
+            // the name since keeps its own, and only the channel it is
+            // found in is told.
+            if removed.is_empty() && !moved.is_empty() {
+                let mut found = None;
+                for (live, now) in &moved {
+                    // Every one is asked: the message may still be on disk.
+                    let gone = self.history.redact_all(now, msgid);
+                    if found.is_none() && !gone.is_empty() {
+                        removed = gone;
+                        found = Some(live.clone().or_else(|| self.find_channel(now)));
+                    }
+                }
+                match found {
+                    Some(channel) => channels = channel.into_iter().collect(),
+                    // In no history in memory, with one channel that may
+                    // have held it, and no other under the name: that one.
+                    None if channels.is_empty() && moved.len() == 1 && moved[0].0.is_some() => {
+                        channels = moved[0].0.iter().cloned().collect();
+                    }
+                    None => {
+                        // Several may have held it: none is told, as the
+                        // REDACT carries its source and reason, not for
+                        // another channel to see. Its remembered lines are
+                        // looked for in each.
+                        channels.extend(moved.iter().filter_map(|(live, _)| live.clone()));
+                        self.name_own_batch_lines(target, &channels, msgid, reason, &removed);
+                        return;
+                    }
                 }
             }
             self.name_own_batch_lines(target, &channels, msgid, reason, &removed);
@@ -11916,6 +12012,57 @@ mod tests {
     }
 
     #[test]
+    fn a_batch_end_in_time_is_not_timed_out_by_the_wait_for_link_room() {
+        let server = test_server();
+        let (alice, mut alice_rx) = local_in_channel(&server, 1, "alice", "#g", false);
+        let mut session = crate::session::Session::new(
+            server.clone(),
+            alice,
+            std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            None,
+        );
+        session.registered = true;
+        let opened = std::time::Instant::now()
+            .checked_sub(
+                crate::session::CLIENT_BATCH_TIMEOUT - std::time::Duration::from_millis(100),
+            )
+            .expect("clock");
+        let batch = |opened| crate::session::MultilineBatch {
+            reference: "m".to_owned(),
+            target: "#g".to_owned(),
+            is_notice: false,
+            lines: vec![("in time".to_owned(), false)],
+            bytes: 7,
+            failed: false,
+            label: None,
+            client_tags: None,
+            opened,
+            closed_at: None,
+        };
+        session.multiline = Some(batch(opened));
+        let end = ferrix_protocol::Message::parse(b"BATCH -m").expect("parses");
+        // Its end arrives in time; the wait for room (none here) takes the
+        // batch past the timeout before the command runs.
+        let _ = session.multiline_end_room(&end);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        crate::command::dispatch(&mut session, &end);
+        let seen = drain_mailbox(&mut alice_rx);
+        assert!(!seen.contains("TIMEOUT"), "{seen}");
+        let stored = server
+            .history
+            .latest("#g", &crate::history::Selector::Latest, 10, false);
+        assert_eq!(stored.len(), 1);
+        // An end that arrives too late still times out.
+        let late = opened
+            .checked_sub(std::time::Duration::from_secs(1))
+            .expect("clock");
+        session.multiline = Some(batch(late));
+        let _ = session.multiline_end_room(&end);
+        crate::command::dispatch(&mut session, &end);
+        assert!(drain_mailbox(&mut alice_rx).contains("FAIL BATCH TIMEOUT"));
+    }
+
+    #[test]
     fn a_local_batch_end_makes_room_for_what_plugins_may_grow_it_to() {
         let server = test_server();
         let (link, _rx) = link_handle("2BB", "irc.b");
@@ -11946,6 +12093,7 @@ mod tests {
             label: None,
             client_tags: None,
             opened: std::time::Instant::now(),
+            closed_at: None,
         });
         let end = ferrix_protocol::Message::parse(b"BATCH -m").expect("parses");
         let grown = vec!["é".repeat(crate::plugin::MAX_TEXT_BYTES / 2); lines].join("\n");
@@ -11990,6 +12138,7 @@ mod tests {
             label: None,
             client_tags: None,
             opened: std::time::Instant::now(),
+            closed_at: None,
         });
         let end = ferrix_protocol::Message::parse(b"BATCH -m").expect("parses");
         let (links, room) = session.multiline_end_room(&end).expect("goes to irc.b");
@@ -12620,6 +12769,56 @@ mod tests {
         server.reap_channel("#old");
         server.remote_redact("2BBaaa", "#old", "Y", "private reason");
         assert!(drain_mailbox(&mut bob_rx).contains("REDACT #new Y :private reason"));
+    }
+
+    #[test]
+    fn a_name_renamed_away_twice_routes_a_redaction_to_the_channel_holding_it() {
+        let server = test_server();
+        let (bob, mut bob_rx) = local_in_channel(&server, 1, "bob", "#a", false);
+        bob.set_caps(caps_of(&[crate::cap::Cap::MessageRedaction]));
+        relay_batch_from_peer(&server, "B", "#a", &["one", "two"]);
+        assert!(server.rename_channel("#a", "#b").is_ok());
+        // A new `#a`, renamed away too: the first route is kept.
+        let (carol, mut carol_rx) = local_in_channel(&server, 2, "carol", "#a", false);
+        carol.set_caps(caps_of(&[crate::cap::Cap::MessageRedaction]));
+        relay_batch_from_peer(&server, "C", "#a", &["mine"]);
+        assert!(server.rename_channel("#a", "#c").is_ok());
+        drain_mailbox(&mut bob_rx);
+        drain_mailbox(&mut carol_rx);
+        // A peer that saw neither rename redacts under `#a`.
+        server.remote_redact("2BBaaa", "#a", "B", "private reason");
+        assert!(server.history.find("#b", "B").is_none());
+        assert!(drain_mailbox(&mut bob_rx).contains("REDACT #b B :private reason"));
+        assert!(drain_mailbox(&mut carol_rx).is_empty());
+        server.remote_redact("2BBaaa", "#a", "C", "");
+        assert!(server.history.find("#c", "C").is_none());
+        assert!(drain_mailbox(&mut carol_rx).contains("REDACT #c C"));
+        assert!(drain_mailbox(&mut bob_rx).is_empty());
+        // One in no history in memory: either may have held it, so
+        // neither sees its source and reason.
+        server.remote_redact("2BBaaa", "#a", "Z", "private reason");
+        assert!(drain_mailbox(&mut bob_rx).is_empty());
+        assert!(drain_mailbox(&mut carol_rx).is_empty());
+    }
+
+    #[test]
+    fn a_redaction_under_the_old_name_reaches_a_reaped_registered_channel_s_history() {
+        let server = test_server();
+        assert!(server.register_channel("#old", "founder"));
+        let (_bob, _bob_rx) = local_in_channel(&server, 1, "bob", "#old", false);
+        relay_batch_from_peer(&server, "B", "#old", &["one", "two"]);
+        assert!(server.rename_channel("#old", "#new").is_ok());
+        // Everyone leaves: the entry goes, the registered history stays.
+        let channel = server.find_channel("#new").expect("#new");
+        channel.data.lock().members.clear();
+        drop(channel);
+        server.reap_channel("#new");
+        assert!(server.find_channel("#new").is_none());
+        assert!(server.history.find("#new", "B").is_some());
+        // A peer that has not seen the rename redacts under `#old`: the
+        // next JOIN of `#new` does not replay it.
+        server.remote_redact("2BBaaa", "#old", "B", "");
+        assert!(server.history.find("#new", "B").is_none());
     }
 
     #[test]
