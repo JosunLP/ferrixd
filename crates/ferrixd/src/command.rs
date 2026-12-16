@@ -9150,7 +9150,7 @@ mod batch_recipient_tests {
             // Each joins (full) while the batch waits, then the one before drains.
             let mut txs = Vec::new();
             let mut rxs = Vec::new();
-            for sid in &sids {
+            for _ in &sids {
                 let (tx, rx) = tokio::sync::mpsc::channel(8);
                 for _ in 0..8 {
                     tx.try_send(bytes::Bytes::from_static(b"filler")).unwrap();
