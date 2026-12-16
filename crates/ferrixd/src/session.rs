@@ -706,6 +706,31 @@ impl Session {
         }
     }
 
+    /// [`Self::deliver_self`] (with `echo`) or [`Self::deliver_siblings`]
+    /// (without), but only to the user's connections that admit `cap`: the
+    /// `draft/multiline` frames and blank lines of a batch this device sent
+    /// reach each of the others as that one negotiated.
+    pub fn deliver_own_capped(
+        &self,
+        event: &crate::deliver::Event,
+        echo: bool,
+        cap: crate::cap::Cap,
+    ) {
+        let caps = self.caps();
+        if echo && caps.admits(cap) {
+            self.emit(event.render_for(caps));
+        }
+        if Arc::ptr_eq(&self.entry, &self.conn) && self.entry.live_connections() <= 1 {
+            return;
+        }
+        for conn in self.entry.connections() {
+            let caps = conn.own_caps();
+            if conn.id != self.conn.id && caps.admits(cap) {
+                conn.send_direct(event.render_for(caps));
+            }
+        }
+    }
+
     /// This connection's negotiated capabilities (what replies to *this*
     /// connection may use).
     #[must_use]

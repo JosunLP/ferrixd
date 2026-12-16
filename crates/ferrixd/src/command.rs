@@ -2496,11 +2496,11 @@ impl Session {
             // Of a multiclient recipient, only the devices with the cap.
             deliver::to_client_capped(&dest, &event, Cap::Multiline);
         }
-        // The sender sees its own batch frames only with echo-message.
-        let caps = self.caps();
-        if caps.has(Cap::EchoMessage) && caps.admits(Cap::Multiline) {
-            self.deliver_self(&event);
-        }
+        // The sender sees its own batch frames only with echo-message; its
+        // other devices see them as they see its lines, each if it reads
+        // batches.
+        let echo = self.caps().has(Cap::EchoMessage);
+        self.deliver_own_capped(&event, echo, Cap::Multiline);
     }
 
     fn cmd_register(&mut self, params: &[&str]) {
@@ -3650,8 +3650,10 @@ impl Session {
             // The sender's own copy goes through the session, so a labeled
             // PRIVMSG gets a labeled echo instead of a bare ACK. A multiclient
             // user's other devices always see what this one sent.
-            if blank_batch_line && !self.caps().admits(Cap::Multiline) {
-                // A blank batch line does not exist outside the batch.
+            if blank_batch_line {
+                // A blank batch line does not exist outside the batch: only
+                // the connections that read batches get it.
+                self.deliver_own_capped(&event, echo, Cap::Multiline);
             } else if echo {
                 self.deliver_self(&event);
             } else {
@@ -3737,7 +3739,7 @@ impl Session {
                     }
                     // The sender's copy carries the batch identity, as for a
                     // local recipient: the batch msgid is the one REDACT knows.
-                    if echo && !(blank_batch_line && !self.caps().admits(Cap::Multiline)) {
+                    if echo {
                         let body = Line::user(&nick, &user, &host)
                             .command(command)
                             .param(&remote.nick)
@@ -3758,7 +3760,11 @@ impl Session {
                         if let Some(reference) = batch_ref {
                             event = event.with_batch(Cap::Multiline, reference.to_owned());
                         }
-                        self.deliver_self(&event);
+                        if blank_batch_line {
+                            self.deliver_own_capped(&event, true, Cap::Multiline);
+                        } else {
+                            self.deliver_self(&event);
+                        }
                     }
                     if !is_notice && let Some(away) = &remote.away {
                         self.numeric(RPL_AWAY, &[&remote.nick], Some(away));
@@ -3831,8 +3837,13 @@ impl Session {
                         .push_to(&dest, &event, self.account().as_deref());
                 }
             }
-            if blank_batch_line && !self.caps().admits(Cap::Multiline) {
-                // A blank batch line does not exist outside the batch.
+            if blank_batch_line {
+                // A blank batch line does not exist outside the batch: only
+                // the connections that read batches get it (a DM to oneself
+                // reached the other devices as its recipient).
+                if echo || dest.id != self.entry.id {
+                    self.deliver_own_capped(&event, echo, Cap::Multiline);
+                }
             } else if echo {
                 self.deliver_self(&event);
             } else if dest.id != self.entry.id {

@@ -3829,6 +3829,62 @@ async fn rejoin_restores_an_accounts_channels() {
 }
 
 #[tokio::test]
+async fn a_batch_reaches_the_sender_s_other_devices_as_each_negotiated() {
+    // One device of alice sends multiline batches; another reads batches,
+    // a third negotiated only draft/multiline (no batch) and gets plain
+    // lines: no BATCH frames, no blank lines.
+    let ctx = multiclient_context(false, false);
+    let mut phone = Conn::spawn(ctx.clone(), 12340);
+    sasl_register_caps(&mut phone, "alice", "pw", "batch draft/multiline").await;
+    phone.send("JOIN #room").await;
+    phone.expect("366").await;
+    let mut bob = Conn::spawn(ctx.clone(), 12341);
+    bob.register("bob").await;
+    bob.send("JOIN #room").await;
+    bob.expect("366").await;
+    let mut laptop = Conn::spawn(ctx.clone(), 12342);
+    sasl_register_caps(&mut laptop, "alice", "pw", "batch draft/multiline").await;
+    laptop.expect("366").await;
+    let mut old = Conn::spawn(ctx.clone(), 12343);
+    sasl_register_caps(&mut old, "alice", "pw", "draft/multiline").await;
+    old.expect("366").await;
+
+    for (reference, target) in [("ch", "#room"), ("dm", "bob")] {
+        phone
+            .send(&format!("BATCH +{reference} draft/multiline {target}"))
+            .await;
+        for text in ["first", "", "last"] {
+            phone
+                .send(&format!("@batch={reference} PRIVMSG {target} :{text}"))
+                .await;
+        }
+        phone.send(&format!("BATCH -{reference}")).await;
+
+        let framed = laptop.expect("BATCH -").await;
+        assert!(
+            framed.contains("draft/multiline")
+                && framed.contains(&format!("PRIVMSG {target} :last")),
+            "{framed}"
+        );
+        let plain = old.expect(&format!("PRIVMSG {target} :last")).await;
+        let plain = plain + &old.sync().await;
+        assert!(
+            plain.contains(&format!("PRIVMSG {target} :first")),
+            "{plain}"
+        );
+        assert!(
+            !plain.contains("BATCH"),
+            "batch frames without batch: {plain}"
+        );
+        assert!(
+            !plain.contains(&format!("PRIVMSG {target} :\r"))
+                && !plain.contains(&format!("PRIVMSG {target} :\n")),
+            "a blank batch line without batch: {plain:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn kill_ends_every_device_and_always_on() {
     let ctx = multiclient_context(true, false);
     let hash = ferrixd::account::AccountStore::hash_password("pw", "root").unwrap();

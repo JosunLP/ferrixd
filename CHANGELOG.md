@@ -55,7 +55,9 @@ older servers ignore.
   blank batch lines and `batch` references it could not use (and the same
   for other capability-dependent forms, such as `extended-join`). Each
   connection now gets the line rendered for its own capabilities, and a
-  line meant only for some capability reaches only the devices that have it.
+  line meant only for some capability reaches only the devices that have it,
+  also for a batch the user sends from another device (whose `BATCH` frames
+  that device's siblings got only with `echo-message` on the sending one).
 - **A multi-line message from a linked server can't overflow a SendQ.** It
   reached each device as one queue entry, rendered for that device, so a
   message of more lines than a client's SendQ (`sendq_lines`) no longer
