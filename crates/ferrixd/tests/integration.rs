@@ -9104,6 +9104,13 @@ async fn a_nick_change_on_another_device_waits_for_a_batch_s_relay() {
         conn.send("JOIN #d").await;
         conn.expect("End of /NAMES").await;
     }
+    // Each server knows the other's member before anything is sent.
+    wait_for("bob in #d on the hub", || {
+        hub.server
+            .channel_link_peers("#d")
+            .is_some_and(|peers| !peers.is_empty())
+    })
+    .await;
     phone.send("PRIVMSG #d :hello").await;
     bob.expect(":hello").await;
 
