@@ -1467,7 +1467,8 @@ pub struct Server {
     #[cfg(test)]
     pub(crate) relay_waits: AtomicUsize,
     /// Test hook into [`Self::remote_batch_open`]: `"found"` once it has
-    /// found the channel, before it reads its registration.
+    /// found the channel, before it reads its registration;
+    /// `"registration"` once it has read it.
     #[cfg(test)]
     open_hook: SendHook,
     /// Which directly-connected peer each network SID is reachable through
@@ -5227,11 +5228,14 @@ impl Server {
 
     /// The channel under `folded`, and its registration: read together, so
     /// the registration is the one of that channel, not of another that
-    /// took the name meanwhile (it was renamed, or reaped). Looked at again
-    /// while the name changes hands; if it keeps doing so, the channel
-    /// alone (its batch then goes to it while it is listed, see
-    /// [`Self::remote_batch_channel`]).
+    /// took the name meanwhile. No rename runs while they are read (a
+    /// rename moves names under `history_move`), so the channel can't move
+    /// away and back between the two; one reaped and replaced meanwhile is
+    /// seen as another channel, and looked at again. If the name keeps
+    /// changing hands, the channel alone (its batch then goes to it while
+    /// it is listed, see [`Self::remote_batch_channel`]).
     fn channel_and_registration(&self, folded: &str) -> (Option<Weak<ChannelEntry>>, Option<u64>) {
+        let _renames = self.history_move.read();
         let mut found = self.find_channel(folded);
         for _ in 0..3 {
             let Some(channel) = found else {
@@ -5240,6 +5244,8 @@ impl Server {
             #[cfg(test)]
             self.open_hook.call("found");
             let registration = self.registration_id(folded);
+            #[cfg(test)]
+            self.open_hook.call("registration");
             found = self.find_channel(folded);
             if found
                 .as_ref()
@@ -13557,25 +13563,49 @@ mod tests {
         }
     }
 
-    /// A channel renamed while a peer's batch for its name opens, and
-    /// another registered under that name: the batch is bound to one of
-    /// them with its own registration, never to the one with the other's.
+    /// Renames while a peer's batch for a channel's name opens: one moves
+    /// away, another takes the name and is registered, moves away too, and
+    /// the first comes back. The batch is bound to a channel with its own
+    /// registration, and the other, back under the name once the first is
+    /// gone, does not get it.
     #[test]
     fn a_peer_s_batch_binds_a_channel_with_its_own_registration() {
         let server = Arc::new(test_server());
-        let (_first, created, _joining) = server.begin_join("#a", "#a");
+        let (first, created, joining) = server.begin_join("#a", "#a");
         assert!(created);
         let kept = Arc::new(Mutex::new(Vec::new()));
+        let renaming = Arc::new(Mutex::new(None));
         {
             let hook = server.open_hook.clone();
-            let server = server.clone();
-            let kept = kept.clone();
-            let mut once = true;
+            let (server, kept, renaming) = (server.clone(), kept.clone(), renaming.clone());
+            let (mut found, mut read) = (true, true);
+            let (go, went) = std::sync::mpsc::channel::<()>();
+            let (done, finished) = std::sync::mpsc::channel::<()>();
+            let mut went = Some(went);
             *hook.0.lock() = Some(Box::new(move |point| {
-                if point == "found" && std::mem::take(&mut once) {
-                    assert!(server.rename_channel("#a", "#m").is_ok());
-                    kept.lock().push(server.begin_join("#a", "#a"));
-                    assert!(server.register_channel("#a", "founder"));
+                // Let the renames run, if they can: the first two after the
+                // channel is found, the others after its registration is
+                // read.
+                let wait = |finished: &std::sync::mpsc::Receiver<()>| {
+                    let _ = finished.recv_timeout(std::time::Duration::from_millis(300));
+                };
+                if point == "found" && std::mem::take(&mut found) {
+                    let (server, kept, done) = (server.clone(), kept.clone(), done.clone());
+                    let went = went.take().expect("once");
+                    *renaming.lock() = Some(std::thread::spawn(move || {
+                        assert!(server.rename_channel("#a", "#m").is_ok());
+                        kept.lock().push(server.begin_join("#a", "#a"));
+                        assert!(server.register_channel("#a", "founder"));
+                        let _ = done.send(());
+                        went.recv().expect("go");
+                        assert!(server.rename_channel("#a", "#n").is_ok());
+                        assert!(server.rename_channel("#m", "#a").is_ok());
+                        let _ = done.send(());
+                    }));
+                    wait(&finished);
+                } else if point == "registration" && std::mem::take(&mut read) {
+                    go.send(()).expect("go");
+                    wait(&finished);
                 }
             }));
         }
@@ -13589,15 +13619,42 @@ mod tests {
             None,
         );
         *server.open_hook.0.lock() = None;
-        let open = server.remote_batches.lock();
-        let batch = open.get("B").expect("open");
-        let bound = batch
-            .channel
-            .as_ref()
-            .and_then(Weak::upgrade)
-            .expect("bound");
-        let name = server.fold(&bound.data.lock().name);
-        assert_eq!(batch.registration, server.registration_id(&name), "{name}");
+        renaming
+            .lock()
+            .take()
+            .expect("renamed")
+            .join()
+            .expect("renames");
+        assert!(server.remote_batch_line("2BB", "n!u@h", "#a", false, Some("B"), "one"));
+        {
+            let open = server.remote_batches.lock();
+            let batch = open.get("B").expect("open");
+            let bound = batch
+                .channel
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .expect("bound");
+            let name = server.fold(&bound.data.lock().name);
+            assert_eq!(batch.registration, server.registration_id(&name), "{name}");
+        }
+        // The first goes; the other comes back under the name, with bob.
+        drop(first);
+        drop(joining);
+        server.reap_channel("#a");
+        assert!(server.find_channel("#a").is_none());
+        assert!(server.rename_channel("#n", "#a").is_ok());
+        let other = server.find_channel("#a").expect("back");
+        let (bob, mut rx) = local_client(&server, 7, "bob");
+        other.data.lock().members.insert(
+            bob.id,
+            Member {
+                entry: bob.clone(),
+                prefix: MemberPrefix::default(),
+            },
+        );
+        server.remote_batch_close("2BB", "B", "n!u@h", "#a");
+        assert!(!drain_mailbox(&mut rx).contains("one"));
+        assert!(server.history.find("#a", "B").is_none());
     }
 
     /// Relay the multiline message `msgid` of `lines` from `n!u@h` on peer
