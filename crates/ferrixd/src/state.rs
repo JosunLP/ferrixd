@@ -4939,20 +4939,28 @@ impl Server {
         else {
             return Vec::new();
         };
-        let mut links: Vec<String> = if self.is_channel(target.trim_start_matches(['@', '+'])) {
-            self.channel_link_peers(&target)
+        let mut links = self.links_towards(&target);
+        links.retain(|sid| sid != origin_sid);
+        links
+    }
+
+    /// The links a message to `target` goes out on: the peers with members
+    /// of the channel (with any STATUSMSG prefix), or the one towards a
+    /// remote recipient; none for a local one.
+    #[must_use]
+    pub fn links_towards(&self, target: &str) -> Vec<String> {
+        if self.is_channel(target.trim_start_matches(['@', '+'])) {
+            self.channel_link_peers(target)
                 .map(|peers| peers.into_iter().collect())
                 .unwrap_or_default()
-        } else if self.find_client(&self.fold(&target)).is_some() {
+        } else if self.find_client(&self.fold(target)).is_some() {
             Vec::new()
         } else {
-            self.find_remote_user(&self.fold(&target))
+            self.find_remote_user(&self.fold(target))
                 .and_then(|user| self.route_for(&user.server_sid))
                 .into_iter()
                 .collect()
-        };
-        links.retain(|sid| sid != origin_sid);
-        links
+        }
     }
 
     /// Wait (up to [`LINK_ROOM_WAIT`] each) until each of the links `sids`
@@ -11542,6 +11550,55 @@ mod tests {
             },
         );
         (entry, rx)
+    }
+
+    #[test]
+    fn a_local_batch_end_waits_for_room_on_the_links_it_goes_out_on() {
+        let server = test_server();
+        let (link, _rx) = link_handle("2BB", "irc.b");
+        server.register_link(link);
+        assert!(server.route_authorize("2BB", "2BB"));
+        assert!(
+            server
+                .accept_remote_user(remote("2BB", "2BBbob", "bob"))
+                .is_none()
+        );
+        let (alice, _alice_rx) = local_in_channel(&server, 1, "alice", "#g", false);
+        server.remote_join("#g", "2BBbob", MemberPrefix::default(), 0);
+        let mut session = crate::session::Session::new(
+            server.clone(),
+            alice,
+            std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            None,
+        );
+        // The longest lines the batch may hold, for the longest source and
+        // target: every piece and both frames are counted.
+        let text = "x".repeat(400);
+        let lines = crate::cap::MULTILINE_MAX_BYTES / (text.len() + 1);
+        session.multiline = Some(crate::session::MultilineBatch {
+            reference: "m".to_owned(),
+            target: "#g".to_owned(),
+            is_notice: false,
+            lines: vec![(text.clone(), false); lines],
+            bytes: lines * (text.len() + 1),
+            failed: false,
+            label: None,
+            client_tags: None,
+            opened: std::time::Instant::now(),
+        });
+        let end = ferrix_protocol::Message::parse(b"BATCH -m").expect("parses");
+        let (links, room) = session.multiline_end_room(&end).expect("goes to irc.b");
+        assert_eq!(links, ["2BB"]);
+        let whole = vec![text.as_str(); lines].join("\n");
+        let pieces = crate::history::text_pieces(&whole, 0).len();
+        assert!(room >= pieces + 2, "{room} < {pieces} + 2");
+        // Another batch's end, or one to a local user only, waits for none.
+        let other = ferrix_protocol::Message::parse(b"BATCH -x").expect("parses");
+        assert!(session.multiline_end_room(&other).is_none());
+        if let Some(batch) = session.multiline.as_mut() {
+            batch.target = "alice".to_owned();
+        }
+        assert!(session.multiline_end_room(&end).is_none());
     }
 
     #[test]

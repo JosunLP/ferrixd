@@ -61,6 +61,11 @@ older servers ignore.
   A private message to a user on a linked server now also reaches the
   sender's other devices when the sending one has no `echo-message`, as one
   to a local user does.
+- **A multi-line message can't overflow a link's queue.** A batch a local
+  user ended went to linked servers at once, however full their queues
+  were: a queue that filled up took the link down as stalled. The end now
+  waits briefly for room for all of its lines, as a batch passed on from
+  another server does.
 - **A multi-line message from a linked server can't overflow a SendQ.** It
   reached each device as one queue entry, rendered for that device, so a
   message of more lines than a client's SendQ (`sendq_lines`) no longer

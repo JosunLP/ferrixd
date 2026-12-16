@@ -290,6 +290,10 @@ pub async fn serve<S>(
                         Metrics::incr(&ctx.server.metrics.commands_total);
                         session.entry.data.lock().last_active = crate::state::now_unix();
                         command::settle(&ctx.server, &message).await;
+                        // A multiline batch ends: room for it on its links.
+                        if let Some((links, lines)) = session.multiline_end_room(&message) {
+                            ctx.server.room_on_links_for(&links, lines).await;
+                        }
                         // A logout forced while the command waited (its
                         // account was dropped, say) applies before it runs.
                         if session.entry.take_forced_logout() {

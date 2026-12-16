@@ -391,6 +391,35 @@ impl Session {
         });
     }
 
+    /// For the `BATCH -` that ends the open multiline batch: the links it
+    /// goes out on and the most link lines it takes there (its lines and
+    /// frames). The connection waits for that room before the command runs
+    /// (see [`crate::state::Server::room_on_links_for`]), as for a batch
+    /// passed on from a peer: a link queue filled past its end by one batch
+    /// would be taken for a stalled peer and closed.
+    #[must_use]
+    pub fn multiline_end_room(&self, msg: &Message<'_>) -> Option<(Vec<String>, usize)> {
+        let Command::Named(name) = msg.command else {
+            return None;
+        };
+        if !name.eq_ignore_ascii_case("BATCH") {
+            return None;
+        }
+        let batch = self.multiline.as_ref().filter(|m| {
+            !m.failed
+                && msg
+                    .params
+                    .first()
+                    .and_then(|p| p.strip_prefix('-'))
+                    .is_some_and(|r| r == m.reference)
+        })?;
+        let links = self.server.links_towards(&batch.target);
+        // At most: each line in pieces of at least `MIN_PIECE` bytes, and
+        // the two frames.
+        let lines = batch.lines.len() + batch.bytes / crate::history::MIN_PIECE + 2;
+        (!links.is_empty()).then_some((links, lines))
+    }
+
     /// Whether `msg` is a line the open multiline batch will still take: a
     /// PRIVMSG/NOTICE tagged for it that keeps it within both its
     /// `max-lines` and `max-bytes`. (The inbound rate limit charges such
