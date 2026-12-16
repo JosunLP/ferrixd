@@ -158,6 +158,20 @@ pub struct MultilineBatch {
     /// ran (see [`Session::multiline_end_room`]): the `TIMEOUT` is judged
     /// then, not after the server's own wait.
     pub closed_at: Option<std::time::Instant>,
+    /// What its target named when it opened: the batch goes to that
+    /// channel or user, under the name it has when the batch is delivered,
+    /// and never to another that took the name meanwhile (see
+    /// [`BoundTarget`]). `None` for a channel that did not exist then.
+    pub bound: Option<BoundTarget>,
+}
+
+/// The channel or user a multiline batch was opened for.
+#[derive(Debug, Clone)]
+pub enum BoundTarget {
+    /// A channel, by its entry.
+    Channel(std::sync::Weak<crate::state::ChannelEntry>),
+    /// A user, by its identity.
+    User(DmRecipient),
 }
 
 /// Which advertised limit a line would exceed, if the batch took it.
@@ -251,10 +265,13 @@ pub struct MultilineSend {
     /// the reassembled text (a nick split over concatenated lines still
     /// counts).
     pub channel_push: Option<ChannelPush>,
-    /// A private batch's recipient, found once as the batch is delivered:
-    /// every line goes to that user, or (gone, or its nick taken over
-    /// meanwhile) to nobody, never part of it to another user.
+    /// A private batch's recipient, bound when the batch opened: every line
+    /// goes to that user under the nick it has then, or (gone) to nobody,
+    /// never to another user who took its nick.
     pub recipient: Option<DmRecipient>,
+    /// A channel batch's channel, bound when the batch opened: every line
+    /// goes to it under the name it has then.
+    pub channel: Option<Arc<crate::state::ChannelEntry>>,
 }
 
 /// Who a nick names, for a private multiline batch (see
@@ -1682,6 +1699,7 @@ mod tests {
             client_tags: None,
             opened: std::time::Instant::now(),
             closed_at: None,
+            bound: None,
         }
     }
 

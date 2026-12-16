@@ -12220,6 +12220,7 @@ mod tests {
             }),
             channel_push: None,
             recipient: None,
+            channel: None,
         };
         let pending = crate::session::PendingHistory {
             folded: server.dm_key("alice", "bob"),
@@ -12313,6 +12314,7 @@ mod tests {
             client_tags: None,
             opened,
             closed_at: None,
+            bound: None,
         };
         session.multiline = Some(batch(opened));
         let end = ferrix_protocol::Message::parse(b"BATCH -m").expect("parses");
@@ -12369,6 +12371,7 @@ mod tests {
             client_tags: None,
             opened: std::time::Instant::now(),
             closed_at: None,
+            bound: None,
         });
         let end = ferrix_protocol::Message::parse(b"BATCH -m").expect("parses");
         let grown = vec!["é".repeat(crate::plugin::MAX_TEXT_BYTES / 2); lines].join("\n");
@@ -12414,6 +12417,7 @@ mod tests {
             client_tags: None,
             opened: std::time::Instant::now(),
             closed_at: None,
+            bound: None,
         });
         let end = ferrix_protocol::Message::parse(b"BATCH -m").expect("parses");
         let (links, room) = session.multiline_end_room(&end).expect("goes to irc.b");

@@ -2006,6 +2006,7 @@ impl Session {
                 self.ignore_batch(name);
                 return;
             };
+            let bound = self.bind_batch_target(target);
             self.multiline = Some(MultilineBatch {
                 reference: name.to_owned(),
                 target: target.to_owned(),
@@ -2019,6 +2020,7 @@ impl Session {
                 client_tags,
                 opened: std::time::Instant::now(),
                 closed_at: None,
+                bound,
             });
         } else if let Some(name) = reference.strip_prefix('-') {
             match self.multiline.take() {
@@ -2170,11 +2172,50 @@ impl Session {
         // A sender who may not speak in the channel gets one refusal, and
         // nobody sees an (empty) batch from them.
         let (status, channel_name) = split_status(&self.server, &batch.target);
-        let batch_channel = self
-            .server
-            .is_channel(channel_name)
-            .then(|| self.server.find_channel(&self.server.fold(channel_name)))
-            .flatten();
+        // The channel or user it was opened for, as it is now: one gone
+        // since gets nothing, nor whoever took its name meanwhile.
+        let recipient = match &batch.bound {
+            Some(crate::session::BoundTarget::User(user)) => {
+                if self.dm_recipient_nick(user).is_none() {
+                    if !batch.is_notice {
+                        self.numeric(
+                            ERR_NOSUCHNICK,
+                            &[&batch.target],
+                            Some("No such nick/channel"),
+                        );
+                    }
+                    return;
+                }
+                Some(user.clone())
+            }
+            _ => None,
+        };
+        let batch_channel = match &batch.bound {
+            Some(crate::session::BoundTarget::Channel(opened)) => {
+                let listed = opened.upgrade().filter(|channel| {
+                    let folded = self.server.fold(&channel.data.lock().name);
+                    self.server
+                        .find_channel(&folded)
+                        .is_some_and(|now| Arc::ptr_eq(&now, channel))
+                });
+                let Some(channel) = listed else {
+                    if !batch.is_notice {
+                        self.numeric(
+                            ERR_NOSUCHNICK,
+                            &[&batch.target],
+                            Some("No such nick/channel"),
+                        );
+                    }
+                    return;
+                };
+                Some(channel)
+            }
+            _ => self
+                .server
+                .is_channel(channel_name)
+                .then(|| self.server.find_channel(&self.server.fold(channel_name)))
+                .flatten(),
+        };
         if let Some(channel) = &batch_channel
             && let Some((display, reason)) = self.channel_send_refusal(channel)
         {
@@ -2194,8 +2235,8 @@ impl Session {
             concat: false,
             relay: None,
             channel_push: None,
-            recipient: (!self.server.is_channel(channel_name))
-                .then(|| self.dm_recipient(&batch.target)),
+            recipient,
+            channel: batch_channel.clone(),
         };
         self.multiline_send = Some(send.clone());
         self.multiline_history = None;
@@ -2208,8 +2249,30 @@ impl Session {
             if let Some(ml) = self.multiline_send.as_mut() {
                 ml.concat = *concat;
             }
+            // Under the name its channel or user has now: a rename while
+            // the lines go out moves the rest with it.
+            let bound_user = self
+                .multiline_send
+                .as_ref()
+                .and_then(|ml| ml.recipient.clone());
+            let line_target = match (&batch_channel, bound_user) {
+                (Some(channel), _) => {
+                    let name = channel.data.lock().name.clone();
+                    match status {
+                        Some(true) => format!("@{name}"),
+                        Some(false) => format!("+{name}"),
+                        None => name,
+                    }
+                }
+                (None, Some(user)) => match self.dm_recipient_nick(&user) {
+                    Some(nick) => nick,
+                    // Gone: the rest goes to nobody.
+                    None => break,
+                },
+                (None, None) => batch.target.clone(),
+            };
             self.cmd_message_inner(
-                &[batch.target.as_str(), line.as_str()],
+                &[line_target.as_str(), line.as_str()],
                 batch.is_notice,
                 tags,
                 Some(&reference),
@@ -2294,17 +2357,65 @@ impl Session {
         }
     }
 
-    /// Whether a line of the private batch being delivered, for `target`,
-    /// still names the user the batch went to with its first line: one that
-    /// changed its nick (or left) meanwhile, its nick now someone else's,
-    /// gets no more of it, and neither does that someone.
-    fn batch_recipient_holds(&self, batch_ref: Option<&str>, target: &str) -> bool {
+    /// What a multiline batch opened for `target` is bound to (see
+    /// [`crate::session::BoundTarget`]).
+    fn bind_batch_target(&self, target: &str) -> Option<crate::session::BoundTarget> {
+        let (_, name) = split_status(&self.server, target);
+        if self.server.is_channel(name) {
+            self.server
+                .find_channel(&self.server.fold(name))
+                .map(|channel| crate::session::BoundTarget::Channel(Arc::downgrade(&channel)))
+        } else {
+            Some(crate::session::BoundTarget::User(self.dm_recipient(target)))
+        }
+    }
+
+    /// The local client a bound recipient is, while it is still connected
+    /// and registered under its nick.
+    fn bound_local(&self, id: u64) -> Option<Arc<ClientEntry>> {
+        self.server.client_by_id(id).filter(|client| {
+            self.server
+                .find_client(&self.server.fold(&client.nick()))
+                .is_some_and(|listed| Arc::ptr_eq(&listed, client))
+        })
+    }
+
+    /// The nick a bound recipient has now; `None` once it is gone.
+    fn dm_recipient_nick(&self, user: &crate::session::DmRecipient) -> Option<String> {
+        match user {
+            crate::session::DmRecipient::Nobody => None,
+            crate::session::DmRecipient::Local(id) => self.bound_local(*id).map(|c| c.nick()),
+            crate::session::DmRecipient::Remote(uid) => {
+                self.server.remote_user_by_uid(uid).map(|u| u.nick)
+            }
+        }
+    }
+
+    /// The user a private message for `folded` goes to: for a line of a
+    /// batch bound to a user, that user, whatever nick it has now (looked
+    /// up by its identity, not its nick, so a nick taken over while the
+    /// line is handled does not redirect it); else whoever has the nick.
+    fn dm_destination(
+        &self,
+        batch_ref: Option<&str>,
+        folded: &str,
+    ) -> (Option<Arc<ClientEntry>>, Option<crate::state::RemoteUser>) {
         let bound = self
             .multiline_send
             .as_ref()
             .filter(|_| batch_ref.is_some())
             .and_then(|ml| ml.recipient.as_ref());
-        bound.is_none_or(|bound| *bound == self.dm_recipient(target))
+        match bound {
+            Some(crate::session::DmRecipient::Local(id)) => (self.bound_local(*id), None),
+            Some(crate::session::DmRecipient::Remote(uid)) => {
+                (None, self.server.remote_user_by_uid(uid))
+            }
+            Some(crate::session::DmRecipient::Nobody) => (None, None),
+            None => match self.server.find_client(folded) {
+                Some(client) => (Some(client), None),
+                None => (None, self.server.find_remote_user(folded)),
+            },
+        }
     }
 
     /// Keep a line of the multiline batch being sent for linked servers, to
@@ -3576,8 +3687,18 @@ impl Session {
         let (status, target) = split_status(&self.server, target);
 
         if self.server.is_channel(target) {
-            let folded = self.server.fold(target);
-            let Some(channel) = self.server.find_channel(&folded) else {
+            // A batch line goes to the channel the batch was opened for,
+            // under whatever name it has now.
+            let bound = self
+                .multiline_send
+                .as_ref()
+                .filter(|_| batch_ref.is_some())
+                .and_then(|ml| ml.channel.clone());
+            let folded = match &bound {
+                Some(channel) => self.server.fold(&channel.data.lock().name),
+                None => self.server.fold(target),
+            };
+            let Some(channel) = bound.or_else(|| self.server.find_channel(&folded)) else {
                 if !is_notice {
                     self.numeric(ERR_NOSUCHNICK, &[target], Some("No such nick/channel"));
                 }
@@ -3771,9 +3892,6 @@ impl Session {
                 );
             }
         } else {
-            if !self.batch_recipient_holds(batch_ref, target) {
-                return;
-            }
             // Private messages reach plugins only when the operator opted in
             // via `expose_private_messages` (a privacy decision the plugin
             // author never makes); then they may veto or rewrite like any
@@ -3799,9 +3917,11 @@ impl Session {
             // A plugin's rewrite fits the frame too.
             let text = truncate_to(plugin_replacement.as_deref().unwrap_or(text), text_max);
             let folded = self.server.fold(target);
-            let Some(dest) = self.server.find_client(&folded) else {
+            let (local, remote) = self.dm_destination(batch_ref, &folded);
+            let Some(dest) = local else {
                 // Not local: relay to a remote user over the S2S link if known.
-                if let Some(remote) = self.server.find_remote_user(&folded) {
+                if let Some(remote) = remote {
+                    let folded = self.server.fold(&remote.nick);
                     // Record the outbound DM so CHATHISTORY covers cross-server
                     // conversations from this side too.
                     self.record_message(
@@ -3881,8 +4001,13 @@ impl Session {
             let dest_nick = dest.nick();
             // Record the DM under the private conversation key (both parties can
             // replay it via CHATHISTORY of the other's nick).
+            // Keyed by the recipient found, not looked up by its nick again.
+            let key = crate::history::pair_key(
+                &self.server.dm_identity(&nick),
+                &self.server.client_dm_identity(&dest),
+            );
             self.record_message(
-                &self.server.dm_key(&nick, &dest_nick),
+                &key,
                 HistoryDestination::Private,
                 StoredMessage {
                     msgid: msgid.clone(),
@@ -8579,23 +8704,183 @@ mod batch_recipient_tests {
         out
     }
 
-    /// A private batch's lines are delivered one by one as it ends: a
-    /// recipient who changes its nick in between, and whoever takes the
-    /// old nick, do not split it between them. Its lines go to the user
-    /// the first went to, under the nick the batch names, or to nobody.
+    fn session_for(server: &Arc<Server>, entry: Arc<ClientEntry>) -> Session {
+        let mut session = Session::new(
+            server.clone(),
+            entry,
+            std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            None,
+        );
+        session.registered = true;
+        session
+    }
+
+    /// Bob becomes robert, and eve takes "bob".
+    fn swap_nicks(server: &Arc<Server>, bob: &Arc<ClientEntry>, eve: &Arc<ClientEntry>) {
+        server.release_nick("bob");
+        assert!(server.claim_nick("robert", bob));
+        bob.data.lock().nick = "robert".to_owned();
+        server.release_nick("eve");
+        assert!(server.claim_nick("bob", eve));
+        eve.data.lock().nick = "bob".to_owned();
+    }
+
+    /// A batch opened by `session` for `target`, with `lines`, ready to end.
+    fn open_batch(session: &mut Session, target: &str, lines: &[&str]) {
+        session.multiline = Some(crate::session::MultilineBatch {
+            reference: "m".to_owned(),
+            target: target.to_owned(),
+            is_notice: false,
+            lines: lines.iter().map(|l| ((*l).to_owned(), false)).collect(),
+            bytes: lines.iter().map(|l| l.len()).sum(),
+            failed: false,
+            label: None,
+            client_tags: None,
+            opened: std::time::Instant::now(),
+            closed_at: None,
+            bound: session.bind_batch_target(target),
+        });
+    }
+
+    fn end_batch(session: &mut Session) {
+        let end = ferrix_protocol::Message::parse(b"BATCH -m").expect("parses");
+        dispatch(session, &end);
+    }
+
+    /// A private batch goes to the user it was opened for, under the nick
+    /// that user has when it ends: not to whoever took the nick it named.
+    #[test]
+    fn a_private_batch_goes_to_the_user_it_was_opened_for() {
+        let server = server();
+        let (alice, _alice_rx) = client(&server, 1, "alice");
+        let (bob, mut bob_rx) = client(&server, 2, "bob");
+        let (eve, mut eve_rx) = client(&server, 3, "eve");
+        let mut session = session_for(&server, alice);
+        open_batch(&mut session, "bob", &["one", "two"]);
+        swap_nicks(&server, &bob, &eve);
+        end_batch(&mut session);
+        let got = received(&mut bob_rx);
+        assert!(got.contains("one") && got.contains("two"), "{got}");
+        assert!(
+            !received(&mut eve_rx).contains("one"),
+            "eve got bob's batch"
+        );
+        // One whose recipient left gets nobody, and a "No such nick".
+        open_batch(&mut session, "robert", &["three"]);
+        server.disconnect(&bob, "gone");
+        // Someone else takes the nick before the batch ends.
+        let (_other, mut other_rx) = client(&server, 4, "robert");
+        end_batch(&mut session);
+        assert!(!received(&mut other_rx).contains("three"));
+    }
+
+    /// A channel batch goes to the channel it was opened for, under the
+    /// name it has when it ends: not to a channel that took its old name.
+    #[test]
+    fn a_channel_batch_goes_to_the_channel_it_was_opened_for() {
+        let server = server();
+        let (alice, _alice_rx) = client(&server, 1, "alice");
+        let (bob, mut bob_rx) = client(&server, 2, "bob");
+        let (carol, mut carol_rx) = client(&server, 3, "carol");
+        let join = |entry: &Arc<ClientEntry>, name: &str| {
+            let (channel, _) = server.get_or_create_channel(&server.fold(name), name);
+            channel.data.lock().members.insert(
+                entry.id,
+                crate::state::Member {
+                    entry: entry.clone(),
+                    prefix: crate::state::MemberPrefix {
+                        op: false,
+                        voice: false,
+                    },
+                },
+            );
+        };
+        join(&alice, "#a");
+        join(&bob, "#a");
+        let mut session = session_for(&server, alice);
+        open_batch(&mut session, "#a", &["one", "two"]);
+        assert!(server.rename_channel("#a", "#b").is_ok());
+        join(&carol, "#a");
+        end_batch(&mut session);
+        let got = received(&mut bob_rx);
+        assert!(
+            got.contains("PRIVMSG #b :one") && got.contains("two"),
+            "{got}"
+        );
+        assert!(
+            !received(&mut carol_rx).contains("one"),
+            "the new #a got it"
+        );
+    }
+
+    /// Each line of a channel batch goes to the channel the batch is bound
+    /// to: renamed while the lines go out, and its old name taken by a new
+    /// channel, the rest still reaches it, not the new one.
+    #[test]
+    fn a_channel_batch_is_not_split_by_a_rename_during_its_delivery() {
+        let server = server();
+        let (alice, _alice_rx) = client(&server, 1, "alice");
+        let (bob, mut bob_rx) = client(&server, 2, "bob");
+        let (carol, mut carol_rx) = client(&server, 3, "carol");
+        let join = |entry: &Arc<ClientEntry>, name: &str| {
+            let (channel, _) = server.get_or_create_channel(&server.fold(name), name);
+            channel.data.lock().members.insert(
+                entry.id,
+                crate::state::Member {
+                    entry: entry.clone(),
+                    prefix: crate::state::MemberPrefix {
+                        op: false,
+                        voice: false,
+                    },
+                },
+            );
+            channel
+        };
+        join(&alice, "#a");
+        let channel = join(&bob, "#a");
+        let mut session = session_for(&server, alice);
+        session.multiline_send = Some(crate::session::MultilineSend {
+            reference: "r".to_owned(),
+            msgid: "B".to_owned(),
+            time_ms: 1,
+            msgid_pending: true,
+            client_tags: None,
+            pushed: std::collections::HashSet::new(),
+            concat: false,
+            relay: None,
+            channel_push: None,
+            recipient: None,
+            channel: Some(channel),
+        });
+        session.cmd_message_inner(&["#a", "first"], false, None, Some("r"));
+        assert!(received(&mut bob_rx).contains("first"));
+        // The line was cut for "#a"; meanwhile the channel is renamed and
+        // a new one takes its old name.
+        assert!(server.rename_channel("#a", "#b").is_ok());
+        join(&carol, "#a");
+        drain(&mut bob_rx);
+        session.cmd_message_inner(&["#a", "second"], false, None, Some("r"));
+        assert!(
+            !received(&mut carol_rx).contains("second"),
+            "the new #a got it"
+        );
+        assert!(received(&mut bob_rx).contains("second"));
+    }
+
+    fn drain(rx: &mut crate::state::MailboxRx) {
+        while rx.try_recv().is_ok() {}
+    }
+
+    /// Each line of a private batch looks its recipient up by its identity,
+    /// not by the nick: a nick changing hands while the lines go out does
+    /// not send the rest to another user.
     #[test]
     fn a_private_batch_is_not_split_by_a_nick_taken_over_during_its_delivery() {
         let server = server();
         let (alice, _alice_rx) = client(&server, 1, "alice");
         let (bob, mut bob_rx) = client(&server, 2, "bob");
-        let (_eve, mut eve_rx) = client(&server, 3, "eve");
-        let mut session = Session::new(
-            server.clone(),
-            alice,
-            std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
-            None,
-        );
-        session.registered = true;
+        let (eve, mut eve_rx) = client(&server, 3, "eve");
+        let mut session = session_for(&server, alice);
         session.multiline_send = Some(crate::session::MultilineSend {
             reference: "r".to_owned(),
             msgid: "B".to_owned(),
@@ -8607,22 +8892,17 @@ mod batch_recipient_tests {
             relay: None,
             channel_push: None,
             recipient: Some(session.dm_recipient("bob")),
+            channel: None,
         });
         session.cmd_message_inner(&["bob", "first"], false, None, Some("r"));
         assert!(received(&mut bob_rx).contains("first"));
-        // Bob becomes robert; eve takes "bob".
-        server.release_nick("bob");
-        assert!(server.claim_nick("robert", &bob));
-        bob.data.lock().nick = "robert".to_owned();
-        server.release_nick("eve");
-        let eve = server.client_by_id(3).expect("eve");
-        assert!(server.claim_nick("bob", &eve));
-        eve.data.lock().nick = "bob".to_owned();
+        // The line was cut for "bob"; meanwhile the nick changes hands.
+        swap_nicks(&server, &bob, &eve);
         session.cmd_message_inner(&["bob", "second"], false, None, Some("r"));
         assert!(
             !received(&mut eve_rx).contains("second"),
             "eve got bob's batch"
         );
-        assert!(!received(&mut bob_rx).contains("second"));
+        assert!(received(&mut bob_rx).contains("second"));
     }
 }

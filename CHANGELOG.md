@@ -91,11 +91,12 @@ older servers ignore.
   the link. The room a message finds is now held for it, as queue slots,
   until its lines are queued; another message waits until then, and a link
   relaying other lines meanwhile finds the room taken.
-- **A multi-line DM is not split by a nick taken over.** Its lines are
-  delivered one by one as the batch ends; a recipient changing its nick in
-  between, with another user taking the old one, could leave that user with
-  the rest of it. Every line now goes to the user the first went to, or to
-  nobody.
+- **A multi-line message goes to whom it was opened for.** A batch is bound
+  to the channel or user its target names when the client opens it, and
+  every line goes there under the name it has as the batch ends: a channel
+  renamed meanwhile, or a recipient's nick change, no longer hands the
+  lines (or some of them) to a channel or user that took the old name. A
+  recipient that left gets nothing, and the sender a "No such nick".
 - **A multi-line message from a linked server goes to the channel it was
   for.** One whose channel emptied and was created anew while it was
   collected is no longer shown or stored there: the new channel starts
